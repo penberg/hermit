@@ -7,6 +7,7 @@ This intentionally targets only the currently implemented Emerald subset:
   - block bodies
   - expression statements
   - identifiers, string literals, integer literals, boolean literals, call expressions
+  - arithmetic expressions: unary +/-, binary + - * / %
   - logical expressions: !, &&, ||
 """
 
@@ -88,14 +89,54 @@ class ProgramGenerator:
             return f'print({random_string_literal(self.rng)})'
         return f"{callee}()"
 
+    def _gen_nonzero_small_int(self) -> str:
+        return str(self.rng.randint(1, 9))
+
+    def _gen_arith_atom(self) -> str:
+        kind = self.rng.choices(
+            population=["small", "literal"],
+            weights=[60, 40],
+            k=1,
+        )[0]
+        if kind == "small":
+            return str(self.rng.randint(0, 9))
+        return random_integer_literal(self.rng)
+
+    def _gen_arith_expr(self, depth: int = 0) -> str:
+        if depth >= 2:
+            return self._gen_arith_atom()
+
+        kind = self.rng.choices(
+            population=["atom", "unary", "binary"],
+            weights=[30, 20, 50],
+            k=1,
+        )[0]
+
+        if kind == "atom":
+            return self._gen_arith_atom()
+        if kind == "unary":
+            op = "+" if self.rng.random() < 0.5 else "-"
+            return f"{op}({self._gen_arith_expr(depth + 1)})"
+
+        op = self.rng.choice(["+", "-", "*", "/", "%"])
+        left = self._gen_arith_expr(depth + 1)
+        if op in ["/", "%"]:
+            # Keep rhs simple and non-zero to avoid undefined behavior.
+            right = self._gen_nonzero_small_int()
+        else:
+            right = self._gen_arith_expr(depth + 1)
+        return f"({left} {op} {right})"
+
     def _gen_logical_atom(self) -> str:
         kind = self.rng.choices(
-            population=["bool", "int"],
-            weights=[70, 30],
+            population=["bool", "int", "arith"],
+            weights=[60, 20, 20],
             k=1,
         )[0]
         if kind == "bool":
             return random_bool_literal(self.rng)
+        if kind == "arith":
+            return self._gen_arith_expr()
         # Keep integer atoms simple for truthiness checks.
         return str(self.rng.randint(0, 3))
 
@@ -122,8 +163,8 @@ class ProgramGenerator:
 
     def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str]) -> str:
         kind = self.rng.choices(
-            population=["call", "string", "integer", "bool", "logical", "ident"],
-            weights=[47, 13, 13, 7, 10, 10],
+            population=["call", "string", "integer", "bool", "arith", "logical", "ident"],
+            weights=[42, 12, 12, 7, 7, 10, 10],
             k=1,
         )[0]
 
@@ -135,6 +176,8 @@ class ProgramGenerator:
             expr = random_integer_literal(self.rng)
         elif kind == "bool":
             expr = random_bool_literal(self.rng)
+        elif kind == "arith":
+            expr = self._gen_arith_expr()
         elif kind == "logical":
             expr = self._gen_logical_expr()
         else:

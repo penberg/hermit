@@ -44,10 +44,12 @@ print("hello, world!\n")
 - Integer literal expression: non-negative integers in decimal or with lowercase base prefixes `0x`, `0o`, or `0b`.
 - Integer literals allow `_` as a digit separator between digits.
 - Uppercase base prefixes (`0X`, `0O`, `0B`) are not supported.
+- Unary numeric expressions: `+expr` and `-expr`.
+- Binary arithmetic expressions: `lhs * rhs`, `lhs / rhs`, `lhs % rhs`, `lhs + rhs`, `lhs - rhs`.
 - Unary logical not expression: `!expr`.
 - Binary logical and expression: `lhs && rhs`.
 - Binary logical or expression: `lhs || rhs`.
-- Logical precedence: `!` binds tighter than `&&`, and `&&` binds tighter than `||`.
+- Precedence (tightest to loosest): unary (`!`, `+`, `-`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), logical-and (`&&`), logical-or (`||`).
 - Call expression: an expression followed by `(` argument-list? `)`.
 - The conformance example uses a call to the prelude function `print` with one string argument.
 
@@ -68,8 +70,10 @@ expression_statement ::= expression ;
 
 expression        ::= logical_or_expression ;
 logical_or_expression ::= logical_and_expression { "||" logical_and_expression } ;
-logical_and_expression ::= unary_expression { "&&" unary_expression } ;
-unary_expression  ::= "!" unary_expression
+logical_and_expression ::= additive_expression { "&&" additive_expression } ;
+additive_expression ::= multiplicative_expression { ("+" | "-") multiplicative_expression } ;
+multiplicative_expression ::= unary_expression { ("*" | "/" | "%") unary_expression } ;
+unary_expression  ::= ("!" | "+" | "-") unary_expression
                     | postfix_expression ;
 postfix_expression ::= primary_expression { "(" [ argument_list ] ")" } ;
 argument_list     ::= expression { "," expression } ;
