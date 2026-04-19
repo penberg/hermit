@@ -95,6 +95,13 @@ void expression__delete(struct expression *expr)
 			expression__delete(expr->call_expression.args[i]);
 		}
 		break;
+	case EXPR_UNARY:
+		expression__delete(expr->unary_expression.operand);
+		break;
+	case EXPR_BINARY:
+		expression__delete(expr->binary_expression.left);
+		expression__delete(expr->binary_expression.right);
+		break;
 	case EXPR_IDENT:
 	case EXPR_STRING:
 	case EXPR_INTEGER:

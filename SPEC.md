@@ -44,6 +44,10 @@ print("hello, world!\n")
 - Integer literal expression: non-negative integers in decimal or with lowercase base prefixes `0x`, `0o`, or `0b`.
 - Integer literals allow `_` as a digit separator between digits.
 - Uppercase base prefixes (`0X`, `0O`, `0B`) are not supported.
+- Unary logical not expression: `!expr`.
+- Binary logical and expression: `lhs && rhs`.
+- Binary logical or expression: `lhs || rhs`.
+- Logical precedence: `!` binds tighter than `&&`, and `&&` binds tighter than `||`.
 - Call expression: an expression followed by `(` argument-list? `)`.
 - The conformance example uses a call to the prelude function `print` with one string argument.
 
@@ -62,11 +66,19 @@ block             ::= "{" { statement } "}" ;
 statement         ::= expression_statement ;
 expression_statement ::= expression ;
 
-expression        ::= call_expression | primary_expression ;
-call_expression   ::= primary_expression "(" [ argument_list ] ")" ;
+expression        ::= logical_or_expression ;
+logical_or_expression ::= logical_and_expression { "||" logical_and_expression } ;
+logical_and_expression ::= unary_expression { "&&" unary_expression } ;
+unary_expression  ::= "!" unary_expression
+                    | postfix_expression ;
+postfix_expression ::= primary_expression { "(" [ argument_list ] ")" } ;
 argument_list     ::= expression { "," expression } ;
 
-primary_expression ::= identifier | string_literal | bool_literal | integer_literal ;
+primary_expression ::= identifier
+                     | string_literal
+                     | bool_literal
+                     | integer_literal
+                     | "(" expression ")" ;
 
 bool_literal      ::= "true" | "false" ;
 integer_literal   ::= decimal_integer

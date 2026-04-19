@@ -7,6 +7,7 @@ This intentionally targets only the currently implemented Emerald subset:
   - block bodies
   - expression statements
   - identifiers, string literals, integer literals, boolean literals, call expressions
+  - logical expressions: !, &&, ||
 """
 
 from __future__ import annotations
@@ -87,10 +88,42 @@ class ProgramGenerator:
             return f'print({random_string_literal(self.rng)})'
         return f"{callee}()"
 
+    def _gen_logical_atom(self) -> str:
+        kind = self.rng.choices(
+            population=["bool", "int"],
+            weights=[70, 30],
+            k=1,
+        )[0]
+        if kind == "bool":
+            return random_bool_literal(self.rng)
+        # Keep integer atoms simple for truthiness checks.
+        return str(self.rng.randint(0, 3))
+
+    def _gen_logical_expr(self, depth: int = 0) -> str:
+        if depth >= 2:
+            return self._gen_logical_atom()
+
+        kind = self.rng.choices(
+            population=["atom", "unary", "binary"],
+            weights=[35, 20, 45],
+            k=1,
+        )[0]
+
+        if kind == "atom":
+            return self._gen_logical_atom()
+        if kind == "unary":
+            operand = self._gen_logical_expr(depth + 1)
+            return f"!({operand})"
+
+        op = "&&" if self.rng.random() < 0.5 else "||"
+        left = self._gen_logical_expr(depth + 1)
+        right = self._gen_logical_expr(depth + 1)
+        return f"({left} {op} {right})"
+
     def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str]) -> str:
         kind = self.rng.choices(
-            population=["call", "string", "integer", "bool", "ident"],
-            weights=[55, 14, 14, 7, 10],
+            population=["call", "string", "integer", "bool", "logical", "ident"],
+            weights=[47, 13, 13, 7, 10, 10],
             k=1,
         )[0]
 
@@ -102,15 +135,16 @@ class ProgramGenerator:
             expr = random_integer_literal(self.rng)
         elif kind == "bool":
             expr = random_bool_literal(self.rng)
+        elif kind == "logical":
+            expr = self._gen_logical_expr()
         else:
             # Bare identifier expression statement.
             # Use only known function identifiers to avoid undeclared symbols.
             expr = self.rng.choice(available_idents)
 
-        # Sometimes include an optional semicolon to exercise parser flexibility.
-        if self.rng.random() < 0.4:
-            expr += ";"
-        return expr
+        # Always terminate with ';' so randomized statement boundaries do not
+        # accidentally merge into a postfix call on the next line.
+        return expr + ";"
 
     def _gen_function(self, name: str, available_callables: list[str], available_idents: list[str]) -> FunctionSpec:
         stmt_count = self.rng.randint(1, self.max_statements)

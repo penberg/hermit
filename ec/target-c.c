@@ -46,6 +46,18 @@ static void emit_expression(struct expression *expr, FILE *out)
 	case EXPR_BOOL:
 		fprintf(out, "%d", expr->bool_expression.value ? 1 : 0);
 		break;
+	case EXPR_UNARY:
+		fprintf(out, "(%s", expr->unary_expression.op);
+		emit_expression(expr->unary_expression.operand, out);
+		fprintf(out, ")");
+		break;
+	case EXPR_BINARY:
+		fprintf(out, "(");
+		emit_expression(expr->binary_expression.left, out);
+		fprintf(out, " %s ", expr->binary_expression.op);
+		emit_expression(expr->binary_expression.right, out);
+		fprintf(out, ")");
+		break;
 	case EXPR_CALL:
 		emit_expression(expr->call_expression.callee, out);
 		fprintf(out, "(");

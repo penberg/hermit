@@ -223,6 +223,29 @@ restart:
 		return true;
 	}
 
+	if (ch == '!') {
+		token->type = TOKEN_OP;
+		token->value[0] = '!';
+		token->value[1] = '\0';
+		return true;
+	}
+
+	if (ch == '&' || ch == '|') {
+		int next = stream__getc(parser->stream);
+		if (next == ch) {
+			token->type = TOKEN_OP;
+			token->value[0] = (char)ch;
+			token->value[1] = (char)next;
+			token->value[2] = '\0';
+			return true;
+		}
+
+		if (next != EOF) {
+			stream__ungetc(parser->stream, next);
+		}
+		parse_error(parser, token, "unexpected character");
+	}
+
 	if (is_op_char(ch)) {
 		token->type = TOKEN_OP;
 		token->value[0] = (char)ch;
@@ -488,9 +511,85 @@ static struct expression *parse_postfix(struct parser *parser)
 	return expr;
 }
 
+static struct expression *parse_unary(struct parser *parser)
+{
+	struct token token;
+	if (!parser_next(parser, &token)) {
+		parse_error(parser, NULL, "expected expression");
+	}
+
+	if (token_is_op(&token, "!")) {
+		struct expression *expr = expression__new();
+		expr->type = EXPR_UNARY;
+		strncpy(expr->unary_expression.op, token.value, sizeof(expr->unary_expression.op) - 1);
+		expr->unary_expression.op[sizeof(expr->unary_expression.op) - 1] = '\0';
+		expr->unary_expression.operand = parse_unary(parser);
+		return expr;
+	}
+
+	parser_unget(parser, &token);
+	return parse_postfix(parser);
+}
+
+static struct expression *parse_logical_and(struct parser *parser)
+{
+	struct expression *left = parse_unary(parser);
+
+	while (1) {
+		struct token token;
+		if (!parser_next(parser, &token)) {
+			break;
+		}
+
+		if (!token_is_op(&token, "&&")) {
+			parser_unget(parser, &token);
+			break;
+		}
+
+		struct expression *right = parse_unary(parser);
+		struct expression *binary = expression__new();
+		binary->type = EXPR_BINARY;
+		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
+		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		binary->binary_expression.left = left;
+		binary->binary_expression.right = right;
+		left = binary;
+	}
+
+	return left;
+}
+
+static struct expression *parse_logical_or(struct parser *parser)
+{
+	struct expression *left = parse_logical_and(parser);
+
+	while (1) {
+		struct token token;
+		if (!parser_next(parser, &token)) {
+			break;
+		}
+
+		if (!token_is_op(&token, "||")) {
+			parser_unget(parser, &token);
+			break;
+		}
+
+		struct expression *right = parse_logical_and(parser);
+		struct expression *binary = expression__new();
+		binary->type = EXPR_BINARY;
+		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
+		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		binary->binary_expression.left = left;
+		binary->binary_expression.right = right;
+		left = binary;
+	}
+
+	return left;
+}
+
 static struct expression *parse_expression(struct parser *parser)
 {
-	return parse_postfix(parser);
+	return parse_logical_or(parser);
 }
 
 static struct statement *parse_statement(struct parser *parser)
