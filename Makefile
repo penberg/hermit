@@ -1,11 +1,11 @@
-.PHONY: conformance esmith check test
+.PHONY: conformance fuzz check test
 
 conformance:
 	./testing/conformance/all.sh
 
-esmith:
-	./testing/esmith/run.sh
+fuzz:
+	./testing/fuzz/run.sh
 
-check: conformance esmith
+check: conformance fuzz
 
 test: conformance

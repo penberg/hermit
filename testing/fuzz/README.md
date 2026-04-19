@@ -1,6 +1,6 @@
-# esmith
+# fuzz
 
-`esmith` is a small Csmith-like random generator for the currently implemented Emerald grammar.
+`fuzz` is a small Csmith-like random generator for the currently implemented Emerald grammar.
 
 It generates random Emerald modules using only the supported subset:
 
@@ -19,20 +19,20 @@ It generates random Emerald modules using only the supported subset:
 Generate one random program:
 
 ```bash
-python3 testing/esmith/esmith.py --seed 123 -o /tmp/case.em
+python3 testing/fuzz/fuzz.py --seed 123 -o /tmp/case.em
 ```
 
 Run compile+execute fuzzing:
 
 ```bash
-./testing/esmith/run.sh
-./testing/esmith/run.sh 1000 42
+./testing/fuzz/run.sh
+./testing/fuzz/run.sh 1000 42
 ```
 
 or:
 
 ```bash
-make esmith
+make fuzz
 ```
 
 `run.sh` now chooses a random base seed by default and prints it at startup.

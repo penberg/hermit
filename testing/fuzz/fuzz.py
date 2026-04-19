@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-esmith: tiny Emerald random program generator for grammar fuzzing.
+fuzz: tiny Emerald random program generator for grammar fuzzing.
 
 This intentionally targets only the currently implemented Emerald subset:
   - top-level fn declarations with no params

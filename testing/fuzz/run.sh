@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# esmith fuzz runner:
+# fuzz runner:
 #   Generates random Emerald programs and checks they compile+run via ec.
 #
 # Usage:
-#   ./testing/esmith/run.sh [iterations]
-#   ./testing/esmith/run.sh [iterations] [seed]
+#   ./testing/fuzz/run.sh [iterations]
+#   ./testing/fuzz/run.sh [iterations] [seed]
 #
 # Environment overrides:
 #   ITERATIONS, SEED
@@ -19,10 +19,10 @@ ITERATIONS="${1:-${ITERATIONS:-100}}"
 SEED="${2:-${SEED:-}}"
 
 EC="$PROJECT_ROOT/ec/ec"
-ESMITH="$SCRIPT_DIR/esmith.py"
+FUZZGEN="$SCRIPT_DIR/fuzz.py"
 
 if ! command -v python3 >/dev/null 2>&1; then
-	echo "error: python3 is required for esmith" >&2
+	echo "error: python3 is required for fuzz" >&2
 	exit 1
 fi
 
@@ -54,7 +54,7 @@ derive_max_statements() {
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 
-echo "esmith: iterations=$ITERATIONS seed=$SEED (all generation knobs derived from seed)"
+echo "fuzz: iterations=$ITERATIONS seed=$SEED (all generation knobs derived from seed)"
 
 for i in $(seq 0 $((ITERATIONS - 1))); do
 	case_seed=$((SEED + i))
@@ -63,7 +63,7 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 	case_max_functions="$(derive_max_functions "$case_seed")"
 	case_max_statements="$(derive_max_statements "$case_seed")"
 
-	python3 "$ESMITH" \
+	python3 "$FUZZGEN" \
 		--seed "$case_seed" \
 		--max-functions "$case_max_functions" \
 		--max-statements "$case_max_statements" \
@@ -72,7 +72,7 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 	if ! "$EC" --build "$src" -o "$exe" >/dev/null 2>&1; then
 		echo "FAIL: compile error at iteration=$i seed=$case_seed"
 		echo "Reproduce:"
-		echo "  python3 testing/esmith/esmith.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.em"
+		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.em"
 		echo "  ec/ec --build /tmp/repro.em -o /tmp/repro.out"
 		echo "Failing source: $src"
 		cat "$src"
@@ -82,7 +82,7 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 	if ! "$exe" >/dev/null 2>&1; then
 		echo "FAIL: runtime error at iteration=$i seed=$case_seed"
 		echo "Reproduce:"
-		echo "  python3 testing/esmith/esmith.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.em"
+		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.em"
 		echo "  ec/ec --build /tmp/repro.em -o /tmp/repro.out"
 		echo "  /tmp/repro.out"
 		echo "Failing source: $src"
@@ -94,4 +94,4 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 done
 
 echo
-echo "PASS: all $ITERATIONS esmith iterations"
+echo "PASS: all $ITERATIONS fuzz iterations"
