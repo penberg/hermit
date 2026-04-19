@@ -19,8 +19,9 @@ fn main() {
 ## Prelude
 
 - Every module is compiled with an implicit prelude in scope.
-- In the currently specified subset, the prelude provides `print`.
+- In the currently specified subset, the prelude provides `print` and `assert`.
 - `print` is a normal function provided by the prelude, not a language keyword.
+- `assert(cond)` aborts execution if `cond` is zero.
 - The conformance hello-world program relies on this implicit prelude binding.
 
 ## Statements

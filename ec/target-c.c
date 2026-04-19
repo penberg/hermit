@@ -8,6 +8,8 @@ static void emit_expression(struct expression *expr, FILE *out)
 	case EXPR_IDENT:
 		if (strcmp(expr->ident_expression.name, "print") == 0) {
 			fprintf(out, "emerald_print");
+		} else if (strcmp(expr->ident_expression.name, "assert") == 0) {
+			fprintf(out, "emerald_assert");
 		} else {
 			fprintf(out, "%s", expr->ident_expression.name);
 		}
@@ -97,10 +99,18 @@ static void emit_function(struct function_decl *func, FILE *out)
 
 void emit_module(struct module *mod, FILE *out)
 {
-	fprintf(out, "#include <stdio.h>\n\n");
+	fprintf(out, "#include <stdio.h>\n");
+	fprintf(out, "#include <stdlib.h>\n\n");
 	fprintf(out, "static void emerald_print(const char *s)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tfputs(s, stdout);\n");
+	fprintf(out, "}\n\n");
+	fprintf(out, "static void emerald_assert(int cond)\n");
+	fprintf(out, "{\n");
+	fprintf(out, "\tif (!cond) {\n");
+	fprintf(out, "\t\tfputs(\"assertion failed\\n\", stderr);\n");
+	fprintf(out, "\t\texit(1);\n");
+	fprintf(out, "\t}\n");
 	fprintf(out, "}\n\n");
 
 	for (int i = 0; i < mod->nr_functions; i++) {
