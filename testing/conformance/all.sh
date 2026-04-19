@@ -15,10 +15,21 @@
 
 set -euo pipefail
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+	RED='\033[31m'
+	GREEN='\033[32m'
+	YELLOW='\033[33m'
+	BLUE='\033[34m'
+	BOLD='\033[1m'
+	RESET='\033[0m'
+else
+	RED=''
+	GREEN=''
+	YELLOW=''
+	BLUE=''
+	BOLD=''
+	RESET=''
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$(dirname "$SCRIPT_DIR")")"
@@ -57,9 +68,9 @@ substitute_placeholders() {
 
 run_test() {
 	local test_file="$1"
-	local rel_path="${test_file#$PROJECT_ROOT/}"
-
-	TOTAL=$((TOTAL + 1))
+	local display_path="${test_file#$SCRIPT_DIR/}"
+	display_path="${display_path%.💎}"
+	display_path="${display_path%.em}"
 
 	local run_lines
 	run_lines="$(extract_directives "$test_file" "RUN")"
@@ -67,7 +78,7 @@ run_test() {
 	check_lines="$(extract_directives "$test_file" "CHECK")"
 
 	if [ -z "$run_lines" ]; then
-		echo -e "${YELLOW}SKIP${NC} $rel_path (no RUN directives)"
+		printf "%bSKIP%b %s (no RUN directives)\n" "$YELLOW" "$RESET" "$display_path"
 		SKIPPED=$((SKIPPED + 1))
 		return
 	fi
@@ -96,7 +107,7 @@ run_test() {
 		combined_output+="$run_output"
 
 		if [ $status -ne 0 ]; then
-			echo -e "${RED}FAIL${NC} $rel_path"
+			printf "%bFAIL%b %s\n" "$RED" "$RESET" "$display_path"
 			echo "  Command failed: $cmd"
 			echo "  Output:"
 			echo "$run_output" | sed 's/^/    /'
@@ -127,7 +138,7 @@ run_test() {
 			done
 
 			if [ $found -eq 0 ]; then
-				echo -e "${RED}FAIL${NC} $rel_path"
+				printf "%bFAIL%b %s\n" "$RED" "$RESET" "$display_path"
 				echo "  Missing CHECK line: $expected"
 				echo "  Full output:"
 				echo "$combined_output" | sed 's/^/    /'
@@ -138,7 +149,7 @@ run_test() {
 		done <<< "$check_lines"
 	fi
 
-	echo -e "${GREEN}PASS${NC} $rel_path"
+	printf "%bPASS%b %s\n" "$GREEN" "$RESET" "$display_path"
 	PASSED=$((PASSED + 1))
 	rm -rf "$temp_dir"
 }
@@ -146,16 +157,19 @@ run_test() {
 # Build ec once before running tests.
 make -s -C "$PROJECT_ROOT/ec"
 
+TEST_FILES=()
 while IFS= read -r test_file; do
-	run_test "$test_file"
+	TEST_FILES+=("$test_file")
 done < <(find_tests)
+TOTAL=${#TEST_FILES[@]}
+printf "%bConformance%b (%d tests)\n\n" "${BOLD}${BLUE}" "$RESET" "$TOTAL"
+for test_file in "${TEST_FILES[@]}"; do
+	run_test "$test_file"
+done
 
 echo
-printf "Total: %d  |  " "$TOTAL"
-printf "${GREEN}Passed: %d${NC}  |  " "$PASSED"
-printf "${YELLOW}Skipped: %d${NC}  |  " "$SKIPPED"
-if [ $FAILED -gt 0 ]; then
-	printf "${RED}Failed: %d${NC}\n" "$FAILED"
+if [ "$FAILED" -gt 0 ]; then
+	printf "%bFAIL%b %d passed, %d failed, %d skipped\n" "${BOLD}${RED}" "$RESET" "$PASSED" "$FAILED" "$SKIPPED"
 	exit 1
 fi
-printf "Failed: %d\n" "$FAILED"
+printf "%bOK%b %d passed, %d failed, %d skipped\n" "${BOLD}${GREEN}" "$RESET" "$PASSED" "$FAILED" "$SKIPPED"
