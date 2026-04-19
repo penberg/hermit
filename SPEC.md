@@ -28,9 +28,12 @@ fn main() {
 
 - A function body is a block statement: `{ ... }`.
 - A block contains zero or more statements.
-- The only specified statement form in this subset is an expression statement:
+- The currently specified statement forms are:
+  - let declaration statement: `let name = expression`
+  - expression statement:
 
 ```emerald
+let message = "hello, world!\n"
 print("hello, world!\n")
 ```
 
@@ -65,7 +68,9 @@ function_decl     ::= "fn" identifier "(" ")" block ;
 
 block             ::= "{" { statement } "}" ;
 
-statement         ::= expression_statement ;
+statement         ::= let_statement
+                    | expression_statement ;
+let_statement     ::= "let" identifier "=" expression ;
 expression_statement ::= expression ;
 
 expression        ::= logical_or_expression ;

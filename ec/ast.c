@@ -65,6 +65,9 @@ struct statement *statement__new(void)
 void statement__delete(struct statement *stmt)
 {
 	switch (stmt->type) {
+	case STMT_LET:
+		expression__delete(stmt->let_statement.initializer);
+		break;
 	case STMT_EXPRESSION:
 		expression__delete(stmt->expression_statement.expr);
 		break;

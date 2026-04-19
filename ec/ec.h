@@ -90,7 +90,13 @@ struct expression *expression__new(void);
 void expression__delete(struct expression *expr);
 
 enum statement_type {
+	STMT_LET,
 	STMT_EXPRESSION,
+};
+
+struct let_statement {
+	char name[MAX_IDENT_LEN];
+	struct expression *initializer;
 };
 
 struct expression_statement {
@@ -101,6 +107,7 @@ struct statement {
 	int type;
 	struct statement *next;
 	union {
+		struct let_statement let_statement;
 		struct expression_statement expression_statement;
 	};
 };

@@ -79,6 +79,11 @@ static void emit_statement(struct statement *stmt, int indent, FILE *out)
 	}
 
 	switch (stmt->type) {
+	case STMT_LET:
+		fprintf(out, "__auto_type %s = ", stmt->let_statement.name);
+		emit_expression(stmt->let_statement.initializer, out);
+		fprintf(out, ";\n");
+		break;
 	case STMT_EXPRESSION:
 		emit_expression(stmt->expression_statement.expr, out);
 		fprintf(out, ";\n");

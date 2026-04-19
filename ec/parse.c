@@ -50,7 +50,7 @@ static bool is_ident_continue(int ch)
 
 static bool is_op_char(int ch)
 {
-	return ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == ',' || ch == ';';
+	return ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == ',' || ch == ';' || ch == '=';
 }
 
 static bool is_digit(int ch)
@@ -292,6 +292,14 @@ static bool token_is_ident(struct token *token, const char *name)
 static bool token_is_op(struct token *token, const char *op)
 {
 	return token->type == TOKEN_OP && strcmp(token->value, op) == 0;
+}
+
+static bool is_reserved_ident(const char *name)
+{
+	return strcmp(name, "fn") == 0 ||
+	       strcmp(name, "let") == 0 ||
+	       strcmp(name, "true") == 0 ||
+	       strcmp(name, "false") == 0;
 }
 
 static bool parser_next(struct parser *parser, struct token *out)
@@ -657,8 +665,62 @@ static struct expression *parse_expression(struct parser *parser)
 	return parse_logical_or(parser);
 }
 
+static struct statement *parse_let_statement(struct parser *parser)
+{
+	struct statement *stmt = statement__new();
+	stmt->type = STMT_LET;
+	stmt->next = NULL;
+
+	struct token name;
+	if (!parser_next(parser, &name)) {
+		parse_error(parser, NULL, "expected identifier after 'let'");
+	}
+	if (name.type != TOKEN_IDENT) {
+		parse_error(parser, &name, "expected identifier after 'let'");
+	}
+	if (is_reserved_ident(name.value)) {
+		parse_error(parser, &name, "invalid identifier in let declaration");
+	}
+	strncpy(stmt->let_statement.name, name.value, MAX_IDENT_LEN - 1);
+	stmt->let_statement.name[MAX_IDENT_LEN - 1] = '\0';
+
+	struct token equals;
+	if (!parser_next(parser, &equals)) {
+		parse_error(parser, NULL, "expected '=' in let declaration");
+	}
+	if (!token_is_op(&equals, "=")) {
+		parse_error(parser, &equals, "expected '=' in let declaration");
+	}
+
+	stmt->let_statement.initializer = parse_expression(parser);
+	if (!stmt->let_statement.initializer) {
+		parse_error(parser, NULL, "expected initializer expression");
+	}
+
+	struct token token;
+	if (!parser_peek(parser, &token)) {
+		return stmt;
+	}
+	if (token_is_op(&token, ";")) {
+		parser_next(parser, &token);
+	}
+
+	return stmt;
+}
+
 static struct statement *parse_statement(struct parser *parser)
 {
+	struct token first;
+	if (!parser_next(parser, &first)) {
+		parse_error(parser, NULL, "expected statement");
+	}
+
+	if (token_is_ident(&first, "let")) {
+		return parse_let_statement(parser);
+	}
+
+	parser_unget(parser, &first);
+
 	struct statement *stmt = statement__new();
 	stmt->type = STMT_EXPRESSION;
 	stmt->next = NULL;
