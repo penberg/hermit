@@ -1,0 +1,104 @@
+#include "ec.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+struct module *module__new(void)
+{
+	struct module *mod = malloc(sizeof(*mod));
+	if (!mod) {
+		error("out of memory");
+	}
+	memset(mod, 0, sizeof(*mod));
+	return mod;
+}
+
+void module__delete(struct module *mod)
+{
+	for (int i = 0; i < mod->nr_functions; i++) {
+		function_decl__delete(mod->functions[i]);
+	}
+	free(mod->functions);
+	free(mod);
+}
+
+void module__add_function(struct module *mod, struct function_decl *func)
+{
+	mod->functions = realloc(mod->functions, sizeof(struct function_decl *) * (mod->nr_functions + 1));
+	if (!mod->functions) {
+		error("out of memory");
+	}
+	mod->functions[mod->nr_functions++] = func;
+}
+
+struct function_decl *function_decl__new(void)
+{
+	struct function_decl *f = malloc(sizeof(*f));
+	if (!f) {
+		error("out of memory");
+	}
+	memset(f, 0, sizeof(*f));
+	return f;
+}
+
+void function_decl__delete(struct function_decl *f)
+{
+	struct statement *stmt = f->body;
+	while (stmt) {
+		struct statement *next = stmt->next;
+		statement__delete(stmt);
+		stmt = next;
+	}
+	free(f);
+}
+
+struct statement *statement__new(void)
+{
+	struct statement *stmt = malloc(sizeof(*stmt));
+	if (!stmt) {
+		error("out of memory");
+	}
+	memset(stmt, 0, sizeof(*stmt));
+	return stmt;
+}
+
+void statement__delete(struct statement *stmt)
+{
+	switch (stmt->type) {
+	case STMT_EXPRESSION:
+		expression__delete(stmt->expression_statement.expr);
+		break;
+	}
+	free(stmt);
+}
+
+struct expression *expression__new(void)
+{
+	struct expression *expr = malloc(sizeof(*expr));
+	if (!expr) {
+		error("out of memory");
+	}
+	memset(expr, 0, sizeof(*expr));
+	return expr;
+}
+
+void expression__delete(struct expression *expr)
+{
+	if (!expr) {
+		return;
+	}
+
+	switch (expr->type) {
+	case EXPR_CALL:
+		expression__delete(expr->call_expression.callee);
+		for (int i = 0; i < expr->call_expression.argc; i++) {
+			expression__delete(expr->call_expression.args[i]);
+		}
+		break;
+	case EXPR_IDENT:
+	case EXPR_STRING:
+		break;
+	}
+
+	free(expr);
+}

@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""
+esmith: tiny Emerald random program generator for grammar fuzzing.
+
+This intentionally targets only the currently implemented Emerald subset:
+  - top-level fn declarations with no params
+  - block bodies
+  - expression statements
+  - identifiers, string literals, call expressions
+"""
+
+from __future__ import annotations
+
+import argparse
+import random
+import sys
+from dataclasses import dataclass
+
+def random_string_literal(rng: random.Random) -> str:
+    parts = [
+        "hello",
+        "emerald",
+        "fuzz",
+        "test",
+        "ok",
+        "random",
+        "print",
+        "seed",
+    ]
+    word_count = rng.randint(1, 4)
+    payload = " ".join(rng.choice(parts) for _ in range(word_count))
+    if rng.random() < 0.5:
+        payload += "\\n"
+    return f"\"{payload}\""
+
+
+@dataclass
+class FunctionSpec:
+    name: str
+    body: list[str]
+
+
+class ProgramGenerator:
+    def __init__(self, rng: random.Random, max_functions: int, max_statements: int):
+        self.rng = rng
+        self.max_functions = max_functions
+        self.max_statements = max_statements
+
+    def _gen_call_expr(self, available_callables: list[str]) -> str:
+        # Keep output semantically valid for C codegen:
+        # - print always takes one string literal
+        # - user functions are zero-arg
+        callee = self.rng.choice(available_callables)
+        if callee == "print":
+            return f'print({random_string_literal(self.rng)})'
+        return f"{callee}()"
+
+    def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str]) -> str:
+        kind = self.rng.choices(
+            population=["call", "string", "ident"],
+            weights=[70, 20, 10],
+            k=1,
+        )[0]
+
+        if kind == "call":
+            expr = self._gen_call_expr(available_callables)
+        elif kind == "string":
+            expr = random_string_literal(self.rng)
+        else:
+            # Bare identifier expression statement.
+            # Use only known function identifiers to avoid undeclared symbols.
+            expr = self.rng.choice(available_idents)
+
+        # Sometimes include an optional semicolon to exercise parser flexibility.
+        if self.rng.random() < 0.4:
+            expr += ";"
+        return expr
+
+    def _gen_function(self, name: str, available_callables: list[str], available_idents: list[str]) -> FunctionSpec:
+        stmt_count = self.rng.randint(1, self.max_statements)
+        body = [self._gen_expr_stmt(available_callables, available_idents) for _ in range(stmt_count)]
+        return FunctionSpec(name=name, body=body)
+
+    def generate(self) -> str:
+        helper_count = self.rng.randint(0, self.max_functions)
+        helper_names = [f"f{i}" for i in range(helper_count)]
+
+        funcs: list[FunctionSpec] = []
+        known_idents: list[str] = []
+
+        # Define helpers first. Each helper may call print or previously-defined helpers.
+        for name in helper_names:
+            callable_names = ["print"] + known_idents
+            # Ensure at least one callable exists.
+            if not callable_names:
+                callable_names = ["print"]
+            funcs.append(self._gen_function(name, callable_names, known_idents or [name]))
+            known_idents.append(name)
+
+        # main is last so it can call all helpers without forward declarations.
+        main_callables = ["print"] + known_idents
+        main_idents = known_idents or ["main"]
+        funcs.append(self._gen_function("main", main_callables, main_idents))
+
+        lines: list[str] = []
+        for fn in funcs:
+            lines.append(f"fn {fn.name}() {{")
+            for stmt in fn.body:
+                lines.append(f"  {stmt}")
+            lines.append("}")
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate random Emerald programs.")
+    parser.add_argument("--seed", type=int, default=None, help="RNG seed for reproducible generation.")
+    parser.add_argument(
+        "--max-functions",
+        type=int,
+        default=5,
+        help="Maximum number of helper functions (excluding main).",
+    )
+    parser.add_argument(
+        "--max-statements",
+        type=int,
+        default=8,
+        help="Maximum number of statements per function.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="-",
+        help="Output file path (default: stdout).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    rng = random.Random(args.seed)
+    generator = ProgramGenerator(
+        rng=rng,
+        max_functions=max(0, args.max_functions),
+        max_statements=max(1, args.max_statements),
+    )
+    program = generator.generate()
+
+    if args.output == "-":
+        sys.stdout.write(program)
+    else:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(program)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

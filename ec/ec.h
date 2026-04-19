@@ -1,0 +1,114 @@
+#ifndef EC_H
+#define EC_H
+
+#include <stdbool.h>
+#include <stdio.h>
+
+#define MAX_IDENT_LEN 64
+#define MAX_STRING_LEN 1024
+#define MAX_ARGS 16
+
+_Noreturn void error(const char *fmt, ...);
+
+/* ======================================================================== */
+/* Token stream                                                             */
+/* ======================================================================== */
+
+struct stream {
+	FILE *input;
+	char *path;
+	int line;
+	int column;
+};
+
+struct stream *stream__open(const char *path);
+int stream__getc(struct stream *stream);
+void stream__ungetc(struct stream *stream, int ch);
+void stream__close(struct stream *stream);
+
+/* ======================================================================== */
+/* AST                                                                      */
+/* ======================================================================== */
+
+enum expression_type {
+	EXPR_IDENT,
+	EXPR_STRING,
+	EXPR_CALL,
+};
+
+struct ident_expression {
+	char name[MAX_IDENT_LEN];
+};
+
+struct string_expression {
+	char value[MAX_STRING_LEN];
+};
+
+struct call_expression {
+	struct expression *callee;
+	int argc;
+	struct expression *args[MAX_ARGS];
+};
+
+struct expression {
+	int type;
+	union {
+		struct ident_expression ident_expression;
+		struct string_expression string_expression;
+		struct call_expression call_expression;
+	};
+};
+
+struct expression *expression__new(void);
+void expression__delete(struct expression *expr);
+
+enum statement_type {
+	STMT_EXPRESSION,
+};
+
+struct expression_statement {
+	struct expression *expr;
+};
+
+struct statement {
+	int type;
+	struct statement *next;
+	union {
+		struct expression_statement expression_statement;
+	};
+};
+
+struct statement *statement__new(void);
+void statement__delete(struct statement *stmt);
+
+struct function_decl {
+	char name[MAX_IDENT_LEN];
+	struct statement *body;
+};
+
+struct function_decl *function_decl__new(void);
+void function_decl__delete(struct function_decl *f);
+
+struct module {
+	char path[256];
+	struct function_decl **functions;
+	int nr_functions;
+};
+
+struct module *module__new(void);
+void module__delete(struct module *mod);
+void module__add_function(struct module *mod, struct function_decl *func);
+
+/* ======================================================================== */
+/* Parser                                                                   */
+/* ======================================================================== */
+
+struct module *parse(struct stream *stream);
+
+/* ======================================================================== */
+/* Emitter                                                                  */
+/* ======================================================================== */
+
+void emit_module(struct module *mod, FILE *out);
+
+#endif
