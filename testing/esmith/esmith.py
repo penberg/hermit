@@ -6,7 +6,7 @@ This intentionally targets only the currently implemented Emerald subset:
   - top-level fn declarations with no params
   - block bodies
   - expression statements
-  - identifiers, string literals, call expressions
+  - identifiers, string literals, integer literals, call expressions
 """
 
 from __future__ import annotations
@@ -34,6 +34,34 @@ def random_string_literal(rng: random.Random) -> str:
     return f"\"{payload}\""
 
 
+def add_digit_separators(rng: random.Random, digits: str) -> str:
+    if len(digits) < 2 or rng.random() < 0.5:
+        return digits
+    out = [digits[0]]
+    for i in range(1, len(digits)):
+        if rng.random() < 0.25:
+            out.append("_")
+        out.append(digits[i])
+    return "".join(out)
+
+
+def random_integer_literal(rng: random.Random) -> str:
+    value = rng.randint(0, (1 << 32) - 1)
+    kind = rng.choices(
+        population=["dec", "hex", "oct", "bin"],
+        weights=[50, 20, 15, 15],
+        k=1,
+    )[0]
+
+    if kind == "dec":
+        return add_digit_separators(rng, str(value))
+    if kind == "hex":
+        return "0x" + add_digit_separators(rng, format(value, "x"))
+    if kind == "oct":
+        return "0o" + add_digit_separators(rng, format(value, "o"))
+    return "0b" + add_digit_separators(rng, format(value, "b"))
+
+
 @dataclass
 class FunctionSpec:
     name: str
@@ -57,8 +85,8 @@ class ProgramGenerator:
 
     def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str]) -> str:
         kind = self.rng.choices(
-            population=["call", "string", "ident"],
-            weights=[70, 20, 10],
+            population=["call", "string", "integer", "ident"],
+            weights=[60, 15, 15, 10],
             k=1,
         )[0]
 
@@ -66,6 +94,8 @@ class ProgramGenerator:
             expr = self._gen_call_expr(available_callables)
         elif kind == "string":
             expr = random_string_literal(self.rng)
+        elif kind == "integer":
+            expr = random_integer_literal(self.rng)
         else:
             # Bare identifier expression statement.
             # Use only known function identifiers to avoid undeclared symbols.

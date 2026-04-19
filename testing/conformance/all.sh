@@ -37,7 +37,7 @@ extract_directives() {
 	local file="$1"
 	local directive="$2"
 	grep -E "^[[:space:]]*(//|#)[[:space:]]*${directive}:" "$file" 2>/dev/null | \
-		sed -E "s/^[[:space:]]*(\/\/|#)[[:space:]]*${directive}:[[:space:]]?//"
+		sed -E "s/^[[:space:]]*(\/\/|#)[[:space:]]*${directive}:[[:space:]]?//" || true
 }
 
 substitute_placeholders() {

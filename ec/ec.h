@@ -33,6 +33,7 @@ void stream__close(struct stream *stream);
 enum expression_type {
 	EXPR_IDENT,
 	EXPR_STRING,
+	EXPR_INTEGER,
 	EXPR_CALL,
 };
 
@@ -42,6 +43,10 @@ struct ident_expression {
 
 struct string_expression {
 	char value[MAX_STRING_LEN];
+};
+
+struct integer_expression {
+	unsigned long long value;
 };
 
 struct call_expression {
@@ -55,6 +60,7 @@ struct expression {
 	union {
 		struct ident_expression ident_expression;
 		struct string_expression string_expression;
+		struct integer_expression integer_expression;
 		struct call_expression call_expression;
 	};
 };

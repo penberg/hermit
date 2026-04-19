@@ -39,6 +39,9 @@ print("hello, world!\n")
 
 - Identifier expression: names such as `print`.
 - String literal expression: double-quoted text, with `\n` supported.
+- Integer literal expression: non-negative integers in decimal or with lowercase base prefixes `0x`, `0o`, or `0b`.
+- Integer literals allow `_` as a digit separator between digits.
+- Uppercase base prefixes (`0X`, `0O`, `0B`) are not supported.
 - Call expression: an expression followed by `(` argument-list? `)`.
 - The conformance example uses a call to the prelude function `print` with one string argument.
 
@@ -61,7 +64,16 @@ expression        ::= call_expression | primary_expression ;
 call_expression   ::= primary_expression "(" [ argument_list ] ")" ;
 argument_list     ::= expression { "," expression } ;
 
-primary_expression ::= identifier | string_literal ;
+primary_expression ::= identifier | string_literal | integer_literal ;
+
+integer_literal   ::= decimal_integer
+                    | hex_integer
+                    | octal_integer
+                    | binary_integer ;
+decimal_integer   ::= digit { [ "_" ] digit } ;
+hex_integer       ::= "0x" hex_digit { [ "_" ] hex_digit } ;
+octal_integer     ::= "0o" oct_digit { [ "_" ] oct_digit } ;
+binary_integer    ::= "0b" bin_digit { [ "_" ] bin_digit } ;
 
 identifier        ::= ident_start { ident_continue } ;
 ident_start       ::= "_" | letter ;
@@ -69,4 +81,8 @@ ident_continue    ::= "_" | letter | digit ;
 
 string_literal    ::= "\"" { string_char | escape } "\"" ;
 escape            ::= "\\" "n" ;
+hex_digit         ::= digit | "a" | "b" | "c" | "d" | "e" | "f"
+                    | "A" | "B" | "C" | "D" | "E" | "F" ;
+oct_digit         ::= "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" ;
+bin_digit         ::= "0" | "1" ;
 ```

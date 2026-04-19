@@ -1,12 +1,14 @@
 #include "ec.h"
 
 #include <stdbool.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum token_type {
 	TOKEN_IDENT,
 	TOKEN_STRING,
+	TOKEN_INTEGER,
 	TOKEN_OP,
 	TOKEN_EOF,
 };
@@ -49,6 +51,100 @@ static bool is_ident_continue(int ch)
 static bool is_op_char(int ch)
 {
 	return ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == ',' || ch == ';';
+}
+
+static bool is_digit(int ch)
+{
+	return ch >= '0' && ch <= '9';
+}
+
+static bool is_hex_digit(int ch)
+{
+	return (ch >= '0' && ch <= '9') ||
+	       (ch >= 'a' && ch <= 'f') ||
+	       (ch >= 'A' && ch <= 'F');
+}
+
+static bool is_octal_digit(int ch)
+{
+	return ch >= '0' && ch <= '7';
+}
+
+static bool is_binary_digit(int ch)
+{
+	return ch == '0' || ch == '1';
+}
+
+static bool lex_integer_token(struct parser *parser, struct token *token, int first_ch)
+{
+	int i = 0;
+	int ch;
+
+	token->value[i++] = (char)first_ch;
+
+	/* Handle 0x / 0o / 0b (lowercase only). */
+	if (first_ch == '0') {
+		int next = stream__getc(parser->stream);
+		if (next == 'x' || next == 'o' || next == 'b') {
+			char base_prefix = (char)next;
+			token->value[i++] = (char)next;
+
+			bool saw_digit = false;
+			while ((ch = stream__getc(parser->stream)) != EOF) {
+				bool valid = false;
+				if (ch == '_') {
+					valid = true;
+				} else if (base_prefix == 'x') {
+					valid = is_hex_digit(ch);
+				} else if (base_prefix == 'o') {
+					valid = is_octal_digit(ch);
+				} else if (base_prefix == 'b') {
+					valid = is_binary_digit(ch);
+				}
+
+				if (!valid) {
+					stream__ungetc(parser->stream, ch);
+					break;
+				}
+
+				if (ch != '_') {
+					saw_digit = true;
+				}
+				if (i < MAX_STRING_LEN - 1) {
+					token->value[i++] = (char)ch;
+				}
+			}
+
+			token->value[i] = '\0';
+			if (!saw_digit) {
+				parse_error(parser, token, "invalid integer literal");
+			}
+			token->type = TOKEN_INTEGER;
+			return true;
+		}
+
+		if (next == 'X' || next == 'O' || next == 'B') {
+			parse_error(parser, token, "uppercase base prefixes are not supported");
+		}
+
+		if (next != EOF) {
+			stream__ungetc(parser->stream, next);
+		}
+	}
+
+	/* Decimal literal. */
+	while ((ch = stream__getc(parser->stream)) != EOF && (is_digit(ch) || ch == '_')) {
+		if (i < MAX_STRING_LEN - 1) {
+			token->value[i++] = (char)ch;
+		}
+	}
+	if (ch != EOF) {
+		stream__ungetc(parser->stream, ch);
+	}
+
+	token->value[i] = '\0';
+	token->type = TOKEN_INTEGER;
+	return true;
 }
 
 static bool lex_next_token(struct parser *parser, struct token *token)
@@ -134,6 +230,10 @@ restart:
 		return true;
 	}
 
+	if (is_digit(ch)) {
+		return lex_integer_token(parser, token, ch);
+	}
+
 	if (is_ident_start(ch)) {
 		int i = 0;
 		token->value[i++] = (char)ch;
@@ -192,6 +292,75 @@ static void parser_unget(struct parser *parser, struct token *token)
 	parser->has_lookahead = true;
 }
 
+static int integer_digit_value(char ch)
+{
+	if (ch >= '0' && ch <= '9') {
+		return ch - '0';
+	}
+	if (ch >= 'a' && ch <= 'f') {
+		return ch - 'a' + 10;
+	}
+	if (ch >= 'A' && ch <= 'F') {
+		return ch - 'A' + 10;
+	}
+	return -1;
+}
+
+static bool parse_integer_literal_value(const char *literal, unsigned long long *out_value)
+{
+	int base = 10;
+	int i = 0;
+	unsigned long long value = 0;
+	bool saw_digit = false;
+	bool prev_was_digit = false;
+
+	if (literal[0] == '0' && literal[1] != '\0') {
+		if (literal[1] == 'x') {
+			base = 16;
+			i = 2;
+		} else if (literal[1] == 'o') {
+			base = 8;
+			i = 2;
+		} else if (literal[1] == 'b') {
+			base = 2;
+			i = 2;
+		}
+	}
+
+	for (; literal[i] != '\0'; i++) {
+		char ch = literal[i];
+
+		if (ch == '_') {
+			/* Allow separators only between digits. */
+			if (!prev_was_digit) {
+				return false;
+			}
+			prev_was_digit = false;
+			continue;
+		}
+
+		int digit = integer_digit_value(ch);
+		if (digit < 0 || digit >= base) {
+			return false;
+		}
+
+		if (value > (ULLONG_MAX - (unsigned long long)digit) / (unsigned long long)base) {
+			return false;
+		}
+
+		value = value * (unsigned long long)base + (unsigned long long)digit;
+		saw_digit = true;
+		prev_was_digit = true;
+	}
+
+	if (!saw_digit || !prev_was_digit) {
+		return false;
+	}
+
+	*out_value = value;
+	return true;
+}
+
 static struct expression *parse_expression(struct parser *parser);
 
 static struct expression *parse_primary(struct parser *parser)
@@ -214,6 +383,18 @@ static struct expression *parse_primary(struct parser *parser)
 		expr->type = EXPR_STRING;
 		strncpy(expr->string_expression.value, token.value, MAX_STRING_LEN - 1);
 		expr->string_expression.value[MAX_STRING_LEN - 1] = '\0';
+		return expr;
+	}
+
+	if (token.type == TOKEN_INTEGER) {
+		unsigned long long value = 0;
+		if (!parse_integer_literal_value(token.value, &value)) {
+			parse_error(parser, &token, "invalid integer literal");
+		}
+
+		struct expression *expr = expression__new();
+		expr->type = EXPR_INTEGER;
+		expr->integer_expression.value = value;
 		return expr;
 	}
 
