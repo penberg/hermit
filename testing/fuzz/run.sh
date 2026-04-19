@@ -12,6 +12,20 @@
 
 set -euo pipefail
 
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+	RED='\033[31m'
+	GREEN='\033[32m'
+	BLUE='\033[34m'
+	BOLD='\033[1m'
+	RESET='\033[0m'
+else
+	RED=''
+	GREEN=''
+	BLUE=''
+	BOLD=''
+	RESET=''
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$(dirname "$SCRIPT_DIR")")"
 
@@ -54,7 +68,9 @@ derive_max_statements() {
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 
-echo "fuzz: iterations=$ITERATIONS seed=$SEED (all generation knobs derived from seed)"
+printf "%b============================================================%b\n" "${BOLD}${BLUE}" "$RESET"
+printf "%b>>> FUZZ (%s iterations, seed %s) <<<%b\n" "${BOLD}${BLUE}" "$ITERATIONS" "$SEED" "$RESET"
+printf "%b============================================================%b\n\n" "${BOLD}${BLUE}" "$RESET"
 
 for i in $(seq 0 $((ITERATIONS - 1))); do
 	case_seed=$((SEED + i))
@@ -70,7 +86,7 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 		-o "$src"
 
 	if ! "$EC" --build "$src" -o "$exe" >/dev/null 2>&1; then
-		echo "FAIL: compile error at iteration=$i seed=$case_seed"
+		printf "%bFAIL%b compile error at iteration=%d seed=%d\n" "${BOLD}${RED}" "$RESET" "$i" "$case_seed"
 		echo "Reproduce:"
 		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.em"
 		echo "  ec/ec --build /tmp/repro.em -o /tmp/repro.out"
@@ -80,7 +96,7 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 	fi
 
 	if ! "$exe" >/dev/null 2>&1; then
-		echo "FAIL: runtime error at iteration=$i seed=$case_seed"
+		printf "%bFAIL%b runtime error at iteration=%d seed=%d\n" "${BOLD}${RED}" "$RESET" "$i" "$case_seed"
 		echo "Reproduce:"
 		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.em"
 		echo "  ec/ec --build /tmp/repro.em -o /tmp/repro.out"
@@ -90,8 +106,9 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 		exit 1
 	fi
 
-	printf "PASS %d/%d seed=%d\r" "$((i + 1))" "$ITERATIONS" "$case_seed"
+	printf "%bPASS%b %d/%d seed=%d\r" "$GREEN" "$RESET" "$((i + 1))" "$ITERATIONS" "$case_seed"
 done
 
 echo
-echo "PASS: all $ITERATIONS fuzz iterations"
+echo
+printf "%bOK%b %s passed, 0 failed\n" "${BOLD}${GREEN}" "$RESET" "$ITERATIONS"

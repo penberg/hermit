@@ -6,6 +6,9 @@ conformance:
 fuzz:
 	@./testing/fuzz/run.sh
 
-check: conformance fuzz
+check:
+	@./testing/conformance/all.sh
+	@echo
+	@./testing/fuzz/run.sh
 
 test: conformance

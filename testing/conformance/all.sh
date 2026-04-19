@@ -162,7 +162,9 @@ while IFS= read -r test_file; do
 	TEST_FILES+=("$test_file")
 done < <(find_tests)
 TOTAL=${#TEST_FILES[@]}
-printf "%bConformance%b (%d tests)\n\n" "${BOLD}${BLUE}" "$RESET" "$TOTAL"
+printf "%b============================================================%b\n" "${BOLD}${BLUE}" "$RESET"
+printf "%b>>> CONFORMANCE (%d tests) <<<%b\n" "${BOLD}${BLUE}" "$TOTAL" "$RESET"
+printf "%b============================================================%b\n\n" "${BOLD}${BLUE}" "$RESET"
 for test_file in "${TEST_FILES[@]}"; do
 	run_test "$test_file"
 done
