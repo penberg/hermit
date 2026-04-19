@@ -6,7 +6,7 @@ This intentionally targets only the currently implemented Emerald subset:
   - top-level fn declarations with no params
   - block bodies
   - expression statements
-  - identifiers, string literals, integer literals, call expressions
+  - identifiers, string literals, integer literals, boolean literals, call expressions
 """
 
 from __future__ import annotations
@@ -62,6 +62,10 @@ def random_integer_literal(rng: random.Random) -> str:
     return "0b" + add_digit_separators(rng, format(value, "b"))
 
 
+def random_bool_literal(rng: random.Random) -> str:
+    return "true" if rng.random() < 0.5 else "false"
+
+
 @dataclass
 class FunctionSpec:
     name: str
@@ -85,8 +89,8 @@ class ProgramGenerator:
 
     def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str]) -> str:
         kind = self.rng.choices(
-            population=["call", "string", "integer", "ident"],
-            weights=[60, 15, 15, 10],
+            population=["call", "string", "integer", "bool", "ident"],
+            weights=[55, 14, 14, 7, 10],
             k=1,
         )[0]
 
@@ -96,6 +100,8 @@ class ProgramGenerator:
             expr = random_string_literal(self.rng)
         elif kind == "integer":
             expr = random_integer_literal(self.rng)
+        elif kind == "bool":
+            expr = random_bool_literal(self.rng)
         else:
             # Bare identifier expression statement.
             # Use only known function identifiers to avoid undeclared symbols.

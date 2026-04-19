@@ -39,6 +39,7 @@ print("hello, world!\n")
 
 - Identifier expression: names such as `print`.
 - String literal expression: double-quoted text, with `\n` supported.
+- Boolean literal expression: `true` or `false`.
 - Integer literal expression: non-negative integers in decimal or with lowercase base prefixes `0x`, `0o`, or `0b`.
 - Integer literals allow `_` as a digit separator between digits.
 - Uppercase base prefixes (`0X`, `0O`, `0B`) are not supported.
@@ -64,8 +65,9 @@ expression        ::= call_expression | primary_expression ;
 call_expression   ::= primary_expression "(" [ argument_list ] ")" ;
 argument_list     ::= expression { "," expression } ;
 
-primary_expression ::= identifier | string_literal | integer_literal ;
+primary_expression ::= identifier | string_literal | bool_literal | integer_literal ;
 
+bool_literal      ::= "true" | "false" ;
 integer_literal   ::= decimal_integer
                     | hex_integer
                     | octal_integer

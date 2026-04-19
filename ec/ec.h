@@ -34,6 +34,7 @@ enum expression_type {
 	EXPR_IDENT,
 	EXPR_STRING,
 	EXPR_INTEGER,
+	EXPR_BOOL,
 	EXPR_CALL,
 };
 
@@ -49,6 +50,10 @@ struct integer_expression {
 	unsigned long long value;
 };
 
+struct bool_expression {
+	bool value;
+};
+
 struct call_expression {
 	struct expression *callee;
 	int argc;
@@ -61,6 +66,7 @@ struct expression {
 		struct ident_expression ident_expression;
 		struct string_expression string_expression;
 		struct integer_expression integer_expression;
+		struct bool_expression bool_expression;
 		struct call_expression call_expression;
 	};
 };

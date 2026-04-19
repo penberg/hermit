@@ -371,6 +371,13 @@ static struct expression *parse_primary(struct parser *parser)
 	}
 
 	if (token.type == TOKEN_IDENT) {
+		if (strcmp(token.value, "true") == 0 || strcmp(token.value, "false") == 0) {
+			struct expression *expr = expression__new();
+			expr->type = EXPR_BOOL;
+			expr->bool_expression.value = strcmp(token.value, "true") == 0;
+			return expr;
+		}
+
 		struct expression *expr = expression__new();
 		expr->type = EXPR_IDENT;
 		strncpy(expr->ident_expression.name, token.value, MAX_IDENT_LEN - 1);

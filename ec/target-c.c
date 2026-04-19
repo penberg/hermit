@@ -41,6 +41,9 @@ static void emit_expression(struct expression *expr, FILE *out)
 	case EXPR_INTEGER:
 		fprintf(out, "%llu", expr->integer_expression.value);
 		break;
+	case EXPR_BOOL:
+		fprintf(out, "%d", expr->bool_expression.value ? 1 : 0);
+		break;
 	case EXPR_CALL:
 		emit_expression(expr->call_expression.callee, out);
 		fprintf(out, "(");

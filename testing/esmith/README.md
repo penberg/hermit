@@ -9,6 +9,7 @@ It generates random Emerald modules using only the supported subset:
 - identifier expressions
 - string literal expressions
 - integer literal expressions (decimal, `0x`, `0o`, `0b`, with optional `_` separators)
+- boolean literal expressions (`true`, `false`)
 - call expressions
 
 ## Usage

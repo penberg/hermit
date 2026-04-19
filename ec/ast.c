@@ -98,6 +98,7 @@ void expression__delete(struct expression *expr)
 	case EXPR_IDENT:
 	case EXPR_STRING:
 	case EXPR_INTEGER:
+	case EXPR_BOOL:
 		break;
 	}
 
