@@ -22,6 +22,21 @@ enum primitive_type {
 	TYPE_U32,
 	TYPE_U64,
 	TYPE_USIZE,
+	TYPE_C_CHAR,
+	TYPE_C_SCHAR,
+	TYPE_C_UCHAR,
+	TYPE_C_SHORT,
+	TYPE_C_USHORT,
+	TYPE_C_INT,
+	TYPE_C_UINT,
+	TYPE_C_LONG,
+	TYPE_C_ULONG,
+	TYPE_C_LONGLONG,
+	TYPE_C_ULONGLONG,
+	TYPE_C_SIZET,
+	TYPE_C_PTRDIFFT,
+	TYPE_C_FLOAT,
+	TYPE_C_DOUBLE,
 };
 
 /* ======================================================================== */
@@ -153,6 +168,7 @@ void function_decl__delete(struct function_decl *f);
 
 struct module {
 	char path[256];
+	bool import_c;
 	struct function_decl **functions;
 	int nr_functions;
 };

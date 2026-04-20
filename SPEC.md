@@ -6,6 +6,7 @@ This document specifies only the Emerald language features currently exercised b
 
 - An Emerald source module is a single file with the extension `.💎` or the ASCII alternative `.em`.
 - A module contains top-level function declarations.
+- The only supported import form in this subset is `import C` (for C ABI type names).
 - Function declarations support zero or more parameters.
 - Every parameter must include a primitive type annotation (`name: type`).
 - Every function except `main` must include a primitive return type annotation (`-> type`).
@@ -36,6 +37,26 @@ fn main() {
   - unsigned integers: `u8`, `u16`, `u32`, `u64`, `usize`
 - Function signatures may use these types in parameter and return annotations.
 - This subset does not yet include user-defined types or full static type checking.
+
+## C Interoperability
+
+- C ABI compatibility types are exposed under the `C` namespace and require:
+
+```emerald
+import C
+```
+
+- C ABI types currently supported in type annotations:
+  - `C.Char`, `C.SChar`, `C.UChar`
+  - `C.Short`, `C.UShort`
+  - `C.Int`, `C.UInt`
+  - `C.Long`, `C.ULong`
+  - `C.LongLong`, `C.ULongLong`
+  - `C.SizeT`, `C.PtrDiffT`
+  - `C.Float`, `C.Double`
+
+- C ABI types are intended for interoperability boundaries.
+- Regular Emerald code should prefer primitive types (`i*`, `u*`, `bool`).
 
 ## Statements
 
@@ -76,12 +97,13 @@ The grammar below is intentionally minimal and covers only the currently used su
 Prelude behavior is semantic in this version and introduces no additional syntax.
 
 ```ebnf
-module            ::= { function_decl } ;
+module            ::= { import_decl | function_decl } ;
+import_decl       ::= "import" "C" ;
 
 function_decl     ::= "fn" identifier "(" [ parameter_list ] ")" [ return_type ] block ;
 parameter_list    ::= parameter { "," parameter } ;
-parameter         ::= identifier ":" primitive_type ;
-return_type       ::= "->" primitive_type ;
+parameter         ::= identifier ":" type_ref ;
+return_type       ::= "->" type_ref ;
 
 block             ::= "{" { statement } "}" ;
 
@@ -120,6 +142,16 @@ binary_integer    ::= "0b" bin_digit { [ "_" ] bin_digit } ;
 primitive_type    ::= "bool"
                     | "i8" | "i16" | "i32" | "i64" | "isize"
                     | "u8" | "u16" | "u32" | "u64" | "usize" ;
+type_ref          ::= primitive_type
+                    | c_abi_type ;
+c_abi_type        ::= "C" "." c_abi_name ;
+c_abi_name        ::= "Char" | "SChar" | "UChar"
+                    | "Short" | "UShort"
+                    | "Int" | "UInt"
+                    | "Long" | "ULong"
+                    | "LongLong" | "ULongLong"
+                    | "SizeT" | "PtrDiffT"
+                    | "Float" | "Double" ;
 
 identifier        ::= ident_start { ident_continue } ;
 ident_start       ::= "_" | letter ;

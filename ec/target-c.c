@@ -27,6 +27,36 @@ static const char *primitive_type_c_name(enum primitive_type type)
 		return "uint64_t";
 	case TYPE_USIZE:
 		return "uintptr_t";
+	case TYPE_C_CHAR:
+		return "char";
+	case TYPE_C_SCHAR:
+		return "signed char";
+	case TYPE_C_UCHAR:
+		return "unsigned char";
+	case TYPE_C_SHORT:
+		return "short";
+	case TYPE_C_USHORT:
+		return "unsigned short";
+	case TYPE_C_INT:
+		return "int";
+	case TYPE_C_UINT:
+		return "unsigned int";
+	case TYPE_C_LONG:
+		return "long";
+	case TYPE_C_ULONG:
+		return "unsigned long";
+	case TYPE_C_LONGLONG:
+		return "long long";
+	case TYPE_C_ULONGLONG:
+		return "unsigned long long";
+	case TYPE_C_SIZET:
+		return "size_t";
+	case TYPE_C_PTRDIFFT:
+		return "ptrdiff_t";
+	case TYPE_C_FLOAT:
+		return "float";
+	case TYPE_C_DOUBLE:
+		return "double";
 	}
 	error("unknown primitive type");
 }
@@ -164,6 +194,7 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "#include <stdio.h>\n");
 	fprintf(out, "#include <stdlib.h>\n\n");
 	fprintf(out, "#include <stdint.h>\n\n");
+	fprintf(out, "#include <stddef.h>\n\n");
 	fprintf(out, "static void emerald_print(const char *s)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tfputs(s, stdout);\n");

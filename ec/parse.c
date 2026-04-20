@@ -24,6 +24,7 @@ struct parser {
 	struct stream *stream;
 	bool has_lookahead;
 	struct token lookahead;
+	bool import_c;
 };
 
 static void parse_error(struct parser *parser, struct token *token, const char *msg)
@@ -51,7 +52,7 @@ static bool is_ident_continue(int ch)
 static bool is_op_char(int ch)
 {
 	return ch == '(' || ch == ')' || ch == '{' || ch == '}' ||
-	       ch == ',' || ch == ';' || ch == '=' || ch == ':' || ch == '>';
+	       ch == ',' || ch == ';' || ch == '=' || ch == ':' || ch == '>' || ch == '.';
 }
 
 static bool is_digit(int ch)
@@ -300,6 +301,7 @@ static bool parser_next(struct parser *parser, struct token *out);
 static bool is_reserved_ident(const char *name)
 {
 	return strcmp(name, "fn") == 0 ||
+	       strcmp(name, "import") == 0 ||
 	       strcmp(name, "let") == 0 ||
 	       strcmp(name, "return") == 0 ||
 	       strcmp(name, "true") == 0 ||
@@ -360,16 +362,106 @@ static bool token_to_primitive_type(struct token *token, enum primitive_type *ou
 	return false;
 }
 
-static enum primitive_type parse_primitive_type(struct parser *parser)
+static bool token_to_c_abi_type(struct token *token, enum primitive_type *out_type)
+{
+	if (token->type != TOKEN_IDENT) {
+		return false;
+	}
+
+	if (strcmp(token->value, "Char") == 0) {
+		*out_type = TYPE_C_CHAR;
+		return true;
+	}
+	if (strcmp(token->value, "SChar") == 0) {
+		*out_type = TYPE_C_SCHAR;
+		return true;
+	}
+	if (strcmp(token->value, "UChar") == 0) {
+		*out_type = TYPE_C_UCHAR;
+		return true;
+	}
+	if (strcmp(token->value, "Short") == 0) {
+		*out_type = TYPE_C_SHORT;
+		return true;
+	}
+	if (strcmp(token->value, "UShort") == 0) {
+		*out_type = TYPE_C_USHORT;
+		return true;
+	}
+	if (strcmp(token->value, "Int") == 0) {
+		*out_type = TYPE_C_INT;
+		return true;
+	}
+	if (strcmp(token->value, "UInt") == 0) {
+		*out_type = TYPE_C_UINT;
+		return true;
+	}
+	if (strcmp(token->value, "Long") == 0) {
+		*out_type = TYPE_C_LONG;
+		return true;
+	}
+	if (strcmp(token->value, "ULong") == 0) {
+		*out_type = TYPE_C_ULONG;
+		return true;
+	}
+	if (strcmp(token->value, "LongLong") == 0) {
+		*out_type = TYPE_C_LONGLONG;
+		return true;
+	}
+	if (strcmp(token->value, "ULongLong") == 0) {
+		*out_type = TYPE_C_ULONGLONG;
+		return true;
+	}
+	if (strcmp(token->value, "SizeT") == 0) {
+		*out_type = TYPE_C_SIZET;
+		return true;
+	}
+	if (strcmp(token->value, "PtrDiffT") == 0) {
+		*out_type = TYPE_C_PTRDIFFT;
+		return true;
+	}
+	if (strcmp(token->value, "Float") == 0) {
+		*out_type = TYPE_C_FLOAT;
+		return true;
+	}
+	if (strcmp(token->value, "Double") == 0) {
+		*out_type = TYPE_C_DOUBLE;
+		return true;
+	}
+
+	return false;
+}
+
+static enum primitive_type parse_type_annotation(struct parser *parser)
 {
 	struct token token;
 	enum primitive_type out_type = TYPE_U64;
 
 	if (!parser_next(parser, &token)) {
-		parse_error(parser, NULL, "expected primitive type");
+		parse_error(parser, NULL, "expected type annotation");
 	}
 	if (!token_to_primitive_type(&token, &out_type)) {
-		parse_error(parser, &token, "expected primitive type");
+		if (token.type == TOKEN_IDENT && strcmp(token.value, "C") == 0) {
+			struct token dot;
+			struct token name;
+			if (!parser_next(parser, &dot)) {
+				parse_error(parser, NULL, "expected '.' after 'C'");
+			}
+			if (!token_is_op(&dot, ".")) {
+				parse_error(parser, &dot, "expected '.' after 'C'");
+			}
+			if (!parser->import_c) {
+				parse_error(parser, &token, "C ABI types require 'import C'");
+			}
+			if (!parser_next(parser, &name)) {
+				parse_error(parser, NULL, "expected C ABI type name");
+			}
+			if (!token_to_c_abi_type(&name, &out_type)) {
+				parse_error(parser, &name, "unknown C ABI type");
+			}
+		} else {
+			parse_error(parser, &token, "expected type annotation");
+		}
 	}
 
 	return out_type;
@@ -925,7 +1017,7 @@ static struct function_decl *parse_function(struct parser *parser)
 				if (!token_is_op(&colon, ":")) {
 					parse_error(parser, &colon, "expected ':' after parameter name");
 				}
-				func->params[func->nr_params].type = parse_primitive_type(parser);
+				func->params[func->nr_params].type = parse_type_annotation(parser);
 			}
 
 			func->nr_params++;
@@ -958,7 +1050,7 @@ static struct function_decl *parse_function(struct parser *parser)
 		if (!token_is_op(&gt, ">")) {
 			parse_error(parser, &gt, "expected '>' after '-' in return type");
 		}
-		func->return_type = parse_primitive_type(parser);
+		func->return_type = parse_type_annotation(parser);
 	} else if (strcmp(func->name, "main") != 0) {
 		parse_error(parser, &maybe_arrow, "expected return type annotation '-> <type>'");
 	}
@@ -976,6 +1068,7 @@ struct module *parse(struct stream *stream)
 	struct parser parser = {
 		.stream = stream,
 		.has_lookahead = false,
+		.import_c = false,
 	};
 
 	struct module *mod = module__new();
@@ -989,6 +1082,27 @@ struct module *parse(struct stream *stream)
 		if (token_is_ident(&token, "fn")) {
 			struct function_decl *func = parse_function(&parser);
 			module__add_function(mod, func);
+			continue;
+		}
+		if (token_is_ident(&token, "import")) {
+			struct token import_name;
+			struct token maybe_semi;
+
+			if (!parser_next(&parser, &import_name) || import_name.type != TOKEN_IDENT) {
+				parse_error(&parser, &import_name, "expected module name after import");
+			}
+			if (strcmp(import_name.value, "C") != 0) {
+				parse_error(&parser, &import_name, "only 'import C' is supported");
+			}
+			parser.import_c = true;
+			mod->import_c = true;
+
+			if (!parser_peek(&parser, &maybe_semi)) {
+				continue;
+			}
+			if (token_is_op(&maybe_semi, ";")) {
+				parser_next(&parser, &maybe_semi);
+			}
 			continue;
 		}
 
