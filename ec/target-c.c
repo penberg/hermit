@@ -2,6 +2,35 @@
 
 #include <string.h>
 
+static const char *primitive_type_c_name(enum primitive_type type)
+{
+	switch (type) {
+	case TYPE_BOOL:
+		return "int";
+	case TYPE_I8:
+		return "int8_t";
+	case TYPE_I16:
+		return "int16_t";
+	case TYPE_I32:
+		return "int32_t";
+	case TYPE_I64:
+		return "int64_t";
+	case TYPE_ISIZE:
+		return "intptr_t";
+	case TYPE_U8:
+		return "uint8_t";
+	case TYPE_U16:
+		return "uint16_t";
+	case TYPE_U32:
+		return "uint32_t";
+	case TYPE_U64:
+		return "uint64_t";
+	case TYPE_USIZE:
+		return "uintptr_t";
+	}
+	error("unknown primitive type");
+}
+
 static void emit_expression(struct expression *expr, FILE *out)
 {
 	switch (expr->type) {
@@ -103,12 +132,14 @@ static void emit_function(struct function_decl *func, FILE *out)
 	if (is_main) {
 		fprintf(out, "int %s(void)\n", func->name);
 	} else {
-		fprintf(out, "unsigned long long %s(", func->name);
+		fprintf(out, "%s %s(", primitive_type_c_name(func->return_type), func->name);
 		if (func->nr_params == 0) {
 			fprintf(out, "void");
 		} else {
 			for (int i = 0; i < func->nr_params; i++) {
-				fprintf(out, "unsigned long long %s", func->params[i].name);
+				fprintf(out, "%s %s",
+				        primitive_type_c_name(func->params[i].type),
+				        func->params[i].name);
 				if (i < func->nr_params - 1) {
 					fprintf(out, ", ");
 				}
@@ -132,6 +163,7 @@ void emit_module(struct module *mod, FILE *out)
 {
 	fprintf(out, "#include <stdio.h>\n");
 	fprintf(out, "#include <stdlib.h>\n\n");
+	fprintf(out, "#include <stdint.h>\n\n");
 	fprintf(out, "static void emerald_print(const char *s)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tfputs(s, stdout);\n");

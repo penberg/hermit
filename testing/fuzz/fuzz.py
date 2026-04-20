@@ -217,7 +217,10 @@ class ProgramGenerator:
 
         lines: list[str] = []
         for fn in funcs:
-            lines.append(f"fn {fn.name}() {{")
+            if fn.name == "main":
+                lines.append("fn main() {")
+            else:
+                lines.append(f"fn {fn.name}() -> u64 {{")
             for stmt in fn.body:
                 lines.append(f"  {stmt}")
             lines.append("}")

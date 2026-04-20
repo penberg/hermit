@@ -50,7 +50,8 @@ static bool is_ident_continue(int ch)
 
 static bool is_op_char(int ch)
 {
-	return ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == ',' || ch == ';' || ch == '=';
+	return ch == '(' || ch == ')' || ch == '{' || ch == '}' ||
+	       ch == ',' || ch == ';' || ch == '=' || ch == ':' || ch == '>';
 }
 
 static bool is_digit(int ch)
@@ -294,6 +295,8 @@ static bool token_is_op(struct token *token, const char *op)
 	return token->type == TOKEN_OP && strcmp(token->value, op) == 0;
 }
 
+static bool parser_next(struct parser *parser, struct token *out);
+
 static bool is_reserved_ident(const char *name)
 {
 	return strcmp(name, "fn") == 0 ||
@@ -301,6 +304,75 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "return") == 0 ||
 	       strcmp(name, "true") == 0 ||
 	       strcmp(name, "false") == 0;
+}
+
+static bool token_to_primitive_type(struct token *token, enum primitive_type *out_type)
+{
+	if (token->type != TOKEN_IDENT) {
+		return false;
+	}
+
+	if (strcmp(token->value, "bool") == 0) {
+		*out_type = TYPE_BOOL;
+		return true;
+	}
+	if (strcmp(token->value, "i8") == 0) {
+		*out_type = TYPE_I8;
+		return true;
+	}
+	if (strcmp(token->value, "i16") == 0) {
+		*out_type = TYPE_I16;
+		return true;
+	}
+	if (strcmp(token->value, "i32") == 0) {
+		*out_type = TYPE_I32;
+		return true;
+	}
+	if (strcmp(token->value, "i64") == 0) {
+		*out_type = TYPE_I64;
+		return true;
+	}
+	if (strcmp(token->value, "isize") == 0) {
+		*out_type = TYPE_ISIZE;
+		return true;
+	}
+	if (strcmp(token->value, "u8") == 0) {
+		*out_type = TYPE_U8;
+		return true;
+	}
+	if (strcmp(token->value, "u16") == 0) {
+		*out_type = TYPE_U16;
+		return true;
+	}
+	if (strcmp(token->value, "u32") == 0) {
+		*out_type = TYPE_U32;
+		return true;
+	}
+	if (strcmp(token->value, "u64") == 0) {
+		*out_type = TYPE_U64;
+		return true;
+	}
+	if (strcmp(token->value, "usize") == 0) {
+		*out_type = TYPE_USIZE;
+		return true;
+	}
+
+	return false;
+}
+
+static enum primitive_type parse_primitive_type(struct parser *parser)
+{
+	struct token token;
+	enum primitive_type out_type = TYPE_U64;
+
+	if (!parser_next(parser, &token)) {
+		parse_error(parser, NULL, "expected primitive type");
+	}
+	if (!token_to_primitive_type(&token, &out_type)) {
+		parse_error(parser, &token, "expected primitive type");
+	}
+
+	return out_type;
 }
 
 static bool parser_next(struct parser *parser, struct token *out)
@@ -809,6 +881,7 @@ static struct statement *parse_block(struct parser *parser)
 static struct function_decl *parse_function(struct parser *parser)
 {
 	struct function_decl *func = function_decl__new();
+	func->return_type = TYPE_U64;
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -844,6 +917,17 @@ static struct function_decl *parse_function(struct parser *parser)
 			}
 			strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
 			func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
+			{
+				struct token colon;
+				if (!parser_next(parser, &colon)) {
+					parse_error(parser, NULL, "expected ':' after parameter name");
+				}
+				if (!token_is_op(&colon, ":")) {
+					parse_error(parser, &colon, "expected ':' after parameter name");
+				}
+				func->params[func->nr_params].type = parse_primitive_type(parser);
+			}
+
 			func->nr_params++;
 
 			if (!parser_next(parser, &token)) {
@@ -858,6 +942,25 @@ static struct function_decl *parse_function(struct parser *parser)
 		}
 	} else {
 		parser_next(parser, &token);
+	}
+
+	struct token maybe_arrow;
+	if (!parser_peek(parser, &maybe_arrow)) {
+		parse_error(parser, NULL, "expected '{' or return type");
+	}
+	if (token_is_op(&maybe_arrow, "-")) {
+		struct token dash;
+		struct token gt;
+		parser_next(parser, &dash);
+		if (!parser_next(parser, &gt)) {
+			parse_error(parser, NULL, "expected '>' after '-' in return type");
+		}
+		if (!token_is_op(&gt, ">")) {
+			parse_error(parser, &gt, "expected '>' after '-' in return type");
+		}
+		func->return_type = parse_primitive_type(parser);
+	} else if (strcmp(func->name, "main") != 0) {
+		parse_error(parser, &maybe_arrow, "expected return type annotation '-> <type>'");
 	}
 
 	if (strcmp(func->name, "main") == 0 && func->nr_params > 0) {

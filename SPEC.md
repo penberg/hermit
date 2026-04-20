@@ -6,7 +6,10 @@ This document specifies only the Emerald language features currently exercised b
 
 - An Emerald source module is a single file with the extension `.💎` or the ASCII alternative `.em`.
 - A module contains top-level function declarations.
-- Function declarations support zero or more parameter names.
+- Function declarations support zero or more parameters.
+- Every parameter must include a primitive type annotation (`name: type`).
+- Every function except `main` must include a primitive return type annotation (`-> type`).
+- `main` is the conformance entry point and may omit an explicit return type.
 - The conformance entry point is a function named `main` with no parameters:
 
 ```emerald
@@ -24,6 +27,15 @@ fn main() {
 - `print` is a normal function provided by the prelude, not a language keyword.
 - `assert(cond)` aborts execution if `cond` is zero.
 - The conformance hello-world program relies on this implicit prelude binding.
+
+## Types
+
+- Primitive types currently supported in type annotations:
+  - `bool`
+  - signed integers: `i8`, `i16`, `i32`, `i64`, `isize`
+  - unsigned integers: `u8`, `u16`, `u32`, `u64`, `usize`
+- Function signatures may use these types in parameter and return annotations.
+- This subset does not yet include user-defined types or full static type checking.
 
 ## Statements
 
@@ -66,8 +78,10 @@ Prelude behavior is semantic in this version and introduces no additional syntax
 ```ebnf
 module            ::= { function_decl } ;
 
-function_decl     ::= "fn" identifier "(" [ parameter_list ] ")" block ;
-parameter_list    ::= identifier { "," identifier } ;
+function_decl     ::= "fn" identifier "(" [ parameter_list ] ")" [ return_type ] block ;
+parameter_list    ::= parameter { "," parameter } ;
+parameter         ::= identifier ":" primitive_type ;
+return_type       ::= "->" primitive_type ;
 
 block             ::= "{" { statement } "}" ;
 
@@ -103,6 +117,9 @@ decimal_integer   ::= digit { [ "_" ] digit } ;
 hex_integer       ::= "0x" hex_digit { [ "_" ] hex_digit } ;
 octal_integer     ::= "0o" oct_digit { [ "_" ] oct_digit } ;
 binary_integer    ::= "0b" bin_digit { [ "_" ] bin_digit } ;
+primitive_type    ::= "bool"
+                    | "i8" | "i16" | "i32" | "i64" | "isize"
+                    | "u8" | "u16" | "u32" | "u64" | "usize" ;
 
 identifier        ::= ident_start { ident_continue } ;
 ident_start       ::= "_" | letter ;

@@ -10,6 +10,20 @@
 
 _Noreturn void error(const char *fmt, ...);
 
+enum primitive_type {
+	TYPE_BOOL,
+	TYPE_I8,
+	TYPE_I16,
+	TYPE_I32,
+	TYPE_I64,
+	TYPE_ISIZE,
+	TYPE_U8,
+	TYPE_U16,
+	TYPE_U32,
+	TYPE_U64,
+	TYPE_USIZE,
+};
+
 /* ======================================================================== */
 /* Token stream                                                             */
 /* ======================================================================== */
@@ -110,6 +124,7 @@ struct return_statement {
 
 struct function_param {
 	char name[MAX_IDENT_LEN];
+	enum primitive_type type;
 };
 
 struct statement {
@@ -129,6 +144,7 @@ struct function_decl {
 	char name[MAX_IDENT_LEN];
 	int nr_params;
 	struct function_param params[MAX_ARGS];
+	enum primitive_type return_type;
 	struct statement *body;
 };
 
