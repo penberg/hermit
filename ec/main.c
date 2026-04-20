@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <libgen.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -25,6 +26,179 @@ enum compile_mode {
 	MODE_EMIT_C,
 	MODE_BUILD,
 };
+
+struct string_list {
+	char **items;
+	int nr_items;
+};
+
+static bool string_list_contains(struct string_list *list, const char *value)
+{
+	for (int i = 0; i < list->nr_items; i++) {
+		if (strcmp(list->items[i], value) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void string_list_push(struct string_list *list, const char *value)
+{
+	char **new_items = realloc(list->items, sizeof(char *) * (list->nr_items + 1));
+	if (!new_items) {
+		error("out of memory");
+	}
+	list->items = new_items;
+
+	size_t len = strlen(value);
+	list->items[list->nr_items] = malloc(len + 1);
+	if (!list->items[list->nr_items]) {
+		error("out of memory");
+	}
+	memcpy(list->items[list->nr_items], value, len + 1);
+	list->nr_items++;
+}
+
+static void string_list_pop(struct string_list *list)
+{
+	if (list->nr_items == 0) {
+		return;
+	}
+	list->nr_items--;
+	free(list->items[list->nr_items]);
+	list->items[list->nr_items] = NULL;
+}
+
+static void string_list_delete(struct string_list *list)
+{
+	for (int i = 0; i < list->nr_items; i++) {
+		free(list->items[i]);
+	}
+	free(list->items);
+}
+
+static struct module *parse_module_file(const char *path)
+{
+	struct stream *stream = stream__open(path);
+	if (!stream) {
+		error("failed to open input file: %s", path);
+	}
+
+	struct module *mod = parse(stream);
+	if (!mod) {
+		error("failed to parse input file: %s", path);
+	}
+	strncpy(mod->path, path, sizeof(mod->path) - 1);
+	mod->path[sizeof(mod->path) - 1] = '\0';
+
+	stream__close(stream);
+	return mod;
+}
+
+static bool try_import_candidate(const char *dir,
+                                 const char *name,
+                                 const char *ext,
+                                 char *out_path,
+                                 size_t out_size)
+{
+	char candidate[PATH_MAX];
+	if (snprintf(candidate, sizeof(candidate), "%s/%s%s", dir, name, ext) >= (int)sizeof(candidate)) {
+		return false;
+	}
+	if (access(candidate, R_OK) != 0) {
+		return false;
+	}
+
+	if (realpath(candidate, out_path)) {
+		return true;
+	}
+	strncpy(out_path, candidate, out_size - 1);
+	out_path[out_size - 1] = '\0';
+	return true;
+}
+
+static bool resolve_import_path(const char *from_module_path,
+                                const char *import_name,
+                                char *out_path,
+                                size_t out_size)
+{
+	char dirbuf[PATH_MAX];
+	strncpy(dirbuf, from_module_path, sizeof(dirbuf) - 1);
+	dirbuf[sizeof(dirbuf) - 1] = '\0';
+	char *dir = dirname(dirbuf);
+
+	/* Prefer ASCII extension, then emoji extension. */
+	if (try_import_candidate(dir, import_name, ".em", out_path, out_size)) {
+		return true;
+	}
+	if (try_import_candidate(dir, import_name, ".\xF0\x9F\x92\x8E", out_path, out_size)) {
+		return true;
+	}
+	return false;
+}
+
+static bool module_has_function(struct module *mod, const char *name)
+{
+	for (int i = 0; i < mod->nr_functions; i++) {
+		if (strcmp(mod->functions[i]->name, name) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void move_module_functions(struct module *dst, struct module *src)
+{
+	for (int i = 0; i < src->nr_functions; i++) {
+		struct function_decl *func = src->functions[i];
+		if (module_has_function(dst, func->name)) {
+			error("duplicate function '%s' while importing %s", func->name, src->path);
+		}
+		module__add_function(dst, func);
+		src->functions[i] = NULL;
+	}
+
+	free(src->functions);
+	src->functions = NULL;
+	src->nr_functions = 0;
+}
+
+static void load_module_recursive(const char *path,
+                                  struct module *amalgamated,
+                                  struct string_list *loaded,
+                                  struct string_list *loading)
+{
+	char resolved_path[PATH_MAX];
+	if (!realpath(path, resolved_path)) {
+		error("failed to open input file: %s", path);
+	}
+
+	if (string_list_contains(loaded, resolved_path)) {
+		return;
+	}
+	if (string_list_contains(loading, resolved_path)) {
+		error("circular import detected at %s", resolved_path);
+	}
+
+	string_list_push(loading, resolved_path);
+
+	struct module *mod = parse_module_file(resolved_path);
+	amalgamated->import_c = amalgamated->import_c || mod->import_c;
+
+	for (int i = 0; i < mod->nr_imports; i++) {
+		char import_path[PATH_MAX];
+		if (!resolve_import_path(mod->path, mod->imports[i].name, import_path, sizeof(import_path))) {
+			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
+		}
+		load_module_recursive(import_path, amalgamated, loaded, loading);
+	}
+
+	move_module_functions(amalgamated, mod);
+	module__delete(mod);
+
+	string_list_pop(loading);
+	string_list_push(loaded, resolved_path);
+}
 
 static int build_with_gcc(struct module *mod, const char *output_path)
 {
@@ -112,17 +286,11 @@ int main(int argc, char *argv[])
 		output_path = "a.out";
 	}
 
-	struct stream *stream = stream__open(input_file);
-	if (!stream) {
-		error("failed to open input file: %s", input_file);
-	}
+	struct module *mod = module__new();
+	struct string_list loaded = {0};
+	struct string_list loading = {0};
 
-	struct module *mod = parse(stream);
-	if (!mod) {
-		error("failed to parse input file: %s", input_file);
-	}
-	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
-	mod->path[sizeof(mod->path) - 1] = '\0';
+	load_module_recursive(input_file, mod, &loaded, &loading);
 
 	if (mode == MODE_BUILD) {
 		int exit_code = build_with_gcc(mod, output_path);
@@ -143,6 +311,7 @@ int main(int argc, char *argv[])
 	}
 
 	module__delete(mod);
-	stream__close(stream);
+	string_list_delete(&loaded);
+	string_list_delete(&loading);
 	return 0;
 }

@@ -6,7 +6,9 @@ This document specifies only the Emerald language features currently exercised b
 
 - An Emerald source module is a single file with the extension `.💎` or the ASCII alternative `.em`.
 - A module contains top-level function declarations.
-- The only supported import form in this subset is `import C` (for C ABI type names).
+- A module may contain top-level import declarations: `import name`.
+- Imports are resolved as sibling module files (`name.em` first, then `name.💎`).
+- Compilation uses an amalgamation strategy: imported modules are merged into one generated C translation unit.
 - Function declarations support zero or more parameters.
 - Every parameter must include a primitive type annotation (`name: type`).
 - Every function except `main` must include a primitive return type annotation (`-> type`).
@@ -101,7 +103,7 @@ Prelude behavior is semantic in this version and introduces no additional syntax
 
 ```ebnf
 module            ::= { import_decl | function_decl } ;
-import_decl       ::= "import" "C" ;
+import_decl       ::= "import" identifier ;
 
 function_decl     ::= "fn" identifier "(" [ parameter_list ] ")" [ return_type ] block ;
 parameter_list    ::= parameter { "," parameter } ;

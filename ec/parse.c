@@ -1166,11 +1166,12 @@ struct module *parse(struct stream *stream)
 			if (!parser_next(&parser, &import_name) || import_name.type != TOKEN_IDENT) {
 				parse_error(&parser, &import_name, "expected module name after import");
 			}
-			if (strcmp(import_name.value, "C") != 0) {
-				parse_error(&parser, &import_name, "only 'import C' is supported");
+			if (strcmp(import_name.value, "C") == 0) {
+				parser.import_c = true;
+				mod->import_c = true;
+			} else {
+				module__add_import(mod, import_name.value);
 			}
-			parser.import_c = true;
-			mod->import_c = true;
 
 			if (!parser_peek(&parser, &maybe_semi)) {
 				continue;

@@ -174,9 +174,15 @@ struct function_decl {
 struct function_decl *function_decl__new(void);
 void function_decl__delete(struct function_decl *f);
 
+struct import_decl {
+	char name[MAX_IDENT_LEN];
+};
+
 struct module {
 	char path[256];
 	bool import_c;
+	struct import_decl *imports;
+	int nr_imports;
 	struct function_decl **functions;
 	int nr_functions;
 };
@@ -184,6 +190,7 @@ struct module {
 struct module *module__new(void);
 void module__delete(struct module *mod);
 void module__add_function(struct module *mod, struct function_decl *func);
+void module__add_import(struct module *mod, const char *name);
 
 /* ======================================================================== */
 /* Parser                                                                   */

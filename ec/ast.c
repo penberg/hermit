@@ -16,8 +16,11 @@ struct module *module__new(void)
 void module__delete(struct module *mod)
 {
 	for (int i = 0; i < mod->nr_functions; i++) {
-		function_decl__delete(mod->functions[i]);
+		if (mod->functions[i]) {
+			function_decl__delete(mod->functions[i]);
+		}
 	}
+	free(mod->imports);
 	free(mod->functions);
 	free(mod);
 }
@@ -29,6 +32,17 @@ void module__add_function(struct module *mod, struct function_decl *func)
 		error("out of memory");
 	}
 	mod->functions[mod->nr_functions++] = func;
+}
+
+void module__add_import(struct module *mod, const char *name)
+{
+	mod->imports = realloc(mod->imports, sizeof(struct import_decl) * (mod->nr_imports + 1));
+	if (!mod->imports) {
+		error("out of memory");
+	}
+	strncpy(mod->imports[mod->nr_imports].name, name, MAX_IDENT_LEN - 1);
+	mod->imports[mod->nr_imports].name[MAX_IDENT_LEN - 1] = '\0';
+	mod->nr_imports++;
 }
 
 struct function_decl *function_decl__new(void)

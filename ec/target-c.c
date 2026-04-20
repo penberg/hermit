@@ -61,6 +61,31 @@ static const char *primitive_type_c_name(enum primitive_type type)
 	error("unknown primitive type");
 }
 
+static void emit_function_signature(struct function_decl *func, FILE *out)
+{
+	bool is_main = strcmp(func->name, "main") == 0;
+
+	if (is_main) {
+		fprintf(out, "int %s(void)", func->name);
+		return;
+	}
+
+	fprintf(out, "%s %s(", primitive_type_c_name(func->return_type), func->name);
+	if (func->nr_params == 0) {
+		fprintf(out, "void");
+	} else {
+		for (int i = 0; i < func->nr_params; i++) {
+			fprintf(out, "%s %s",
+			        primitive_type_c_name(func->params[i].type),
+			        func->params[i].name);
+			if (i < func->nr_params - 1) {
+				fprintf(out, ", ");
+			}
+		}
+	}
+	fprintf(out, ")");
+}
+
 static void emit_expression(struct expression *expr, FILE *out)
 {
 	switch (expr->type) {
@@ -178,26 +203,8 @@ static void emit_statement(struct statement *stmt, int indent, FILE *out)
 
 static void emit_function(struct function_decl *func, FILE *out)
 {
-	bool is_main = strcmp(func->name, "main") == 0;
-
-	if (is_main) {
-		fprintf(out, "int %s(void)\n", func->name);
-	} else {
-		fprintf(out, "%s %s(", primitive_type_c_name(func->return_type), func->name);
-		if (func->nr_params == 0) {
-			fprintf(out, "void");
-		} else {
-			for (int i = 0; i < func->nr_params; i++) {
-				fprintf(out, "%s %s",
-				        primitive_type_c_name(func->params[i].type),
-				        func->params[i].name);
-				if (i < func->nr_params - 1) {
-					fprintf(out, ", ");
-				}
-			}
-		}
-		fprintf(out, ")\n");
-	}
+	emit_function_signature(func, out);
+	fprintf(out, "\n");
 	fprintf(out, "{\n");
 
 	struct statement *stmt = func->body;
@@ -227,6 +234,12 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "\t\texit(1);\n");
 	fprintf(out, "\t}\n");
 	fprintf(out, "}\n\n");
+
+	for (int i = 0; i < mod->nr_functions; i++) {
+		emit_function_signature(mod->functions[i], out);
+		fprintf(out, ";\n");
+	}
+	fprintf(out, "\n");
 
 	for (int i = 0; i < mod->nr_functions; i++) {
 		emit_function(mod->functions[i], out);
