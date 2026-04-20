@@ -20,6 +20,7 @@ fn main() {
 ```
 
 - The language subset specified here has no explicit `module`, `import`, or `export` syntax.
+- The language subset specified here has no explicit `module` or `export` syntax.
 
 ## Prelude
 
@@ -64,6 +65,7 @@ import C
 - A block contains zero or more statements.
 - The currently specified statement forms are:
   - let declaration statement: `let name = expression`
+  - if statement: `if condition { ... } else { ... }` (with optional `else`)
   - return statement: `return expression`
   - expression statement:
 
@@ -85,9 +87,10 @@ print("hello, world!\n")
 - Unary numeric expressions: `+expr` and `-expr`.
 - Binary arithmetic expressions: `lhs * rhs`, `lhs / rhs`, `lhs % rhs`, `lhs + rhs`, `lhs - rhs`.
 - Unary logical not expression: `!expr`.
+- Comparison expressions: `lhs == rhs`, `lhs != rhs`, `lhs < rhs`, `lhs <= rhs`, `lhs > rhs`, `lhs >= rhs`.
 - Binary logical and expression: `lhs && rhs`.
 - Binary logical or expression: `lhs || rhs`.
-- Precedence (tightest to loosest): unary (`!`, `+`, `-`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), logical-and (`&&`), logical-or (`||`).
+- Precedence (tightest to loosest): unary (`!`, `+`, `-`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), logical-and (`&&`), logical-or (`||`).
 - Call expression: an expression followed by `(` argument-list? `)`.
 - The conformance example uses a call to the prelude function `print` with one string argument.
 
@@ -108,15 +111,18 @@ return_type       ::= "->" type_ref ;
 block             ::= "{" { statement } "}" ;
 
 statement         ::= let_statement
+                    | if_statement
                     | return_statement
                     | expression_statement ;
 let_statement     ::= "let" identifier "=" expression ;
+if_statement      ::= "if" expression block [ "else" block ] ;
 return_statement  ::= "return" expression ;
 expression_statement ::= expression ;
 
 expression        ::= logical_or_expression ;
 logical_or_expression ::= logical_and_expression { "||" logical_and_expression } ;
-logical_and_expression ::= additive_expression { "&&" additive_expression } ;
+logical_and_expression ::= comparison_expression { "&&" comparison_expression } ;
+comparison_expression ::= additive_expression { ("==" | "!=" | "<" | "<=" | ">" | ">=") additive_expression } ;
 additive_expression ::= multiplicative_expression { ("+" | "-") multiplicative_expression } ;
 multiplicative_expression ::= unary_expression { ("*" | "/" | "%") unary_expression } ;
 unary_expression  ::= ("!" | "+" | "-") unary_expression

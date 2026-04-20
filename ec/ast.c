@@ -41,14 +41,18 @@ struct function_decl *function_decl__new(void)
 	return f;
 }
 
-void function_decl__delete(struct function_decl *f)
+static void statement_list__delete(struct statement *stmt)
 {
-	struct statement *stmt = f->body;
 	while (stmt) {
 		struct statement *next = stmt->next;
 		statement__delete(stmt);
 		stmt = next;
 	}
+}
+
+void function_decl__delete(struct function_decl *f)
+{
+	statement_list__delete(f->body);
 	free(f);
 }
 
@@ -67,6 +71,11 @@ void statement__delete(struct statement *stmt)
 	switch (stmt->type) {
 	case STMT_LET:
 		expression__delete(stmt->let_statement.initializer);
+		break;
+	case STMT_IF:
+		expression__delete(stmt->if_statement.condition);
+		statement_list__delete(stmt->if_statement.then_body);
+		statement_list__delete(stmt->if_statement.else_body);
 		break;
 	case STMT_RETURN:
 		expression__delete(stmt->return_statement.expr);

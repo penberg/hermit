@@ -120,6 +120,7 @@ void expression__delete(struct expression *expr);
 
 enum statement_type {
 	STMT_LET,
+	STMT_IF,
 	STMT_RETURN,
 	STMT_EXPRESSION,
 };
@@ -137,6 +138,12 @@ struct return_statement {
 	struct expression *expr;
 };
 
+struct if_statement {
+	struct expression *condition;
+	struct statement *then_body;
+	struct statement *else_body;
+};
+
 struct function_param {
 	char name[MAX_IDENT_LEN];
 	enum primitive_type type;
@@ -147,6 +154,7 @@ struct statement {
 	struct statement *next;
 	union {
 		struct let_statement let_statement;
+		struct if_statement if_statement;
 		struct return_statement return_statement;
 		struct expression_statement expression_statement;
 	};

@@ -52,7 +52,8 @@ static bool is_ident_continue(int ch)
 static bool is_op_char(int ch)
 {
 	return ch == '(' || ch == ')' || ch == '{' || ch == '}' ||
-	       ch == ',' || ch == ';' || ch == '=' || ch == ':' || ch == '>' || ch == '.';
+	       ch == ',' || ch == ';' || ch == '=' || ch == ':' || ch == '>' ||
+	       ch == '<' || ch == '.';
 }
 
 static bool is_digit(int ch)
@@ -225,10 +226,19 @@ restart:
 		return true;
 	}
 
-	if (ch == '!') {
+	if (ch == '!' || ch == '=' || ch == '<' || ch == '>') {
+		int next = stream__getc(parser->stream);
 		token->type = TOKEN_OP;
-		token->value[0] = '!';
-		token->value[1] = '\0';
+		token->value[0] = (char)ch;
+		if (next == '=') {
+			token->value[1] = '=';
+			token->value[2] = '\0';
+		} else {
+			token->value[1] = '\0';
+			if (next != EOF) {
+				stream__ungetc(parser->stream, next);
+			}
+		}
 		return true;
 	}
 
@@ -302,6 +312,8 @@ static bool is_reserved_ident(const char *name)
 {
 	return strcmp(name, "fn") == 0 ||
 	       strcmp(name, "import") == 0 ||
+	       strcmp(name, "if") == 0 ||
+	       strcmp(name, "else") == 0 ||
 	       strcmp(name, "let") == 0 ||
 	       strcmp(name, "return") == 0 ||
 	       strcmp(name, "true") == 0 ||
@@ -565,6 +577,7 @@ static bool parse_integer_literal_value(const char *literal, unsigned long long 
 }
 
 static struct expression *parse_expression(struct parser *parser);
+static struct statement *parse_block(struct parser *parser);
 
 static struct expression *parse_primary(struct parser *parser)
 {
@@ -772,9 +785,42 @@ static struct expression *parse_additive(struct parser *parser)
 	return left;
 }
 
-static struct expression *parse_logical_and(struct parser *parser)
+static struct expression *parse_comparison(struct parser *parser)
 {
 	struct expression *left = parse_additive(parser);
+
+	while (1) {
+		struct token token;
+		if (!parser_next(parser, &token)) {
+			break;
+		}
+
+		if (!token_is_op(&token, "==") &&
+		    !token_is_op(&token, "!=") &&
+		    !token_is_op(&token, "<") &&
+		    !token_is_op(&token, "<=") &&
+		    !token_is_op(&token, ">") &&
+		    !token_is_op(&token, ">=")) {
+			parser_unget(parser, &token);
+			break;
+		}
+
+		struct expression *right = parse_additive(parser);
+		struct expression *binary = expression__new();
+		binary->type = EXPR_BINARY;
+		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
+		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		binary->binary_expression.left = left;
+		binary->binary_expression.right = right;
+		left = binary;
+	}
+
+	return left;
+}
+
+static struct expression *parse_logical_and(struct parser *parser)
+{
+	struct expression *left = parse_comparison(parser);
 
 	while (1) {
 		struct token token;
@@ -787,7 +833,7 @@ static struct expression *parse_logical_and(struct parser *parser)
 			break;
 		}
 
-		struct expression *right = parse_additive(parser);
+		struct expression *right = parse_comparison(parser);
 		struct expression *binary = expression__new();
 		binary->type = EXPR_BINARY;
 		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
@@ -898,6 +944,32 @@ static struct statement *parse_return_statement(struct parser *parser)
 	return stmt;
 }
 
+static struct statement *parse_if_statement(struct parser *parser)
+{
+	struct statement *stmt = statement__new();
+	stmt->type = STMT_IF;
+	stmt->next = NULL;
+	stmt->if_statement.else_body = NULL;
+
+	stmt->if_statement.condition = parse_expression(parser);
+	if (!stmt->if_statement.condition) {
+		parse_error(parser, NULL, "expected if condition");
+	}
+
+	stmt->if_statement.then_body = parse_block(parser);
+
+	struct token maybe_else;
+	if (!parser_peek(parser, &maybe_else)) {
+		return stmt;
+	}
+	if (token_is_ident(&maybe_else, "else")) {
+		parser_next(parser, &maybe_else);
+		stmt->if_statement.else_body = parse_block(parser);
+	}
+
+	return stmt;
+}
+
 static struct statement *parse_statement(struct parser *parser)
 {
 	struct token first;
@@ -907,6 +979,9 @@ static struct statement *parse_statement(struct parser *parser)
 
 	if (token_is_ident(&first, "let")) {
 		return parse_let_statement(parser);
+	}
+	if (token_is_ident(&first, "if")) {
+		return parse_if_statement(parser);
 	}
 	if (token_is_ident(&first, "return")) {
 		return parse_return_statement(parser);

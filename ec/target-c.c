@@ -143,6 +143,27 @@ static void emit_statement(struct statement *stmt, int indent, FILE *out)
 		emit_expression(stmt->let_statement.initializer, out);
 		fprintf(out, ";\n");
 		break;
+	case STMT_IF:
+		fprintf(out, "if (");
+		emit_expression(stmt->if_statement.condition, out);
+		fprintf(out, ") {\n");
+		for (struct statement *body = stmt->if_statement.then_body; body; body = body->next) {
+			emit_statement(body, indent + 1, out);
+		}
+		for (int i = 0; i < indent; i++) {
+			fprintf(out, "\t");
+		}
+		if (stmt->if_statement.else_body) {
+			fprintf(out, "} else {\n");
+			for (struct statement *body = stmt->if_statement.else_body; body; body = body->next) {
+				emit_statement(body, indent + 1, out);
+			}
+			for (int i = 0; i < indent; i++) {
+				fprintf(out, "\t");
+			}
+		}
+		fprintf(out, "}\n");
+		break;
 	case STMT_RETURN:
 		fprintf(out, "return ");
 		emit_expression(stmt->return_statement.expr, out);
