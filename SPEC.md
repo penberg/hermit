@@ -6,6 +6,7 @@ This document specifies only the Emerald language features currently exercised b
 
 - An Emerald source module is a single file with the extension `.💎` or the ASCII alternative `.em`.
 - A module contains top-level function declarations.
+- Function declarations support zero or more parameter names.
 - The conformance entry point is a function named `main` with no parameters:
 
 ```emerald
@@ -30,6 +31,7 @@ fn main() {
 - A block contains zero or more statements.
 - The currently specified statement forms are:
   - let declaration statement: `let name = expression`
+  - return statement: `return expression`
   - expression statement:
 
 ```emerald
@@ -64,13 +66,16 @@ Prelude behavior is semantic in this version and introduces no additional syntax
 ```ebnf
 module            ::= { function_decl } ;
 
-function_decl     ::= "fn" identifier "(" ")" block ;
+function_decl     ::= "fn" identifier "(" [ parameter_list ] ")" block ;
+parameter_list    ::= identifier { "," identifier } ;
 
 block             ::= "{" { statement } "}" ;
 
 statement         ::= let_statement
+                    | return_statement
                     | expression_statement ;
 let_statement     ::= "let" identifier "=" expression ;
+return_statement  ::= "return" expression ;
 expression_statement ::= expression ;
 
 expression        ::= logical_or_expression ;

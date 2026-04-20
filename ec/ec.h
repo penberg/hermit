@@ -91,6 +91,7 @@ void expression__delete(struct expression *expr);
 
 enum statement_type {
 	STMT_LET,
+	STMT_RETURN,
 	STMT_EXPRESSION,
 };
 
@@ -103,11 +104,20 @@ struct expression_statement {
 	struct expression *expr;
 };
 
+struct return_statement {
+	struct expression *expr;
+};
+
+struct function_param {
+	char name[MAX_IDENT_LEN];
+};
+
 struct statement {
 	int type;
 	struct statement *next;
 	union {
 		struct let_statement let_statement;
+		struct return_statement return_statement;
 		struct expression_statement expression_statement;
 	};
 };
@@ -117,6 +127,8 @@ void statement__delete(struct statement *stmt);
 
 struct function_decl {
 	char name[MAX_IDENT_LEN];
+	int nr_params;
+	struct function_param params[MAX_ARGS];
 	struct statement *body;
 };
 

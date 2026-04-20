@@ -84,6 +84,11 @@ static void emit_statement(struct statement *stmt, int indent, FILE *out)
 		emit_expression(stmt->let_statement.initializer, out);
 		fprintf(out, ";\n");
 		break;
+	case STMT_RETURN:
+		fprintf(out, "return ");
+		emit_expression(stmt->return_statement.expr, out);
+		fprintf(out, ";\n");
+		break;
 	case STMT_EXPRESSION:
 		emit_expression(stmt->expression_statement.expr, out);
 		fprintf(out, ";\n");
@@ -98,7 +103,18 @@ static void emit_function(struct function_decl *func, FILE *out)
 	if (is_main) {
 		fprintf(out, "int %s(void)\n", func->name);
 	} else {
-		fprintf(out, "void %s(void)\n", func->name);
+		fprintf(out, "unsigned long long %s(", func->name);
+		if (func->nr_params == 0) {
+			fprintf(out, "void");
+		} else {
+			for (int i = 0; i < func->nr_params; i++) {
+				fprintf(out, "unsigned long long %s", func->params[i].name);
+				if (i < func->nr_params - 1) {
+					fprintf(out, ", ");
+				}
+			}
+		}
+		fprintf(out, ")\n");
 	}
 	fprintf(out, "{\n");
 
@@ -108,9 +124,7 @@ static void emit_function(struct function_decl *func, FILE *out)
 		stmt = stmt->next;
 	}
 
-	if (is_main) {
-		fprintf(out, "\treturn 0;\n");
-	}
+	fprintf(out, "\treturn 0;\n");
 	fprintf(out, "}\n\n");
 }
 

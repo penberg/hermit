@@ -298,6 +298,7 @@ static bool is_reserved_ident(const char *name)
 {
 	return strcmp(name, "fn") == 0 ||
 	       strcmp(name, "let") == 0 ||
+	       strcmp(name, "return") == 0 ||
 	       strcmp(name, "true") == 0 ||
 	       strcmp(name, "false") == 0;
 }
@@ -414,6 +415,9 @@ static struct expression *parse_primary(struct parser *parser)
 			expr->type = EXPR_BOOL;
 			expr->bool_expression.value = strcmp(token.value, "true") == 0;
 			return expr;
+		}
+		if (is_reserved_ident(token.value)) {
+			parse_error(parser, &token, "expected expression");
 		}
 
 		struct expression *expr = expression__new();
@@ -708,6 +712,28 @@ static struct statement *parse_let_statement(struct parser *parser)
 	return stmt;
 }
 
+static struct statement *parse_return_statement(struct parser *parser)
+{
+	struct statement *stmt = statement__new();
+	stmt->type = STMT_RETURN;
+	stmt->next = NULL;
+
+	stmt->return_statement.expr = parse_expression(parser);
+	if (!stmt->return_statement.expr) {
+		parse_error(parser, NULL, "expected expression");
+	}
+
+	struct token token;
+	if (!parser_peek(parser, &token)) {
+		return stmt;
+	}
+	if (token_is_op(&token, ";")) {
+		parser_next(parser, &token);
+	}
+
+	return stmt;
+}
+
 static struct statement *parse_statement(struct parser *parser)
 {
 	struct token first;
@@ -717,6 +743,9 @@ static struct statement *parse_statement(struct parser *parser)
 
 	if (token_is_ident(&first, "let")) {
 		return parse_let_statement(parser);
+	}
+	if (token_is_ident(&first, "return")) {
+		return parse_return_statement(parser);
 	}
 
 	parser_unget(parser, &first);
@@ -785,6 +814,9 @@ static struct function_decl *parse_function(struct parser *parser)
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
 		parse_error(parser, &name, "expected function name");
 	}
+	if (is_reserved_ident(name.value)) {
+		parse_error(parser, &name, "invalid function name");
+	}
 	strncpy(func->name, name.value, MAX_IDENT_LEN - 1);
 	func->name[MAX_IDENT_LEN - 1] = '\0';
 
@@ -793,9 +825,43 @@ static struct function_decl *parse_function(struct parser *parser)
 		parse_error(parser, &open_paren, "expected '('");
 	}
 
-	struct token close_paren;
-	if (!parser_next(parser, &close_paren) || !token_is_op(&close_paren, ")")) {
-		parse_error(parser, &close_paren, "expected ')'");
+	func->nr_params = 0;
+	struct token token;
+	if (!parser_peek(parser, &token)) {
+		parse_error(parser, NULL, "expected ')' or parameter");
+	}
+	if (!token_is_op(&token, ")")) {
+		while (1) {
+			struct token param;
+			if (!parser_next(parser, &param) || param.type != TOKEN_IDENT) {
+				parse_error(parser, &param, "expected parameter name");
+			}
+			if (is_reserved_ident(param.value)) {
+				parse_error(parser, &param, "invalid parameter name");
+			}
+			if (func->nr_params >= MAX_ARGS) {
+				parse_error(parser, &param, "too many parameters");
+			}
+			strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
+			func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
+			func->nr_params++;
+
+			if (!parser_next(parser, &token)) {
+				parse_error(parser, NULL, "expected ',' or ')'");
+			}
+			if (token_is_op(&token, ")")) {
+				break;
+			}
+			if (!token_is_op(&token, ",")) {
+				parse_error(parser, &token, "expected ',' or ')'");
+			}
+		}
+	} else {
+		parser_next(parser, &token);
+	}
+
+	if (strcmp(func->name, "main") == 0 && func->nr_params > 0) {
+		parse_error(parser, &name, "main function cannot have parameters");
 	}
 
 	func->body = parse_block(parser);
