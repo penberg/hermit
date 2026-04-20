@@ -7,6 +7,7 @@
 #define MAX_IDENT_LEN 64
 #define MAX_STRING_LEN 1024
 #define MAX_ARGS 16
+#define MAX_FIELDS 64
 
 _Noreturn void error(const char *fmt, ...);
 
@@ -37,6 +38,12 @@ enum primitive_type {
 	TYPE_C_PTRDIFFT,
 	TYPE_C_FLOAT,
 	TYPE_C_DOUBLE,
+	TYPE_STRUCT,
+};
+
+struct type_ref {
+	enum primitive_type primitive;
+	char struct_name[MAX_IDENT_LEN];
 };
 
 /* ======================================================================== */
@@ -67,6 +74,8 @@ enum expression_type {
 	EXPR_UNARY,
 	EXPR_BINARY,
 	EXPR_CALL,
+	EXPR_STRUCT_LITERAL,
+	EXPR_FIELD_ACCESS,
 };
 
 struct ident_expression {
@@ -102,6 +111,22 @@ struct call_expression {
 	struct expression *args[MAX_ARGS];
 };
 
+struct field_init {
+	char name[MAX_IDENT_LEN];
+	struct expression *value;
+};
+
+struct struct_literal_expression {
+	char type_name[MAX_IDENT_LEN];
+	int nr_fields;
+	struct field_init fields[MAX_FIELDS];
+};
+
+struct field_access_expression {
+	struct expression *object;
+	char field_name[MAX_IDENT_LEN];
+};
+
 struct expression {
 	int type;
 	union {
@@ -112,6 +137,8 @@ struct expression {
 		struct unary_expression unary_expression;
 		struct binary_expression binary_expression;
 		struct call_expression call_expression;
+		struct struct_literal_expression struct_literal_expression;
+		struct field_access_expression field_access_expression;
 	};
 };
 
@@ -146,7 +173,7 @@ struct if_statement {
 
 struct function_param {
 	char name[MAX_IDENT_LEN];
-	enum primitive_type type;
+	struct type_ref type;
 };
 
 struct statement {
@@ -167,12 +194,26 @@ struct function_decl {
 	char name[MAX_IDENT_LEN];
 	int nr_params;
 	struct function_param params[MAX_ARGS];
-	enum primitive_type return_type;
+	struct type_ref return_type;
 	struct statement *body;
 };
 
 struct function_decl *function_decl__new(void);
 void function_decl__delete(struct function_decl *f);
+
+struct field_decl {
+	char name[MAX_IDENT_LEN];
+	struct type_ref type;
+};
+
+struct struct_decl {
+	char name[MAX_IDENT_LEN];
+	int nr_fields;
+	struct field_decl fields[MAX_FIELDS];
+};
+
+struct struct_decl *struct_decl__new(void);
+void struct_decl__delete(struct struct_decl *s);
 
 struct import_decl {
 	char name[MAX_IDENT_LEN];
@@ -185,12 +226,15 @@ struct module {
 	int nr_imports;
 	struct function_decl **functions;
 	int nr_functions;
+	struct struct_decl **structs;
+	int nr_structs;
 };
 
 struct module *module__new(void);
 void module__delete(struct module *mod);
 void module__add_function(struct module *mod, struct function_decl *func);
 void module__add_import(struct module *mod, const char *name);
+void module__add_struct(struct module *mod, struct struct_decl *s);
 
 /* ======================================================================== */
 /* Parser                                                                   */

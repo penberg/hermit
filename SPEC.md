@@ -5,13 +5,13 @@ This document specifies only the Emerald language features currently exercised b
 ## Modules
 
 - An Emerald source module is a single file with the extension `.💎` or the ASCII alternative `.em`.
-- A module contains top-level function declarations.
+- A module contains top-level function declarations and struct declarations.
 - A module may contain top-level import declarations: `import name`.
 - Imports are resolved as sibling module files (`name.em` first, then `name.💎`).
 - Compilation uses an amalgamation strategy: imported modules are merged into one generated C translation unit.
 - Function declarations support zero or more parameters.
-- Every parameter must include a primitive type annotation (`name: type`).
-- Every function except `main` must include a primitive return type annotation (`-> type`).
+- Every parameter must include a type annotation (`name: type`).
+- Every function except `main` must include a return type annotation (`-> type`).
 - `main` is the conformance entry point and may omit an explicit return type.
 - The conformance entry point is a function named `main` with no parameters:
 
@@ -34,14 +34,48 @@ fn main() {
 
 ## Types
 
+- Type annotations appear in parameter declarations, return types, and struct field declarations.
+- The currently specified kinds of types are primitive types, C ABI types, and user-defined struct types.
+- The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
+
+### Primitive types
+
 - Primitive types currently supported in type annotations:
   - `bool`
   - signed integers: `i8`, `i16`, `i32`, `i64`, `isize`
   - unsigned integers: `u8`, `u16`, `u32`, `u64`, `usize`
 - Function signatures may use these types in parameter and return annotations.
-- This subset does not yet include user-defined types or full static type checking.
 
-## C Interoperability
+### Structs
+
+- User-defined aggregate types are declared at module scope:
+
+```emerald
+struct Point {
+  x: i32,
+  y: i32,
+}
+```
+
+- A struct declaration introduces a new type name usable in subsequent type annotations (parameters, return types, and other struct fields).
+- Field names must be unique within a struct.
+- Field types may be primitive types, C ABI types, or previously declared struct types.
+- A struct must declare at least one field in the currently specified subset.
+- Trailing commas are permitted in struct declarations.
+- Struct literal expression:
+
+```emerald
+let p = Point { x: 1, y: 2 }
+```
+
+- Struct literal fields may appear in any order.
+- Trailing commas are permitted in struct literals.
+- Struct literals are not permitted as the condition expression of an `if`; parenthesize the expression when one is required there.
+- Field access expression: `receiver.field_name`, where `receiver` has struct type.
+- Struct values are passed to functions, returned from functions, and assigned through `let` by value.
+- Every field declared on a struct should be initialized exactly once in a struct literal; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics.
+
+### C ABI types
 
 - C ABI compatibility types are exposed under the `C` namespace and require:
 
@@ -94,6 +128,8 @@ print("hello, world!\n")
 - Binary logical or expression: `lhs || rhs`.
 - Precedence (tightest to loosest): unary (`!`, `+`, `-`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), logical-and (`&&`), logical-or (`||`).
 - Call expression: an expression followed by `(` argument-list? `)`.
+- Struct literal expression: a type name followed by `{` field-init-list? `}`.
+- Field access expression: an expression followed by `.` and a field name.
 - The conformance example uses a call to the prelude function `print` with one string argument.
 
 ## Appendix: Grammar
@@ -102,8 +138,12 @@ The grammar below is intentionally minimal and covers only the currently used su
 Prelude behavior is semantic in this version and introduces no additional syntax.
 
 ```ebnf
-module            ::= { import_decl | function_decl } ;
+module            ::= { import_decl | function_decl | struct_decl } ;
 import_decl       ::= "import" identifier ;
+
+struct_decl       ::= "struct" identifier "{" field_list [ "," ] "}" ;
+field_list        ::= field_decl { "," field_decl } ;
+field_decl        ::= identifier ":" type_ref ;
 
 function_decl     ::= "fn" identifier "(" [ parameter_list ] ")" [ return_type ] block ;
 parameter_list    ::= parameter { "," parameter } ;
@@ -129,14 +169,21 @@ additive_expression ::= multiplicative_expression { ("+" | "-") multiplicative_e
 multiplicative_expression ::= unary_expression { ("*" | "/" | "%") unary_expression } ;
 unary_expression  ::= ("!" | "+" | "-") unary_expression
                     | postfix_expression ;
-postfix_expression ::= primary_expression { "(" [ argument_list ] ")" } ;
+postfix_expression ::= primary_expression { postfix_suffix } ;
+postfix_suffix     ::= "(" [ argument_list ] ")"
+                     | "." identifier ;
 argument_list     ::= expression { "," expression } ;
 
 primary_expression ::= identifier
+                     | struct_literal
                      | string_literal
                      | bool_literal
                      | integer_literal
                      | "(" expression ")" ;
+
+struct_literal    ::= identifier "{" [ field_init_list [ "," ] ] "}" ;
+field_init_list   ::= field_init { "," field_init } ;
+field_init        ::= identifier ":" expression ;
 
 bool_literal      ::= "true" | "false" ;
 integer_literal   ::= decimal_integer
@@ -151,7 +198,8 @@ primitive_type    ::= "bool"
                     | "i8" | "i16" | "i32" | "i64" | "isize"
                     | "u8" | "u16" | "u32" | "u64" | "usize" ;
 type_ref          ::= primitive_type
-                    | c_abi_type ;
+                    | c_abi_type
+                    | identifier ;
 c_abi_type        ::= "C" "." c_abi_name ;
 c_abi_name        ::= "Char" | "SChar" | "UChar"
                     | "Short" | "UShort"

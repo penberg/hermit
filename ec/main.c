@@ -147,8 +147,30 @@ static bool module_has_function(struct module *mod, const char *name)
 	return false;
 }
 
-static void move_module_functions(struct module *dst, struct module *src)
+static bool module_has_struct(struct module *mod, const char *name)
 {
+	for (int i = 0; i < mod->nr_structs; i++) {
+		if (strcmp(mod->structs[i]->name, name) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void move_module_decls(struct module *dst, struct module *src)
+{
+	for (int i = 0; i < src->nr_structs; i++) {
+		struct struct_decl *s = src->structs[i];
+		if (module_has_struct(dst, s->name)) {
+			error("duplicate struct '%s' while importing %s", s->name, src->path);
+		}
+		module__add_struct(dst, s);
+		src->structs[i] = NULL;
+	}
+	free(src->structs);
+	src->structs = NULL;
+	src->nr_structs = 0;
+
 	for (int i = 0; i < src->nr_functions; i++) {
 		struct function_decl *func = src->functions[i];
 		if (module_has_function(dst, func->name)) {
@@ -193,7 +215,7 @@ static void load_module_recursive(const char *path,
 		load_module_recursive(import_path, amalgamated, loaded, loading);
 	}
 
-	move_module_functions(amalgamated, mod);
+	move_module_decls(amalgamated, mod);
 	module__delete(mod);
 
 	string_list_pop(loading);

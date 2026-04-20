@@ -25,6 +25,7 @@ struct parser {
 	bool has_lookahead;
 	struct token lookahead;
 	bool import_c;
+	bool no_struct_literal;
 };
 
 static void parse_error(struct parser *parser, struct token *token, const char *msg)
@@ -316,6 +317,7 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "else") == 0 ||
 	       strcmp(name, "let") == 0 ||
 	       strcmp(name, "return") == 0 ||
+	       strcmp(name, "struct") == 0 ||
 	       strcmp(name, "true") == 0 ||
 	       strcmp(name, "false") == 0;
 }
@@ -444,39 +446,48 @@ static bool token_to_c_abi_type(struct token *token, enum primitive_type *out_ty
 	return false;
 }
 
-static enum primitive_type parse_type_annotation(struct parser *parser)
+static struct type_ref parse_type_annotation(struct parser *parser)
 {
 	struct token token;
-	enum primitive_type out_type = TYPE_U64;
+	struct type_ref out = {0};
+	enum primitive_type prim = TYPE_U64;
 
 	if (!parser_next(parser, &token)) {
 		parse_error(parser, NULL, "expected type annotation");
 	}
-	if (!token_to_primitive_type(&token, &out_type)) {
-		if (token.type == TOKEN_IDENT && strcmp(token.value, "C") == 0) {
-			struct token dot;
-			struct token name;
-			if (!parser_next(parser, &dot)) {
-				parse_error(parser, NULL, "expected '.' after 'C'");
-			}
-			if (!token_is_op(&dot, ".")) {
-				parse_error(parser, &dot, "expected '.' after 'C'");
-			}
-			if (!parser->import_c) {
-				parse_error(parser, &token, "C ABI types require 'import C'");
-			}
-			if (!parser_next(parser, &name)) {
-				parse_error(parser, NULL, "expected C ABI type name");
-			}
-			if (!token_to_c_abi_type(&name, &out_type)) {
-				parse_error(parser, &name, "unknown C ABI type");
-			}
-		} else {
-			parse_error(parser, &token, "expected type annotation");
-		}
+	if (token_to_primitive_type(&token, &prim)) {
+		out.primitive = prim;
+		return out;
 	}
-
-	return out_type;
+	if (token.type == TOKEN_IDENT && strcmp(token.value, "C") == 0) {
+		struct token dot;
+		struct token name;
+		if (!parser_next(parser, &dot)) {
+			parse_error(parser, NULL, "expected '.' after 'C'");
+		}
+		if (!token_is_op(&dot, ".")) {
+			parse_error(parser, &dot, "expected '.' after 'C'");
+		}
+		if (!parser->import_c) {
+			parse_error(parser, &token, "C ABI types require 'import C'");
+		}
+		if (!parser_next(parser, &name)) {
+			parse_error(parser, NULL, "expected C ABI type name");
+		}
+		if (!token_to_c_abi_type(&name, &prim)) {
+			parse_error(parser, &name, "unknown C ABI type");
+		}
+		out.primitive = prim;
+		return out;
+	}
+	if (token.type == TOKEN_IDENT && !is_reserved_ident(token.value)) {
+		out.primitive = TYPE_STRUCT;
+		strncpy(out.struct_name, token.value, MAX_IDENT_LEN - 1);
+		out.struct_name[MAX_IDENT_LEN - 1] = '\0';
+		return out;
+	}
+	parse_error(parser, &token, "expected type annotation");
+	return out;
 }
 
 static bool parser_next(struct parser *parser, struct token *out)
@@ -579,6 +590,82 @@ static bool parse_integer_literal_value(const char *literal, unsigned long long 
 static struct expression *parse_expression(struct parser *parser);
 static struct statement *parse_block(struct parser *parser);
 
+static struct expression *parse_struct_literal(struct parser *parser, const char *type_name)
+{
+	struct expression *expr = expression__new();
+	expr->type = EXPR_STRUCT_LITERAL;
+	strncpy(expr->struct_literal_expression.type_name, type_name, MAX_IDENT_LEN - 1);
+	expr->struct_literal_expression.type_name[MAX_IDENT_LEN - 1] = '\0';
+	expr->struct_literal_expression.nr_fields = 0;
+
+	struct token token;
+	if (!parser_peek(parser, &token)) {
+		parse_error(parser, NULL, "expected field initializer or '}'");
+	}
+	if (token_is_op(&token, "}")) {
+		parser_next(parser, &token);
+		return expr;
+	}
+
+	while (1) {
+		struct token name;
+		if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
+			parse_error(parser, &name, "expected field name");
+		}
+		if (is_reserved_ident(name.value)) {
+			parse_error(parser, &name, "invalid field name");
+		}
+
+		struct token colon;
+		if (!parser_next(parser, &colon)) {
+			parse_error(parser, NULL, "expected ':' after field name");
+		}
+		if (!token_is_op(&colon, ":")) {
+			parse_error(parser, &colon, "expected ':' after field name");
+		}
+
+		if (expr->struct_literal_expression.nr_fields >= MAX_FIELDS) {
+			parse_error(parser, &name, "too many fields in struct literal");
+		}
+
+		bool saved_no_struct_literal = parser->no_struct_literal;
+		parser->no_struct_literal = false;
+		struct expression *value = parse_expression(parser);
+		parser->no_struct_literal = saved_no_struct_literal;
+		if (!value) {
+			parse_error(parser, NULL, "expected field initializer expression");
+		}
+
+		struct field_init *field = &expr->struct_literal_expression.fields[expr->struct_literal_expression.nr_fields++];
+		strncpy(field->name, name.value, MAX_IDENT_LEN - 1);
+		field->name[MAX_IDENT_LEN - 1] = '\0';
+		field->value = value;
+
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',' or '}'");
+		}
+		if (token_is_op(&sep, "}")) {
+			break;
+		}
+		if (!token_is_op(&sep, ",")) {
+			parse_error(parser, &sep, "expected ',' or '}'");
+		}
+
+		/* Allow trailing comma before '}'. */
+		struct token maybe_close;
+		if (!parser_peek(parser, &maybe_close)) {
+			parse_error(parser, NULL, "expected field name or '}'");
+		}
+		if (token_is_op(&maybe_close, "}")) {
+			parser_next(parser, &maybe_close);
+			break;
+		}
+	}
+
+	return expr;
+}
+
 static struct expression *parse_primary(struct parser *parser)
 {
 	struct token token;
@@ -595,6 +682,14 @@ static struct expression *parse_primary(struct parser *parser)
 		}
 		if (is_reserved_ident(token.value)) {
 			parse_error(parser, &token, "expected expression");
+		}
+
+		if (!parser->no_struct_literal) {
+			struct token maybe_brace;
+			if (parser_peek(parser, &maybe_brace) && token_is_op(&maybe_brace, "{")) {
+				parser_next(parser, &maybe_brace);
+				return parse_struct_literal(parser, token.value);
+			}
 		}
 
 		struct expression *expr = expression__new();
@@ -696,12 +791,30 @@ static struct expression *parse_postfix(struct parser *parser)
 			return NULL;
 		}
 
-		if (!token_is_op(&token, "(")) {
-			parser_unget(parser, &token);
-			break;
+		if (token_is_op(&token, "(")) {
+			expr = parse_call(parser, expr);
+			continue;
 		}
 
-		expr = parse_call(parser, expr);
+		if (token_is_op(&token, ".")) {
+			struct token name;
+			if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
+				parse_error(parser, &name, "expected field name after '.'");
+			}
+			if (is_reserved_ident(name.value)) {
+				parse_error(parser, &name, "invalid field name");
+			}
+			struct expression *access = expression__new();
+			access->type = EXPR_FIELD_ACCESS;
+			access->field_access_expression.object = expr;
+			strncpy(access->field_access_expression.field_name, name.value, MAX_IDENT_LEN - 1);
+			access->field_access_expression.field_name[MAX_IDENT_LEN - 1] = '\0';
+			expr = access;
+			continue;
+		}
+
+		parser_unget(parser, &token);
+		break;
 	}
 
 	return expr;
@@ -951,7 +1064,10 @@ static struct statement *parse_if_statement(struct parser *parser)
 	stmt->next = NULL;
 	stmt->if_statement.else_body = NULL;
 
+	bool saved_no_struct_literal = parser->no_struct_literal;
+	parser->no_struct_literal = true;
 	stmt->if_statement.condition = parse_expression(parser);
+	parser->no_struct_literal = saved_no_struct_literal;
 	if (!stmt->if_statement.condition) {
 		parse_error(parser, NULL, "expected if condition");
 	}
@@ -1048,7 +1164,7 @@ static struct statement *parse_block(struct parser *parser)
 static struct function_decl *parse_function(struct parser *parser)
 {
 	struct function_decl *func = function_decl__new();
-	func->return_type = TYPE_U64;
+	func->return_type.primitive = TYPE_U64;
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -1138,12 +1254,89 @@ static struct function_decl *parse_function(struct parser *parser)
 	return func;
 }
 
+static struct struct_decl *parse_struct_decl(struct parser *parser)
+{
+	struct struct_decl *s = struct_decl__new();
+
+	struct token name;
+	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
+		parse_error(parser, &name, "expected struct name");
+	}
+	if (is_reserved_ident(name.value)) {
+		parse_error(parser, &name, "invalid struct name");
+	}
+	strncpy(s->name, name.value, MAX_IDENT_LEN - 1);
+	s->name[MAX_IDENT_LEN - 1] = '\0';
+
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
+		parse_error(parser, &open, "expected '{' after struct name");
+	}
+
+	while (1) {
+		struct token field_name;
+		if (!parser_next(parser, &field_name)) {
+			parse_error(parser, NULL, "expected field name or '}'");
+		}
+		if (token_is_op(&field_name, "}")) {
+			break;
+		}
+		if (field_name.type != TOKEN_IDENT) {
+			parse_error(parser, &field_name, "expected field name");
+		}
+		if (is_reserved_ident(field_name.value)) {
+			parse_error(parser, &field_name, "invalid field name");
+		}
+
+		struct token colon;
+		if (!parser_next(parser, &colon)) {
+			parse_error(parser, NULL, "expected ':' after field name");
+		}
+		if (!token_is_op(&colon, ":")) {
+			parse_error(parser, &colon, "expected ':' after field name");
+		}
+
+		if (s->nr_fields >= MAX_FIELDS) {
+			parse_error(parser, &field_name, "too many fields in struct");
+		}
+
+		struct field_decl *field = &s->fields[s->nr_fields];
+		strncpy(field->name, field_name.value, MAX_IDENT_LEN - 1);
+		field->name[MAX_IDENT_LEN - 1] = '\0';
+		for (int i = 0; i < s->nr_fields; i++) {
+			if (strcmp(s->fields[i].name, field->name) == 0) {
+				parse_error(parser, &field_name, "duplicate field name in struct");
+			}
+		}
+		field->type = parse_type_annotation(parser);
+		s->nr_fields++;
+
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',' or '}'");
+		}
+		if (token_is_op(&sep, "}")) {
+			break;
+		}
+		if (!token_is_op(&sep, ",")) {
+			parse_error(parser, &sep, "expected ',' or '}'");
+		}
+	}
+
+	if (s->nr_fields == 0) {
+		parse_error(parser, &name, "struct must declare at least one field");
+	}
+
+	return s;
+}
+
 struct module *parse(struct stream *stream)
 {
 	struct parser parser = {
 		.stream = stream,
 		.has_lookahead = false,
 		.import_c = false,
+		.no_struct_literal = false,
 	};
 
 	struct module *mod = module__new();
@@ -1157,6 +1350,11 @@ struct module *parse(struct stream *stream)
 		if (token_is_ident(&token, "fn")) {
 			struct function_decl *func = parse_function(&parser);
 			module__add_function(mod, func);
+			continue;
+		}
+		if (token_is_ident(&token, "struct")) {
+			struct struct_decl *s = parse_struct_decl(&parser);
+			module__add_struct(mod, s);
 			continue;
 		}
 		if (token_is_ident(&token, "import")) {

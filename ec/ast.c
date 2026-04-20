@@ -20,8 +20,14 @@ void module__delete(struct module *mod)
 			function_decl__delete(mod->functions[i]);
 		}
 	}
+	for (int i = 0; i < mod->nr_structs; i++) {
+		if (mod->structs[i]) {
+			struct_decl__delete(mod->structs[i]);
+		}
+	}
 	free(mod->imports);
 	free(mod->functions);
+	free(mod->structs);
 	free(mod);
 }
 
@@ -43,6 +49,30 @@ void module__add_import(struct module *mod, const char *name)
 	strncpy(mod->imports[mod->nr_imports].name, name, MAX_IDENT_LEN - 1);
 	mod->imports[mod->nr_imports].name[MAX_IDENT_LEN - 1] = '\0';
 	mod->nr_imports++;
+}
+
+void module__add_struct(struct module *mod, struct struct_decl *s)
+{
+	mod->structs = realloc(mod->structs, sizeof(struct struct_decl *) * (mod->nr_structs + 1));
+	if (!mod->structs) {
+		error("out of memory");
+	}
+	mod->structs[mod->nr_structs++] = s;
+}
+
+struct struct_decl *struct_decl__new(void)
+{
+	struct struct_decl *s = malloc(sizeof(*s));
+	if (!s) {
+		error("out of memory");
+	}
+	memset(s, 0, sizeof(*s));
+	return s;
+}
+
+void struct_decl__delete(struct struct_decl *s)
+{
+	free(s);
 }
 
 struct function_decl *function_decl__new(void)
@@ -130,6 +160,14 @@ void expression__delete(struct expression *expr)
 	case EXPR_BINARY:
 		expression__delete(expr->binary_expression.left);
 		expression__delete(expr->binary_expression.right);
+		break;
+	case EXPR_STRUCT_LITERAL:
+		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
+			expression__delete(expr->struct_literal_expression.fields[i].value);
+		}
+		break;
+	case EXPR_FIELD_ACCESS:
+		expression__delete(expr->field_access_expression.object);
 		break;
 	case EXPR_IDENT:
 	case EXPR_STRING:

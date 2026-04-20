@@ -2,7 +2,7 @@
 // CHECK: expected type annotation
 // CHECK: exit=1
 
-fn bad(x: number) -> u64 {
+fn bad(x: fn) -> u64 {
   return x
 }
 

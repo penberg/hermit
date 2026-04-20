@@ -3,12 +3,14 @@
 fuzz: tiny Emerald random program generator for grammar fuzzing.
 
 This intentionally targets only the currently implemented Emerald subset:
+  - top-level struct declarations with primitive fields
   - top-level fn declarations with no params
   - block bodies
   - expression statements
   - identifiers, string literals, integer literals, boolean literals, call expressions
   - arithmetic expressions: unary +/-, binary + - * / %
   - logical expressions: !, &&, ||
+  - struct literal expressions and field-access expressions
 """
 
 from __future__ import annotations
@@ -74,11 +76,19 @@ class FunctionSpec:
     body: list[str]
 
 
+@dataclass
+class StructSpec:
+    name: str
+    fields: list[str]
+
+
 class ProgramGenerator:
-    def __init__(self, rng: random.Random, max_functions: int, max_statements: int):
+    def __init__(self, rng: random.Random, max_functions: int, max_statements: int, max_structs: int = 3):
         self.rng = rng
         self.max_functions = max_functions
         self.max_statements = max_statements
+        self.max_structs = max_structs
+        self.structs: list[StructSpec] = []
 
     def _gen_call_expr(self, available_callables: list[str]) -> str:
         # Keep output semantically valid for C codegen:
@@ -161,12 +171,25 @@ class ProgramGenerator:
         right = self._gen_logical_expr(depth + 1)
         return f"({left} {op} {right})"
 
+    def _gen_struct_literal(self) -> str:
+        spec = self.rng.choice(self.structs)
+        parts = [f"{name}: {self._gen_arith_atom()}" for name in spec.fields]
+        return f"{spec.name} {{ {', '.join(parts)} }}"
+
+    def _gen_field_access(self) -> str:
+        spec = self.rng.choice(self.structs)
+        parts = [f"{name}: {self._gen_arith_atom()}" for name in spec.fields]
+        field = self.rng.choice(spec.fields)
+        return f"({spec.name} {{ {', '.join(parts)} }}).{field}"
+
     def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str]) -> str:
-        kind = self.rng.choices(
-            population=["call", "string", "integer", "bool", "arith", "logical", "ident"],
-            weights=[42, 12, 12, 7, 7, 10, 10],
-            k=1,
-        )[0]
+        population = ["call", "string", "integer", "bool", "arith", "logical", "ident"]
+        weights = [42, 12, 12, 7, 7, 10, 10]
+        if self.structs:
+            population += ["struct_literal", "field_access"]
+            weights += [8, 8]
+
+        kind = self.rng.choices(population=population, weights=weights, k=1)[0]
 
         if kind == "call":
             expr = self._gen_call_expr(available_callables)
@@ -180,6 +203,10 @@ class ProgramGenerator:
             expr = self._gen_arith_expr()
         elif kind == "logical":
             expr = self._gen_logical_expr()
+        elif kind == "struct_literal":
+            expr = self._gen_struct_literal()
+        elif kind == "field_access":
+            expr = self._gen_field_access()
         else:
             # Bare identifier expression statement.
             # Use only known function identifiers to avoid undeclared symbols.
@@ -194,7 +221,16 @@ class ProgramGenerator:
         body = [self._gen_expr_stmt(available_callables, available_idents) for _ in range(stmt_count)]
         return FunctionSpec(name=name, body=body)
 
+    def _gen_structs(self) -> None:
+        count = self.rng.randint(0, self.max_structs)
+        for i in range(count):
+            field_count = self.rng.randint(1, 3)
+            fields = [f"f{j}" for j in range(field_count)]
+            self.structs.append(StructSpec(name=f"S{i}", fields=fields))
+
     def generate(self) -> str:
+        self._gen_structs()
+
         helper_count = self.rng.randint(0, self.max_functions)
         helper_names = [f"f{i}" for i in range(helper_count)]
 
@@ -216,6 +252,12 @@ class ProgramGenerator:
         funcs.append(self._gen_function("main", main_callables, main_idents))
 
         lines: list[str] = []
+        for s in self.structs:
+            lines.append(f"struct {s.name} {{")
+            for f in s.fields:
+                lines.append(f"  {f}: u64,")
+            lines.append("}")
+            lines.append("")
         for fn in funcs:
             if fn.name == "main":
                 lines.append("fn main() {")
