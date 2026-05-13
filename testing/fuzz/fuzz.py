@@ -11,6 +11,7 @@ This intentionally targets only the currently implemented Emerald subset:
   - arithmetic expressions: unary +/-, binary + - * / %
   - logical expressions: !, &&, ||
   - struct literal expressions and field-access expressions
+  - type methods (S.m()) and instance methods (s.m()) on structs
 """
 
 from __future__ import annotations
@@ -77,9 +78,16 @@ class FunctionSpec:
 
 
 @dataclass
+class MethodSpec:
+    name: str
+    has_self: bool
+
+
+@dataclass
 class StructSpec:
     name: str
     fields: list[str]
+    methods: list[MethodSpec]
 
 
 class ProgramGenerator:
@@ -182,12 +190,27 @@ class ProgramGenerator:
         field = self.rng.choice(spec.fields)
         return f"({spec.name} {{ {', '.join(parts)} }}).{field}"
 
+    def _structs_with_methods(self) -> list[StructSpec]:
+        return [s for s in self.structs if s.methods]
+
+    def _gen_method_call(self) -> str:
+        candidates = self._structs_with_methods()
+        spec = self.rng.choice(candidates)
+        method = self.rng.choice(spec.methods)
+        if not method.has_self:
+            return f"{spec.name}.{method.name}()"
+        parts = [f"{name}: {self._gen_arith_atom()}" for name in spec.fields]
+        return f"({spec.name} {{ {', '.join(parts)} }}).{method.name}()"
+
     def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str]) -> str:
         population = ["call", "string", "integer", "bool", "arith", "logical", "ident"]
         weights = [42, 12, 12, 7, 7, 10, 10]
         if self.structs:
             population += ["struct_literal", "field_access"]
             weights += [8, 8]
+        if self._structs_with_methods():
+            population += ["method_call"]
+            weights += [10]
 
         kind = self.rng.choices(population=population, weights=weights, k=1)[0]
 
@@ -207,6 +230,8 @@ class ProgramGenerator:
             expr = self._gen_struct_literal()
         elif kind == "field_access":
             expr = self._gen_field_access()
+        elif kind == "method_call":
+            expr = self._gen_method_call()
         else:
             # Bare identifier expression statement.
             # Use only known function identifiers to avoid undeclared symbols.
@@ -226,7 +251,12 @@ class ProgramGenerator:
         for i in range(count):
             field_count = self.rng.randint(1, 3)
             fields = [f"f{j}" for j in range(field_count)]
-            self.structs.append(StructSpec(name=f"S{i}", fields=fields))
+            method_count = self.rng.randint(0, 2)
+            methods = [
+                MethodSpec(name=f"m{j}", has_self=self.rng.random() < 0.5)
+                for j in range(method_count)
+            ]
+            self.structs.append(StructSpec(name=f"S{i}", fields=fields, methods=methods))
 
     def generate(self) -> str:
         self._gen_structs()
@@ -256,6 +286,18 @@ class ProgramGenerator:
             lines.append(f"struct {s.name} {{")
             for f in s.fields:
                 lines.append(f"  {f}: u64,")
+            for m in s.methods:
+                if m.has_self:
+                    lines.append(f"  fn {m.name}(&self) -> u64 {{")
+                    if s.fields:
+                        lines.append(f"    return self.{self.rng.choice(s.fields)}")
+                    else:
+                        lines.append("    return 0")
+                    lines.append("  }")
+                else:
+                    lines.append(f"  fn {m.name}() -> u64 {{")
+                    lines.append("    return 0")
+                    lines.append("  }")
             lines.append("}")
             lines.append("")
         for fn in funcs:

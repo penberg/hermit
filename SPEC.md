@@ -111,21 +111,60 @@ A struct declaration introduces a user-defined aggregate type at module scope. I
 
 ```
 struct-decl ::=
-  'struct' identifier '{' field-list ','? '}'
+  'struct' identifier '{' field-list? method-decl* '}'
 
 field-list ::=
   field-decl
   field-list ',' field-decl
+  field-list ','
 
 field-decl ::=
   identifier ':' type-ref
 ```
 
-A struct must declare at least one field. Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. Trailing commas are permitted.
+A struct body contains zero or more field declarations followed by zero or more method declarations; methods are described under [Methods](#methods). Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. A trailing comma is permitted after the last field.
 
 A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if`; parenthesize the expression when one is required there.
 
 Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value.
+
+## Methods
+
+A method is a function declared inside a struct body. Methods come in two kinds:
+
+- A _type method_ takes no implicit receiver and is called on the struct type itself.
+- An _instance method_ takes `&self` as its first parameter and is called on a struct value.
+
+```
+method-decl ::=
+  type-method-decl
+  instance-method-decl
+
+type-method-decl ::=
+  'fn' identifier '(' parameter-list? ')' return-type? block
+
+instance-method-decl ::=
+  'fn' identifier '(' '&self' (',' parameter-list)? ')' return-type? block
+```
+
+For example:
+
+```emerald
+struct Point {
+  x: i32,
+  y: i32,
+
+  fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+  }
+
+  fn squared_length(&self) -> i32 {
+    return self.x * self.x + self.y * self.y
+  }
+}
+```
+
+A type method is called by qualifying the struct name with `.` and the method name: `Point.origin()`. An instance method is called the same way on a struct value: `p.squared_length()`. Inside an instance method, `self` refers to the receiver and has the enclosing struct type.
 
 ## Statements
 
@@ -337,14 +376,25 @@ return-type ::=
   '->' type-ref
 
 struct-decl ::=
-  'struct' identifier '{' field-list ','? '}'
+  'struct' identifier '{' field-list? method-decl* '}'
 
 field-list ::=
   field-decl
   field-list ',' field-decl
+  field-list ','
 
 field-decl ::=
   identifier ':' type-ref
+
+method-decl ::=
+  type-method-decl
+  instance-method-decl
+
+type-method-decl ::=
+  'fn' identifier '(' parameter-list? ')' return-type? block
+
+instance-method-decl ::=
+  'fn' identifier '(' '&self' (',' parameter-list)? ')' return-type? block
 
 type-ref ::=
   primitive-type

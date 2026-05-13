@@ -72,6 +72,9 @@ struct struct_decl *struct_decl__new(void)
 
 void struct_decl__delete(struct struct_decl *s)
 {
+	for (int i = 0; i < s->nr_methods; i++) {
+		function_decl__delete(s->methods[i]);
+	}
 	free(s);
 }
 

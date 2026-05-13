@@ -263,6 +263,12 @@ restart:
 		if (next != EOF) {
 			stream__ungetc(parser->stream, next);
 		}
+		if (ch == '&') {
+			token->type = TOKEN_OP;
+			token->value[0] = '&';
+			token->value[1] = '\0';
+			return true;
+		}
 		parse_error(parser, token, "unexpected character");
 	}
 
@@ -1254,6 +1260,125 @@ static struct function_decl *parse_function(struct parser *parser)
 	return func;
 }
 
+static void parse_param_list(struct parser *parser, struct function_decl *func)
+{
+	while (1) {
+		struct token param;
+		if (!parser_next(parser, &param) || param.type != TOKEN_IDENT) {
+			parse_error(parser, &param, "expected parameter name");
+		}
+		if (is_reserved_ident(param.value)) {
+			parse_error(parser, &param, "invalid parameter name");
+		}
+		if (func->nr_params >= MAX_ARGS) {
+			parse_error(parser, &param, "too many parameters");
+		}
+		strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
+		func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
+
+		struct token colon;
+		if (!parser_next(parser, &colon)) {
+			parse_error(parser, NULL, "expected ':' after parameter name");
+		}
+		if (!token_is_op(&colon, ":")) {
+			parse_error(parser, &colon, "expected ':' after parameter name");
+		}
+		func->params[func->nr_params].type = parse_type_annotation(parser);
+		func->nr_params++;
+
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',' or ')'");
+		}
+		if (token_is_op(&sep, ")")) {
+			return;
+		}
+		if (!token_is_op(&sep, ",")) {
+			parse_error(parser, &sep, "expected ',' or ')'");
+		}
+	}
+}
+
+static struct function_decl *parse_method(struct parser *parser, const char *struct_name)
+{
+	struct function_decl *func = function_decl__new();
+	func->return_type.primitive = TYPE_U64;
+	func->has_self = false;
+	strncpy(func->self_type, struct_name, MAX_IDENT_LEN - 1);
+	func->self_type[MAX_IDENT_LEN - 1] = '\0';
+
+	struct token name;
+	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
+		parse_error(parser, &name, "expected method name");
+	}
+	if (is_reserved_ident(name.value)) {
+		parse_error(parser, &name, "invalid method name");
+	}
+	strncpy(func->name, name.value, MAX_IDENT_LEN - 1);
+	func->name[MAX_IDENT_LEN - 1] = '\0';
+
+	struct token open_paren;
+	if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
+		parse_error(parser, &open_paren, "expected '('");
+	}
+
+	struct token peek;
+	if (!parser_peek(parser, &peek)) {
+		parse_error(parser, NULL, "expected ')' or parameter");
+	}
+
+	bool params_consumed = false;
+
+	if (token_is_op(&peek, "&")) {
+		parser_next(parser, &peek);
+		struct token self_tok;
+		if (!parser_next(parser, &self_tok) || self_tok.type != TOKEN_IDENT ||
+		    strcmp(self_tok.value, "self") != 0) {
+			parse_error(parser, &self_tok, "expected 'self' after '&'");
+		}
+		func->has_self = true;
+
+		struct token after;
+		if (!parser_next(parser, &after)) {
+			parse_error(parser, NULL, "expected ')' or ',' after '&self'");
+		}
+		if (token_is_op(&after, ")")) {
+			params_consumed = true;
+		} else if (!token_is_op(&after, ",")) {
+			parse_error(parser, &after, "expected ',' or ')' after '&self'");
+		}
+	} else if (token_is_op(&peek, ")")) {
+		parser_next(parser, &peek);
+		params_consumed = true;
+	}
+
+	if (!params_consumed) {
+		parse_param_list(parser, func);
+	}
+
+	struct token maybe_arrow;
+	if (!parser_peek(parser, &maybe_arrow)) {
+		parse_error(parser, NULL, "expected '{' or return type");
+	}
+	if (token_is_op(&maybe_arrow, "-")) {
+		struct token dash;
+		struct token gt;
+		parser_next(parser, &dash);
+		if (!parser_next(parser, &gt)) {
+			parse_error(parser, NULL, "expected '>' after '-' in return type");
+		}
+		if (!token_is_op(&gt, ">")) {
+			parse_error(parser, &gt, "expected '>' after '-' in return type");
+		}
+		func->return_type = parse_type_annotation(parser);
+	} else {
+		parse_error(parser, &maybe_arrow, "expected return type annotation '-> <type>'");
+	}
+
+	func->body = parse_block(parser);
+	return func;
+}
+
 static struct struct_decl *parse_struct_decl(struct parser *parser)
 {
 	struct struct_decl *s = struct_decl__new();
@@ -1273,19 +1398,41 @@ static struct struct_decl *parse_struct_decl(struct parser *parser)
 		parse_error(parser, &open, "expected '{' after struct name");
 	}
 
+	bool fields_done = false;
+
 	while (1) {
-		struct token field_name;
-		if (!parser_next(parser, &field_name)) {
-			parse_error(parser, NULL, "expected field name or '}'");
+		struct token tok;
+		if (!parser_next(parser, &tok)) {
+			parse_error(parser, NULL, "expected field, method, or '}'");
 		}
-		if (token_is_op(&field_name, "}")) {
+		if (token_is_op(&tok, "}")) {
 			break;
 		}
-		if (field_name.type != TOKEN_IDENT) {
-			parse_error(parser, &field_name, "expected field name");
+
+		if (token_is_ident(&tok, "fn")) {
+			struct function_decl *method = parse_method(parser, s->name);
+			for (int i = 0; i < s->nr_methods; i++) {
+				if (strcmp(s->methods[i]->name, method->name) == 0) {
+					parse_error(parser, &tok, "duplicate method name in struct");
+				}
+			}
+			if (s->nr_methods >= MAX_METHODS) {
+				parse_error(parser, &tok, "too many methods in struct");
+			}
+			s->methods[s->nr_methods++] = method;
+			fields_done = true;
+			continue;
 		}
-		if (is_reserved_ident(field_name.value)) {
-			parse_error(parser, &field_name, "invalid field name");
+
+		if (fields_done) {
+			parse_error(parser, &tok, "fields must precede methods in struct");
+		}
+
+		if (tok.type != TOKEN_IDENT) {
+			parse_error(parser, &tok, "expected field name");
+		}
+		if (is_reserved_ident(tok.value)) {
+			parse_error(parser, &tok, "invalid field name");
 		}
 
 		struct token colon;
@@ -1297,33 +1444,40 @@ static struct struct_decl *parse_struct_decl(struct parser *parser)
 		}
 
 		if (s->nr_fields >= MAX_FIELDS) {
-			parse_error(parser, &field_name, "too many fields in struct");
+			parse_error(parser, &tok, "too many fields in struct");
 		}
 
 		struct field_decl *field = &s->fields[s->nr_fields];
-		strncpy(field->name, field_name.value, MAX_IDENT_LEN - 1);
+		strncpy(field->name, tok.value, MAX_IDENT_LEN - 1);
 		field->name[MAX_IDENT_LEN - 1] = '\0';
 		for (int i = 0; i < s->nr_fields; i++) {
 			if (strcmp(s->fields[i].name, field->name) == 0) {
-				parse_error(parser, &field_name, "duplicate field name in struct");
+				parse_error(parser, &tok, "duplicate field name in struct");
 			}
 		}
 		field->type = parse_type_annotation(parser);
 		s->nr_fields++;
 
 		struct token sep;
-		if (!parser_next(parser, &sep)) {
+		if (!parser_peek(parser, &sep)) {
 			parse_error(parser, NULL, "expected ',' or '}'");
 		}
 		if (token_is_op(&sep, "}")) {
+			parser_next(parser, &sep);
 			break;
 		}
-		if (!token_is_op(&sep, ",")) {
-			parse_error(parser, &sep, "expected ',' or '}'");
+		if (token_is_op(&sep, ",")) {
+			parser_next(parser, &sep);
+			continue;
 		}
+		if (token_is_ident(&sep, "fn")) {
+			/* No comma required between last field and first method. */
+			continue;
+		}
+		parse_error(parser, &sep, "expected ',' or '}'");
 	}
 
-	if (s->nr_fields == 0) {
+	if (s->nr_fields == 0 && s->nr_methods == 0) {
 		parse_error(parser, &name, "struct must declare at least one field");
 	}
 

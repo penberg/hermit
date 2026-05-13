@@ -8,6 +8,8 @@
 #define MAX_STRING_LEN 1024
 #define MAX_ARGS 16
 #define MAX_FIELDS 64
+#define MAX_METHODS 32
+#define MAX_LOCALS 64
 
 _Noreturn void error(const char *fmt, ...);
 
@@ -196,6 +198,8 @@ struct function_decl {
 	struct function_param params[MAX_ARGS];
 	struct type_ref return_type;
 	struct statement *body;
+	bool has_self;
+	char self_type[MAX_IDENT_LEN];
 };
 
 struct function_decl *function_decl__new(void);
@@ -210,6 +214,8 @@ struct struct_decl {
 	char name[MAX_IDENT_LEN];
 	int nr_fields;
 	struct field_decl fields[MAX_FIELDS];
+	int nr_methods;
+	struct function_decl *methods[MAX_METHODS];
 };
 
 struct struct_decl *struct_decl__new(void);
