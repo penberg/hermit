@@ -1,222 +1,513 @@
 # The Emerald Programming Language Specification
 
-This document specifies only the Emerald language features currently exercised by the conformance suite.
-
-## Modules
-
-- An Emerald source module is a single file with the extension `.💎` or the ASCII alternative `.em`.
-- A module contains top-level function declarations and struct declarations.
-- A module may contain top-level import declarations: `import name`.
-- Imports are resolved as sibling module files (`name.em` first, then `name.💎`).
-- Compilation uses an amalgamation strategy: imported modules are merged into one generated C translation unit.
-- Function declarations support zero or more parameters.
-- Every parameter must include a type annotation (`name: type`).
-- Every function except `main` must include a return type annotation (`-> type`).
-- `main` is the conformance entry point and may omit an explicit return type.
-- The conformance entry point is a function named `main` with no parameters:
-
-```emerald
-fn main() {
-  ...
-}
-```
-
-- The language subset specified here has no explicit `module`, `import`, or `export` syntax.
-- The language subset specified here has no explicit `module` or `export` syntax.
-
-## Prelude
-
-- Every module is compiled with an implicit prelude in scope.
-- In the currently specified subset, the prelude provides `print` and `assert`.
-- `print` is a normal function provided by the prelude, not a language keyword.
-- `assert(cond)` aborts execution if `cond` is zero.
-- The conformance hello-world program relies on this implicit prelude binding.
+This document specifies the Emerald programming language.
 
 ## Types
 
-- Type annotations appear in parameter declarations, return types, and struct field declarations.
-- The currently specified kinds of types are primitive types, C ABI types, and user-defined struct types.
-- The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
+A type annotation appears in a parameter declaration, a return type, or a struct field declaration. A type reference denotes a primitive type, a C ABI type, or a user-defined struct type:
+
+```
+type-ref ::=
+  primitive-type
+  c-abi-type
+  identifier
+```
+
+The third alternative, an identifier, names a struct previously declared in the module. The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
 
 ### Primitive types
 
-- Primitive types currently supported in type annotations:
-  - `bool`
-  - signed integers: `i8`, `i16`, `i32`, `i64`, `isize`
-  - unsigned integers: `u8`, `u16`, `u32`, `u64`, `usize`
-- Function signatures may use these types in parameter and return annotations.
+Emerald provides a fixed set of primitive types: the boolean type `bool`, the signed integers, and the unsigned integers.
 
-### Structs
-
-- User-defined aggregate types are declared at module scope:
-
-```emerald
-struct Point {
-  x: i32,
-  y: i32,
-}
+```
+primitive-type ::= (one of)
+  bool
+  i8 i16 i32 i64 isize
+  u8 u16 u32 u64 usize
 ```
 
-- A struct declaration introduces a new type name usable in subsequent type annotations (parameters, return types, and other struct fields).
-- Field names must be unique within a struct.
-- Field types may be primitive types, C ABI types, or previously declared struct types.
-- A struct must declare at least one field in the currently specified subset.
-- Trailing commas are permitted in struct declarations.
-- Struct literal expression:
-
-```emerald
-let p = Point { x: 1, y: 2 }
-```
-
-- Struct literal fields may appear in any order.
-- Trailing commas are permitted in struct literals.
-- Struct literals are not permitted as the condition expression of an `if`; parenthesize the expression when one is required there.
-- Field access expression: `receiver.field_name`, where `receiver` has struct type.
-- Struct values are passed to functions, returned from functions, and assigned through `let` by value.
-- Every field declared on a struct should be initialized exactly once in a struct literal; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics.
+These are the recommended types for regular Emerald code.
 
 ### C ABI types
 
-- C ABI compatibility types are exposed under the `C` namespace and require:
+C ABI compatibility types are exposed under the `C` namespace, which becomes available after `import C`. A C ABI type has the form `C.Name`:
 
-```emerald
-import C
+```
+c-abi-type ::=
+  'C' '.' c-abi-name
+
+c-abi-name ::= (one of)
+  Char SChar UChar
+  Short UShort
+  Int UInt
+  Long ULong
+  LongLong ULongLong
+  SizeT PtrDiffT
+  Float Double
 ```
 
-- C ABI types currently supported in type annotations:
-  - `C.Char`, `C.SChar`, `C.UChar`
-  - `C.Short`, `C.UShort`
-  - `C.Int`, `C.UInt`
-  - `C.Long`, `C.ULong`
-  - `C.LongLong`, `C.ULongLong`
-  - `C.SizeT`, `C.PtrDiffT`
-  - `C.Float`, `C.Double`
+C ABI types are intended for interoperability boundaries. Regular Emerald code should prefer the primitive types (`i*`, `u*`, `bool`).
 
-- C ABI types are intended for interoperability boundaries.
-- Regular Emerald code should prefer primitive types (`i*`, `u*`, `bool`).
+## Modules
+
+An Emerald program organizes code into _modules_. A module is a collection of declarations defined in a single source file. A source file has the form:
+
+```
+module ::=
+  module-decl*
+
+module-decl ::=
+  import-decl
+  function-decl
+  struct-decl
+```
+
+A source file uses the extension `.💎`, with `.em` accepted as an ASCII alternative.
+
+A module is called an _entry module_ if it defines a public function named `main` that takes no parameters. The `main` function is the process entry point and may omit its return type annotation. Its signature has the form:
+
+```emerald
+fn main() {
+}
+```
+
+## Import declarations
+
+An import declaration brings another module into the current module's scope. It has the form:
+
+```
+import-decl ::=
+  'import' identifier
+```
+
+The imported name is resolved to a sibling source file: `name.em` is tried first, then `name.💎`. Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit.
+
+The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types listed under [C ABI types](#c-abi-types) into scope.
+
+## Function declarations
+
+A function declaration introduces a named function at module scope. It has the form:
+
+```
+function-decl ::=
+  'fn' identifier '(' parameter-list? ')' return-type? block
+
+parameter-list ::=
+  parameter
+  parameter-list ',' parameter
+
+parameter ::=
+  identifier ':' type-ref
+
+return-type ::=
+  '->' type-ref
+```
+
+A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. Every function except `main` must also declare an explicit return type using `-> type`. The function body is a block statement.
+
+## Struct declarations
+
+A struct declaration introduces a user-defined aggregate type at module scope. It has the form:
+
+```
+struct-decl ::=
+  'struct' identifier '{' field-list ','? '}'
+
+field-list ::=
+  field-decl
+  field-list ',' field-decl
+
+field-decl ::=
+  identifier ':' type-ref
+```
+
+A struct must declare at least one field. Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. Trailing commas are permitted.
+
+A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if`; parenthesize the expression when one is required there.
+
+Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value.
 
 ## Statements
 
-- A function body is a block statement: `{ ... }`.
-- A block contains zero or more statements.
-- The currently specified statement forms are:
-  - let declaration statement: `let name = expression`
-  - if statement: `if condition { ... } else { ... }` (with optional `else`)
-  - return statement: `return expression`
-  - expression statement:
+A function body is a block. A block is delimited by `{` and `}` and contains zero or more statements; semicolons are not required between them.
+
+```
+block ::=
+  '{' statement* '}'
+
+statement ::=
+  let-stmt
+  if-stmt
+  return-stmt
+  expression-stmt
+```
+
+For example:
 
 ```emerald
 let message = "hello, world!\n"
-print("hello, world!\n")
+print(message)
 ```
 
-- Semicolons are not required.
+### Let statement
+
+A let statement binds a name to the value of an expression in the enclosing block:
+
+```
+let-stmt ::=
+  'let' identifier '=' expression
+```
+
+### If statement
+
+An `if` statement evaluates a condition and executes the first block when the condition is non-zero. An optional `else` clause provides the alternative block:
+
+```
+if-stmt ::=
+  'if' expression block
+  'if' expression block 'else' block
+```
+
+### Return statement
+
+A return statement yields a value from the enclosing function:
+
+```
+return-stmt ::=
+  'return' expression
+```
+
+### Expression statement
+
+An expression statement evaluates an expression and discards its value:
+
+```
+expression-stmt ::=
+  expression
+```
 
 ## Expressions
 
-- Identifier expression: names such as `print`.
-- String literal expression: double-quoted text, with `\n` supported.
-- Boolean literal expression: `true` or `false`.
-- Integer literal expression: non-negative integers in decimal or with lowercase base prefixes `0x`, `0o`, or `0b`.
-- Integer literals allow `_` as a digit separator between digits.
-- Uppercase base prefixes (`0X`, `0O`, `0B`) are not supported.
-- Unary numeric expressions: `+expr` and `-expr`.
-- Binary arithmetic expressions: `lhs * rhs`, `lhs / rhs`, `lhs % rhs`, `lhs + rhs`, `lhs - rhs`.
-- Unary logical not expression: `!expr`.
-- Comparison expressions: `lhs == rhs`, `lhs != rhs`, `lhs < rhs`, `lhs <= rhs`, `lhs > rhs`, `lhs >= rhs`.
-- Binary logical and expression: `lhs && rhs`.
-- Binary logical or expression: `lhs || rhs`.
-- Precedence (tightest to loosest): unary (`!`, `+`, `-`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), logical-and (`&&`), logical-or (`||`).
-- Call expression: an expression followed by `(` argument-list? `)`.
-- Struct literal expression: a type name followed by `{` field-init-list? `}`.
-- Field access expression: an expression followed by `.` and a field name.
-- The conformance example uses a call to the prelude function `print` with one string argument.
+The expression grammar encodes operator precedence by layering nonterminals from lowest precedence (loosest binding) at the top to highest at the bottom:
+
+```
+expression ::=
+  logical-or-expr
+
+logical-or-expr ::=
+  logical-and-expr
+  logical-or-expr '||' logical-and-expr
+
+logical-and-expr ::=
+  comparison-expr
+  logical-and-expr '&&' comparison-expr
+
+comparison-expr ::=
+  additive-expr
+  comparison-expr comparison-op additive-expr
+
+additive-expr ::=
+  multiplicative-expr
+  additive-expr additive-op multiplicative-expr
+
+multiplicative-expr ::=
+  unary-expr
+  multiplicative-expr multiplicative-op unary-expr
+
+unary-expr ::=
+  unary-op unary-expr
+  postfix-expr
+
+postfix-expr ::=
+  primary-expr
+  postfix-expr '(' argument-list? ')'
+  postfix-expr '.' identifier
+
+primary-expr ::=
+  identifier
+  struct-literal
+  string-literal
+  bool-literal
+  integer-literal
+  '(' expression ')'
+```
+
+All binary operators are left-associative.
+
+### Literals
+
+An integer literal is a non-negative integer, written in decimal or with a lowercase base prefix `0x` (hexadecimal), `0o` (octal), or `0b` (binary). Uppercase prefixes are not supported. An underscore `_` may appear between digits as a visual separator.
+
+A boolean literal is `true` or `false`.
+
+A string literal is double-quoted text. The escape sequence `\n` denotes a newline.
+
+### Operators
+
+The unary operators are `!` (logical not), `+`, and `-`:
+
+```
+unary-op ::= (one of)
+  ! + -
+```
+
+The binary operators are grouped by precedence, from tightest to loosest:
+
+```
+multiplicative-op ::= (one of)
+  * / %
+
+additive-op ::= (one of)
+  + -
+
+comparison-op ::= (one of)
+  == != < <= > >=
+```
+
+Below comparison sit `&&` (logical and) and `||` (logical or), which appear directly in the expression grammar.
+
+### Call expression
+
+A call expression invokes a function with zero or more arguments:
+
+```
+argument-list ::=
+  expression
+  argument-list ',' expression
+```
+
+### Field access expression
+
+A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type.
+
+### Struct literal expression
+
+A struct literal constructs a struct value of a named type:
+
+```
+struct-literal ::=
+  identifier '{' field-init-list ','? '}'
+
+field-init-list ::=
+  field-init
+  field-init-list ',' field-init
+
+field-init ::=
+  identifier ':' expression
+```
+
+The rules for field initialization order, completeness, and trailing commas are given under [Struct declarations](#struct-declarations).
+
+## Standard Library
+
+Every module is compiled with an implicit prelude in scope. The prelude provides the following functions:
+
+- `print(s)`: writes the string `s` to standard output.
+- `assert(cond)`: aborts execution if `cond` evaluates to zero.
+
+`print` and `assert` are ordinary functions, not language keywords.
 
 ## Appendix: Grammar
 
-The grammar below is intentionally minimal and covers only the currently used subset.
-Prelude behavior is semantic in this version and introduces no additional syntax.
+The full grammar of Emerald, consolidated from the preceding sections.
 
-```ebnf
-module            ::= { import_decl | function_decl | struct_decl } ;
-import_decl       ::= "import" identifier ;
-
-struct_decl       ::= "struct" identifier "{" field_list [ "," ] "}" ;
-field_list        ::= field_decl { "," field_decl } ;
-field_decl        ::= identifier ":" type_ref ;
-
-function_decl     ::= "fn" identifier "(" [ parameter_list ] ")" [ return_type ] block ;
-parameter_list    ::= parameter { "," parameter } ;
-parameter         ::= identifier ":" type_ref ;
-return_type       ::= "->" type_ref ;
-
-block             ::= "{" { statement } "}" ;
-
-statement         ::= let_statement
-                    | if_statement
-                    | return_statement
-                    | expression_statement ;
-let_statement     ::= "let" identifier "=" expression ;
-if_statement      ::= "if" expression block [ "else" block ] ;
-return_statement  ::= "return" expression ;
-expression_statement ::= expression ;
-
-expression        ::= logical_or_expression ;
-logical_or_expression ::= logical_and_expression { "||" logical_and_expression } ;
-logical_and_expression ::= comparison_expression { "&&" comparison_expression } ;
-comparison_expression ::= additive_expression { ("==" | "!=" | "<" | "<=" | ">" | ">=") additive_expression } ;
-additive_expression ::= multiplicative_expression { ("+" | "-") multiplicative_expression } ;
-multiplicative_expression ::= unary_expression { ("*" | "/" | "%") unary_expression } ;
-unary_expression  ::= ("!" | "+" | "-") unary_expression
-                    | postfix_expression ;
-postfix_expression ::= primary_expression { postfix_suffix } ;
-postfix_suffix     ::= "(" [ argument_list ] ")"
-                     | "." identifier ;
-argument_list     ::= expression { "," expression } ;
-
-primary_expression ::= identifier
-                     | struct_literal
-                     | string_literal
-                     | bool_literal
-                     | integer_literal
-                     | "(" expression ")" ;
-
-struct_literal    ::= identifier "{" [ field_init_list [ "," ] ] "}" ;
-field_init_list   ::= field_init { "," field_init } ;
-field_init        ::= identifier ":" expression ;
-
-bool_literal      ::= "true" | "false" ;
-integer_literal   ::= decimal_integer
-                    | hex_integer
-                    | octal_integer
-                    | binary_integer ;
-decimal_integer   ::= digit { [ "_" ] digit } ;
-hex_integer       ::= "0x" hex_digit { [ "_" ] hex_digit } ;
-octal_integer     ::= "0o" oct_digit { [ "_" ] oct_digit } ;
-binary_integer    ::= "0b" bin_digit { [ "_" ] bin_digit } ;
-primitive_type    ::= "bool"
-                    | "i8" | "i16" | "i32" | "i64" | "isize"
-                    | "u8" | "u16" | "u32" | "u64" | "usize" ;
-type_ref          ::= primitive_type
-                    | c_abi_type
-                    | identifier ;
-c_abi_type        ::= "C" "." c_abi_name ;
-c_abi_name        ::= "Char" | "SChar" | "UChar"
-                    | "Short" | "UShort"
-                    | "Int" | "UInt"
-                    | "Long" | "ULong"
-                    | "LongLong" | "ULongLong"
-                    | "SizeT" | "PtrDiffT"
-                    | "Float" | "Double" ;
-
-identifier        ::= ident_start { ident_continue } ;
-ident_start       ::= "_" | letter ;
-ident_continue    ::= "_" | letter | digit ;
-
-string_literal    ::= "\"" { string_char | escape } "\"" ;
-escape            ::= "\\" "n" ;
-hex_digit         ::= digit | "a" | "b" | "c" | "d" | "e" | "f"
-                    | "A" | "B" | "C" | "D" | "E" | "F" ;
-oct_digit         ::= "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" ;
-bin_digit         ::= "0" | "1" ;
 ```
+module ::=
+  module-decl*
+
+module-decl ::=
+  import-decl
+  function-decl
+  struct-decl
+
+import-decl ::=
+  'import' identifier
+
+function-decl ::=
+  'fn' identifier '(' parameter-list? ')' return-type? block
+
+parameter-list ::=
+  parameter
+  parameter-list ',' parameter
+
+parameter ::=
+  identifier ':' type-ref
+
+return-type ::=
+  '->' type-ref
+
+struct-decl ::=
+  'struct' identifier '{' field-list ','? '}'
+
+field-list ::=
+  field-decl
+  field-list ',' field-decl
+
+field-decl ::=
+  identifier ':' type-ref
+
+type-ref ::=
+  primitive-type
+  c-abi-type
+  identifier
+
+primitive-type ::= (one of)
+  bool
+  i8 i16 i32 i64 isize
+  u8 u16 u32 u64 usize
+
+c-abi-type ::=
+  'C' '.' c-abi-name
+
+c-abi-name ::= (one of)
+  Char SChar UChar
+  Short UShort
+  Int UInt
+  Long ULong
+  LongLong ULongLong
+  SizeT PtrDiffT
+  Float Double
+
+block ::=
+  '{' statement* '}'
+
+statement ::=
+  let-stmt
+  if-stmt
+  return-stmt
+  expression-stmt
+
+let-stmt ::=
+  'let' identifier '=' expression
+
+if-stmt ::=
+  'if' expression block
+  'if' expression block 'else' block
+
+return-stmt ::=
+  'return' expression
+
+expression-stmt ::=
+  expression
+
+expression ::=
+  logical-or-expr
+
+logical-or-expr ::=
+  logical-and-expr
+  logical-or-expr '||' logical-and-expr
+
+logical-and-expr ::=
+  comparison-expr
+  logical-and-expr '&&' comparison-expr
+
+comparison-expr ::=
+  additive-expr
+  comparison-expr comparison-op additive-expr
+
+comparison-op ::= (one of)
+  == != < <= > >=
+
+additive-expr ::=
+  multiplicative-expr
+  additive-expr additive-op multiplicative-expr
+
+additive-op ::= (one of)
+  + -
+
+multiplicative-expr ::=
+  unary-expr
+  multiplicative-expr multiplicative-op unary-expr
+
+multiplicative-op ::= (one of)
+  * / %
+
+unary-expr ::=
+  unary-op unary-expr
+  postfix-expr
+
+unary-op ::= (one of)
+  ! + -
+
+postfix-expr ::=
+  primary-expr
+  postfix-expr '(' argument-list? ')'
+  postfix-expr '.' identifier
+
+argument-list ::=
+  expression
+  argument-list ',' expression
+
+primary-expr ::=
+  identifier
+  struct-literal
+  string-literal
+  bool-literal
+  integer-literal
+  '(' expression ')'
+
+struct-literal ::=
+  identifier '{' field-init-list ','? '}'
+
+field-init-list ::=
+  field-init
+  field-init-list ',' field-init
+
+field-init ::=
+  identifier ':' expression
+
+bool-literal ::= (one of)
+  true false
+
+integer-literal ::=
+  decimal-literal
+  hex-literal
+  octal-literal
+  binary-literal
+
+decimal-literal ::=
+  digit ('_'? digit)*
+
+hex-literal ::=
+  '0x' hex-digit ('_'? hex-digit)*
+
+octal-literal ::=
+  '0o' octal-digit ('_'? octal-digit)*
+
+binary-literal ::=
+  '0b' binary-digit ('_'? binary-digit)*
+
+string-literal ::=
+  '"' (string-char | escape)* '"'
+
+escape ::=
+  '\n'
+
+identifier ::=
+  ident-start ident-continue*
+
+ident-start ::=
+  '_'
+  letter
+
+ident-continue ::=
+  '_'
+  letter
+  digit
+
+digit ::= (one of)
+  0 1 2 3 4 5 6 7 8 9
+
+hex-digit ::= (one of)
+  0 1 2 3 4 5 6 7 8 9
+  a b c d e f
+  A B C D E F
+
+octal-digit ::= (one of)
+  0 1 2 3 4 5 6 7
+
+binary-digit ::= (one of)
+  0 1
+```
+
+The nonterminals `letter` and `string-char` are not expanded above: `letter` denotes an ASCII letter, and `string-char` denotes any character other than `"` or `\`.
