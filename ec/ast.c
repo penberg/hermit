@@ -20,14 +20,14 @@ void module__delete(struct module *mod)
 			function_decl__delete(mod->functions[i]);
 		}
 	}
-	for (int i = 0; i < mod->nr_structs; i++) {
-		if (mod->structs[i]) {
-			struct_decl__delete(mod->structs[i]);
+	for (int i = 0; i < mod->nr_types; i++) {
+		if (mod->types[i]) {
+			type_decl__delete(mod->types[i]);
 		}
 	}
 	free(mod->imports);
 	free(mod->functions);
-	free(mod->structs);
+	free(mod->types);
 	free(mod);
 }
 
@@ -51,31 +51,41 @@ void module__add_import(struct module *mod, const char *name)
 	mod->nr_imports++;
 }
 
-void module__add_struct(struct module *mod, struct struct_decl *s)
+void module__add_type(struct module *mod, struct type_decl *t)
 {
-	mod->structs = realloc(mod->structs, sizeof(struct struct_decl *) * (mod->nr_structs + 1));
-	if (!mod->structs) {
+	mod->types = realloc(mod->types, sizeof(struct type_decl *) * (mod->nr_types + 1));
+	if (!mod->types) {
 		error("out of memory");
 	}
-	mod->structs[mod->nr_structs++] = s;
+	mod->types[mod->nr_types++] = t;
 }
 
-struct struct_decl *struct_decl__new(void)
+bool module__has_type(struct module *mod, const char *name)
 {
-	struct struct_decl *s = malloc(sizeof(*s));
-	if (!s) {
+	for (int i = 0; i < mod->nr_types; i++) {
+		if (strcmp(mod->types[i]->name, name) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+struct type_decl *type_decl__new(void)
+{
+	struct type_decl *t = malloc(sizeof(*t));
+	if (!t) {
 		error("out of memory");
 	}
-	memset(s, 0, sizeof(*s));
-	return s;
+	memset(t, 0, sizeof(*t));
+	return t;
 }
 
-void struct_decl__delete(struct struct_decl *s)
+void type_decl__delete(struct type_decl *t)
 {
-	for (int i = 0; i < s->nr_methods; i++) {
-		function_decl__delete(s->methods[i]);
+	for (int i = 0; i < t->nr_methods; i++) {
+		function_decl__delete(t->methods[i]);
 	}
-	free(s);
+	free(t);
 }
 
 struct function_decl *function_decl__new(void)
@@ -124,6 +134,12 @@ void statement__delete(struct statement *stmt)
 		statement_list__delete(stmt->if_statement.then_body);
 		statement_list__delete(stmt->if_statement.else_body);
 		break;
+	case STMT_MATCH:
+		expression__delete(stmt->match_statement.subject);
+		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
+			statement_list__delete(stmt->match_statement.arms[i].body);
+		}
+		break;
 	case STMT_RETURN:
 		expression__delete(stmt->return_statement.expr);
 		break;
@@ -167,6 +183,11 @@ void expression__delete(struct expression *expr)
 	case EXPR_STRUCT_LITERAL:
 		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
 			expression__delete(expr->struct_literal_expression.fields[i].value);
+		}
+		break;
+	case EXPR_ENUM_CONSTRUCTOR:
+		for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+			expression__delete(expr->enum_constructor_expression.fields[i].value);
 		}
 		break;
 	case EXPR_FIELD_ACCESS:

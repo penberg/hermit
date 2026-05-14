@@ -36,14 +36,46 @@ static struct symbol *ctx__lookup(struct emit_ctx *ctx, const char *name)
 	return NULL;
 }
 
-static struct struct_decl *module__lookup_struct(struct module *mod, const char *name)
+static struct type_decl *module__lookup_type(struct module *mod, const char *name)
 {
-	for (int i = 0; i < mod->nr_structs; i++) {
-		if (strcmp(mod->structs[i]->name, name) == 0) {
-			return mod->structs[i];
+	for (int i = 0; i < mod->nr_types; i++) {
+		if (strcmp(mod->types[i]->name, name) == 0) {
+			return mod->types[i];
 		}
 	}
 	return NULL;
+}
+
+static struct type_decl *module__lookup_struct(struct module *mod, const char *name)
+{
+	struct type_decl *t = module__lookup_type(mod, name);
+	return (t && t->kind == TYPE_KIND_STRUCT) ? t : NULL;
+}
+
+static struct type_decl *module__lookup_enum(struct module *mod, const char *name)
+{
+	struct type_decl *t = module__lookup_type(mod, name);
+	return (t && t->kind == TYPE_KIND_ENUM) ? t : NULL;
+}
+
+static int enum_decl__variant_index(struct type_decl *e, const char *name)
+{
+	for (int i = 0; i < e->nr_variants; i++) {
+		if (strcmp(e->variants[i].name, name) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static bool enum_decl__has_any_payload(struct type_decl *e)
+{
+	for (int i = 0; i < e->nr_variants; i++) {
+		if (e->variants[i].has_payload) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static struct function_decl *module__lookup_function(struct module *mod, const char *name)
@@ -56,11 +88,11 @@ static struct function_decl *module__lookup_function(struct module *mod, const c
 	return NULL;
 }
 
-static struct function_decl *struct_decl__lookup_method(struct struct_decl *s, const char *name)
+static struct function_decl *type_decl__lookup_method(struct type_decl *t, const char *name)
 {
-	for (int i = 0; i < s->nr_methods; i++) {
-		if (strcmp(s->methods[i]->name, name) == 0) {
-			return s->methods[i];
+	for (int i = 0; i < t->nr_methods; i++) {
+		if (strcmp(t->methods[i]->name, name) == 0) {
+			return t->methods[i];
 		}
 	}
 	return NULL;
@@ -206,9 +238,9 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 	if (recv->type == EXPR_IDENT) {
 		/* Value symbols shadow type names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
-		struct struct_decl *s = sym ? NULL : module__lookup_struct(ctx->mod, recv->ident_expression.name);
-		if (s) {
-			struct function_decl *m = struct_decl__lookup_method(s, method_name);
+		struct type_decl *t = sym ? NULL : module__lookup_type(ctx->mod, recv->ident_expression.name);
+		if (t) {
+			struct function_decl *m = type_decl__lookup_method(t, method_name);
 			if (m && !m->has_self) {
 				return m->return_type;
 			}
@@ -217,9 +249,9 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 
 	struct type_ref recv_type = infer_type(recv, ctx);
 	if (recv_type.primitive == TYPE_STRUCT) {
-		struct struct_decl *s = module__lookup_struct(ctx->mod, recv_type.struct_name);
-		if (s) {
-			struct function_decl *m = struct_decl__lookup_method(s, method_name);
+		struct type_decl *t = module__lookup_type(ctx->mod, recv_type.struct_name);
+		if (t) {
+			struct function_decl *m = type_decl__lookup_method(t, method_name);
 			if (m && m->has_self) {
 				return m->return_type;
 			}
@@ -253,14 +285,30 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		strncpy(out.struct_name, expr->struct_literal_expression.type_name, MAX_IDENT_LEN - 1);
 		out.struct_name[MAX_IDENT_LEN - 1] = '\0';
 		return out;
+	case EXPR_ENUM_CONSTRUCTOR:
+		out.primitive = TYPE_STRUCT;
+		strncpy(out.struct_name, expr->enum_constructor_expression.enum_name, MAX_IDENT_LEN - 1);
+		out.struct_name[MAX_IDENT_LEN - 1] = '\0';
+		return out;
 	case EXPR_FIELD_ACCESS: {
-		struct type_ref obj_type = infer_type(expr->field_access_expression.object, ctx);
+		struct expression *obj = expr->field_access_expression.object;
+		if (obj->type == EXPR_IDENT && !ctx__lookup(ctx, obj->ident_expression.name)) {
+			struct type_decl *e = module__lookup_enum(ctx->mod, obj->ident_expression.name);
+			if (e) {
+				out.primitive = TYPE_STRUCT;
+				strncpy(out.struct_name, e->name, MAX_IDENT_LEN - 1);
+				out.struct_name[MAX_IDENT_LEN - 1] = '\0';
+				return out;
+			}
+		}
+		struct type_ref obj_type = infer_type(obj, ctx);
 		if (obj_type.primitive == TYPE_STRUCT) {
-			struct struct_decl *s = module__lookup_struct(ctx->mod, obj_type.struct_name);
+			struct type_decl *s = module__lookup_struct(ctx->mod, obj_type.struct_name);
 			if (s) {
-				for (int i = 0; i < s->nr_fields; i++) {
-					if (strcmp(s->fields[i].name, expr->field_access_expression.field_name) == 0) {
-						return s->fields[i].type;
+				struct variant_decl *body = &s->variants[0];
+				for (int i = 0; i < body->nr_fields; i++) {
+					if (strcmp(body->fields[i].name, expr->field_access_expression.field_name) == 0) {
+						return body->fields[i].type;
 					}
 				}
 			}
@@ -298,15 +346,19 @@ static bool ident_is_pointer(struct expression *expr, struct emit_ctx *ctx)
 	return sym && sym->is_pointer;
 }
 
-static bool expression_is_lvalue(struct expression *expr)
+static bool expression_is_lvalue(struct expression *expr, struct emit_ctx *ctx)
 {
 	switch (expr->type) {
 	case EXPR_IDENT:
-		return true;
+		/* A bare identifier is an lvalue only if it names a local. Type
+		 * names (structs, enums) appearing in expression position produce
+		 * rvalues — e.g. `Light.Red` is a constructed enum value, not a
+		 * place. */
+		return ctx__lookup(ctx, expr->ident_expression.name) != NULL;
 	case EXPR_STRUCT_LITERAL:
 		return true;
 	case EXPR_FIELD_ACCESS:
-		return expression_is_lvalue(expr->field_access_expression.object);
+		return expression_is_lvalue(expr->field_access_expression.object, ctx);
 	default:
 		return false;
 	}
@@ -323,11 +375,11 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	if (recv->type == EXPR_IDENT) {
 		/* Value symbols shadow type names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
-		struct struct_decl *s = sym ? NULL : module__lookup_struct(ctx->mod, recv->ident_expression.name);
-		if (s) {
-			struct function_decl *m = struct_decl__lookup_method(s, method_name);
+		struct type_decl *t = sym ? NULL : module__lookup_type(ctx->mod, recv->ident_expression.name);
+		if (t) {
+			struct function_decl *m = type_decl__lookup_method(t, method_name);
 			if (m && !m->has_self) {
-				fprintf(out, "%s__%s(", s->name, method_name);
+				fprintf(out, "%s__%s(", t->name, method_name);
 				for (int i = 0; i < expr->call_expression.argc; i++) {
 					emit_expression(expr->call_expression.args[i], ctx, out);
 					if (i < expr->call_expression.argc - 1) {
@@ -342,21 +394,21 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 
 	struct type_ref recv_type = infer_type(recv, ctx);
 	if (recv_type.primitive != TYPE_STRUCT) {
-		error("method call receiver has no resolved struct type: .%s", method_name);
+		error("method call receiver has no resolved type: .%s", method_name);
 	}
-	struct struct_decl *s = module__lookup_struct(ctx->mod, recv_type.struct_name);
-	if (!s) {
-		error("unknown struct type for method call: %s", recv_type.struct_name);
+	struct type_decl *t = module__lookup_type(ctx->mod, recv_type.struct_name);
+	if (!t) {
+		error("unknown type for method call: %s", recv_type.struct_name);
 	}
-	struct function_decl *m = struct_decl__lookup_method(s, method_name);
+	struct function_decl *m = type_decl__lookup_method(t, method_name);
 	if (!m || !m->has_self) {
-		error("unknown instance method %s on %s", method_name, s->name);
+		error("unknown instance method %s on %s", method_name, t->name);
 	}
 
-	fprintf(out, "%s__%s(", s->name, method_name);
+	fprintf(out, "%s__%s(", t->name, method_name);
 	if (ident_is_pointer(recv, ctx)) {
 		emit_expression(recv, ctx, out);
-	} else if (expression_is_lvalue(recv)) {
+	} else if (expression_is_lvalue(recv, ctx)) {
 		fprintf(out, "&");
 		emit_expression(recv, ctx, out);
 	} else {
@@ -458,8 +510,58 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		}
 		fprintf(out, "})");
 		break;
+	case EXPR_ENUM_CONSTRUCTOR: {
+		const char *enum_name = expr->enum_constructor_expression.enum_name;
+		const char *variant_name = expr->enum_constructor_expression.variant_name;
+		if (ctx__lookup(ctx, enum_name)) {
+			error("local '%s' shadows enum type", enum_name);
+		}
+		struct type_decl *e = module__lookup_enum(ctx->mod, enum_name);
+		if (!e) {
+			error("unknown enum '%s' in constructor", enum_name);
+		}
+		int idx = enum_decl__variant_index(e, variant_name);
+		if (idx < 0) {
+			error("unknown variant '%s' in enum '%s'", variant_name, enum_name);
+		}
+		fprintf(out, "((%s){.tag = %s__%s", enum_name, enum_name, variant_name);
+		if (expr->enum_constructor_expression.nr_fields > 0) {
+			fprintf(out, ", .payload.%s = {", variant_name);
+			for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+				struct field_init *f = &expr->enum_constructor_expression.fields[i];
+				fprintf(out, ".%s = ", f->name);
+				emit_expression(f->value, ctx, out);
+				if (i < expr->enum_constructor_expression.nr_fields - 1) {
+					fprintf(out, ", ");
+				}
+			}
+			fprintf(out, "}");
+		}
+		fprintf(out, "})");
+		break;
+	}
 	case EXPR_FIELD_ACCESS: {
 		struct expression *obj = expr->field_access_expression.object;
+		if (obj->type == EXPR_IDENT) {
+			const char *name = obj->ident_expression.name;
+			struct type_decl *e = module__lookup_enum(ctx->mod, name);
+			if (e && ctx__lookup(ctx, name)) {
+				error("local '%s' shadows enum type", name);
+			}
+			if (e && !ctx__lookup(ctx, name)) {
+				const char *variant_name = expr->field_access_expression.field_name;
+				int idx = enum_decl__variant_index(e, variant_name);
+				if (idx < 0) {
+					error("unknown variant '%s' in enum '%s'", variant_name, e->name);
+				}
+				if (e->variants[idx].has_payload) {
+					error("variant '%s' of enum '%s' requires payload fields",
+					      variant_name, e->name);
+				}
+				fprintf(out, "((%s){.tag = %s__%s})", e->name, e->name, variant_name);
+				break;
+			}
+		}
 		emit_expression(obj, ctx, out);
 		fprintf(out, "%s%s",
 		        ident_is_pointer(obj, ctx) ? "->" : ".",
@@ -510,6 +612,149 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		fprintf(out, "}\n");
 		break;
 	}
+	case STMT_MATCH: {
+		struct expression *subject = stmt->match_statement.subject;
+		struct type_ref subject_type = infer_type(subject, ctx);
+		if (subject_type.primitive != TYPE_STRUCT) {
+			error("match subject is not an enum type");
+		}
+		struct type_decl *e = module__lookup_enum(ctx->mod, subject_type.struct_name);
+		if (!e) {
+			error("match subject is not an enum type: %s", subject_type.struct_name);
+		}
+		bool subject_is_pointer = ident_is_pointer(subject, ctx);
+
+		bool seen[MAX_VARIANTS] = {0};
+		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
+			struct match_arm *arm = &stmt->match_statement.arms[i];
+			int idx = enum_decl__variant_index(e, arm->variant_name);
+			if (idx < 0) {
+				error("unknown variant '%s' in match on enum '%s'",
+				      arm->variant_name, e->name);
+			}
+			if (seen[idx]) {
+				error("duplicate match arm for variant '%s'", arm->variant_name);
+			}
+			struct variant_decl *v = &e->variants[idx];
+			if (arm->has_bindings && !v->has_payload) {
+				error("unit variant '%s' of enum '%s' takes no pattern braces — write '%s' instead",
+				      arm->variant_name, e->name, arm->variant_name);
+			}
+			if (v->has_payload && !arm->has_bindings) {
+				error("variant '%s' of enum '%s' has a payload: write '{ .. }' to ignore or '{ field, ... }' to bind",
+				      arm->variant_name, e->name);
+			}
+			if (arm->has_bindings && v->has_payload && arm->nr_bindings == 0 && !arm->has_rest) {
+				error("empty pattern braces for record variant '%s' of enum '%s': use '{ .. }' to ignore all fields or list bindings",
+				      arm->variant_name, e->name);
+			}
+			if (arm->has_bindings && v->has_payload && !arm->has_rest) {
+				for (int j = 0; j < v->nr_fields; j++) {
+					bool bound = false;
+					for (int k = 0; k < arm->nr_bindings; k++) {
+						if (strcmp(v->fields[j].name, arm->bindings[k].field_name) == 0) {
+							bound = true;
+							break;
+						}
+					}
+					if (!bound) {
+						error("missing field '%s' of variant '%s' in pattern: bind it or add '..'",
+						      v->fields[j].name, arm->variant_name);
+					}
+				}
+			}
+			seen[idx] = true;
+		}
+		for (int i = 0; i < e->nr_variants; i++) {
+			if (!seen[i]) {
+				error("non-exhaustive match: missing variant '%s' of enum '%s'",
+				      e->variants[i].name, e->name);
+			}
+		}
+
+		/* Pointer subjects (e.g. `match self`) alias instead of copying;
+		 * value subjects materialize once for stable access. */
+		const char *deref = subject_is_pointer ? "->" : ".";
+		fprintf(out, "{\n");
+		for (int i = 0; i < indent + 1; i++) {
+			fprintf(out, "\t");
+		}
+		if (subject_is_pointer) {
+			fprintf(out, "%s *__ec_match = ", e->name);
+		} else {
+			fprintf(out, "%s __ec_match = ", e->name);
+		}
+		emit_expression(subject, ctx, out);
+		fprintf(out, ";\n");
+
+		for (int i = 0; i < indent + 1; i++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "switch (__ec_match%stag) {\n", deref);
+
+		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
+			struct match_arm *arm = &stmt->match_statement.arms[i];
+			int idx = enum_decl__variant_index(e, arm->variant_name);
+			struct variant_decl *v = &e->variants[idx];
+
+			for (int j = 0; j < indent + 1; j++) {
+				fprintf(out, "\t");
+			}
+			fprintf(out, "case %s__%s: {\n", e->name, v->name);
+
+			int saved_locals = ctx->nr_locals;
+			for (int j = 0; j < arm->nr_bindings; j++) {
+				struct field_binding *b = &arm->bindings[j];
+				struct type_ref field_type = {0};
+				bool found = false;
+				for (int k = 0; k < v->nr_fields; k++) {
+					if (strcmp(v->fields[k].name, b->field_name) == 0) {
+						field_type = v->fields[k].type;
+						found = true;
+						break;
+					}
+				}
+				if (!found) {
+					error("unknown field '%s' in variant '%s' of enum '%s'",
+					      b->field_name, v->name, e->name);
+				}
+				for (int k = 0; k < indent + 2; k++) {
+					fprintf(out, "\t");
+				}
+				fprintf(out, "__auto_type %s = __ec_match%spayload.%s.%s;\n",
+				        b->binding_name, deref, v->name, b->field_name);
+				ctx__push(ctx, b->binding_name, field_type, false);
+			}
+
+			for (struct statement *body = arm->body; body; body = body->next) {
+				emit_statement(body, ctx, indent + 2, out);
+			}
+			ctx->nr_locals = saved_locals;
+
+			for (int j = 0; j < indent + 2; j++) {
+				fprintf(out, "\t");
+			}
+			fprintf(out, "break;\n");
+			for (int j = 0; j < indent + 1; j++) {
+				fprintf(out, "\t");
+			}
+			fprintf(out, "}\n");
+		}
+
+		for (int i = 0; i < indent + 1; i++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "default: abort();\n");
+		for (int i = 0; i < indent + 1; i++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "}\n");
+		for (int i = 0; i < indent; i++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "}\n");
+		break;
+	}
 	case STMT_RETURN:
 		fprintf(out, "return ");
 		emit_expression(stmt->return_statement.expr, ctx, out);
@@ -555,16 +800,58 @@ static void emit_function(struct function_decl *func, struct module *mod, FILE *
 	fprintf(out, "}\n\n");
 }
 
-static void emit_struct_decl(struct struct_decl *s, FILE *out)
+static void emit_struct_decl(struct type_decl *t, FILE *out)
 {
-	fprintf(out, "typedef struct %s {\n", s->name);
-	if (s->nr_fields == 0) {
+	struct variant_decl *body = &t->variants[0];
+	fprintf(out, "typedef struct %s {\n", t->name);
+	if (body->nr_fields == 0) {
 		fprintf(out, "\tchar _unused;\n");
 	}
-	for (int i = 0; i < s->nr_fields; i++) {
-		fprintf(out, "\t%s %s;\n", type_ref_c_name(&s->fields[i].type), s->fields[i].name);
+	for (int i = 0; i < body->nr_fields; i++) {
+		fprintf(out, "\t%s %s;\n", type_ref_c_name(&body->fields[i].type), body->fields[i].name);
 	}
-	fprintf(out, "} %s;\n\n", s->name);
+	fprintf(out, "} %s;\n\n", t->name);
+}
+
+static void emit_enum_decl(struct type_decl *e, FILE *out)
+{
+	for (int i = 0; i < e->nr_variants; i++) {
+		struct variant_decl *v = &e->variants[i];
+		if (!v->has_payload) {
+			continue;
+		}
+		fprintf(out, "typedef struct %s__%s_payload {\n", e->name, v->name);
+		if (v->nr_fields == 0) {
+			fprintf(out, "\tchar _unused;\n");
+		}
+		for (int j = 0; j < v->nr_fields; j++) {
+			fprintf(out, "\t%s %s;\n", type_ref_c_name(&v->fields[j].type), v->fields[j].name);
+		}
+		fprintf(out, "} %s__%s_payload;\n", e->name, v->name);
+	}
+
+	/* Tag macros and method symbols share the `Type__name` namespace
+	 * (e.g. `Color__Red` here vs `Palette__Red` for a method). Safe only
+	 * because parse-time rejects any struct/enum sharing a name; if that
+	 * invariant is ever relaxed, this scheme needs revisiting. */
+	for (int i = 0; i < e->nr_variants; i++) {
+		fprintf(out, "#define %s__%s %d\n", e->name, e->variants[i].name, i);
+	}
+
+	fprintf(out, "typedef struct %s {\n", e->name);
+	fprintf(out, "\tint tag;\n");
+	if (enum_decl__has_any_payload(e)) {
+		fprintf(out, "\tunion {\n");
+		for (int i = 0; i < e->nr_variants; i++) {
+			struct variant_decl *v = &e->variants[i];
+			if (!v->has_payload) {
+				continue;
+			}
+			fprintf(out, "\t\t%s__%s_payload %s;\n", e->name, v->name, v->name);
+		}
+		fprintf(out, "\t} payload;\n");
+	}
+	fprintf(out, "} %s;\n\n", e->name);
 }
 
 void emit_module(struct module *mod, FILE *out)
@@ -585,15 +872,20 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "\t}\n");
 	fprintf(out, "}\n\n");
 
-	for (int i = 0; i < mod->nr_structs; i++) {
-		fprintf(out, "typedef struct %s %s;\n", mod->structs[i]->name, mod->structs[i]->name);
+	for (int i = 0; i < mod->nr_types; i++) {
+		fprintf(out, "typedef struct %s %s;\n", mod->types[i]->name, mod->types[i]->name);
 	}
-	if (mod->nr_structs > 0) {
+	if (mod->nr_types > 0) {
 		fprintf(out, "\n");
 	}
 
-	for (int i = 0; i < mod->nr_structs; i++) {
-		emit_struct_decl(mod->structs[i], out);
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		if (t->kind == TYPE_KIND_ENUM) {
+			emit_enum_decl(t, out);
+		} else {
+			emit_struct_decl(t, out);
+		}
 	}
 
 	/* Forward-declare top-level functions and methods. */
@@ -601,19 +893,19 @@ void emit_module(struct module *mod, FILE *out)
 		emit_function_signature(mod->functions[i], out);
 		fprintf(out, ";\n");
 	}
-	for (int i = 0; i < mod->nr_structs; i++) {
-		struct struct_decl *s = mod->structs[i];
-		for (int j = 0; j < s->nr_methods; j++) {
-			emit_function_signature(s->methods[j], out);
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		for (int j = 0; j < t->nr_methods; j++) {
+			emit_function_signature(t->methods[j], out);
 			fprintf(out, ";\n");
 		}
 	}
 	fprintf(out, "\n");
 
-	for (int i = 0; i < mod->nr_structs; i++) {
-		struct struct_decl *s = mod->structs[i];
-		for (int j = 0; j < s->nr_methods; j++) {
-			emit_function(s->methods[j], mod, out);
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		for (int j = 0; j < t->nr_methods; j++) {
+			emit_function(t->methods[j], mod, out);
 		}
 	}
 

@@ -10,6 +10,7 @@
 #define MAX_FIELDS 64
 #define MAX_METHODS 32
 #define MAX_LOCALS 64
+#define MAX_VARIANTS 32
 
 _Noreturn void error(const char *fmt, ...);
 
@@ -77,6 +78,7 @@ enum expression_type {
 	EXPR_BINARY,
 	EXPR_CALL,
 	EXPR_STRUCT_LITERAL,
+	EXPR_ENUM_CONSTRUCTOR,
 	EXPR_FIELD_ACCESS,
 };
 
@@ -124,6 +126,13 @@ struct struct_literal_expression {
 	struct field_init fields[MAX_FIELDS];
 };
 
+struct enum_constructor_expression {
+	char enum_name[MAX_IDENT_LEN];
+	char variant_name[MAX_IDENT_LEN];
+	int nr_fields;
+	struct field_init fields[MAX_FIELDS];
+};
+
 struct field_access_expression {
 	struct expression *object;
 	char field_name[MAX_IDENT_LEN];
@@ -140,6 +149,7 @@ struct expression {
 		struct binary_expression binary_expression;
 		struct call_expression call_expression;
 		struct struct_literal_expression struct_literal_expression;
+		struct enum_constructor_expression enum_constructor_expression;
 		struct field_access_expression field_access_expression;
 	};
 };
@@ -150,6 +160,7 @@ void expression__delete(struct expression *expr);
 enum statement_type {
 	STMT_LET,
 	STMT_IF,
+	STMT_MATCH,
 	STMT_RETURN,
 	STMT_EXPRESSION,
 };
@@ -173,6 +184,26 @@ struct if_statement {
 	struct statement *else_body;
 };
 
+struct field_binding {
+	char field_name[MAX_IDENT_LEN];
+	char binding_name[MAX_IDENT_LEN];
+};
+
+struct match_arm {
+	char variant_name[MAX_IDENT_LEN];
+	bool has_bindings;
+	bool has_rest;
+	int nr_bindings;
+	struct field_binding bindings[MAX_FIELDS];
+	struct statement *body;
+};
+
+struct match_statement {
+	struct expression *subject;
+	int nr_arms;
+	struct match_arm arms[MAX_VARIANTS];
+};
+
 struct function_param {
 	char name[MAX_IDENT_LEN];
 	struct type_ref type;
@@ -184,6 +215,7 @@ struct statement {
 	union {
 		struct let_statement let_statement;
 		struct if_statement if_statement;
+		struct match_statement match_statement;
 		struct return_statement return_statement;
 		struct expression_statement expression_statement;
 	};
@@ -210,16 +242,34 @@ struct field_decl {
 	struct type_ref type;
 };
 
-struct struct_decl {
+/*
+ * A variant_decl carries one shape of a type: for an enum, each variant is a
+ * named alternative (unit or record); for a struct, variants[0] is the single
+ * unnamed shape that holds the struct's fields.
+ */
+struct variant_decl {
 	char name[MAX_IDENT_LEN];
+	bool has_payload;
 	int nr_fields;
 	struct field_decl fields[MAX_FIELDS];
+};
+
+enum type_kind {
+	TYPE_KIND_STRUCT,
+	TYPE_KIND_ENUM,
+};
+
+struct type_decl {
+	char name[MAX_IDENT_LEN];
+	enum type_kind kind;
+	int nr_variants;
+	struct variant_decl variants[MAX_VARIANTS];
 	int nr_methods;
 	struct function_decl *methods[MAX_METHODS];
 };
 
-struct struct_decl *struct_decl__new(void);
-void struct_decl__delete(struct struct_decl *s);
+struct type_decl *type_decl__new(void);
+void type_decl__delete(struct type_decl *t);
 
 struct import_decl {
 	char name[MAX_IDENT_LEN];
@@ -232,15 +282,16 @@ struct module {
 	int nr_imports;
 	struct function_decl **functions;
 	int nr_functions;
-	struct struct_decl **structs;
-	int nr_structs;
+	struct type_decl **types;
+	int nr_types;
 };
 
 struct module *module__new(void);
 void module__delete(struct module *mod);
 void module__add_function(struct module *mod, struct function_decl *func);
 void module__add_import(struct module *mod, const char *name);
-void module__add_struct(struct module *mod, struct struct_decl *s);
+void module__add_type(struct module *mod, struct type_decl *t);
+bool module__has_type(struct module *mod, const char *name);
 
 /* ======================================================================== */
 /* Parser                                                                   */

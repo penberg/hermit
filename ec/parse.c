@@ -234,6 +234,9 @@ restart:
 		if (next == '=') {
 			token->value[1] = '=';
 			token->value[2] = '\0';
+		} else if (ch == '=' && next == '>') {
+			token->value[1] = '>';
+			token->value[2] = '\0';
 		} else {
 			token->value[1] = '\0';
 			if (next != EOF) {
@@ -270,6 +273,22 @@ restart:
 			return true;
 		}
 		parse_error(parser, token, "unexpected character");
+	}
+
+	if (ch == '.') {
+		int next = stream__getc(parser->stream);
+		token->type = TOKEN_OP;
+		token->value[0] = '.';
+		if (next == '.') {
+			token->value[1] = '.';
+			token->value[2] = '\0';
+		} else {
+			token->value[1] = '\0';
+			if (next != EOF) {
+				stream__ungetc(parser->stream, next);
+			}
+		}
+		return true;
 	}
 
 	if (is_op_char(ch)) {
@@ -324,6 +343,9 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "let") == 0 ||
 	       strcmp(name, "return") == 0 ||
 	       strcmp(name, "struct") == 0 ||
+	       strcmp(name, "enum") == 0 ||
+	       strcmp(name, "match") == 0 ||
+	       strcmp(name, "as") == 0 ||
 	       strcmp(name, "true") == 0 ||
 	       strcmp(name, "false") == 0;
 }
@@ -596,23 +618,23 @@ static bool parse_integer_literal_value(const char *literal, unsigned long long 
 static struct expression *parse_expression(struct parser *parser);
 static struct statement *parse_block(struct parser *parser);
 
-static struct expression *parse_struct_literal(struct parser *parser, const char *type_name)
+/*
+ * Parses a brace-delimited field initializer list, having already consumed
+ * the leading '{'. Stops after consuming the matching '}'. Returns the
+ * number of field initializers written into `out`.
+ */
+static int parse_field_init_list(struct parser *parser, struct field_init *out, int max_fields)
 {
-	struct expression *expr = expression__new();
-	expr->type = EXPR_STRUCT_LITERAL;
-	strncpy(expr->struct_literal_expression.type_name, type_name, MAX_IDENT_LEN - 1);
-	expr->struct_literal_expression.type_name[MAX_IDENT_LEN - 1] = '\0';
-	expr->struct_literal_expression.nr_fields = 0;
-
 	struct token token;
 	if (!parser_peek(parser, &token)) {
 		parse_error(parser, NULL, "expected field initializer or '}'");
 	}
 	if (token_is_op(&token, "}")) {
 		parser_next(parser, &token);
-		return expr;
+		return 0;
 	}
 
+	int n = 0;
 	while (1) {
 		struct token name;
 		if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -630,8 +652,13 @@ static struct expression *parse_struct_literal(struct parser *parser, const char
 			parse_error(parser, &colon, "expected ':' after field name");
 		}
 
-		if (expr->struct_literal_expression.nr_fields >= MAX_FIELDS) {
-			parse_error(parser, &name, "too many fields in struct literal");
+		if (n >= max_fields) {
+			parse_error(parser, &name, "too many fields in initializer list");
+		}
+		for (int i = 0; i < n; i++) {
+			if (strcmp(out[i].name, name.value) == 0) {
+				parse_error(parser, &name, "duplicate field in initializer list");
+			}
 		}
 
 		bool saved_no_struct_literal = parser->no_struct_literal;
@@ -642,33 +669,41 @@ static struct expression *parse_struct_literal(struct parser *parser, const char
 			parse_error(parser, NULL, "expected field initializer expression");
 		}
 
-		struct field_init *field = &expr->struct_literal_expression.fields[expr->struct_literal_expression.nr_fields++];
-		strncpy(field->name, name.value, MAX_IDENT_LEN - 1);
-		field->name[MAX_IDENT_LEN - 1] = '\0';
-		field->value = value;
+		strncpy(out[n].name, name.value, MAX_IDENT_LEN - 1);
+		out[n].name[MAX_IDENT_LEN - 1] = '\0';
+		out[n].value = value;
+		n++;
 
 		struct token sep;
 		if (!parser_next(parser, &sep)) {
 			parse_error(parser, NULL, "expected ',' or '}'");
 		}
 		if (token_is_op(&sep, "}")) {
-			break;
+			return n;
 		}
 		if (!token_is_op(&sep, ",")) {
 			parse_error(parser, &sep, "expected ',' or '}'");
 		}
 
-		/* Allow trailing comma before '}'. */
 		struct token maybe_close;
 		if (!parser_peek(parser, &maybe_close)) {
 			parse_error(parser, NULL, "expected field name or '}'");
 		}
 		if (token_is_op(&maybe_close, "}")) {
 			parser_next(parser, &maybe_close);
-			break;
+			return n;
 		}
 	}
+}
 
+static struct expression *parse_struct_literal(struct parser *parser, const char *type_name)
+{
+	struct expression *expr = expression__new();
+	expr->type = EXPR_STRUCT_LITERAL;
+	strncpy(expr->struct_literal_expression.type_name, type_name, MAX_IDENT_LEN - 1);
+	expr->struct_literal_expression.type_name[MAX_IDENT_LEN - 1] = '\0';
+	expr->struct_literal_expression.nr_fields = parse_field_init_list(
+		parser, expr->struct_literal_expression.fields, MAX_FIELDS);
 	return expr;
 }
 
@@ -726,7 +761,10 @@ static struct expression *parse_primary(struct parser *parser)
 	}
 
 	if (token_is_op(&token, "(")) {
+		bool saved_no_struct_literal = parser->no_struct_literal;
+		parser->no_struct_literal = false;
 		struct expression *expr = parse_expression(parser);
+		parser->no_struct_literal = saved_no_struct_literal;
 		if (!expr) {
 			parse_error(parser, &token, "expected expression");
 		}
@@ -810,6 +848,31 @@ static struct expression *parse_postfix(struct parser *parser)
 			if (is_reserved_ident(name.value)) {
 				parse_error(parser, &name, "invalid field name");
 			}
+
+			/*
+			 * Enum constructor with payload: Ident . Variant { ... }
+			 * Disambiguated from field access by the trailing '{'.
+			 */
+			if (!parser->no_struct_literal && expr->type == EXPR_IDENT) {
+				struct token maybe_brace;
+				if (parser_peek(parser, &maybe_brace) && token_is_op(&maybe_brace, "{")) {
+					parser_next(parser, &maybe_brace);
+					struct expression *ctor = expression__new();
+					ctor->type = EXPR_ENUM_CONSTRUCTOR;
+					strncpy(ctor->enum_constructor_expression.enum_name,
+					        expr->ident_expression.name, MAX_IDENT_LEN - 1);
+					ctor->enum_constructor_expression.enum_name[MAX_IDENT_LEN - 1] = '\0';
+					strncpy(ctor->enum_constructor_expression.variant_name,
+					        name.value, MAX_IDENT_LEN - 1);
+					ctor->enum_constructor_expression.variant_name[MAX_IDENT_LEN - 1] = '\0';
+					expression__delete(expr);
+					ctor->enum_constructor_expression.nr_fields = parse_field_init_list(
+						parser, ctor->enum_constructor_expression.fields, MAX_FIELDS);
+					expr = ctor;
+					continue;
+				}
+			}
+
 			struct expression *access = expression__new();
 			access->type = EXPR_FIELD_ACCESS;
 			access->field_access_expression.object = expr;
@@ -1092,6 +1155,168 @@ static struct statement *parse_if_statement(struct parser *parser)
 	return stmt;
 }
 
+static struct statement *parse_match_statement(struct parser *parser)
+{
+	struct statement *stmt = statement__new();
+	stmt->type = STMT_MATCH;
+	stmt->next = NULL;
+
+	bool saved_no_struct_literal = parser->no_struct_literal;
+	parser->no_struct_literal = true;
+	stmt->match_statement.subject = parse_expression(parser);
+	parser->no_struct_literal = saved_no_struct_literal;
+	if (!stmt->match_statement.subject) {
+		parse_error(parser, NULL, "expected match subject expression");
+	}
+
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
+		parse_error(parser, &open, "expected '{' after match subject");
+	}
+
+	stmt->match_statement.nr_arms = 0;
+
+	while (1) {
+		struct token tok;
+		if (!parser_next(parser, &tok)) {
+			parse_error(parser, NULL, "expected match arm or '}'");
+		}
+		if (token_is_op(&tok, "}")) {
+			break;
+		}
+		if (tok.type != TOKEN_IDENT) {
+			parse_error(parser, &tok, "expected variant name");
+		}
+		if (is_reserved_ident(tok.value)) {
+			parse_error(parser, &tok, "invalid variant name");
+		}
+		if (stmt->match_statement.nr_arms >= MAX_VARIANTS) {
+			parse_error(parser, &tok, "too many match arms");
+		}
+
+		struct match_arm *arm = &stmt->match_statement.arms[stmt->match_statement.nr_arms];
+		memset(arm, 0, sizeof(*arm));
+		strncpy(arm->variant_name, tok.value, MAX_IDENT_LEN - 1);
+		arm->variant_name[MAX_IDENT_LEN - 1] = '\0';
+
+		struct token after_name;
+		if (!parser_peek(parser, &after_name)) {
+			parse_error(parser, NULL, "expected pattern body or '=>'");
+		}
+		if (token_is_op(&after_name, "{")) {
+			parser_next(parser, &after_name);
+			arm->has_bindings = true;
+
+			struct token first;
+			if (!parser_peek(parser, &first)) {
+				parse_error(parser, NULL, "expected field binding or '..'");
+			}
+			if (token_is_op(&first, "}")) {
+				/* Empty braces are diagnosed at codegen, where the
+				 * variant kind is known and the message can be specific
+				 * (unit variant: drop the braces; record variant: use
+				 * '..' or list fields). */
+				parser_next(parser, &first);
+				goto arm_done;
+			}
+			while (1) {
+				struct token next;
+				if (!parser_peek(parser, &next)) {
+					parse_error(parser, NULL, "expected field binding or '..'");
+				}
+				if (token_is_op(&next, "..")) {
+					parser_next(parser, &next);
+					arm->has_rest = true;
+					struct token close;
+					if (!parser_next(parser, &close) || !token_is_op(&close, "}")) {
+						parse_error(parser, &close, "expected '}' after '..'");
+					}
+					break;
+				}
+
+				struct token fname;
+				if (!parser_next(parser, &fname) || fname.type != TOKEN_IDENT) {
+					parse_error(parser, &fname, "expected field name");
+				}
+				if (is_reserved_ident(fname.value)) {
+					parse_error(parser, &fname, "invalid field name");
+				}
+				if (arm->nr_bindings >= MAX_FIELDS) {
+					parse_error(parser, &fname, "too many bindings in pattern");
+				}
+				for (int i = 0; i < arm->nr_bindings; i++) {
+					if (strcmp(arm->bindings[i].field_name, fname.value) == 0) {
+						parse_error(parser, &fname, "duplicate field in pattern");
+					}
+				}
+				struct field_binding *b = &arm->bindings[arm->nr_bindings];
+				strncpy(b->field_name, fname.value, MAX_IDENT_LEN - 1);
+				b->field_name[MAX_IDENT_LEN - 1] = '\0';
+
+				struct token maybe_as;
+				if (!parser_peek(parser, &maybe_as)) {
+					parse_error(parser, NULL, "expected ',' or '}'");
+				}
+				if (token_is_ident(&maybe_as, "as")) {
+					parser_next(parser, &maybe_as);
+					struct token alias;
+					if (!parser_next(parser, &alias) || alias.type != TOKEN_IDENT) {
+						parse_error(parser, &alias, "expected identifier after 'as'");
+					}
+					if (is_reserved_ident(alias.value)) {
+						parse_error(parser, &alias, "invalid identifier after 'as'");
+					}
+					strncpy(b->binding_name, alias.value, MAX_IDENT_LEN - 1);
+					b->binding_name[MAX_IDENT_LEN - 1] = '\0';
+				} else {
+					strncpy(b->binding_name, fname.value, MAX_IDENT_LEN - 1);
+					b->binding_name[MAX_IDENT_LEN - 1] = '\0';
+				}
+				for (int i = 0; i < arm->nr_bindings; i++) {
+					if (strcmp(arm->bindings[i].binding_name, b->binding_name) == 0) {
+						parse_error(parser, &fname, "duplicate binding name in pattern");
+					}
+				}
+				arm->nr_bindings++;
+
+				struct token sep;
+				if (!parser_next(parser, &sep)) {
+					parse_error(parser, NULL, "expected ',' or '}'");
+				}
+				if (token_is_op(&sep, "}")) {
+					break;
+				}
+				if (!token_is_op(&sep, ",")) {
+					parse_error(parser, &sep, "expected ',' or '}'");
+				}
+				struct token maybe_close;
+				if (!parser_peek(parser, &maybe_close)) {
+					parse_error(parser, NULL, "expected field name, '..', or '}'");
+				}
+				if (token_is_op(&maybe_close, "}")) {
+					parser_next(parser, &maybe_close);
+					break;
+				}
+			}
+		}
+
+	arm_done:;
+		struct token arrow;
+		if (!parser_next(parser, &arrow) || !token_is_op(&arrow, "=>")) {
+			parse_error(parser, &arrow, "expected '=>' in match arm");
+		}
+
+		arm->body = parse_block(parser);
+		stmt->match_statement.nr_arms++;
+	}
+
+	if (stmt->match_statement.nr_arms == 0) {
+		parse_error(parser, &open, "match must have at least one arm");
+	}
+
+	return stmt;
+}
+
 static struct statement *parse_statement(struct parser *parser)
 {
 	struct token first;
@@ -1104,6 +1329,9 @@ static struct statement *parse_statement(struct parser *parser)
 	}
 	if (token_is_ident(&first, "if")) {
 		return parse_if_statement(parser);
+	}
+	if (token_is_ident(&first, "match")) {
+		return parse_match_statement(parser);
 	}
 	if (token_is_ident(&first, "return")) {
 		return parse_return_statement(parser);
@@ -1299,12 +1527,12 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 	}
 }
 
-static struct function_decl *parse_method(struct parser *parser, const char *struct_name)
+static struct function_decl *parse_method(struct parser *parser, const char *type_name)
 {
 	struct function_decl *func = function_decl__new();
 	func->return_type.primitive = TYPE_U64;
 	func->has_self = false;
-	strncpy(func->self_type, struct_name, MAX_IDENT_LEN - 1);
+	strncpy(func->self_type, type_name, MAX_IDENT_LEN - 1);
 	func->self_type[MAX_IDENT_LEN - 1] = '\0';
 
 	struct token name;
@@ -1379,9 +1607,12 @@ static struct function_decl *parse_method(struct parser *parser, const char *str
 	return func;
 }
 
-static struct struct_decl *parse_struct_decl(struct parser *parser)
+static struct type_decl *parse_struct_decl(struct parser *parser)
 {
-	struct struct_decl *s = struct_decl__new();
+	struct type_decl *t = type_decl__new();
+	t->kind = TYPE_KIND_STRUCT;
+	t->nr_variants = 1;
+	t->variants[0].has_payload = true;
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -1390,14 +1621,15 @@ static struct struct_decl *parse_struct_decl(struct parser *parser)
 	if (is_reserved_ident(name.value)) {
 		parse_error(parser, &name, "invalid struct name");
 	}
-	strncpy(s->name, name.value, MAX_IDENT_LEN - 1);
-	s->name[MAX_IDENT_LEN - 1] = '\0';
+	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
+	t->name[MAX_IDENT_LEN - 1] = '\0';
 
 	struct token open;
 	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
 		parse_error(parser, &open, "expected '{' after struct name");
 	}
 
+	struct variant_decl *body = &t->variants[0];
 	bool fields_done = false;
 
 	while (1) {
@@ -1410,16 +1642,16 @@ static struct struct_decl *parse_struct_decl(struct parser *parser)
 		}
 
 		if (token_is_ident(&tok, "fn")) {
-			struct function_decl *method = parse_method(parser, s->name);
-			for (int i = 0; i < s->nr_methods; i++) {
-				if (strcmp(s->methods[i]->name, method->name) == 0) {
+			struct function_decl *method = parse_method(parser, t->name);
+			for (int i = 0; i < t->nr_methods; i++) {
+				if (strcmp(t->methods[i]->name, method->name) == 0) {
 					parse_error(parser, &tok, "duplicate method name in struct");
 				}
 			}
-			if (s->nr_methods >= MAX_METHODS) {
+			if (t->nr_methods >= MAX_METHODS) {
 				parse_error(parser, &tok, "too many methods in struct");
 			}
-			s->methods[s->nr_methods++] = method;
+			t->methods[t->nr_methods++] = method;
 			fields_done = true;
 			continue;
 		}
@@ -1443,20 +1675,20 @@ static struct struct_decl *parse_struct_decl(struct parser *parser)
 			parse_error(parser, &colon, "expected ':' after field name");
 		}
 
-		if (s->nr_fields >= MAX_FIELDS) {
+		if (body->nr_fields >= MAX_FIELDS) {
 			parse_error(parser, &tok, "too many fields in struct");
 		}
 
-		struct field_decl *field = &s->fields[s->nr_fields];
+		struct field_decl *field = &body->fields[body->nr_fields];
 		strncpy(field->name, tok.value, MAX_IDENT_LEN - 1);
 		field->name[MAX_IDENT_LEN - 1] = '\0';
-		for (int i = 0; i < s->nr_fields; i++) {
-			if (strcmp(s->fields[i].name, field->name) == 0) {
+		for (int i = 0; i < body->nr_fields; i++) {
+			if (strcmp(body->fields[i].name, field->name) == 0) {
 				parse_error(parser, &tok, "duplicate field name in struct");
 			}
 		}
 		field->type = parse_type_annotation(parser);
-		s->nr_fields++;
+		body->nr_fields++;
 
 		struct token sep;
 		if (!parser_peek(parser, &sep)) {
@@ -1477,11 +1709,180 @@ static struct struct_decl *parse_struct_decl(struct parser *parser)
 		parse_error(parser, &sep, "expected ',' or '}'");
 	}
 
-	if (s->nr_fields == 0 && s->nr_methods == 0) {
+	if (body->nr_fields == 0 && t->nr_methods == 0) {
 		parse_error(parser, &name, "struct must declare at least one field");
 	}
 
-	return s;
+	return t;
+}
+
+static struct type_decl *parse_enum_decl(struct parser *parser)
+{
+	struct type_decl *t = type_decl__new();
+	t->kind = TYPE_KIND_ENUM;
+
+	struct token name;
+	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
+		parse_error(parser, &name, "expected enum name");
+	}
+	if (is_reserved_ident(name.value)) {
+		parse_error(parser, &name, "invalid enum name");
+	}
+	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
+	t->name[MAX_IDENT_LEN - 1] = '\0';
+
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
+		parse_error(parser, &open, "expected '{' after enum name");
+	}
+
+	bool variants_done = false;
+
+	while (1) {
+		struct token tok;
+		if (!parser_peek(parser, &tok)) {
+			parse_error(parser, NULL, "expected variant, method, or '}'");
+		}
+		if (token_is_op(&tok, "}")) {
+			parser_next(parser, &tok);
+			break;
+		}
+		if (token_is_ident(&tok, "fn")) {
+			parser_next(parser, &tok);
+			struct function_decl *method = parse_method(parser, t->name);
+			for (int i = 0; i < t->nr_variants; i++) {
+				if (strcmp(t->variants[i].name, method->name) == 0) {
+					parse_error(parser, &tok, "method name collides with variant name");
+				}
+			}
+			for (int i = 0; i < t->nr_methods; i++) {
+				if (strcmp(t->methods[i]->name, method->name) == 0) {
+					parse_error(parser, &tok, "duplicate method name in enum");
+				}
+			}
+			if (t->nr_methods >= MAX_METHODS) {
+				parse_error(parser, &tok, "too many methods in enum");
+			}
+			t->methods[t->nr_methods++] = method;
+			variants_done = true;
+			continue;
+		}
+		if (variants_done) {
+			parse_error(parser, &tok, "variants must precede methods in enum");
+		}
+		if (tok.type != TOKEN_IDENT) {
+			parse_error(parser, &tok, "expected variant name");
+		}
+		if (is_reserved_ident(tok.value)) {
+			parse_error(parser, &tok, "invalid variant name");
+		}
+		parser_next(parser, &tok);
+		for (int i = 0; i < t->nr_variants; i++) {
+			if (strcmp(t->variants[i].name, tok.value) == 0) {
+				parse_error(parser, &tok, "duplicate variant name in enum");
+			}
+		}
+		if (t->nr_variants >= MAX_VARIANTS) {
+			parse_error(parser, &tok, "too many variants in enum");
+		}
+
+		struct variant_decl *v = &t->variants[t->nr_variants];
+		memset(v, 0, sizeof(*v));
+		strncpy(v->name, tok.value, MAX_IDENT_LEN - 1);
+		v->name[MAX_IDENT_LEN - 1] = '\0';
+
+		struct token after_name;
+		if (!parser_peek(parser, &after_name)) {
+			parse_error(parser, NULL, "expected ',', '{', or '}'");
+		}
+		if (token_is_op(&after_name, "{")) {
+			parser_next(parser, &after_name);
+			v->has_payload = true;
+
+			struct token first;
+			if (!parser_peek(parser, &first)) {
+				parse_error(parser, NULL, "expected field or '}'");
+			}
+			if (token_is_op(&first, "}")) {
+				parser_next(parser, &first);
+			} else {
+				while (1) {
+					struct token fname;
+					if (!parser_next(parser, &fname) || fname.type != TOKEN_IDENT) {
+						parse_error(parser, &fname, "expected field name");
+					}
+					if (is_reserved_ident(fname.value)) {
+						parse_error(parser, &fname, "invalid field name");
+					}
+					for (int i = 0; i < v->nr_fields; i++) {
+						if (strcmp(v->fields[i].name, fname.value) == 0) {
+							parse_error(parser, &fname, "duplicate field name in variant");
+						}
+					}
+					if (v->nr_fields >= MAX_FIELDS) {
+						parse_error(parser, &fname, "too many fields in variant");
+					}
+
+					struct token colon;
+					if (!parser_next(parser, &colon) || !token_is_op(&colon, ":")) {
+						parse_error(parser, &colon, "expected ':' after field name");
+					}
+
+					struct field_decl *fd = &v->fields[v->nr_fields];
+					strncpy(fd->name, fname.value, MAX_IDENT_LEN - 1);
+					fd->name[MAX_IDENT_LEN - 1] = '\0';
+					fd->type = parse_type_annotation(parser);
+					v->nr_fields++;
+
+					struct token sep;
+					if (!parser_peek(parser, &sep)) {
+						parse_error(parser, NULL, "expected ',' or '}'");
+					}
+					if (token_is_op(&sep, "}")) {
+						parser_next(parser, &sep);
+						break;
+					}
+					if (!token_is_op(&sep, ",")) {
+						parse_error(parser, &sep, "expected ',' or '}'");
+					}
+					parser_next(parser, &sep);
+					struct token maybe_close;
+					if (!parser_peek(parser, &maybe_close)) {
+						parse_error(parser, NULL, "expected field or '}'");
+					}
+					if (token_is_op(&maybe_close, "}")) {
+						parser_next(parser, &maybe_close);
+						break;
+					}
+				}
+			}
+		}
+
+		t->nr_variants++;
+
+		struct token sep;
+		if (!parser_peek(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',', '}', or 'fn'");
+		}
+		if (token_is_op(&sep, "}")) {
+			/* Top of loop consumes. */
+			continue;
+		}
+		if (token_is_ident(&sep, "fn")) {
+			/* No comma required between last variant and first method. */
+			continue;
+		}
+		if (!token_is_op(&sep, ",")) {
+			parse_error(parser, &sep, "expected ',', '}', or 'fn'");
+		}
+		parser_next(parser, &sep);
+	}
+
+	if (t->nr_variants == 0) {
+		parse_error(parser, &name, "enum must declare at least one variant");
+	}
+
+	return t;
 }
 
 struct module *parse(struct stream *stream)
@@ -1507,8 +1908,19 @@ struct module *parse(struct stream *stream)
 			continue;
 		}
 		if (token_is_ident(&token, "struct")) {
-			struct struct_decl *s = parse_struct_decl(&parser);
-			module__add_struct(mod, s);
+			struct type_decl *t = parse_struct_decl(&parser);
+			if (module__has_type(mod, t->name)) {
+				error("duplicate type '%s'", t->name);
+			}
+			module__add_type(mod, t);
+			continue;
+		}
+		if (token_is_ident(&token, "enum")) {
+			struct type_decl *t = parse_enum_decl(&parser);
+			if (module__has_type(mod, t->name)) {
+				error("duplicate type '%s'", t->name);
+			}
+			module__add_type(mod, t);
 			continue;
 		}
 		if (token_is_ident(&token, "import")) {

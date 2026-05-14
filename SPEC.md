@@ -13,7 +13,7 @@ type-ref ::=
   identifier
 ```
 
-The third alternative, an identifier, names a struct previously declared in the module. The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
+The third alternative, an identifier, names a struct or enum previously declared in the module. The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
 
 ### Primitive types
 
@@ -60,6 +60,7 @@ module-decl ::=
   import-decl
   function-decl
   struct-decl
+  enum-decl
 ```
 
 A source file uses the extension `.em`.
@@ -122,18 +123,58 @@ field-decl ::=
   identifier ':' type-ref
 ```
 
-A struct body contains zero or more field declarations followed by zero or more method declarations; methods are described under [Methods](#methods). Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. A trailing comma is permitted after the last field.
+A struct body contains zero or more field declarations followed by zero or more method declarations; methods are described under [Methods](#methods). Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct or enum types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. A trailing comma is permitted after the last field.
 
 A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if`; parenthesize the expression when one is required there.
 
 Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value.
 
+## Enum declarations
+
+An enum declaration introduces a tagged union type at module scope. It has the form:
+
+```
+enum-decl ::=
+  'enum' identifier '{' variant-decl-list? method-decl* '}'
+
+variant-decl-list ::=
+  variant-decl
+  variant-decl-list ',' variant-decl
+  variant-decl-list ','
+
+variant-decl ::=
+  identifier
+  identifier '{' field-list? '}'
+```
+
+An enum is a disjoint union of named _variants_. A variant is either a _unit variant_ (no payload) or a _record variant_ (a named payload field list with the same grammar as a struct's field list). Variant names must be unique within an enum. A trailing comma is permitted after the last variant.
+
+An enum body may include zero or more method declarations after its variants; methods are described under [Methods](#methods).
+
+For example:
+
+```emerald
+enum Direction {
+  North,
+  South,
+  East,
+  West,
+}
+
+enum Shape {
+  Circle    { radius: i32 },
+  Rectangle { width: i32, height: i32 },
+}
+```
+
+An enum value is constructed by qualifying the variant with the enum name; see [Enum constructor](#enum-constructor). An enum value is destructured by a [`match` statement](#match-statement).
+
 ## Methods
 
-A method is a function declared inside a struct body. Methods come in two kinds:
+A method is a function declared inside a struct or enum body. Methods come in two kinds:
 
-- A _type method_ takes no implicit receiver and is called on the struct type itself.
-- An _instance method_ takes `&self` as its first parameter and is called on a struct value.
+- A _type method_ takes no implicit receiver and is called on the type itself.
+- An _instance method_ takes `&self` as its first parameter and is called on a value of that type.
 
 ```
 method-decl ::=
@@ -146,6 +187,8 @@ type-method-decl ::=
 instance-method-decl ::=
   'fn' identifier '(' '&self' (',' parameter-list)? ')' return-type? block
 ```
+
+Method names must be unique within their enclosing type. Inside an enum, a method name must also not collide with any variant name, because both share the `EnumName.identifier` form at the call site.
 
 For example:
 
@@ -162,9 +205,25 @@ struct Point {
     return self.x * self.x + self.y * self.y
   }
 }
+
+enum Shape {
+  Circle    { radius: i32 },
+  Rectangle { width: i32, height: i32 },
+
+  fn unit_circle() -> Shape {
+    return Shape.Circle { radius: 1 }
+  }
+
+  fn area(&self) -> i32 {
+    match self {
+      Circle    { radius }        => { return 3 * radius * radius }
+      Rectangle { width, height } => { return width * height }
+    }
+  }
+}
 ```
 
-A type method is called by qualifying the struct name with `.` and the method name: `Point.origin()`. An instance method is called the same way on a struct value: `p.squared_length()`. Inside an instance method, `self` refers to the receiver and has the enclosing struct type.
+A type method is called by qualifying the enclosing type's name with `.` and the method name: `Point.origin()`, `Shape.unit_circle()`. An instance method is called the same way on a value of that type: `p.squared_length()`, `s.area()`. Inside an instance method, `self` refers to the receiver and has the enclosing type. An instance method on an enum may use `match self { ... }` to dispatch on the receiver's variant.
 
 ## Statements
 
@@ -177,6 +236,7 @@ block ::=
 statement ::=
   let-stmt
   if-stmt
+  match-stmt
   return-stmt
   expression-stmt
 ```
@@ -205,6 +265,52 @@ An `if` statement evaluates a condition and executes the first block when the co
 if-stmt ::=
   'if' expression block
   'if' expression block 'else' block
+```
+
+### Match statement
+
+A `match` statement destructures a value of enum type:
+
+```
+match-stmt ::=
+  'match' expression '{' match-arm+ '}'
+
+match-arm ::=
+  match-pattern '=>' block
+
+match-pattern ::=
+  identifier
+  identifier '{' pattern-body '}'
+
+pattern-body ::=
+  '..'
+  field-binding-list ','? 
+  field-binding-list ',' '..'
+
+field-binding-list ::=
+  field-binding
+  field-binding-list ',' field-binding
+
+field-binding ::=
+  identifier
+  identifier 'as' identifier
+```
+
+The subject expression must have enum type. Each arm matches one variant of the enum and binds the named payload fields as local variables in the arm body. The pattern `C { f1, f2 }` binds the variant's fields under their declared names; the pattern `C { f1 as x }` binds `f1` under the new name `x`.
+
+A pattern for a _unit_ variant is the bare variant name, written without braces. A pattern for a _record_ variant must use braces. To bind a strict subset of a record variant's fields, the pattern must end with `..`; the pattern `C { .. }` matches the variant while ignoring all fields. Omitting `..` when fields are unbound is an error.
+
+A `match` statement is _exhaustive_: every variant of the subject's enum type must appear in exactly one arm.
+
+For example:
+
+```emerald
+fn area(s: Shape) -> i32 {
+  match s {
+    Circle    { radius }        => { return 3 * radius * radius }
+    Rectangle { width, height } => { return width * height }
+  }
+}
 ```
 
 ### Return statement
@@ -264,6 +370,7 @@ postfix-expr ::=
 
 primary-expr ::=
   identifier
+  enum-constructor
   struct-literal
   string-literal
   bool-literal
@@ -337,6 +444,18 @@ field-init ::=
 
 The rules for field initialization order, completeness, and trailing commas are given under [Struct declarations](#struct-declarations).
 
+### Enum constructor
+
+An enum value is constructed by qualifying the variant with the enum name and supplying any payload fields:
+
+```
+enum-constructor ::=
+  identifier '.' identifier
+  identifier '.' identifier '{' field-init-list ','? '}'
+```
+
+For a unit variant, no field initializer list is given (`Direction.North`). For a record variant, the field initializer list has the same form as a struct literal (`Shape.Circle { radius: 5 }`).
+
 ## Standard Library
 
 Every module is compiled with an implicit prelude in scope. The prelude provides the following functions:
@@ -358,6 +477,7 @@ module-decl ::=
   import-decl
   function-decl
   struct-decl
+  enum-decl
 
 import-decl ::=
   'import' identifier
@@ -385,6 +505,18 @@ field-list ::=
 
 field-decl ::=
   identifier ':' type-ref
+
+enum-decl ::=
+  'enum' identifier '{' variant-decl-list? method-decl* '}'
+
+variant-decl-list ::=
+  variant-decl
+  variant-decl-list ',' variant-decl
+  variant-decl-list ','
+
+variant-decl ::=
+  identifier
+  identifier '{' field-list? '}'
 
 method-decl ::=
   type-method-decl
@@ -424,6 +556,7 @@ block ::=
 statement ::=
   let-stmt
   if-stmt
+  match-stmt
   return-stmt
   expression-stmt
 
@@ -433,6 +566,29 @@ let-stmt ::=
 if-stmt ::=
   'if' expression block
   'if' expression block 'else' block
+
+match-stmt ::=
+  'match' expression '{' match-arm+ '}'
+
+match-arm ::=
+  match-pattern '=>' block
+
+match-pattern ::=
+  identifier
+  identifier '{' pattern-body '}'
+
+pattern-body ::=
+  '..'
+  field-binding-list ','?
+  field-binding-list ',' '..'
+
+field-binding-list ::=
+  field-binding
+  field-binding-list ',' field-binding
+
+field-binding ::=
+  identifier
+  identifier 'as' identifier
 
 return-stmt ::=
   'return' expression
@@ -490,11 +646,16 @@ argument-list ::=
 
 primary-expr ::=
   identifier
+  enum-constructor
   struct-literal
   string-literal
   bool-literal
   integer-literal
   '(' expression ')'
+
+enum-constructor ::=
+  identifier '.' identifier
+  identifier '.' identifier '{' field-init-list ','? '}'
 
 struct-literal ::=
   identifier '{' field-init-list ','? '}'
