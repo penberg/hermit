@@ -62,7 +62,7 @@ module-decl ::=
   struct-decl
 ```
 
-A source file uses the extension `.💎`, with `.em` accepted as an ASCII alternative.
+A source file uses the extension `.em`.
 
 A module is called an _entry module_ if it defines a public function named `main` that takes no parameters. The `main` function is the process entry point and may omit its return type annotation. Its signature has the form:
 
@@ -80,7 +80,7 @@ import-decl ::=
   'import' identifier
 ```
 
-The imported name is resolved to a sibling source file: `name.em` is tried first, then `name.💎`. Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit.
+The imported name is resolved to a sibling source file `name.em`. Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit.
 
 The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types listed under [C ABI types](#c-abi-types) into scope.
 

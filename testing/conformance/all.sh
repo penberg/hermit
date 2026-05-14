@@ -41,7 +41,7 @@ SKIPPED=0
 TOTAL=0
 
 find_tests() {
-	find "$SCRIPT_DIR" -type f \( -name "*.💎" -o -name "*.em" \) | sort
+	find "$SCRIPT_DIR" -type f -name "*.em" | sort
 }
 
 extract_directives() {
@@ -69,7 +69,6 @@ substitute_placeholders() {
 run_test() {
 	local test_file="$1"
 	local display_path="${test_file#$SCRIPT_DIR/}"
-	display_path="${display_path%.💎}"
 	display_path="${display_path%.em}"
 
 	local run_lines

@@ -127,11 +127,7 @@ static bool resolve_import_path(const char *from_module_path,
 	dirbuf[sizeof(dirbuf) - 1] = '\0';
 	char *dir = dirname(dirbuf);
 
-	/* Prefer ASCII extension, then emoji extension. */
 	if (try_import_candidate(dir, import_name, ".em", out_path, out_size)) {
-		return true;
-	}
-	if (try_import_candidate(dir, import_name, ".\xF0\x9F\x92\x8E", out_path, out_size)) {
 		return true;
 	}
 	return false;
