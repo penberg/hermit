@@ -19,7 +19,7 @@ enum binding_kind {
 
 struct symbol {
 	char name[MAX_IDENT_LEN];
-	char c_name[MAX_IDENT_LEN];
+	char c_name[MAX_C_NAME_LEN];
 	struct type_ref type;
 	bool is_pointer;
 	enum binding_kind kind;
@@ -41,8 +41,8 @@ static void ctx__push(struct emit_ctx *ctx, const char *name, const char *c_name
 	struct symbol *sym = &ctx->locals[ctx->nr_locals];
 	strncpy(sym->name, name, MAX_IDENT_LEN - 1);
 	sym->name[MAX_IDENT_LEN - 1] = '\0';
-	strncpy(sym->c_name, c_name, MAX_IDENT_LEN - 1);
-	sym->c_name[MAX_IDENT_LEN - 1] = '\0';
+	strncpy(sym->c_name, c_name, MAX_C_NAME_LEN - 1);
+	sym->c_name[MAX_C_NAME_LEN - 1] = '\0';
 	sym->type = type;
 	sym->is_pointer = is_pointer;
 	sym->kind = kind;
@@ -217,7 +217,9 @@ static void emit_function_signature(struct function_decl *func, FILE *out)
 		fprintf(out, "%s %s__%s(", type_ref_c_name(&func->return_type), func->self_type, func->name);
 		bool first = true;
 		if (func->has_self) {
-			fprintf(out, "%s *self", func->self_type);
+			/* `&self` lowers to `const T *self` so any future Emerald-side
+			 * mutation hole is caught a second time by the C compiler. */
+			fprintf(out, "%s%s *self", func->self_mut ? "" : "const ", func->self_type);
 			first = false;
 		}
 		if (func->nr_params == 0 && first) {
@@ -396,6 +398,22 @@ static bool expression_is_lvalue(struct expression *expr, struct emit_ctx *ctx)
 	}
 }
 
+/*
+ * Walks an lvalue chain to its root identifier symbol. Returns NULL when the
+ * chain doesn't bottom out in a local — for instance because the root is a
+ * literal, a call result, or a binary expression.
+ */
+static struct symbol *lvalue_root_symbol(struct expression *expr, struct emit_ctx *ctx)
+{
+	while (expr->type == EXPR_FIELD_ACCESS) {
+		expr = expr->field_access_expression.object;
+	}
+	if (expr->type != EXPR_IDENT) {
+		return NULL;
+	}
+	return ctx__lookup(ctx, expr->ident_expression.name);
+}
+
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out);
 
 static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE *out)
@@ -435,6 +453,31 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	struct function_decl *m = type_decl__lookup_method(t, method_name);
 	if (!m || !m->has_self) {
 		error("unknown instance method %s on %s", method_name, t->name);
+	}
+
+	if (m->self_mut) {
+		/* Same mutability rule as assignment: the receiver's root must be a
+		 * mutable binding. A `&!self` method on a let/param/&self receiver
+		 * would silently mutate storage the spec forbids us from mutating. */
+		struct symbol *root = lvalue_root_symbol(recv, ctx);
+		if (!root) {
+			error("cannot call mutating method '%s.%s' on a non-lvalue receiver",
+			      t->name, method_name);
+		}
+		switch (root->kind) {
+		case BINDING_LET:
+			error("cannot call mutating method '%s.%s' on let binding '%s'",
+			      t->name, method_name, root->name);
+		case BINDING_PARAM:
+			error("cannot call mutating method '%s.%s' on value parameter '%s'",
+			      t->name, method_name, root->name);
+		case BINDING_SELF_IMMUT:
+			error("cannot call mutating method '%s.%s' through immutable '&self' receiver",
+			      t->name, method_name);
+		case BINDING_VAR:
+		case BINDING_SELF_MUT:
+			break;
+		}
 	}
 
 	fprintf(out, "%s__%s(", t->name, method_name);
@@ -615,52 +658,56 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 	}
 
 	switch (stmt->type) {
-	case STMT_LET: {
-		struct type_ref t = infer_type(stmt->let_statement.initializer, ctx);
-		bool is_ptr = ident_is_pointer(stmt->let_statement.initializer, ctx);
-		char c_name[MAX_IDENT_LEN];
-		snprintf(c_name, MAX_IDENT_LEN, "%s__l%d", stmt->let_statement.name,
-		         ctx__next_local_id(ctx));
-		fprintf(out, "__auto_type %s = ", c_name);
-		emit_expression(stmt->let_statement.initializer, ctx, out);
-		fprintf(out, ";\n");
-		ctx__push(ctx, stmt->let_statement.name, c_name, t, is_ptr, BINDING_LET);
-		break;
-	}
+	case STMT_LET:
 	case STMT_VAR: {
-		struct type_ref t = infer_type(stmt->var_statement.initializer, ctx);
-		bool is_ptr = ident_is_pointer(stmt->var_statement.initializer, ctx);
-		char c_name[MAX_IDENT_LEN];
-		snprintf(c_name, MAX_IDENT_LEN, "%s__l%d", stmt->var_statement.name,
+		enum binding_kind kind = stmt->type == STMT_VAR ? BINDING_VAR : BINDING_LET;
+		struct type_ref t = infer_type(stmt->binding_statement.initializer, ctx);
+		bool is_ptr = ident_is_pointer(stmt->binding_statement.initializer, ctx);
+		char c_name[MAX_C_NAME_LEN];
+		snprintf(c_name, MAX_C_NAME_LEN, "%s__l%d", stmt->binding_statement.name,
 		         ctx__next_local_id(ctx));
 		fprintf(out, "__auto_type %s = ", c_name);
-		emit_expression(stmt->var_statement.initializer, ctx, out);
+		emit_expression(stmt->binding_statement.initializer, ctx, out);
 		fprintf(out, ";\n");
-		ctx__push(ctx, stmt->var_statement.name, c_name, t, is_ptr, BINDING_VAR);
+		ctx__push(ctx, stmt->binding_statement.name, c_name, t, is_ptr, kind);
 		break;
 	}
 	case STMT_ASSIGN: {
 		struct expression *lhs = stmt->assign_statement.lhs;
+		int line = stmt->assign_statement.line;
 		struct expression *root = lhs;
 		while (root->type == EXPR_FIELD_ACCESS) {
 			root = root->field_access_expression.object;
 		}
 		if (root->type != EXPR_IDENT) {
-			error("left-hand side is not an lvalue");
+			error("%s:%d: left-hand side is not an lvalue", ctx->mod->path, line);
 		}
 		struct symbol *sym = ctx__lookup(ctx, root->ident_expression.name);
 		if (!sym) {
-			error("left-hand side is not an lvalue");
+			error("%s:%d: left-hand side is not an lvalue", ctx->mod->path, line);
 		}
+		bool root_is_bare = (lhs == root);
 		switch (sym->kind) {
 		case BINDING_LET:
-			error("cannot assign to let binding '%s'", sym->name);
+			error("%s:%d: cannot assign to let binding '%s'",
+			      ctx->mod->path, line, sym->name);
 		case BINDING_PARAM:
-			error("cannot assign to value parameter '%s'", sym->name);
+			error("%s:%d: cannot assign to value parameter '%s'",
+			      ctx->mod->path, line, sym->name);
 		case BINDING_SELF_IMMUT:
-			error("cannot assign through immutable '&self' receiver");
-		case BINDING_VAR:
+			error("%s:%d: cannot assign through immutable '&self' receiver",
+			      ctx->mod->path, line);
 		case BINDING_SELF_MUT:
+			if (root_is_bare) {
+				/* `self = e` would only reassign our local pointer copy
+				 * — not the caller's value — so it is meaningless. The
+				 * spec lets `&!self` mutate _fields reachable from_
+				 * self, not the receiver name itself. */
+				error("%s:%d: cannot assign to receiver 'self'; assign to a field instead",
+				      ctx->mod->path, line);
+			}
+			break;
+		case BINDING_VAR:
 			break;
 		}
 		emit_expression(lhs, ctx, out);
@@ -803,8 +850,8 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 				for (int k = 0; k < indent + 2; k++) {
 					fprintf(out, "\t");
 				}
-				char binding_c_name[MAX_IDENT_LEN];
-				snprintf(binding_c_name, MAX_IDENT_LEN, "%s__l%d",
+				char binding_c_name[MAX_C_NAME_LEN];
+				snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
 				         b->binding_name, ctx__next_local_id(ctx));
 				fprintf(out, "__auto_type %s = __ec_match%spayload.%s.%s;\n",
 				        binding_c_name, deref, v->name, b->field_name);

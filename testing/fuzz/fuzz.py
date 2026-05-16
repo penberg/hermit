@@ -99,10 +99,12 @@ class FuncScope:
     """Per-function name scope tracked while generating statements.
 
     `let_names` and `var_names` hold the user-defined locals introduced by
-    earlier statements in this function. They may both contain the same
-    surface name (last write wins under shadowing); we only need their
-    union for "what can I reference?" and `var_names` specifically for
-    "what can I assign to?".
+    earlier statements in this function. Same surface name may appear in
+    both after shadowing — we use the concatenation as the candidate pool
+    for "what can I reference?", and `var_names` alone for "what can I
+    assign to?". Duplicates in the reference pool are harmless: the random
+    pick weights repeated names slightly higher, but every pick still
+    resolves to an in-scope binding.
     """
     let_names: list[str]
     var_names: list[str]
@@ -224,13 +226,20 @@ class ProgramGenerator:
         field = self.rng.choice(spec.fields)
         return f"({spec.name} {{ {', '.join(parts)} }}).{field}"
 
-    def _structs_with_methods(self) -> list[StructSpec]:
-        return [s for s in self.structs if s.methods]
+    def _callable_methods(self, spec: StructSpec) -> list[MethodSpec]:
+        # A `&!self` method requires an lvalue receiver with a mutable root.
+        # The fuzz currently uses struct-literal receivers (rvalues), so we
+        # filter those methods out at call sites; their definitions still
+        # exercise the compiler.
+        return [m for m in spec.methods if not m.self_mut]
+
+    def _structs_with_callable_methods(self) -> list[StructSpec]:
+        return [s for s in self.structs if self._callable_methods(s)]
 
     def _gen_method_call(self) -> str:
-        candidates = self._structs_with_methods()
+        candidates = self._structs_with_callable_methods()
         spec = self.rng.choice(candidates)
-        method = self.rng.choice(spec.methods)
+        method = self.rng.choice(self._callable_methods(spec))
         if not method.has_self:
             return f"{spec.name}.{method.name}()"
         parts = [f"{name}: {self._gen_arith_atom()}" for name in spec.fields]
@@ -243,7 +252,7 @@ class ProgramGenerator:
         if self.structs:
             population += ["struct_literal", "field_access"]
             weights += [8, 8]
-        if self._structs_with_methods():
+        if self._structs_with_callable_methods():
             population += ["method_call"]
             weights += [10]
 

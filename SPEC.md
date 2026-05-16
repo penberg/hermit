@@ -299,6 +299,10 @@ The left-hand side is an _lvalue_: an identifier, or a chain of field accesses r
 
 `let` bindings, value parameters, and the `&self` receiver of an instance method are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
 
+The bare receiver name `self` is not itself assignable, even with a `&!self` receiver; only fields reachable from it.
+
+Calling an instance method declared with a `&!self` receiver follows the same rule: the receiver expression of the call must have a mutable root. Calling a `&!self` method on a `let` binding, a value parameter, a `&self` receiver, or any other non-lvalue (a struct literal, a call result) is a compile error.
+
 ### If statement
 
 An `if` statement evaluates a condition and executes the first block when the condition is non-zero. An optional `else` clause provides the alternative block:

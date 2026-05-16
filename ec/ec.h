@@ -5,6 +5,11 @@
 #include <stdio.h>
 
 #define MAX_IDENT_LEN 64
+/*
+ * Headroom for mangled local names ("<ident>__l<id>") so two shadowed
+ * bindings with long source names don't collide after snprintf truncation.
+ */
+#define MAX_C_NAME_LEN (MAX_IDENT_LEN + 32)
 #define MAX_STRING_LEN 1024
 #define MAX_ARGS 16
 #define MAX_FIELDS 64
@@ -167,12 +172,11 @@ enum statement_type {
 	STMT_EXPRESSION,
 };
 
-struct let_statement {
-	char name[MAX_IDENT_LEN];
-	struct expression *initializer;
-};
-
-struct var_statement {
+/*
+ * Shared body for let and var declarations — they differ only in mutability,
+ * which is encoded by the enclosing statement's `type` (STMT_LET vs STMT_VAR).
+ */
+struct binding_statement {
 	char name[MAX_IDENT_LEN];
 	struct expression *initializer;
 };
@@ -180,6 +184,7 @@ struct var_statement {
 struct assign_statement {
 	struct expression *lhs;
 	struct expression *rhs;
+	int line;
 };
 
 struct expression_statement {
@@ -225,8 +230,7 @@ struct statement {
 	int type;
 	struct statement *next;
 	union {
-		struct let_statement let_statement;
-		struct var_statement var_statement;
+		struct binding_statement binding_statement;
 		struct assign_statement assign_statement;
 		struct if_statement if_statement;
 		struct match_statement match_statement;

@@ -127,10 +127,8 @@ void statement__delete(struct statement *stmt)
 {
 	switch (stmt->type) {
 	case STMT_LET:
-		expression__delete(stmt->let_statement.initializer);
-		break;
 	case STMT_VAR:
-		expression__delete(stmt->var_statement.initializer);
+		expression__delete(stmt->binding_statement.initializer);
 		break;
 	case STMT_ASSIGN:
 		expression__delete(stmt->assign_statement.lhs);

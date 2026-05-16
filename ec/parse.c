@@ -1062,78 +1062,47 @@ static struct expression *parse_expression(struct parser *parser)
 	return parse_logical_or(parser);
 }
 
-static struct statement *parse_let_statement(struct parser *parser)
+/*
+ * Parses `<keyword> ident '=' expression` for both `let` and `var`. The two
+ * forms share the same body shape; their difference is whether the binding
+ * is immutable (`let`, STMT_LET) or mutable (`var`, STMT_VAR).
+ */
+static struct statement *parse_binding(struct parser *parser, int stmt_type, const char *keyword)
 {
 	struct statement *stmt = statement__new();
-	stmt->type = STMT_LET;
+	stmt->type = stmt_type;
 	stmt->next = NULL;
+
+	char ident_msg[64];
+	snprintf(ident_msg, sizeof(ident_msg), "expected identifier after '%s'", keyword);
+	char invalid_msg[64];
+	snprintf(invalid_msg, sizeof(invalid_msg), "invalid identifier in %s declaration", keyword);
+	char equals_msg[64];
+	snprintf(equals_msg, sizeof(equals_msg), "expected '=' in %s declaration", keyword);
 
 	struct token name;
 	if (!parser_next(parser, &name)) {
-		parse_error(parser, NULL, "expected identifier after 'let'");
+		parse_error(parser, NULL, ident_msg);
 	}
 	if (name.type != TOKEN_IDENT) {
-		parse_error(parser, &name, "expected identifier after 'let'");
+		parse_error(parser, &name, ident_msg);
 	}
 	if (is_reserved_ident(name.value)) {
-		parse_error(parser, &name, "invalid identifier in let declaration");
+		parse_error(parser, &name, invalid_msg);
 	}
-	strncpy(stmt->let_statement.name, name.value, MAX_IDENT_LEN - 1);
-	stmt->let_statement.name[MAX_IDENT_LEN - 1] = '\0';
+	strncpy(stmt->binding_statement.name, name.value, MAX_IDENT_LEN - 1);
+	stmt->binding_statement.name[MAX_IDENT_LEN - 1] = '\0';
 
 	struct token equals;
 	if (!parser_next(parser, &equals)) {
-		parse_error(parser, NULL, "expected '=' in let declaration");
+		parse_error(parser, NULL, equals_msg);
 	}
 	if (!token_is_op(&equals, "=")) {
-		parse_error(parser, &equals, "expected '=' in let declaration");
+		parse_error(parser, &equals, equals_msg);
 	}
 
-	stmt->let_statement.initializer = parse_expression(parser);
-	if (!stmt->let_statement.initializer) {
-		parse_error(parser, NULL, "expected initializer expression");
-	}
-
-	struct token token;
-	if (!parser_peek(parser, &token)) {
-		return stmt;
-	}
-	if (token_is_op(&token, ";")) {
-		parser_next(parser, &token);
-	}
-
-	return stmt;
-}
-
-static struct statement *parse_var_statement(struct parser *parser)
-{
-	struct statement *stmt = statement__new();
-	stmt->type = STMT_VAR;
-	stmt->next = NULL;
-
-	struct token name;
-	if (!parser_next(parser, &name)) {
-		parse_error(parser, NULL, "expected identifier after 'var'");
-	}
-	if (name.type != TOKEN_IDENT) {
-		parse_error(parser, &name, "expected identifier after 'var'");
-	}
-	if (is_reserved_ident(name.value)) {
-		parse_error(parser, &name, "invalid identifier in var declaration");
-	}
-	strncpy(stmt->var_statement.name, name.value, MAX_IDENT_LEN - 1);
-	stmt->var_statement.name[MAX_IDENT_LEN - 1] = '\0';
-
-	struct token equals;
-	if (!parser_next(parser, &equals)) {
-		parse_error(parser, NULL, "expected '=' in var declaration");
-	}
-	if (!token_is_op(&equals, "=")) {
-		parse_error(parser, &equals, "expected '=' in var declaration");
-	}
-
-	stmt->var_statement.initializer = parse_expression(parser);
-	if (!stmt->var_statement.initializer) {
+	stmt->binding_statement.initializer = parse_expression(parser);
+	if (!stmt->binding_statement.initializer) {
 		parse_error(parser, NULL, "expected initializer expression");
 	}
 
@@ -1369,10 +1338,10 @@ static struct statement *parse_statement(struct parser *parser)
 	}
 
 	if (token_is_ident(&first, "let")) {
-		return parse_let_statement(parser);
+		return parse_binding(parser, STMT_LET, "let");
 	}
 	if (token_is_ident(&first, "var")) {
-		return parse_var_statement(parser);
+		return parse_binding(parser, STMT_VAR, "var");
 	}
 	if (token_is_ident(&first, "if")) {
 		return parse_if_statement(parser);
@@ -1393,6 +1362,7 @@ static struct statement *parse_statement(struct parser *parser)
 
 	struct token maybe_eq;
 	if (parser_peek(parser, &maybe_eq) && token_is_op(&maybe_eq, "=")) {
+		int eq_line = maybe_eq.line;
 		parser_next(parser, &maybe_eq);
 		struct expression *rhs = parse_expression(parser);
 		if (!rhs) {
@@ -1403,6 +1373,7 @@ static struct statement *parse_statement(struct parser *parser)
 		stmt->next = NULL;
 		stmt->assign_statement.lhs = expr;
 		stmt->assign_statement.rhs = rhs;
+		stmt->assign_statement.line = eq_line;
 
 		struct token semi;
 		if (parser_peek(parser, &semi) && token_is_op(&semi, ";")) {
@@ -1629,22 +1600,24 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	if (token_is_op(&peek, "&")) {
 		parser_next(parser, &peek);
 
-		/* `&!self` is a mutable borrow. The `!` here lives between
-		 * `&` and `self` so it can't be confused with logical-not in
-		 * an expression — receiver position is the only place it
-		 * appears. */
+		/* `&!self` is a mutable borrow. `&`, `!`, and `self` are three
+		 * separate tokens here — whitespace between them is technically
+		 * accepted (`& ! self` parses). That's harmless: this is the
+		 * only place in the grammar where `&` can appear in a method
+		 * header, and the `!` after `&` is unambiguous (logical-not
+		 * lives only in expression position). */
 		struct token maybe_bang;
 		if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
 			parser_next(parser, &maybe_bang);
 			func->self_mut = true;
 		}
 
+		const char *expected_after = func->self_mut ? "expected 'self' after '&!'"
+		                                            : "expected 'self' after '&'";
 		struct token self_tok;
 		if (!parser_next(parser, &self_tok) || self_tok.type != TOKEN_IDENT ||
 		    strcmp(self_tok.value, "self") != 0) {
-			parse_error(parser, &self_tok,
-			            func->self_mut ? "expected 'self' after '&!'"
-			                           : "expected 'self' after '&'");
+			parse_error(parser, &self_tok, expected_after);
 		}
 		func->has_self = true;
 
