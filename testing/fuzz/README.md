@@ -5,6 +5,8 @@
 It generates random Emerald modules using only the supported subset:
 
 - `fn name() { ... }`
+- `let` and `var` declarations (with shadowing)
+- assignment statements (targeting var-bound names)
 - expression statements
 - identifier expressions
 - string literal expressions
@@ -13,6 +15,9 @@ It generates random Emerald modules using only the supported subset:
 - arithmetic expressions (`+`, `-`, `*`, `/`, `%`, unary `+`/`-`)
 - logical expressions (`!`, `&&`, `||`)
 - call expressions
+- structs with fields and methods (type methods, `&self`, and `&!self` mutating methods)
+- struct literal and field-access expressions
+- method-call expressions
 
 ## Usage
 

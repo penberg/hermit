@@ -6,12 +6,15 @@ This intentionally targets only the currently implemented Emerald subset:
   - top-level struct declarations with primitive fields
   - top-level fn declarations with no params
   - block bodies
+  - let and var declarations (with shadowing)
+  - assignment statements (to var-bound names)
   - expression statements
   - identifiers, string literals, integer literals, boolean literals, call expressions
   - arithmetic expressions: unary +/-, binary + - * / %
   - logical expressions: !, &&, ||
   - struct literal expressions and field-access expressions
   - type methods (S.m()) and instance methods (s.m()) on structs
+  - mutating instance methods with &!self receivers
 """
 
 from __future__ import annotations
@@ -81,6 +84,7 @@ class FunctionSpec:
 class MethodSpec:
     name: str
     has_self: bool
+    self_mut: bool = False
 
 
 @dataclass
@@ -88,6 +92,33 @@ class StructSpec:
     name: str
     fields: list[str]
     methods: list[MethodSpec]
+
+
+@dataclass
+class FuncScope:
+    """Per-function name scope tracked while generating statements.
+
+    `let_names` and `var_names` hold the user-defined locals introduced by
+    earlier statements in this function. They may both contain the same
+    surface name (last write wins under shadowing); we only need their
+    union for "what can I reference?" and `var_names` specifically for
+    "what can I assign to?".
+    """
+    let_names: list[str]
+    var_names: list[str]
+    next_id: int
+
+    @classmethod
+    def empty(cls) -> "FuncScope":
+        return cls(let_names=[], var_names=[], next_id=0)
+
+    def fresh_name(self) -> str:
+        name = f"v{self.next_id}"
+        self.next_id += 1
+        return name
+
+    def all_names(self) -> list[str]:
+        return self.let_names + self.var_names
 
 
 class ProgramGenerator:
@@ -110,19 +141,22 @@ class ProgramGenerator:
     def _gen_nonzero_small_int(self) -> str:
         return str(self.rng.randint(1, 9))
 
-    def _gen_arith_atom(self) -> str:
-        kind = self.rng.choices(
-            population=["small", "literal"],
-            weights=[60, 40],
-            k=1,
-        )[0]
+    def _gen_arith_atom(self, scope: FuncScope | None = None) -> str:
+        population = ["small", "literal"]
+        weights = [60, 40]
+        if scope is not None and scope.all_names():
+            population.append("ident")
+            weights.append(30)
+        kind = self.rng.choices(population=population, weights=weights, k=1)[0]
         if kind == "small":
             return str(self.rng.randint(0, 9))
-        return random_integer_literal(self.rng)
+        if kind == "literal":
+            return random_integer_literal(self.rng)
+        return self.rng.choice(scope.all_names())
 
-    def _gen_arith_expr(self, depth: int = 0) -> str:
+    def _gen_arith_expr(self, depth: int = 0, scope: FuncScope | None = None) -> str:
         if depth >= 2:
-            return self._gen_arith_atom()
+            return self._gen_arith_atom(scope)
 
         kind = self.rng.choices(
             population=["atom", "unary", "binary"],
@@ -131,21 +165,21 @@ class ProgramGenerator:
         )[0]
 
         if kind == "atom":
-            return self._gen_arith_atom()
+            return self._gen_arith_atom(scope)
         if kind == "unary":
             op = "+" if self.rng.random() < 0.5 else "-"
-            return f"{op}({self._gen_arith_expr(depth + 1)})"
+            return f"{op}({self._gen_arith_expr(depth + 1, scope)})"
 
         op = self.rng.choice(["+", "-", "*", "/", "%"])
-        left = self._gen_arith_expr(depth + 1)
+        left = self._gen_arith_expr(depth + 1, scope)
         if op in ["/", "%"]:
             # Keep rhs simple and non-zero to avoid undefined behavior.
             right = self._gen_nonzero_small_int()
         else:
-            right = self._gen_arith_expr(depth + 1)
+            right = self._gen_arith_expr(depth + 1, scope)
         return f"({left} {op} {right})"
 
-    def _gen_logical_atom(self) -> str:
+    def _gen_logical_atom(self, scope: FuncScope | None = None) -> str:
         kind = self.rng.choices(
             population=["bool", "int", "arith"],
             weights=[60, 20, 20],
@@ -154,13 +188,13 @@ class ProgramGenerator:
         if kind == "bool":
             return random_bool_literal(self.rng)
         if kind == "arith":
-            return self._gen_arith_expr()
+            return self._gen_arith_expr(scope=scope)
         # Keep integer atoms simple for truthiness checks.
         return str(self.rng.randint(0, 3))
 
-    def _gen_logical_expr(self, depth: int = 0) -> str:
+    def _gen_logical_expr(self, depth: int = 0, scope: FuncScope | None = None) -> str:
         if depth >= 2:
-            return self._gen_logical_atom()
+            return self._gen_logical_atom(scope)
 
         kind = self.rng.choices(
             population=["atom", "unary", "binary"],
@@ -169,14 +203,14 @@ class ProgramGenerator:
         )[0]
 
         if kind == "atom":
-            return self._gen_logical_atom()
+            return self._gen_logical_atom(scope)
         if kind == "unary":
-            operand = self._gen_logical_expr(depth + 1)
+            operand = self._gen_logical_expr(depth + 1, scope)
             return f"!({operand})"
 
         op = "&&" if self.rng.random() < 0.5 else "||"
-        left = self._gen_logical_expr(depth + 1)
-        right = self._gen_logical_expr(depth + 1)
+        left = self._gen_logical_expr(depth + 1, scope)
+        right = self._gen_logical_expr(depth + 1, scope)
         return f"({left} {op} {right})"
 
     def _gen_struct_literal(self) -> str:
@@ -202,7 +236,8 @@ class ProgramGenerator:
         parts = [f"{name}: {self._gen_arith_atom()}" for name in spec.fields]
         return f"({spec.name} {{ {', '.join(parts)} }}).{method.name}()"
 
-    def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str]) -> str:
+    def _gen_expr_stmt(self, available_callables: list[str], available_idents: list[str],
+                        scope: FuncScope) -> str:
         population = ["call", "string", "integer", "bool", "arith", "logical", "ident"]
         weights = [42, 12, 12, 7, 7, 10, 10]
         if self.structs:
@@ -223,9 +258,9 @@ class ProgramGenerator:
         elif kind == "bool":
             expr = random_bool_literal(self.rng)
         elif kind == "arith":
-            expr = self._gen_arith_expr()
+            expr = self._gen_arith_expr(scope=scope)
         elif kind == "logical":
-            expr = self._gen_logical_expr()
+            expr = self._gen_logical_expr(scope=scope)
         elif kind == "struct_literal":
             expr = self._gen_struct_literal()
         elif kind == "field_access":
@@ -233,17 +268,53 @@ class ProgramGenerator:
         elif kind == "method_call":
             expr = self._gen_method_call()
         else:
-            # Bare identifier expression statement.
-            # Use only known function identifiers to avoid undeclared symbols.
-            expr = self.rng.choice(available_idents)
+            # Bare identifier expression statement. Prefer in-scope let/var
+            # names if any; otherwise fall back to known function names.
+            pool = scope.all_names() or available_idents
+            expr = self.rng.choice(pool)
 
         # Always terminate with ';' so randomized statement boundaries do not
         # accidentally merge into a postfix call on the next line.
         return expr + ";"
 
+    def _gen_let_stmt(self, scope: FuncScope) -> str:
+        name = scope.fresh_name()
+        rhs = self._gen_arith_expr(scope=scope)
+        scope.let_names.append(name)
+        return f"let {name} = {rhs};"
+
+    def _gen_var_stmt(self, scope: FuncScope) -> str:
+        name = scope.fresh_name()
+        rhs = self._gen_arith_expr(scope=scope)
+        scope.var_names.append(name)
+        return f"var {name} = {rhs};"
+
+    def _gen_assign_stmt(self, scope: FuncScope) -> str:
+        target = self.rng.choice(scope.var_names)
+        rhs = self._gen_arith_expr(scope=scope)
+        return f"{target} = {rhs};"
+
+    def _gen_statement(self, scope: FuncScope, available_callables: list[str],
+                        available_idents: list[str]) -> str:
+        population = ["expr", "let", "var"]
+        weights = [60, 15, 15]
+        if scope.var_names:
+            population.append("assign")
+            weights.append(15)
+        kind = self.rng.choices(population=population, weights=weights, k=1)[0]
+        if kind == "let":
+            return self._gen_let_stmt(scope)
+        if kind == "var":
+            return self._gen_var_stmt(scope)
+        if kind == "assign":
+            return self._gen_assign_stmt(scope)
+        return self._gen_expr_stmt(available_callables, available_idents, scope)
+
     def _gen_function(self, name: str, available_callables: list[str], available_idents: list[str]) -> FunctionSpec:
         stmt_count = self.rng.randint(1, self.max_statements)
-        body = [self._gen_expr_stmt(available_callables, available_idents) for _ in range(stmt_count)]
+        scope = FuncScope.empty()
+        body = [self._gen_statement(scope, available_callables, available_idents)
+                for _ in range(stmt_count)]
         return FunctionSpec(name=name, body=body)
 
     def _gen_structs(self) -> None:
@@ -252,10 +323,11 @@ class ProgramGenerator:
             field_count = self.rng.randint(1, 3)
             fields = [f"f{j}" for j in range(field_count)]
             method_count = self.rng.randint(0, 2)
-            methods = [
-                MethodSpec(name=f"m{j}", has_self=self.rng.random() < 0.5)
-                for j in range(method_count)
-            ]
+            methods = []
+            for j in range(method_count):
+                has_self = self.rng.random() < 0.6
+                self_mut = has_self and fields and self.rng.random() < 0.4
+                methods.append(MethodSpec(name=f"m{j}", has_self=has_self, self_mut=self_mut))
             self.structs.append(StructSpec(name=f"S{i}", fields=fields, methods=methods))
 
     def generate(self) -> str:
@@ -287,7 +359,13 @@ class ProgramGenerator:
             for f in s.fields:
                 lines.append(f"  {f}: u64,")
             for m in s.methods:
-                if m.has_self:
+                if m.has_self and m.self_mut:
+                    field = self.rng.choice(s.fields)
+                    lines.append(f"  fn {m.name}(&!self) -> u64 {{")
+                    lines.append(f"    self.{field} = self.{field} + 1")
+                    lines.append(f"    return self.{field}")
+                    lines.append("  }")
+                elif m.has_self:
                     lines.append(f"  fn {m.name}(&self) -> u64 {{")
                     if s.fields:
                         lines.append(f"    return self.{self.rng.choice(s.fields)}")

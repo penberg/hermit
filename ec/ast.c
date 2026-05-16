@@ -129,6 +129,13 @@ void statement__delete(struct statement *stmt)
 	case STMT_LET:
 		expression__delete(stmt->let_statement.initializer);
 		break;
+	case STMT_VAR:
+		expression__delete(stmt->var_statement.initializer);
+		break;
+	case STMT_ASSIGN:
+		expression__delete(stmt->assign_statement.lhs);
+		expression__delete(stmt->assign_statement.rhs);
+		break;
 	case STMT_IF:
 		expression__delete(stmt->if_statement.condition);
 		statement_list__delete(stmt->if_statement.then_body);

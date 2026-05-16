@@ -1,29 +1,61 @@
 #include "ec.h"
 
+#include <stdio.h>
 #include <string.h>
+
+/*
+ * Binding kinds drive both the mutability check at assignment statements
+ * and the choice of C-side name for the binding (param/self keep their
+ * source name; let/var get a per-function mangled name so same-scope
+ * shadowing is legal C).
+ */
+enum binding_kind {
+	BINDING_LET,
+	BINDING_VAR,
+	BINDING_PARAM,
+	BINDING_SELF_IMMUT,
+	BINDING_SELF_MUT,
+};
 
 struct symbol {
 	char name[MAX_IDENT_LEN];
+	char c_name[MAX_IDENT_LEN];
 	struct type_ref type;
 	bool is_pointer;
+	enum binding_kind kind;
 };
 
 struct emit_ctx {
 	struct module *mod;
 	struct symbol locals[MAX_LOCALS];
 	int nr_locals;
+	int next_local_id;
 };
 
-static void ctx__push(struct emit_ctx *ctx, const char *name, struct type_ref type, bool is_pointer)
+static void ctx__push(struct emit_ctx *ctx, const char *name, const char *c_name,
+                      struct type_ref type, bool is_pointer, enum binding_kind kind)
 {
 	if (ctx->nr_locals >= MAX_LOCALS) {
 		error("too many local symbols");
 	}
-	strncpy(ctx->locals[ctx->nr_locals].name, name, MAX_IDENT_LEN - 1);
-	ctx->locals[ctx->nr_locals].name[MAX_IDENT_LEN - 1] = '\0';
-	ctx->locals[ctx->nr_locals].type = type;
-	ctx->locals[ctx->nr_locals].is_pointer = is_pointer;
+	struct symbol *sym = &ctx->locals[ctx->nr_locals];
+	strncpy(sym->name, name, MAX_IDENT_LEN - 1);
+	sym->name[MAX_IDENT_LEN - 1] = '\0';
+	strncpy(sym->c_name, c_name, MAX_IDENT_LEN - 1);
+	sym->c_name[MAX_IDENT_LEN - 1] = '\0';
+	sym->type = type;
+	sym->is_pointer = is_pointer;
+	sym->kind = kind;
 	ctx->nr_locals++;
+}
+
+/*
+ * Returns a fresh per-function local id used to mangle let/var/match-binding
+ * names so same-scope shadowing produces legal C.
+ */
+static int ctx__next_local_id(struct emit_ctx *ctx)
+{
+	return ctx->next_local_id++;
 }
 
 static struct symbol *ctx__lookup(struct emit_ctx *ctx, const char *name)
@@ -430,15 +462,20 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out)
 {
 	switch (expr->type) {
-	case EXPR_IDENT:
-		if (strcmp(expr->ident_expression.name, "print") == 0) {
+	case EXPR_IDENT: {
+		const char *name = expr->ident_expression.name;
+		if (strcmp(name, "print") == 0) {
 			fprintf(out, "emerald_print");
-		} else if (strcmp(expr->ident_expression.name, "assert") == 0) {
-			fprintf(out, "emerald_assert");
-		} else {
-			fprintf(out, "%s", expr->ident_expression.name);
+			break;
 		}
+		if (strcmp(name, "assert") == 0) {
+			fprintf(out, "emerald_assert");
+			break;
+		}
+		struct symbol *sym = ctx__lookup(ctx, name);
+		fprintf(out, "%s", sym ? sym->c_name : name);
 		break;
+	}
 	case EXPR_STRING:
 		fprintf(out, "\"");
 		for (int i = 0; expr->string_expression.value[i]; i++) {
@@ -581,10 +618,55 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 	case STMT_LET: {
 		struct type_ref t = infer_type(stmt->let_statement.initializer, ctx);
 		bool is_ptr = ident_is_pointer(stmt->let_statement.initializer, ctx);
-		fprintf(out, "__auto_type %s = ", stmt->let_statement.name);
+		char c_name[MAX_IDENT_LEN];
+		snprintf(c_name, MAX_IDENT_LEN, "%s__l%d", stmt->let_statement.name,
+		         ctx__next_local_id(ctx));
+		fprintf(out, "__auto_type %s = ", c_name);
 		emit_expression(stmt->let_statement.initializer, ctx, out);
 		fprintf(out, ";\n");
-		ctx__push(ctx, stmt->let_statement.name, t, is_ptr);
+		ctx__push(ctx, stmt->let_statement.name, c_name, t, is_ptr, BINDING_LET);
+		break;
+	}
+	case STMT_VAR: {
+		struct type_ref t = infer_type(stmt->var_statement.initializer, ctx);
+		bool is_ptr = ident_is_pointer(stmt->var_statement.initializer, ctx);
+		char c_name[MAX_IDENT_LEN];
+		snprintf(c_name, MAX_IDENT_LEN, "%s__l%d", stmt->var_statement.name,
+		         ctx__next_local_id(ctx));
+		fprintf(out, "__auto_type %s = ", c_name);
+		emit_expression(stmt->var_statement.initializer, ctx, out);
+		fprintf(out, ";\n");
+		ctx__push(ctx, stmt->var_statement.name, c_name, t, is_ptr, BINDING_VAR);
+		break;
+	}
+	case STMT_ASSIGN: {
+		struct expression *lhs = stmt->assign_statement.lhs;
+		struct expression *root = lhs;
+		while (root->type == EXPR_FIELD_ACCESS) {
+			root = root->field_access_expression.object;
+		}
+		if (root->type != EXPR_IDENT) {
+			error("left-hand side is not an lvalue");
+		}
+		struct symbol *sym = ctx__lookup(ctx, root->ident_expression.name);
+		if (!sym) {
+			error("left-hand side is not an lvalue");
+		}
+		switch (sym->kind) {
+		case BINDING_LET:
+			error("cannot assign to let binding '%s'", sym->name);
+		case BINDING_PARAM:
+			error("cannot assign to value parameter '%s'", sym->name);
+		case BINDING_SELF_IMMUT:
+			error("cannot assign through immutable '&self' receiver");
+		case BINDING_VAR:
+		case BINDING_SELF_MUT:
+			break;
+		}
+		emit_expression(lhs, ctx, out);
+		fprintf(out, " = ");
+		emit_expression(stmt->assign_statement.rhs, ctx, out);
+		fprintf(out, ";\n");
 		break;
 	}
 	case STMT_IF: {
@@ -721,9 +803,12 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 				for (int k = 0; k < indent + 2; k++) {
 					fprintf(out, "\t");
 				}
+				char binding_c_name[MAX_IDENT_LEN];
+				snprintf(binding_c_name, MAX_IDENT_LEN, "%s__l%d",
+				         b->binding_name, ctx__next_local_id(ctx));
 				fprintf(out, "__auto_type %s = __ec_match%spayload.%s.%s;\n",
-				        b->binding_name, deref, v->name, b->field_name);
-				ctx__push(ctx, b->binding_name, field_type, false);
+				        binding_c_name, deref, v->name, b->field_name);
+				ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
 			}
 
 			for (struct statement *body = arm->body; body; body = body->next) {
@@ -773,16 +858,18 @@ static void emit_function(struct function_decl *func, struct module *mod, FILE *
 	fprintf(out, "\n");
 	fprintf(out, "{\n");
 
-	struct emit_ctx ctx = { .mod = mod, .nr_locals = 0 };
+	struct emit_ctx ctx = { .mod = mod, .nr_locals = 0, .next_local_id = 0 };
 	if (func->has_self) {
 		struct type_ref self_type = {0};
 		self_type.primitive = TYPE_STRUCT;
 		strncpy(self_type.struct_name, func->self_type, MAX_IDENT_LEN - 1);
 		self_type.struct_name[MAX_IDENT_LEN - 1] = '\0';
-		ctx__push(&ctx, "self", self_type, true);
+		ctx__push(&ctx, "self", "self", self_type, true,
+		          func->self_mut ? BINDING_SELF_MUT : BINDING_SELF_IMMUT);
 	}
 	for (int i = 0; i < func->nr_params; i++) {
-		ctx__push(&ctx, func->params[i].name, func->params[i].type, false);
+		ctx__push(&ctx, func->params[i].name, func->params[i].name,
+		          func->params[i].type, false, BINDING_PARAM);
 	}
 
 	struct statement *stmt = func->body;

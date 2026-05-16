@@ -104,7 +104,7 @@ return-type ::=
   '->' type-ref
 ```
 
-A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. Every function except `main` must also declare an explicit return type using `-> type`. The function body is a block statement.
+A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. Every function except `main` must also declare an explicit return type using `-> type`. The function body is a block.
 
 ## Struct declarations
 
@@ -174,7 +174,7 @@ An enum value is constructed by qualifying the variant with the enum name; see [
 A method is a function declared inside a struct or enum body. Methods come in two kinds:
 
 - A _type method_ takes no implicit receiver and is called on the type itself.
-- An _instance method_ takes `&self` as its first parameter and is called on a value of that type.
+- An _instance method_ takes a _receiver_ — `&self` (immutable borrow) or `&!self` (mutable borrow) — as its first parameter and is called on a value of that type.
 
 ```
 method-decl ::=
@@ -185,8 +185,13 @@ type-method-decl ::=
   'fn' identifier '(' parameter-list? ')' return-type? block
 
 instance-method-decl ::=
-  'fn' identifier '(' '&self' (',' parameter-list)? ')' return-type? block
+  'fn' identifier '(' receiver (',' parameter-list)? ')' return-type? block
+
+receiver ::= (one of)
+  '&self'  '&!self'
 ```
+
+The receiver form determines what the method may do with `self`. A `&self` receiver is an _immutable borrow_: the method may read `self` and its fields but may not assign to them. A `&!self` receiver is a _mutable borrow_: the method may also assign to fields reachable from `self`. See [Assignment statement](#assignment-statement).
 
 Method names must be unique within their enclosing type. Inside an enum, a method name must also not collide with any variant name, because both share the `EnumName.identifier` form at the call site.
 
@@ -225,16 +230,24 @@ enum Shape {
 
 A type method is called by qualifying the enclosing type's name with `.` and the method name: `Point.origin()`, `Shape.unit_circle()`. An instance method is called the same way on a value of that type: `p.squared_length()`, `s.area()`. Inside an instance method, `self` refers to the receiver and has the enclosing type. An instance method on an enum may use `match self { ... }` to dispatch on the receiver's variant.
 
-## Statements
+## Block items
 
-A function body is a block. A block is delimited by `{` and `}` and contains zero or more statements; semicolons are not required between them.
+A function body is a block. A block is delimited by `{` and `}` and contains zero or more _block items_; semicolons are not required between them. Each block item is either a local declaration or a statement:
 
 ```
 block ::=
-  '{' statement* '}'
+  '{' block-item* '}'
+
+block-item ::=
+  local-decl
+  statement
+
+local-decl ::=
+  let-decl
+  var-decl
 
 statement ::=
-  let-stmt
+  assign-stmt
   if-stmt
   match-stmt
   return-stmt
@@ -248,14 +261,43 @@ let message = "hello, world!\n"
 print(message)
 ```
 
-### Let statement
+## Local declarations
 
-A let statement binds a name to the value of an expression in the enclosing block:
+### Let and var declarations
+
+A `let` or `var` declaration binds a name to the value of an expression in the enclosing block:
 
 ```
-let-stmt ::=
-  'let' identifier '=' expression
+let-decl ::= 'let' identifier '=' expression
+var-decl ::= 'var' identifier '=' expression
 ```
+
+A `let` binding is _immutable_: its value never changes after introduction. The name cannot appear on the left-hand side of an [assignment](#assignment-statement), and no field reachable from a let-bound value may be assigned.
+
+A `var` binding is _mutable_: the name and the fields reachable from it may be reassigned.
+
+A `let` or `var` may reuse a name already in scope; the new declaration _shadows_ the previous one for the rest of the enclosing block. A `let` may shadow a `var` and a `var` may shadow a `let`. The shadowed value remains alive — it simply becomes inaccessible by name. All bindings declared in a block are released at the block's exit in reverse declaration order, regardless of shadowing.
+
+## Statements
+
+### Assignment statement
+
+An assignment statement updates the storage named by its left-hand side:
+
+```
+assign-stmt ::= lvalue '=' expression
+
+lvalue ::=
+  identifier
+  lvalue '.' identifier
+```
+
+The left-hand side is an _lvalue_: an identifier, or a chain of field accesses rooted at an identifier. The assignment is permitted only when the root identifier names a _mutable_ binding. The mutable bindings are:
+
+- a `var` binding,
+- the `&!self` receiver of an instance method.
+
+`let` bindings, value parameters, and the `&self` receiver of an instance method are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
 
 ### If statement
 
@@ -526,7 +568,10 @@ type-method-decl ::=
   'fn' identifier '(' parameter-list? ')' return-type? block
 
 instance-method-decl ::=
-  'fn' identifier '(' '&self' (',' parameter-list)? ')' return-type? block
+  'fn' identifier '(' receiver (',' parameter-list)? ')' return-type? block
+
+receiver ::= (one of)
+  '&self'  '&!self'
 
 type-ref ::=
   primitive-type
@@ -551,17 +596,35 @@ c-abi-name ::= (one of)
   Float Double
 
 block ::=
-  '{' statement* '}'
+  '{' block-item* '}'
+
+block-item ::=
+  local-decl
+  statement
+
+local-decl ::=
+  let-decl
+  var-decl
+
+let-decl ::=
+  'let' identifier '=' expression
+
+var-decl ::=
+  'var' identifier '=' expression
 
 statement ::=
-  let-stmt
+  assign-stmt
   if-stmt
   match-stmt
   return-stmt
   expression-stmt
 
-let-stmt ::=
-  'let' identifier '=' expression
+assign-stmt ::=
+  lvalue '=' expression
+
+lvalue ::=
+  identifier
+  lvalue '.' identifier
 
 if-stmt ::=
   'if' expression block
