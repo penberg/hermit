@@ -1,6 +1,6 @@
 <div align="center">
   <img src=".github/assets/hero.png" width="600" />
-  <h1>The Hermit Programming Language</h1>
+  <h1>Hermit</h1>
 </div>
 
 ## 🎯 Mission
