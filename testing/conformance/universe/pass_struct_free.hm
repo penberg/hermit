@@ -1,0 +1,14 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: free struct
+
+struct Point : Free {
+  x: i32,
+  y: i32,
+}
+
+fn main() {
+  let p = Point { x: 3, y: 4 }
+  assert(p.x == 3)
+  assert(p.y == 4)
+  print("free struct\n")
+}

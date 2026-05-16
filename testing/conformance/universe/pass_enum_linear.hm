@@ -1,0 +1,16 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: linear enum
+
+enum Resource : Linear {
+  File   { fd: i32 },
+  Socket { sock: i32 },
+}
+
+fn main() {
+  let r = Resource.File { fd: 3 }
+  match r {
+    File   { fd }   => { assert(fd == 3) }
+    Socket { sock } => { assert(sock == 0) }
+  }
+  print("linear enum\n")
+}

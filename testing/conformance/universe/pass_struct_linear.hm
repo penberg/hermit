@@ -1,0 +1,12 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: linear struct
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  let h = Handle { fd: 7 }
+  assert(h.fd == 7)
+  print("linear struct\n")
+}

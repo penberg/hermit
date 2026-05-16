@@ -1,0 +1,11 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected 'Free' or 'Linear' after ':'
+// CHECK: exit=1
+
+struct Bad : Affine {
+  x: i32,
+}
+
+fn main() {
+  print("never\n")
+}

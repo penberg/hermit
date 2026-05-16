@@ -4,6 +4,16 @@ This document specifies the Hermit programming language.
 
 ## Types
 
+Every Hermit type belongs to exactly one of two _universes_: `Free` or `Linear`. The universe is a property of the type, not of individual values.
+
+The primitive types and the C ABI types are `Free`. A user-defined struct or enum is `Free` if every field has a `Free` type, and `Linear` if any field has a `Linear` type. This rule is _viral_: a type that contains a `Linear` field is itself `Linear`.
+
+A struct or enum may carry an explicit _universe annotation_; see [Struct declarations](#struct-declarations) and [Enum declarations](#enum-declarations) for the grammar. `: Linear` forces the type to be `Linear` regardless of its field contents. `: Free` is a no-op if no field is `Linear`; if any field is `Linear`, `: Free` is a compile error.
+
+No built-in type is `Linear`. `Linear` types arise only through an explicit `: Linear` annotation on a user-defined type, or virally from a user-defined type that contains such a type. The rules that govern move/copy semantics, consumption, and drop for `Linear` values are not yet specified; the universe is tracked but its semantic consequences are deferred to a later revision.
+
+### Type references
+
 A type annotation appears in a parameter declaration, a return type, or a struct field declaration. A type reference denotes a primitive type, a C ABI type, or a user-defined struct type:
 
 ```
@@ -112,7 +122,13 @@ A struct declaration introduces a user-defined aggregate type at module scope. I
 
 ```
 struct-decl ::=
-  'struct' identifier '{' field-list? method-decl* '}'
+  'struct' identifier universe-annotation? '{' field-list? method-decl* '}'
+
+universe-annotation ::=
+  ':' kind
+
+kind ::= (one of)
+  Free Linear
 
 field-list ::=
   field-decl
@@ -125,6 +141,8 @@ field-decl ::=
 
 A struct body contains zero or more field declarations followed by zero or more method declarations; methods are described under [Methods](#methods). Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct or enum types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. A trailing comma is permitted after the last field.
 
+The optional `universe-annotation` declares the struct's universe (see [Types](#types)): `: Linear` forces the struct to be `Linear`; `: Free` is rejected if any field is `Linear`. Without an annotation the universe is inferred from the fields.
+
 A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if`; parenthesize the expression when one is required there.
 
 Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value.
@@ -135,7 +153,7 @@ An enum declaration introduces a tagged union type at module scope. It has the f
 
 ```
 enum-decl ::=
-  'enum' identifier '{' variant-decl-list? method-decl* '}'
+  'enum' identifier universe-annotation? '{' variant-decl-list? method-decl* '}'
 
 variant-decl-list ::=
   variant-decl
@@ -148,6 +166,8 @@ variant-decl ::=
 ```
 
 An enum is a disjoint union of named _variants_. A variant is either a _unit variant_ (no payload) or a _record variant_ (a named payload field list with the same grammar as a struct's field list). Variant names must be unique within an enum. A trailing comma is permitted after the last variant.
+
+The optional `universe-annotation` declares the enum's universe under the same rules as for structs: `: Linear` forces the enum to be `Linear`; `: Free` is rejected if any variant payload field has a `Linear` type. Without an annotation the universe is inferred from the variant payload fields.
 
 An enum body may include zero or more method declarations after its variants; methods are described under [Methods](#methods).
 
@@ -542,7 +562,13 @@ return-type ::=
   '->' type-ref
 
 struct-decl ::=
-  'struct' identifier '{' field-list? method-decl* '}'
+  'struct' identifier universe-annotation? '{' field-list? method-decl* '}'
+
+universe-annotation ::=
+  ':' kind
+
+kind ::= (one of)
+  Free Linear
 
 field-list ::=
   field-decl
@@ -553,7 +579,7 @@ field-decl ::=
   identifier ':' type-ref
 
 enum-decl ::=
-  'enum' identifier '{' variant-decl-list? method-decl* '}'
+  'enum' identifier universe-annotation? '{' variant-decl-list? method-decl* '}'
 
 variant-decl-list ::=
   variant-decl

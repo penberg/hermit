@@ -1662,6 +1662,28 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	return func;
 }
 
+static void parse_universe_annotation(struct parser *parser, struct type_decl *t)
+{
+	struct token peek;
+	if (!parser_peek(parser, &peek) || !token_is_op(&peek, ":")) {
+		return;
+	}
+	parser_next(parser, &peek);
+
+	struct token kind;
+	if (!parser_next(parser, &kind) || kind.type != TOKEN_IDENT) {
+		parse_error(parser, &kind, "expected 'Free' or 'Linear' after ':'");
+	}
+	if (strcmp(kind.value, "Free") == 0) {
+		t->universe = UNIV_FREE;
+	} else if (strcmp(kind.value, "Linear") == 0) {
+		t->universe = UNIV_LINEAR;
+	} else {
+		parse_error(parser, &kind, "expected 'Free' or 'Linear' after ':'");
+	}
+	t->universe_explicit = true;
+}
+
 static struct type_decl *parse_struct_decl(struct parser *parser)
 {
 	struct type_decl *t = type_decl__new();
@@ -1678,6 +1700,8 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	}
 	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
 	t->name[MAX_IDENT_LEN - 1] = '\0';
+
+	parse_universe_annotation(parser, t);
 
 	struct token open;
 	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
@@ -1785,6 +1809,8 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	}
 	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
 	t->name[MAX_IDENT_LEN - 1] = '\0';
+
+	parse_universe_annotation(parser, t);
 
 	struct token open;
 	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {

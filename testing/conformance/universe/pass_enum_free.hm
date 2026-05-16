@@ -1,0 +1,19 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: free enum
+
+enum Direction : Free {
+  North,
+  South,
+  East,
+  West,
+}
+
+fn main() {
+  let d = Direction.North
+  match d {
+    North => { print("free enum\n") }
+    South => { print("nope\n") }
+    East  => { print("nope\n") }
+    West  => { print("nope\n") }
+  }
+}

@@ -278,9 +278,16 @@ enum type_kind {
 	TYPE_KIND_ENUM,
 };
 
+enum universe {
+	UNIV_FREE,
+	UNIV_LINEAR,
+};
+
 struct type_decl {
 	char name[MAX_IDENT_LEN];
 	enum type_kind kind;
+	enum universe universe;
+	bool universe_explicit;
 	int nr_variants;
 	struct variant_decl variants[MAX_VARIANTS];
 	int nr_methods;
