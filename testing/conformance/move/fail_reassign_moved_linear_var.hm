@@ -1,0 +1,20 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot assign to Linear binding
+// CHECK: exit=1
+//
+// Reassigning a Linear `var` is always a compile error, even when the
+// previous value has already been moved. The diagnostic must name the
+// real rule (cannot reassign), not the incidental moved-name.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  var h = Handle { fd: 1 }
+  let g = h
+  // ERROR: cannot assign to Linear binding (not: use of moved value).
+  h = Handle { fd: 2 }
+  assert(h.fd == 2)
+  assert(g.fd == 1)
+}

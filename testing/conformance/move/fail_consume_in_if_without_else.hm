@@ -1,0 +1,25 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: if without else
+// CHECK: exit=1
+//
+// `if cond { consume h }` without an else may not run the branch, so
+// the binding would still be live on the fall-through path. The error
+// must be worded for the no-else case specifically.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn take(h: Handle) -> i32 {
+  return h.fd
+}
+
+fn main() {
+  let h = Handle { fd: 9 }
+  let cond = true
+  // ERROR: consuming h in an if without else.
+  if cond {
+    assert(take(h) == 9)
+  }
+  print("never\n")
+}

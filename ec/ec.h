@@ -145,6 +145,8 @@ struct field_access_expression {
 
 struct expression {
 	int type;
+	int line;
+	int column;
 	union {
 		struct ident_expression ident_expression;
 		struct string_expression string_expression;
@@ -228,6 +230,8 @@ struct function_param {
 
 struct statement {
 	int type;
+	int line;
+	int column;
 	struct statement *next;
 	union {
 		struct binding_statement binding_statement;
@@ -244,6 +248,7 @@ void statement__delete(struct statement *stmt);
 
 struct function_decl {
 	char name[MAX_IDENT_LEN];
+	char path[256];
 	int nr_params;
 	struct function_param params[MAX_ARGS];
 	struct type_ref return_type;
@@ -285,6 +290,7 @@ enum universe {
 
 struct type_decl {
 	char name[MAX_IDENT_LEN];
+	char path[256];
 	enum type_kind kind;
 	enum universe universe;
 	bool universe_explicit;
@@ -324,6 +330,12 @@ bool module__has_type(struct module *mod, const char *name);
 /* ======================================================================== */
 
 struct module *parse(struct stream *stream);
+
+/* ======================================================================== */
+/* Checker                                                                  */
+/* ======================================================================== */
+
+void check_module(struct module *mod);
 
 /* ======================================================================== */
 /* Emitter                                                                  */

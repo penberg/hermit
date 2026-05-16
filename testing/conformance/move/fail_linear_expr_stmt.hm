@@ -1,0 +1,20 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: discard
+// CHECK: exit=1
+//
+// A bare expression statement whose result has Linear type silently
+// discards the value and is a compile error.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn make() -> Handle {
+  return Handle { fd: 0 }
+}
+
+fn main() {
+  // ERROR: discarding a Linear result.
+  make()
+  print("never\n")
+}

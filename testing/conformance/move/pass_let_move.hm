@@ -1,0 +1,20 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: let move ok
+//
+// `let g = h` moves the Linear value out of h; the new name g owns it,
+// and h is no longer accessible.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn take(h: Handle) -> i32 {
+  return h.fd
+}
+
+fn main() {
+  let h = Handle { fd: 7 }
+  let g = h
+  assert(take(g) == 7)
+  print("let move ok\n")
+}

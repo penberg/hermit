@@ -1,0 +1,21 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear field
+// CHECK: exit=1
+//
+// Reading a Linear field via `.` is a compile error; use `match` to
+// destructure instead.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+struct Owner : Linear {
+  h: Handle,
+}
+
+fn main() {
+  let o = Owner { h: Handle { fd: 4 } }
+  // ERROR: o.h is a Linear field; cannot project by `.`.
+  let h = o.h
+  assert(h.fd == 4)
+}

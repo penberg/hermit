@@ -1,0 +1,24 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: borrowed 'self'
+// CHECK: exit=1
+//
+// `match` consumes a Linear subject. A borrowed `self` cannot be the
+// subject of a destructuring match.
+
+enum Resource : Linear {
+  Local  { fd: i32 },
+  Remote { id: i32 },
+
+  fn fd(&self) -> i32 {
+    // ERROR: cannot match-consume borrowed self.
+    match self {
+      Local  { fd } => { return fd }
+      Remote { id } => { return id }
+    }
+  }
+}
+
+fn main() {
+  let r = Resource.Local { fd: 1 }
+  assert(r.fd() == 1)
+}

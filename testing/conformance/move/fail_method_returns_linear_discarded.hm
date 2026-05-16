@@ -1,0 +1,26 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: discard
+// CHECK: exit=1
+//
+// A method call whose return type is Linear must be bound or otherwise
+// consumed. Discarding it as a bare expression statement is a compile
+// error, exactly as it is for free functions.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+struct Maker {
+  seed: i32,
+
+  fn forge(&self) -> Handle {
+    return Handle { fd: self.seed }
+  }
+}
+
+fn main() {
+  let m = Maker { seed: 4 }
+  // ERROR: discarding a Linear result returned by a method.
+  m.forge()
+  print("never\n")
+}

@@ -1,0 +1,12 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: imported_linear_helper.hm
+// CHECK: exit=1
+//
+// A linearity error inside an imported file must be reported against
+// that file's path, not the root file's path.
+
+import imported_linear_helper
+
+fn main() {
+  print("never\n")
+}

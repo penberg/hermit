@@ -1,0 +1,11 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: requires a Linear value
+// CHECK: exit=1
+//
+// drop() is for Linear values only. Calling it on a Free value is a
+// compile error.
+
+fn main() {
+  // ERROR: drop() requires a Linear value.
+  drop(5)
+}

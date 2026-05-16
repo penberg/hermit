@@ -1,0 +1,27 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: moved
+// CHECK: exit=1
+//
+// An unannotated struct that contains a Linear field is itself Linear
+// (viral inference). Use-after-move on a value of such a type must be
+// rejected exactly as for an explicitly-Linear struct.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+struct Wrapper {
+  h: Handle,
+  tag: i32,
+}
+
+fn take(w: Wrapper) -> i32 {
+  return w.tag
+}
+
+fn main() {
+  let w = Wrapper { h: Handle { fd: 1 }, tag: 9 }
+  let v = w
+  // ERROR: w was moved into v; Wrapper is Linear by inference.
+  assert(take(w) == 9)
+}

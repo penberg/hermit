@@ -1,0 +1,27 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: branch drop ok
+//
+// `drop(h)` is a consuming operation; using it in only one arm of an
+// if/else is the same as consuming `h` in only that arm — both arms
+// must consume the binding consistently. Here we drop in one arm and
+// move out via a function call in the other, so the binding is
+// consumed in both.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn take(h: Handle) -> i32 {
+  return h.fd
+}
+
+fn main() {
+  let h = Handle { fd: 9 }
+  let cond = true
+  if cond {
+    drop(h)
+  } else {
+    assert(take(h) == 9)
+  }
+  print("branch drop ok\n")
+}

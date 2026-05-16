@@ -1,0 +1,27 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: match consume ok
+//
+// `match` on a Linear subject consumes it; each arm's payload binding
+// owns its field. The subject is dead after the statement.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+enum Resource : Linear {
+  Local  { h: Handle },
+  Remote { id: i32 },
+}
+
+fn fd_of(r: Resource) -> i32 {
+  match r {
+    Local  { h }  => { return h.fd }
+    Remote { id } => { return id }
+  }
+}
+
+fn main() {
+  let r = Resource.Local { h: Handle { fd: 42 } }
+  assert(fd_of(r) == 42)
+  print("match consume ok\n")
+}

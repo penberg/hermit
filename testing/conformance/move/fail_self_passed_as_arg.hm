@@ -1,0 +1,24 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: borrowed 'self'
+// CHECK: exit=1
+//
+// Passing `self` to a function that takes its type by value would
+// consume the borrow; not allowed.
+
+struct Handle : Linear {
+  fd: i32,
+
+  fn give(&self) -> i32 {
+    // ERROR: cannot move borrowed self into take().
+    return take(self)
+  }
+}
+
+fn take(h: Handle) -> i32 {
+  return h.fd
+}
+
+fn main() {
+  let h = Handle { fd: 1 }
+  assert(h.give() == 1)
+}

@@ -10,7 +10,50 @@ The primitive types and the C ABI types are `Free`. A user-defined struct or enu
 
 A struct or enum may carry an explicit _universe annotation_; see [Struct declarations](#struct-declarations) and [Enum declarations](#enum-declarations) for the grammar. `: Linear` forces the type to be `Linear` regardless of its field contents. `: Free` is a no-op if no field is `Linear`; if any field is `Linear`, `: Free` is a compile error.
 
-No built-in type is `Linear`. `Linear` types arise only through an explicit `: Linear` annotation on a user-defined type, or virally from a user-defined type that contains such a type. The rules that govern move/copy semantics, consumption, and drop for `Linear` values are not yet specified; the universe is tracked but its semantic consequences are deferred to a later revision.
+No built-in type is `Linear`. `Linear` types arise only through an explicit `: Linear` annotation on a user-defined type, or virally from a user-defined type that contains such a type. The rules that govern move semantics, consumption, and drop for `Linear` values are given under [Move semantics for Linear values](#move-semantics-for-linear-values).
+
+### Move semantics for Linear values
+
+A `Linear` value must be _consumed_ exactly once on every terminating execution path. A `Free` value is exempt from every rule in this section: it is copied freely and discarded silently.
+
+**Consuming operations.** A `Linear` value is consumed by exactly these operations:
+
+- `let x = e` — moves the value of `e` into `x`.
+- `var x = e` — moves the value of `e` into `x`.
+- `return e` — moves the value of `e` out of the function.
+- A function call `f(e₁, ..., eₙ)` — for each `Linear` parameter slot, moves the corresponding argument into the slot.
+- `match e { ... }` — destructures `e`; each payload binding owns its field, and `e` itself is no longer accessible after the statement.
+- `drop(v)` — explicitly releases `v` by running its synthesized destructor at this point.
+- The synthesized `drop`, invoked implicitly on any `Linear` binding still live at the end of its enclosing block.
+
+**Source-name invalidation.** When a consuming operation reads a `Linear` value through a name, that name becomes inaccessible for the rest of its scope. Any subsequent reference to the name is a compile error.
+
+**Auto-drop at scope exit.** A `Linear` binding still live at the end of its enclosing block is implicitly consumed by the synthesized `drop`. Drops run in reverse declaration order, including shadowed bindings. The synthesized `drop` for a `Linear` struct walks each field in declaration order, recursively dropping `Linear` fields and discarding `Free` fields. The synthesized `drop` for a `Linear` enum matches on the variant and drops each payload field of that variant. Because no built-in type is `Linear` and a user-declared `Linear` type whose fields are all `Free` has nothing to release, the synthesized `drop` is currently a no-op for every well-typed program — but the discipline is enforced.
+
+**Silent discard is forbidden.** An expression statement whose result has `Linear` type is a compile error. A `Linear` result must be bound or otherwise consumed.
+
+**Silent duplication is forbidden.** Any reference to a name after the value behind it has been consumed is a compile error.
+
+**Branch consistency.** A `Linear` binding live at the head of a control-flow construct must be consumed consistently:
+
+- `if c { A } else { B }` — every such binding must be consumed in both `A` and `B`, or in neither.
+- `if c { A }` (no else) — `A` may not consume any `Linear` binding from the outer scope.
+- `match e { arm₁ ... armₙ }` — every such binding must be consumed in every arm, or in none.
+
+A branch whose every execution path ends in `return` does not participate in the consistency check on subsequent code. This includes a branch whose last statement is itself an `if` with an `else` whose then-arm and else-arm both terminate, or a `match` whose every arm terminates. Any `Linear` binding live at the point of `return` is implicitly dropped before the return takes effect.
+
+**Field access on `Linear` values.** Given a value `e` and a field `f`:
+
+- If `f` has `Free` type, `e.f` yields a copy of the field and `e` remains live.
+- If `f` has `Linear` type, `e.f` is a compile error. The field can only be obtained by destructuring `e` with `match`.
+
+**Method calls on `Linear` values.** The currently available receivers (`&self`, `&!self`) borrow rather than consume; calling such a method on a `Linear` value does not consume it. A consuming receiver is not yet specified.
+
+**Borrowed `self` may not be moved.** Inside the body of a `&self` or `&!self` method, the name `self` denotes a borrow. Any consuming operation on `self` — `let x = self`, `var x = self`, `return self`, passing `self` to a function whose parameter takes the value by move, embedding `self` in a struct literal or enum constructor, or using `self` as the subject of `match` — is a compile error. Bindings introduced inside the method body follow the normal `Linear` rules and may be moved.
+
+**Assignment to a `Linear` binding.** Assigning to a `var` whose type is `Linear` is a compile error. A correct assignment would have to drop the old value before moving in the new one, and the language has no explicit drop operation to surface in the source. A `var` of `Linear` type may be initialized but not reassigned.
+
+**Explicit `drop` and `forget` operations** — calling `drop(v)` directly, releasing linearity without cleanup via `forget(v)`, and overriding the synthesized `drop` on a `Linear` struct — are not yet specified.
 
 ### Type references
 
@@ -296,6 +339,8 @@ A `let` binding is _immutable_: its value never changes after introduction. The 
 
 A `var` binding is _mutable_: the name and the fields reachable from it may be reassigned.
 
+If the right-hand expression has `Linear` type, the value is moved into the new binding; if it was held by a name, that name becomes inaccessible. A `var` whose type is `Linear` may be initialized but not reassigned. See [Move semantics for Linear values](#move-semantics-for-linear-values).
+
 A `let` or `var` may reuse a name already in scope; the new declaration _shadows_ the previous one for the rest of the enclosing block. A `let` may shadow a `var` and a `var` may shadow a `let`. The shadowed value remains alive — it simply becomes inaccessible by name. All bindings declared in a block are released at the block's exit in reverse declaration order, regardless of shadowing.
 
 ## Statements
@@ -320,6 +365,8 @@ The left-hand side is an _lvalue_: an identifier, or a chain of field accesses r
 `let` bindings, value parameters, and the `&self` receiver of an instance method are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
 
 The bare receiver name `self` is not itself assignable, even with a `&!self` receiver; only fields reachable from it.
+
+Assigning to an lvalue whose type is `Linear` is a compile error; see [Move semantics for Linear values](#move-semantics-for-linear-values).
 
 Calling an instance method declared with a `&!self` receiver follows the same rule: the receiver expression of the call must have a mutable root. Calling a `&!self` method on a `let` binding, a value parameter, a `&self` receiver, or any other non-lvalue (a struct literal, a call result) is a compile error.
 
@@ -368,6 +415,8 @@ A pattern for a _unit_ variant is the bare variant name, written without braces.
 
 A `match` statement is _exhaustive_: every variant of the subject's enum type must appear in exactly one arm.
 
+If the subject has `Linear` type, the `match` consumes it: each payload binding owns its field, and the subject is no longer accessible after the statement. See [Move semantics for Linear values](#move-semantics-for-linear-values).
+
 For example:
 
 ```hermit
@@ -396,6 +445,8 @@ An expression statement evaluates an expression and discards its value:
 expression-stmt ::=
   expression
 ```
+
+The expression's result must have `Free` type; a `Linear` result must be bound or otherwise consumed. See [Move semantics for Linear values](#move-semantics-for-linear-values).
 
 ## Expressions
 
@@ -490,7 +541,7 @@ argument-list ::=
 
 ### Field access expression
 
-A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type.
+A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type. If `f` has `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics for Linear values](#move-semantics-for-linear-values).
 
 ### Struct literal expression
 

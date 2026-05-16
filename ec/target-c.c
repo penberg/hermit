@@ -568,6 +568,15 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			emit_method_call(expr, ctx, out);
 			break;
 		}
+		if (expr->call_expression.callee->type == EXPR_IDENT &&
+		    strcmp(expr->call_expression.callee->ident_expression.name, "drop") == 0) {
+			/* Synthesized drops are no-ops today; emit just the arg
+			 * evaluation, cast to void. */
+			fprintf(out, "((void)(");
+			emit_expression(expr->call_expression.args[0], ctx, out);
+			fprintf(out, "))");
+			break;
+		}
 		emit_expression(expr->call_expression.callee, ctx, out);
 		fprintf(out, "(");
 		for (int i = 0; i < expr->call_expression.argc; i++) {
@@ -680,22 +689,22 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			root = root->field_access_expression.object;
 		}
 		if (root->type != EXPR_IDENT) {
-			error("%s:%d: left-hand side is not an lvalue", ctx->mod->path, line);
+			error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
 		}
 		struct symbol *sym = ctx__lookup(ctx, root->ident_expression.name);
 		if (!sym) {
-			error("%s:%d: left-hand side is not an lvalue", ctx->mod->path, line);
+			error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
 		}
 		bool root_is_bare = (lhs == root);
 		switch (sym->kind) {
 		case BINDING_LET:
-			error("%s:%d: cannot assign to let binding '%s'",
+			error("%s:%d: error: cannot assign to let binding '%s'",
 			      ctx->mod->path, line, sym->name);
 		case BINDING_PARAM:
-			error("%s:%d: cannot assign to value parameter '%s'",
+			error("%s:%d: error: cannot assign to value parameter '%s'",
 			      ctx->mod->path, line, sym->name);
 		case BINDING_SELF_IMMUT:
-			error("%s:%d: cannot assign through immutable '&self' receiver",
+			error("%s:%d: error: cannot assign through immutable '&self' receiver",
 			      ctx->mod->path, line);
 		case BINDING_SELF_MUT:
 			if (root_is_bare) {
@@ -703,7 +712,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 				 * — not the caller's value — so it is meaningless. The
 				 * spec lets `&!self` mutate _fields reachable from_
 				 * self, not the receiver name itself. */
-				error("%s:%d: cannot assign to receiver 'self'; assign to a field instead",
+				error("%s:%d: error: cannot assign to receiver 'self'; assign to a field instead",
 				      ctx->mod->path, line);
 			}
 			break;

@@ -1,0 +1,32 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: nested term ok
+//
+// One branch consumes the Linear binding; the other terminates via a
+// nested if whose every arm `return`s. The branch-consistency check
+// must treat the inner terminating arm as terminating its outer
+// branch, otherwise it would spuriously flag the consumption as
+// inconsistent.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn take(h: Handle) -> i32 {
+  return h.fd
+}
+
+fn run(cond: bool, alt: bool) -> i32 {
+  let h = Handle { fd: 1 }
+  if cond {
+    return take(h)
+  } else {
+    if alt { return 7 } else { return 9 }
+  }
+}
+
+fn main() {
+  assert(run(true, false) == 1)
+  assert(run(false, true) == 7)
+  assert(run(false, false) == 9)
+  print("nested term ok\n")
+}

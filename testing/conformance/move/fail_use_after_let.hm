@@ -1,0 +1,17 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: moved
+// CHECK: exit=1
+//
+// `let g = h` moves h. Any later reference to h is a compile error.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  let h = Handle { fd: 7 }
+  let g = h
+  // ERROR: h was moved into g.
+  assert(h.fd == 7)
+  assert(g.fd == 7)
+}

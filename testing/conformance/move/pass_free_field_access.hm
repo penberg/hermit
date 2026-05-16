@@ -1,0 +1,20 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: free field ok
+//
+// Reading a Free field of a Linear value yields a copy; the Linear
+// value itself remains live and is auto-dropped at scope exit.
+
+struct Handle : Linear {
+  fd: i32,
+  flags: u32,
+}
+
+fn main() {
+  let h = Handle { fd: 5, flags: 0 }
+  let n = h.fd
+  let m = h.flags
+  assert(n == 5)
+  assert(m == 0)
+  // h is still live; auto-drops at end of main.
+  print("free field ok\n")
+}

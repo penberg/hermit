@@ -1,0 +1,24 @@
+// RUN: %ec --build %s -o %t && %t
+// CHECK: branch ok
+//
+// Branch consistency: both arms consume the Linear binding `h`, so the
+// if/else is well-formed. After the if/else, h is dead in both paths.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn take(h: Handle) -> i32 {
+  return h.fd
+}
+
+fn main() {
+  let h = Handle { fd: 9 }
+  let cond = true
+  if cond {
+    assert(take(h) == 9)
+  } else {
+    assert(take(h) == 9)
+  }
+  print("branch ok\n")
+}

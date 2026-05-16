@@ -1,0 +1,24 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: borrowed 'self'
+// CHECK: exit=1
+//
+// Putting `self` into a Linear struct literal field would move it out
+// of the borrow. Not allowed.
+
+struct Handle : Linear {
+  fd: i32,
+
+  fn wrap(&self) -> Box {
+    // ERROR: cannot move borrowed self into a Linear field.
+    return Box { inner: self }
+  }
+}
+
+struct Box : Linear {
+  inner: Handle,
+}
+
+fn main() {
+  let h = Handle { fd: 1 }
+  let b = h.wrap()
+}

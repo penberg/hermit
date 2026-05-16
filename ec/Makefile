@@ -2,7 +2,7 @@ PROGRAM = ec
 
 CFLAGS = -g -Wall -Wextra -std=c17
 
-OBJS = ast.o main.o parse.o stream.o target-c.o
+OBJS = ast.o check.o main.o parse.o stream.o target-c.o
 
 all: $(PROGRAM)
 

@@ -1,0 +1,19 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot annotate as Free
+// CHECK: exit=1
+//
+// Per SPEC: ": Free is a no-op if no field is Linear; if any field is
+// Linear, : Free is a compile error." The annotation cannot suppress
+// virality.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+struct Bad : Free {
+  h: Handle,
+}
+
+fn main() {
+  print("never\n")
+}

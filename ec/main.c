@@ -91,6 +91,22 @@ static struct module *parse_module_file(const char *path)
 	strncpy(mod->path, path, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 
+	for (int i = 0; i < mod->nr_functions; i++) {
+		strncpy(mod->functions[i]->path, mod->path,
+		        sizeof(mod->functions[i]->path) - 1);
+		mod->functions[i]->path[sizeof(mod->functions[i]->path) - 1] = '\0';
+	}
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		strncpy(t->path, mod->path, sizeof(t->path) - 1);
+		t->path[sizeof(t->path) - 1] = '\0';
+		for (int j = 0; j < t->nr_methods; j++) {
+			strncpy(t->methods[j]->path, mod->path,
+			        sizeof(t->methods[j]->path) - 1);
+			t->methods[j]->path[sizeof(t->methods[j]->path) - 1] = '\0';
+		}
+	}
+
 	stream__close(stream);
 	return mod;
 }
@@ -299,6 +315,9 @@ int main(int argc, char *argv[])
 	struct string_list loading = {0};
 
 	load_module_recursive(input_file, mod, &loaded, &loading);
+	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
+	mod->path[sizeof(mod->path) - 1] = '\0';
+	check_module(mod);
 
 	if (mode == MODE_BUILD) {
 		int exit_code = build_with_gcc(mod, output_path);

@@ -1,0 +1,20 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: borrowed 'self'
+// CHECK: exit=1
+//
+// `return self` from a `&self` method would move the borrow out of the
+// method; the caller still owns the value, so this is a compile error.
+
+struct Handle : Linear {
+  fd: i32,
+
+  fn escape(&self) -> Handle {
+    // ERROR: cannot return a borrowed self.
+    return self
+  }
+}
+
+fn main() {
+  let h = Handle { fd: 1 }
+  let g = h.escape()
+}

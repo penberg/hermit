@@ -1,0 +1,24 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: moved
+// CHECK: exit=1
+//
+// `match` consumes a Linear subject; later references to the subject
+// are a compile error.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+enum Resource : Linear {
+  Local { h: Handle },
+}
+
+fn main() {
+  let r = Resource.Local { h: Handle { fd: 1 } }
+  match r {
+    Local { h } => { assert(h.fd == 1) }
+  }
+  // ERROR: r was consumed by the match.
+  let again = r
+  assert(again.h.fd == 1)
+}

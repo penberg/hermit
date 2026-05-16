@@ -32,7 +32,7 @@ static void parse_error(struct parser *parser, struct token *token, const char *
 {
 	int line = token ? token->line : parser->stream->line;
 	int column = token ? token->column : parser->stream->column;
-	error("%s:%d:%d: %s", parser->stream->path, line, column, msg);
+	error("%s:%d:%d: error: %s", parser->stream->path, line, column, msg);
 }
 
 static bool is_space(int ch)
@@ -697,11 +697,14 @@ static int parse_field_init_list(struct parser *parser, struct field_init *out, 
 	}
 }
 
-static struct expression *parse_struct_literal(struct parser *parser, const char *type_name)
+static struct expression *parse_struct_literal(struct parser *parser,
+                                               const struct token *name_tok)
 {
 	struct expression *expr = expression__new();
 	expr->type = EXPR_STRUCT_LITERAL;
-	strncpy(expr->struct_literal_expression.type_name, type_name, MAX_IDENT_LEN - 1);
+	expr->line = name_tok->line;
+	expr->column = name_tok->column;
+	strncpy(expr->struct_literal_expression.type_name, name_tok->value, MAX_IDENT_LEN - 1);
 	expr->struct_literal_expression.type_name[MAX_IDENT_LEN - 1] = '\0';
 	expr->struct_literal_expression.nr_fields = parse_field_init_list(
 		parser, expr->struct_literal_expression.fields, MAX_FIELDS);
@@ -719,6 +722,8 @@ static struct expression *parse_primary(struct parser *parser)
 		if (strcmp(token.value, "true") == 0 || strcmp(token.value, "false") == 0) {
 			struct expression *expr = expression__new();
 			expr->type = EXPR_BOOL;
+			expr->line = token.line;
+			expr->column = token.column;
 			expr->bool_expression.value = strcmp(token.value, "true") == 0;
 			return expr;
 		}
@@ -730,12 +735,14 @@ static struct expression *parse_primary(struct parser *parser)
 			struct token maybe_brace;
 			if (parser_peek(parser, &maybe_brace) && token_is_op(&maybe_brace, "{")) {
 				parser_next(parser, &maybe_brace);
-				return parse_struct_literal(parser, token.value);
+				return parse_struct_literal(parser, &token);
 			}
 		}
 
 		struct expression *expr = expression__new();
 		expr->type = EXPR_IDENT;
+		expr->line = token.line;
+		expr->column = token.column;
 		strncpy(expr->ident_expression.name, token.value, MAX_IDENT_LEN - 1);
 		expr->ident_expression.name[MAX_IDENT_LEN - 1] = '\0';
 		return expr;
@@ -744,6 +751,8 @@ static struct expression *parse_primary(struct parser *parser)
 	if (token.type == TOKEN_STRING) {
 		struct expression *expr = expression__new();
 		expr->type = EXPR_STRING;
+		expr->line = token.line;
+		expr->column = token.column;
 		strncpy(expr->string_expression.value, token.value, MAX_STRING_LEN - 1);
 		expr->string_expression.value[MAX_STRING_LEN - 1] = '\0';
 		return expr;
@@ -757,6 +766,8 @@ static struct expression *parse_primary(struct parser *parser)
 
 		struct expression *expr = expression__new();
 		expr->type = EXPR_INTEGER;
+		expr->line = token.line;
+		expr->column = token.column;
 		expr->integer_expression.value = value;
 		return expr;
 	}
@@ -785,6 +796,8 @@ static struct expression *parse_call(struct parser *parser, struct expression *c
 {
 	struct expression *expr = expression__new();
 	expr->type = EXPR_CALL;
+	expr->line = callee->line;
+	expr->column = callee->column;
 	expr->call_expression.callee = callee;
 	expr->call_expression.argc = 0;
 
@@ -860,6 +873,8 @@ static struct expression *parse_postfix(struct parser *parser)
 					parser_next(parser, &maybe_brace);
 					struct expression *ctor = expression__new();
 					ctor->type = EXPR_ENUM_CONSTRUCTOR;
+					ctor->line = expr->line;
+					ctor->column = expr->column;
 					strncpy(ctor->enum_constructor_expression.enum_name,
 					        expr->ident_expression.name, MAX_IDENT_LEN - 1);
 					ctor->enum_constructor_expression.enum_name[MAX_IDENT_LEN - 1] = '\0';
@@ -876,6 +891,8 @@ static struct expression *parse_postfix(struct parser *parser)
 
 			struct expression *access = expression__new();
 			access->type = EXPR_FIELD_ACCESS;
+			access->line = expr->line;
+			access->column = expr->column;
 			access->field_access_expression.object = expr;
 			strncpy(access->field_access_expression.field_name, name.value, MAX_IDENT_LEN - 1);
 			access->field_access_expression.field_name[MAX_IDENT_LEN - 1] = '\0';
@@ -900,6 +917,8 @@ static struct expression *parse_unary(struct parser *parser)
 	if (token_is_op(&token, "!") || token_is_op(&token, "+") || token_is_op(&token, "-")) {
 		struct expression *expr = expression__new();
 		expr->type = EXPR_UNARY;
+		expr->line = token.line;
+		expr->column = token.column;
 		strncpy(expr->unary_expression.op, token.value, sizeof(expr->unary_expression.op) - 1);
 		expr->unary_expression.op[sizeof(expr->unary_expression.op) - 1] = '\0';
 		expr->unary_expression.operand = parse_unary(parser);
@@ -930,6 +949,8 @@ static struct expression *parse_multiplicative(struct parser *parser)
 		struct expression *right = parse_unary(parser);
 		struct expression *binary = expression__new();
 		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
 		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
 		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
 		binary->binary_expression.left = left;
@@ -958,6 +979,8 @@ static struct expression *parse_additive(struct parser *parser)
 		struct expression *right = parse_multiplicative(parser);
 		struct expression *binary = expression__new();
 		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
 		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
 		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
 		binary->binary_expression.left = left;
@@ -991,6 +1014,8 @@ static struct expression *parse_comparison(struct parser *parser)
 		struct expression *right = parse_additive(parser);
 		struct expression *binary = expression__new();
 		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
 		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
 		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
 		binary->binary_expression.left = left;
@@ -1019,6 +1044,8 @@ static struct expression *parse_logical_and(struct parser *parser)
 		struct expression *right = parse_comparison(parser);
 		struct expression *binary = expression__new();
 		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
 		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
 		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
 		binary->binary_expression.left = left;
@@ -1047,6 +1074,8 @@ static struct expression *parse_logical_or(struct parser *parser)
 		struct expression *right = parse_logical_and(parser);
 		struct expression *binary = expression__new();
 		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
 		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
 		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
 		binary->binary_expression.left = left;
@@ -1337,20 +1366,24 @@ static struct statement *parse_statement(struct parser *parser)
 		parse_error(parser, NULL, "expected statement");
 	}
 
+	struct statement *stmt = NULL;
+
 	if (token_is_ident(&first, "let")) {
-		return parse_binding(parser, STMT_LET, "let");
+		stmt = parse_binding(parser, STMT_LET, "let");
+	} else if (token_is_ident(&first, "var")) {
+		stmt = parse_binding(parser, STMT_VAR, "var");
+	} else if (token_is_ident(&first, "if")) {
+		stmt = parse_if_statement(parser);
+	} else if (token_is_ident(&first, "match")) {
+		stmt = parse_match_statement(parser);
+	} else if (token_is_ident(&first, "return")) {
+		stmt = parse_return_statement(parser);
 	}
-	if (token_is_ident(&first, "var")) {
-		return parse_binding(parser, STMT_VAR, "var");
-	}
-	if (token_is_ident(&first, "if")) {
-		return parse_if_statement(parser);
-	}
-	if (token_is_ident(&first, "match")) {
-		return parse_match_statement(parser);
-	}
-	if (token_is_ident(&first, "return")) {
-		return parse_return_statement(parser);
+
+	if (stmt) {
+		stmt->line = first.line;
+		stmt->column = first.column;
+		return stmt;
 	}
 
 	parser_unget(parser, &first);
@@ -1363,14 +1396,17 @@ static struct statement *parse_statement(struct parser *parser)
 	struct token maybe_eq;
 	if (parser_peek(parser, &maybe_eq) && token_is_op(&maybe_eq, "=")) {
 		int eq_line = maybe_eq.line;
+		int eq_column = maybe_eq.column;
 		parser_next(parser, &maybe_eq);
 		struct expression *rhs = parse_expression(parser);
 		if (!rhs) {
 			parse_error(parser, NULL, "expected expression after '='");
 		}
-		struct statement *stmt = statement__new();
+		stmt = statement__new();
 		stmt->type = STMT_ASSIGN;
 		stmt->next = NULL;
+		stmt->line = eq_line;
+		stmt->column = eq_column;
 		stmt->assign_statement.lhs = expr;
 		stmt->assign_statement.rhs = rhs;
 		stmt->assign_statement.line = eq_line;
@@ -1382,9 +1418,11 @@ static struct statement *parse_statement(struct parser *parser)
 		return stmt;
 	}
 
-	struct statement *stmt = statement__new();
+	stmt = statement__new();
 	stmt->type = STMT_EXPRESSION;
 	stmt->next = NULL;
+	stmt->line = expr->line;
+	stmt->column = expr->column;
 	stmt->expression_statement.expr = expr;
 
 	struct token token;

@@ -1,0 +1,12 @@
+// Helper for fail_imported_linear_use_after_move. No RUN directive so
+// the test runner skips this file when walked standalone.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn use_after_move() -> i32 {
+  let h = Handle { fd: 1 }
+  let g = h
+  return h.fd
+}

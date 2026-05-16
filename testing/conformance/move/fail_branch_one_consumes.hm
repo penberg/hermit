@@ -1,0 +1,27 @@
+// RUN: ( %ec --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: branch
+// CHECK: exit=1
+//
+// Branch consistency: a Linear binding live at the head of an if/else
+// must be consumed in both arms or in neither. Consuming in only one
+// arm is a compile error.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn take(h: Handle) -> i32 {
+  return h.fd
+}
+
+fn main() {
+  let h = Handle { fd: 9 }
+  let cond = true
+  if cond {
+    // h consumed here ...
+    assert(take(h) == 9)
+  } else {
+    // ... but not here. ERROR: inconsistent branches.
+    print("nope\n")
+  }
+}

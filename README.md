@@ -90,6 +90,30 @@ fn area(s: Shape) -> i32 {
 }
 ```
 
+Every type belongs to one of two universes — `Free` or `Linear`. `Free`
+values are copied and discarded silently; a `Linear` value must be
+consumed exactly once on every path:
+
+```
+struct Handle : Linear {
+    fd: i32,
+}
+
+fn take(h: Handle) -> i32 {
+    return h.fd
+}
+
+fn main() {
+    let h = Handle { fd: 3 }
+    let g = h     // h moves into g; the name h is now dead
+    take(g)       // g moves into take's parameter
+}
+```
+
+A `Linear` value still live at the end of its scope is dropped implicitly.
+Using a moved name, silently discarding a `Linear` result, or consuming a
+value in only one arm of an `if`/`match` is a compile error.
+
 That's the whole language. See [the language specification](SPEC.md) for the details.
 
 ## 📄 License
