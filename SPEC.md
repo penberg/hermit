@@ -1,6 +1,6 @@
-# The Emerald Programming Language Specification
+# The Hermit Programming Language Specification
 
-This document specifies the Emerald programming language.
+This document specifies the Hermit programming language.
 
 ## Types
 
@@ -17,7 +17,7 @@ The third alternative, an identifier, names a struct or enum previously declared
 
 ### Primitive types
 
-Emerald provides a fixed set of primitive types: the boolean type `bool`, the signed integers, and the unsigned integers.
+Hermit provides a fixed set of primitive types: the boolean type `bool`, the signed integers, and the unsigned integers.
 
 ```
 primitive-type ::= (one of)
@@ -26,7 +26,7 @@ primitive-type ::= (one of)
   u8 u16 u32 u64 usize
 ```
 
-These are the recommended types for regular Emerald code.
+These are the recommended types for regular Hermit code.
 
 ### C ABI types
 
@@ -46,11 +46,11 @@ c-abi-name ::= (one of)
   Float Double
 ```
 
-C ABI types are intended for interoperability boundaries. Regular Emerald code should prefer the primitive types (`i*`, `u*`, `bool`).
+C ABI types are intended for interoperability boundaries. Regular Hermit code should prefer the primitive types (`i*`, `u*`, `bool`).
 
 ## Modules
 
-An Emerald program organizes code into _modules_. A module is a collection of declarations defined in a single source file. A source file has the form:
+An Hermit program organizes code into _modules_. A module is a collection of declarations defined in a single source file. A source file has the form:
 
 ```
 module ::=
@@ -63,11 +63,11 @@ module-decl ::=
   enum-decl
 ```
 
-A source file uses the extension `.em`.
+A source file uses the extension `.hm`.
 
 A module is called an _entry module_ if it defines a public function named `main` that takes no parameters. The `main` function is the process entry point and may omit its return type annotation. Its signature has the form:
 
-```emerald
+```hermit
 fn main() {
 }
 ```
@@ -81,7 +81,7 @@ import-decl ::=
   'import' identifier
 ```
 
-The imported name is resolved to a sibling source file `name.em`. Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit.
+The imported name is resolved to a sibling source file `name.hm`. Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit.
 
 The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types listed under [C ABI types](#c-abi-types) into scope.
 
@@ -153,7 +153,7 @@ An enum body may include zero or more method declarations after its variants; me
 
 For example:
 
-```emerald
+```hermit
 enum Direction {
   North,
   South,
@@ -197,7 +197,7 @@ Method names must be unique within their enclosing type. Inside an enum, a metho
 
 For example:
 
-```emerald
+```hermit
 struct Point {
   x: i32,
   y: i32,
@@ -256,7 +256,7 @@ statement ::=
 
 For example:
 
-```emerald
+```hermit
 let message = "hello, world!\n"
 print(message)
 ```
@@ -350,7 +350,7 @@ A `match` statement is _exhaustive_: every variant of the subject's enum type mu
 
 For example:
 
-```emerald
+```hermit
 fn area(s: Shape) -> i32 {
   match s {
     Circle    { radius }        => { return 3 * radius * radius }
@@ -513,7 +513,7 @@ Every module is compiled with an implicit prelude in scope. The prelude provides
 
 ## Appendix: Grammar
 
-The full grammar of Emerald, consolidated from the preceding sections.
+The full grammar of Hermit, consolidated from the preceding sections.
 
 ```
 module ::=

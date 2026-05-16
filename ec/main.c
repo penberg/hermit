@@ -127,7 +127,7 @@ static bool resolve_import_path(const char *from_module_path,
 	dirbuf[sizeof(dirbuf) - 1] = '\0';
 	char *dir = dirname(dirbuf);
 
-	if (try_import_candidate(dir, import_name, ".em", out_path, out_size)) {
+	if (try_import_candidate(dir, import_name, ".hm", out_path, out_size)) {
 		return true;
 	}
 	return false;

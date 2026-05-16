@@ -27,7 +27,7 @@ Then run the `hc` program to transpile a Hermit program into C.
 
 ## 📝 A Quick Tour
 
-Hello, world (a source file is `name.em`, `main` needs no return type):
+Hello, world (a source file is `name.hm`, `main` needs no return type):
 
 ```
 fn main() {

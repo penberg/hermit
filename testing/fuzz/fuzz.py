@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-fuzz: tiny Emerald random program generator for grammar fuzzing.
+fuzz: tiny Hermit random program generator for grammar fuzzing.
 
-This intentionally targets only the currently implemented Emerald subset:
+This intentionally targets only the currently implemented Hermit subset:
   - top-level struct declarations with primitive fields
   - top-level fn declarations with no params
   - block bodies
@@ -27,7 +27,7 @@ from dataclasses import dataclass
 def random_string_literal(rng: random.Random) -> str:
     parts = [
         "hello",
-        "emerald",
+        "hermit",
         "fuzz",
         "test",
         "ok",
@@ -400,7 +400,7 @@ class ProgramGenerator:
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Generate random Emerald programs.")
+    parser = argparse.ArgumentParser(description="Generate random Hermit programs.")
     parser.add_argument("--seed", type=int, default=None, help="RNG seed for reproducible generation.")
     parser.add_argument(
         "--max-functions",

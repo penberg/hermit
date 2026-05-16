@@ -1,8 +1,8 @@
 # fuzz
 
-`fuzz` is a small Csmith-like random generator for the currently implemented Emerald grammar.
+`fuzz` is a small Csmith-like random generator for the currently implemented Hermit grammar.
 
-It generates random Emerald modules using only the supported subset:
+It generates random Hermit modules using only the supported subset:
 
 - `fn name() { ... }`
 - `let` and `var` declarations (with shadowing)
@@ -24,7 +24,7 @@ It generates random Emerald modules using only the supported subset:
 Generate one random program:
 
 ```bash
-python3 testing/fuzz/fuzz.py --seed 123 -o /tmp/case.em
+python3 testing/fuzz/fuzz.py --seed 123 -o /tmp/case.hm
 ```
 
 Run compile+execute fuzzing:

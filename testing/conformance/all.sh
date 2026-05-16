@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Lit-like conformance test runner for Emerald.
+# Lit-like conformance test runner for Hermit.
 #
 # Supported directives in test files:
 #   // RUN:   command to execute
@@ -41,7 +41,7 @@ SKIPPED=0
 TOTAL=0
 
 find_tests() {
-	find "$SCRIPT_DIR" -type f -name "*.em" | sort
+	find "$SCRIPT_DIR" -type f -name "*.hm" | sort
 }
 
 extract_directives() {
@@ -69,7 +69,7 @@ substitute_placeholders() {
 run_test() {
 	local test_file="$1"
 	local display_path="${test_file#$SCRIPT_DIR/}"
-	display_path="${display_path%.em}"
+	display_path="${display_path%.hm}"
 
 	local run_lines
 	run_lines="$(extract_directives "$test_file" "RUN")"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # fuzz runner:
-#   Generates random Emerald programs and checks they compile+run via ec.
+#   Generates random Hermit programs and checks they compile+run via ec.
 #
 # Usage:
 #   ./testing/fuzz/run.sh [iterations]
@@ -74,7 +74,7 @@ printf "%b============================================================%b\n\n" "$
 
 for i in $(seq 0 $((ITERATIONS - 1))); do
 	case_seed=$((SEED + i))
-	src="$tmpdir/case_$i.em"
+	src="$tmpdir/case_$i.hm"
 	exe="$tmpdir/case_$i.out"
 	case_max_functions="$(derive_max_functions "$case_seed")"
 	case_max_statements="$(derive_max_statements "$case_seed")"
@@ -88,8 +88,8 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 	if ! "$EC" --build "$src" -o "$exe" >/dev/null 2>&1; then
 		printf "%bFAIL%b compile error at iteration=%d seed=%d\n" "${BOLD}${RED}" "$RESET" "$i" "$case_seed"
 		echo "Reproduce:"
-		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.em"
-		echo "  ec/ec --build /tmp/repro.em -o /tmp/repro.out"
+		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.hm"
+		echo "  ec/ec --build /tmp/repro.hm -o /tmp/repro.out"
 		echo "Failing source: $src"
 		cat "$src"
 		exit 1
@@ -98,8 +98,8 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 	if ! "$exe" >/dev/null 2>&1; then
 		printf "%bFAIL%b runtime error at iteration=%d seed=%d\n" "${BOLD}${RED}" "$RESET" "$i" "$case_seed"
 		echo "Reproduce:"
-		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.em"
-		echo "  ec/ec --build /tmp/repro.em -o /tmp/repro.out"
+		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.hm"
+		echo "  ec/ec --build /tmp/repro.hm -o /tmp/repro.out"
 		echo "  /tmp/repro.out"
 		echo "Failing source: $src"
 		cat "$src"

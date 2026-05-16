@@ -217,7 +217,7 @@ static void emit_function_signature(struct function_decl *func, FILE *out)
 		fprintf(out, "%s %s__%s(", type_ref_c_name(&func->return_type), func->self_type, func->name);
 		bool first = true;
 		if (func->has_self) {
-			/* `&self` lowers to `const T *self` so any future Emerald-side
+			/* `&self` lowers to `const T *self` so any future Hermit-side
 			 * mutation hole is caught a second time by the C compiler. */
 			fprintf(out, "%s%s *self", func->self_mut ? "" : "const ", func->self_type);
 			first = false;
@@ -508,11 +508,11 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 	case EXPR_IDENT: {
 		const char *name = expr->ident_expression.name;
 		if (strcmp(name, "print") == 0) {
-			fprintf(out, "emerald_print");
+			fprintf(out, "hermit_print");
 			break;
 		}
 		if (strcmp(name, "assert") == 0) {
-			fprintf(out, "emerald_assert");
+			fprintf(out, "hermit_assert");
 			break;
 		}
 		struct symbol *sym = ctx__lookup(ctx, name);
@@ -994,11 +994,11 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "#include <stdlib.h>\n\n");
 	fprintf(out, "#include <stdint.h>\n\n");
 	fprintf(out, "#include <stddef.h>\n\n");
-	fprintf(out, "static void emerald_print(const char *s)\n");
+	fprintf(out, "static void hermit_print(const char *s)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tfputs(s, stdout);\n");
 	fprintf(out, "}\n\n");
-	fprintf(out, "static void emerald_assert(int cond)\n");
+	fprintf(out, "static void hermit_assert(int cond)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tif (!cond) {\n");
 	fprintf(out, "\t\tfputs(\"assertion failed\\n\", stderr);\n");
