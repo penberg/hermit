@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: branch ok
 //
 // Branch consistency: both arms consume the Linear binding `h`, so the

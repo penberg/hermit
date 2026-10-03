@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: mut self chain pass
 
 struct Point {

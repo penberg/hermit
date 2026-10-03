@@ -1,5 +1,5 @@
-#ifndef EC_H
-#define EC_H
+#ifndef HC_H
+#define HC_H
 
 #include <stdbool.h>
 #include <stdio.h>

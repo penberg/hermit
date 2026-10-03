@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: match unit pass
 
 enum Light {

@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: free field ok
 //
 // Reading a Free field of a Linear value yields a copy; the Linear

@@ -1,4 +1,4 @@
-PROGRAM = ec
+PROGRAM = hc
 
 CFLAGS = -g -Wall -Wextra -std=c17
 
@@ -6,7 +6,7 @@ OBJS = ast.o check.o main.o parse.o stream.o target-c.o
 
 all: $(PROGRAM)
 
-%.o: %.c ec.h
+%.o: %.c hc.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(PROGRAM): $(OBJS)

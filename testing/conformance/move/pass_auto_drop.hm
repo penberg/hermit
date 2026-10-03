@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: auto drop ok
 //
 // An unconsumed Linear binding is implicitly dropped at the end of its

@@ -1,4 +1,4 @@
-// RUN: %ec %s >/dev/null
+// RUN: %hc %s >/dev/null
 
 import util
 

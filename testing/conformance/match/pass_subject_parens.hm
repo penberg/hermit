@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: subject parens pass
 
 // The match subject is parsed with no_struct_literal=true, so an enum

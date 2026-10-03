@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: drop ok
 //
 // `drop(v)` is the explicit early-release form for a Linear binding.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # fuzz runner:
-#   Generates random Hermit programs and checks they compile+run via ec.
+#   Generates random Hermit programs and checks they compile+run via hc.
 #
 # Usage:
 #   ./testing/fuzz/run.sh [iterations]
@@ -32,7 +32,7 @@ PROJECT_ROOT="$(dirname "$(dirname "$SCRIPT_DIR")")"
 ITERATIONS="${1:-${ITERATIONS:-100}}"
 SEED="${2:-${SEED:-}}"
 
-EC="$PROJECT_ROOT/ec/ec"
+HC="$PROJECT_ROOT/hc/hc"
 FUZZGEN="$SCRIPT_DIR/fuzz.py"
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -40,7 +40,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 	exit 1
 fi
 
-make -s -C "$PROJECT_ROOT/ec"
+make -s -C "$PROJECT_ROOT/hc"
 
 # If no seed is provided, pick a random one and print it for reproducibility.
 if [ -z "$SEED" ]; then
@@ -85,11 +85,11 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 		--max-statements "$case_max_statements" \
 		-o "$src"
 
-	if ! "$EC" --build "$src" -o "$exe" >/dev/null 2>&1; then
+	if ! "$HC" --build "$src" -o "$exe" >/dev/null 2>&1; then
 		printf "%bFAIL%b compile error at iteration=%d seed=%d\n" "${BOLD}${RED}" "$RESET" "$i" "$case_seed"
 		echo "Reproduce:"
 		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.hm"
-		echo "  ec/ec --build /tmp/repro.hm -o /tmp/repro.out"
+		echo "  hc/hc --build /tmp/repro.hm -o /tmp/repro.out"
 		echo "Failing source: $src"
 		cat "$src"
 		exit 1
@@ -99,7 +99,7 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 		printf "%bFAIL%b runtime error at iteration=%d seed=%d\n" "${BOLD}${RED}" "$RESET" "$i" "$case_seed"
 		echo "Reproduce:"
 		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.hm"
-		echo "  ec/ec --build /tmp/repro.hm -o /tmp/repro.out"
+		echo "  hc/hc --build /tmp/repro.hm -o /tmp/repro.out"
 		echo "  /tmp/repro.out"
 		echo "Failing source: $src"
 		cat "$src"

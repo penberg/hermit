@@ -1,4 +1,4 @@
-#include "ec.h"
+#include "hc.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -818,9 +818,9 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			fprintf(out, "\t");
 		}
 		if (subject_is_pointer) {
-			fprintf(out, "%s *__ec_match = ", e->name);
+			fprintf(out, "%s *__hc_match = ", e->name);
 		} else {
-			fprintf(out, "%s __ec_match = ", e->name);
+			fprintf(out, "%s __hc_match = ", e->name);
 		}
 		emit_expression(subject, ctx, out);
 		fprintf(out, ";\n");
@@ -828,7 +828,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		for (int i = 0; i < indent + 1; i++) {
 			fprintf(out, "\t");
 		}
-		fprintf(out, "switch (__ec_match%stag) {\n", deref);
+		fprintf(out, "switch (__hc_match%stag) {\n", deref);
 
 		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
 			struct match_arm *arm = &stmt->match_statement.arms[i];
@@ -862,7 +862,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 				char binding_c_name[MAX_C_NAME_LEN];
 				snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
 				         b->binding_name, ctx__next_local_id(ctx));
-				fprintf(out, "__auto_type %s = __ec_match%spayload.%s.%s;\n",
+				fprintf(out, "__auto_type %s = __hc_match%spayload.%s.%s;\n",
 				        binding_c_name, deref, v->name, b->field_name);
 				ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
 			}

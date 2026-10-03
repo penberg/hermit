@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: zero use ok
 //
 // A Linear binding that is never referenced at all is still well-formed:

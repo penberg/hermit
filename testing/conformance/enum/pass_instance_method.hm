@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: enum instance method pass
 
 // An instance method on an enum: dispatch on self via match.

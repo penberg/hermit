@@ -11,7 +11,7 @@
 #   %S   test source directory
 #   %t   temporary executable/output path
 #   %T   temporary directory path
-#   %ec  path to the ec compiler binary
+#   %hc  path to the hc compiler binary
 
 set -euo pipefail
 
@@ -33,7 +33,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$(dirname "$SCRIPT_DIR")")"
-EC="${EC:-$PROJECT_ROOT/ec/ec}"
+HC="${HC:-$PROJECT_ROOT/hc/hc}"
 
 PASSED=0
 FAILED=0
@@ -62,7 +62,7 @@ substitute_placeholders() {
 	text="${text//%S/$source_dir}"
 	text="${text//%t/$temp_path}"
 	text="${text//%T/$temp_dir}"
-	text="${text//%ec/$EC}"
+	text="${text//%hc/$HC}"
 	printf "%s" "$text"
 }
 
@@ -153,8 +153,8 @@ run_test() {
 	rm -rf "$temp_dir"
 }
 
-# Build ec once before running tests.
-make -s -C "$PROJECT_ROOT/ec"
+# Build hc once before running tests.
+make -s -C "$PROJECT_ROOT/hc"
 
 TEST_FILES=()
 while IFS= read -r test_file; do

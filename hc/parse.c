@@ -1,4 +1,4 @@
-#include "ec.h"
+#include "hc.h"
 
 #include <stdbool.h>
 #include <limits.h>

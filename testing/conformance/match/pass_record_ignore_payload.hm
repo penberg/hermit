@@ -1,4 +1,4 @@
-// RUN: %ec --build %s -o %t && %t
+// RUN: %hc --build %s -o %t && %t
 // CHECK: ignore payload pass
 
 // A record variant in a match pattern requires braces. To match without
