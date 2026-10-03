@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: strictest ok
 //
 // A type with both an Affine and a Linear field is Linear: it must be

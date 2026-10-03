@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: match consume ok
 //
 // `match` on an Affine subject consumes it; each arm's payload binding

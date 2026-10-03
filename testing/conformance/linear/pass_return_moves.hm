@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: return ok
 //
 // Returning a Linear value moves it to the caller, which takes over the

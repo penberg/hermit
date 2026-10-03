@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: linear struct
 //
 // A Linear struct has no implicit drop; it is consumed by destructuring.

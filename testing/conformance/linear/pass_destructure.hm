@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: destructure ok
 //
 // Destructuring with `match` is the terminal consumer of a Linear

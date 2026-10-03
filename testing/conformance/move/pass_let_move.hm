@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: let move ok
 //
 // `let g = h` moves the Affine value out of h; the new name g owns it,

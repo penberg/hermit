@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: struct self ok
 //
 // `match self` destructures the receiver of an instance method on a

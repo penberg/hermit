@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: partial with rest pass
 
 // Bind a subset of fields, ignore the rest with `..`.

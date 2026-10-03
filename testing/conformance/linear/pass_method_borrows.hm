@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: borrow ok
 //
 // `&self` and `&!self` receivers borrow: calling a method on a Linear

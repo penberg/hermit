@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
 // CHECK: assertion failed
 // CHECK: exit=1
 

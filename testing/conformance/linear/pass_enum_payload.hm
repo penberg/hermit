@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: payload ok
 //
 // Matching a Linear enum consumes it; each arm consumes the Linear

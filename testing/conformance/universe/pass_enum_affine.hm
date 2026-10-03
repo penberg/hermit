@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: affine enum
 //
 // An Affine enum that is never matched is dropped implicitly.

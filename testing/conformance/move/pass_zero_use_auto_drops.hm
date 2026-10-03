@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: zero use ok
 //
 // An Affine binding that is never referenced at all is still well-formed:

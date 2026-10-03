@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: discard ok
 //
 // An Affine result that is not bound is dropped at the end of the

@@ -23,7 +23,20 @@ You can install the `hc` transpiler in `$HOME/bin`:
 make install
 ```
 
-Then run the `hc` program to transpile a Hermit program into C.
+Then compile a Hermit program into an executable and run it:
+
+```console
+hc hello.hm -o hello
+./hello
+```
+
+Without `-o`, the executable is written to `a.out`. `hc` transpiles to C and
+builds it with the system C compiler (`cc`, or `$CC` if set). To see the
+generated C instead, use `-E`:
+
+```console
+hc -E hello.hm
+```
 
 ## 📝 A Quick Tour
 

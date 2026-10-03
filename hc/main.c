@@ -23,8 +23,8 @@ _Noreturn void error(const char *fmt, ...)
 }
 
 enum compile_mode {
-	MODE_EMIT_C,
 	MODE_BUILD,
+	MODE_EMIT_C,
 };
 
 struct string_list {
@@ -224,16 +224,23 @@ static void load_module_recursive(const char *path,
 	string_list_push(loaded, resolved_path);
 }
 
-static int build_with_gcc(struct module *mod, const char *output_path)
+/* The system C compiler, overridable with the CC environment variable. */
+static const char *c_compiler(void)
+{
+	const char *cc = getenv("CC");
+	return cc && cc[0] ? cc : "cc";
+}
+
+static int build_with_cc(struct module *mod, const char *cc, const char *output_path)
 {
 	int pipe_fds[2];
 	if (pipe(pipe_fds) < 0) {
-		error("failed to create pipe for gcc");
+		error("failed to create pipe for %s", cc);
 	}
 
 	pid_t pid = fork();
 	if (pid < 0) {
-		error("failed to fork gcc process");
+		error("failed to fork %s process", cc);
 	}
 
 	if (pid == 0) {
@@ -243,26 +250,26 @@ static int build_with_gcc(struct module *mod, const char *output_path)
 			_exit(127);
 		}
 		close(pipe_fds[0]);
-		execlp("gcc", "gcc", "-x", "c", "-", "-o", output_path, (char *)NULL);
-		perror("gcc");
+		execlp(cc, cc, "-x", "c", "-", "-o", output_path, (char *)NULL);
+		perror(cc);
 		_exit(127);
 	}
 
 	close(pipe_fds[0]);
-	FILE *gcc_input = fdopen(pipe_fds[1], "w");
-	if (!gcc_input) {
+	FILE *cc_input = fdopen(pipe_fds[1], "w");
+	if (!cc_input) {
 		close(pipe_fds[1]);
-		error("failed to open gcc stdin stream");
+		error("failed to open %s stdin stream", cc);
 	}
 
-	emit_module(mod, gcc_input);
-	if (fclose(gcc_input) != 0) {
-		error("failed to write C source to gcc");
+	emit_module(mod, cc_input);
+	if (fclose(cc_input) != 0) {
+		error("failed to write C source to %s", cc);
 	}
 
 	int status = 0;
 	if (waitpid(pid, &status, 0) < 0) {
-		error("failed to wait for gcc");
+		error("failed to wait for %s", cc);
 	}
 	if (WIFEXITED(status)) {
 		return WEXITSTATUS(status);
@@ -274,16 +281,12 @@ int main(int argc, char *argv[])
 {
 	program = basename(argv[0]);
 
-	enum compile_mode mode = MODE_EMIT_C;
+	enum compile_mode mode = MODE_BUILD;
 	const char *input_file = NULL;
 	const char *output_path = NULL;
 
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--build") == 0) {
-			mode = MODE_BUILD;
-			continue;
-		}
-		if (strcmp(argv[i], "--emit-c") == 0) {
+		if (strcmp(argv[i], "-E") == 0 || strcmp(argv[i], "--emit-c") == 0) {
 			mode = MODE_EMIT_C;
 			continue;
 		}
@@ -320,9 +323,10 @@ int main(int argc, char *argv[])
 	check_module(mod);
 
 	if (mode == MODE_BUILD) {
-		int exit_code = build_with_gcc(mod, output_path);
+		const char *cc = c_compiler();
+		int exit_code = build_with_cc(mod, cc, output_path);
 		if (exit_code != 0) {
-			error("gcc failed with exit code %d", exit_code);
+			error("%s failed with exit code %d", cc, exit_code);
 		}
 	} else if (output_path) {
 		FILE *out = fopen(output_path, "w");

@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: early return ok
 //
 // A branch that returns must consume every live Linear binding first;

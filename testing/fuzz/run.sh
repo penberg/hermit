@@ -85,11 +85,11 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 		--max-statements "$case_max_statements" \
 		-o "$src"
 
-	if ! "$HC" --build "$src" -o "$exe" >/dev/null 2>&1; then
+	if ! "$HC" "$src" -o "$exe" >/dev/null 2>&1; then
 		printf "%bFAIL%b compile error at iteration=%d seed=%d\n" "${BOLD}${RED}" "$RESET" "$i" "$case_seed"
 		echo "Reproduce:"
 		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.hm"
-		echo "  hc/hc --build /tmp/repro.hm -o /tmp/repro.out"
+		echo "  hc/hc /tmp/repro.hm -o /tmp/repro.out"
 		echo "Failing source: $src"
 		cat "$src"
 		exit 1
@@ -99,7 +99,7 @@ for i in $(seq 0 $((ITERATIONS - 1))); do
 		printf "%bFAIL%b runtime error at iteration=%d seed=%d\n" "${BOLD}${RED}" "$RESET" "$i" "$case_seed"
 		echo "Reproduce:"
 		echo "  python3 testing/fuzz/fuzz.py --seed $case_seed --max-functions $case_max_functions --max-statements $case_max_statements -o /tmp/repro.hm"
-		echo "  hc/hc --build /tmp/repro.hm -o /tmp/repro.out"
+		echo "  hc/hc /tmp/repro.hm -o /tmp/repro.out"
 		echo "  /tmp/repro.out"
 		echo "Failing source: $src"
 		cat "$src"

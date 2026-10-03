@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: mangling pass
 
 // Variant tag macros use `Enum__Variant`, the same shape struct methods

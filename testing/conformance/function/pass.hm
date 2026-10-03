@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: function pass
 
 fn add(a: u64, b: u64) -> u64 {

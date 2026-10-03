@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: branch ok
 //
 // Both arms consume the Linear binding, so nothing is live after the

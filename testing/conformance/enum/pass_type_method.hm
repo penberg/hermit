@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: enum type method pass
 
 // A type method on an enum acts as a smart constructor: no implicit

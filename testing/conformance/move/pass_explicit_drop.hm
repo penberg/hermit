@@ -1,4 +1,4 @@
-// RUN: %hc --build %s -o %t && %t
+// RUN: %hc %s -o %t && %t
 // CHECK: drop ok
 //
 // `drop(v)` is the explicit early-release form for an Affine binding.
