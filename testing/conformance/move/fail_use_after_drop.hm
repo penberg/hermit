@@ -5,7 +5,7 @@
 // `drop(h)` is a consuming operation just like `let g = h` or
 // `take(h)`. Any subsequent reference to `h` is a compile error.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

@@ -1,0 +1,19 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: affine enum
+//
+// An Affine enum that is never matched is dropped implicitly.
+
+enum Resource : Affine {
+  File   { fd: i32 },
+  Socket { sock: i32 },
+}
+
+fn main() {
+  let r = Resource.File { fd: 3 }
+  let s = Resource.Socket { sock: 4 }
+  match r {
+    File   { fd }   => { assert(fd == 3) }
+    Socket { sock } => { assert(sock == 0) }
+  }
+  print("affine enum\n")
+}

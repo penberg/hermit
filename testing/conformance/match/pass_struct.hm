@@ -1,0 +1,27 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: struct match ok
+//
+// A struct subject is destructured by a single arm whose pattern names
+// the struct. Bindings follow the same rules as record variants.
+
+struct Point {
+  x: i32,
+  y: i32,
+}
+
+fn sum(p: Point) -> i32 {
+  match p {
+    Point { x, y as height } => { return x + height }
+  }
+}
+
+fn main() {
+  let p = Point { x: 3, y: 4 }
+  assert(sum(p) == 7)
+  match p {
+    Point { x, .. } => { assert(x == 3) }
+  }
+  // Point is Free, so p is still usable after the match.
+  assert(p.y == 4)
+  print("struct match ok\n")
+}

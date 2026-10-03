@@ -7,7 +7,7 @@
 // move out via a function call in the other, so the binding is
 // consumed in both.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

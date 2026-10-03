@@ -2,14 +2,14 @@
 // CHECK: moved
 // CHECK: exit=1
 //
-// `match` consumes a Linear subject; later references to the subject
+// `match` consumes an Affine subject; later references to the subject
 // are a compile error.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 
-enum Resource : Linear {
+enum Resource : Affine {
   Local { h: Handle },
 }
 

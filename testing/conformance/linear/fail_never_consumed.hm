@@ -1,0 +1,16 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'h' is never consumed
+// CHECK: exit=1
+//
+// A Linear value has no implicit drop. A binding that is still live when
+// its scope ends is a compile error, even if its Free fields were read.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  // ERROR: h is never consumed.
+  let h = Handle { fd: 3 }
+  assert(h.fd == 3)
+}

@@ -1,14 +1,14 @@
 // RUN: %hc --build %s -o %t && %t
 // CHECK: match consume ok
 //
-// `match` on a Linear subject consumes it; each arm's payload binding
+// `match` on an Affine subject consumes it; each arm's payload binding
 // owns its field. The subject is dead after the statement.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 
-enum Resource : Linear {
+enum Resource : Affine {
   Local  { h: Handle },
   Remote { id: i32 },
 }

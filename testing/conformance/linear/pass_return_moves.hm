@@ -1,0 +1,27 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: return ok
+//
+// Returning a Linear value moves it to the caller, which takes over the
+// obligation to consume it.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn open(fd: i32) -> Handle {
+  let h = Handle { fd: fd }
+  return h
+}
+
+fn main() {
+  let h = open(4)
+  let g = h
+  assert(close(g) == 4)
+  print("return ok\n")
+}

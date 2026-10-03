@@ -1,0 +1,29 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: early return ok
+//
+// A branch that returns must consume every live Linear binding first;
+// the fall-through path then consumes it separately.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn run(early: bool) -> i32 {
+  let h = Handle { fd: 3 }
+  if early {
+    return close(h) + 100
+  }
+  return close(h)
+}
+
+fn main() {
+  assert(run(true) == 103)
+  assert(run(false) == 3)
+  print("early return ok\n")
+}

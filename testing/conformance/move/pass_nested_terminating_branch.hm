@@ -1,13 +1,13 @@
 // RUN: %hc --build %s -o %t && %t
 // CHECK: nested term ok
 //
-// One branch consumes the Linear binding; the other terminates via a
+// One branch consumes the Affine binding; the other terminates via a
 // nested if whose every arm `return`s. The branch-consistency check
 // must treat the inner terminating arm as terminating its outer
 // branch, otherwise it would spuriously flag the consumption as
 // inconsistent.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

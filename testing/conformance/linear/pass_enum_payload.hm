@@ -1,0 +1,33 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: payload ok
+//
+// Matching a Linear enum consumes it; each arm consumes the Linear
+// payload it was handed.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+enum Resource {
+  Local  { h: Handle },
+  Remote { id: i32 },
+}
+
+fn release(r: Resource) -> i32 {
+  match r {
+    Local  { h }  => { return close(h) }
+    Remote { id } => { return id }
+  }
+}
+
+fn main() {
+  assert(release(Resource.Local { h: Handle { fd: 42 } }) == 42)
+  assert(release(Resource.Remote { id: 7 }) == 7)
+  print("payload ok\n")
+}

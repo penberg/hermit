@@ -1,0 +1,20 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'h' is never consumed
+// CHECK: exit=1
+//
+// The rule applies to every block, not only to function bodies: a Linear
+// binding declared in a branch must be consumed before the branch ends.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  let cond = true
+  if cond {
+    // ERROR: h is never consumed.
+    let h = Handle { fd: 3 }
+    assert(h.fd == 3)
+  }
+  print("never\n")
+}

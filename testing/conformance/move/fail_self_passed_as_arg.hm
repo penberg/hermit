@@ -5,7 +5,7 @@
 // Passing `self` to a function that takes its type by value would
 // consume the borrow; not allowed.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 
   fn give(&self) -> i32 {

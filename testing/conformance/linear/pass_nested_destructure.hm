@@ -1,0 +1,32 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: nested ok
+//
+// A struct holding a Linear field is Linear by inference. Destructuring
+// it hands out the field, which must be consumed in turn.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+struct Connection {
+  h: Handle,
+  port: i32,
+}
+
+fn shutdown(c: Connection) -> i32 {
+  match c {
+    Connection { h, port } => { return close(h) + port }
+  }
+}
+
+fn main() {
+  let c = Connection { h: Handle { fd: 3 }, port: 80 }
+  assert(shutdown(c) == 83)
+  print("nested ok\n")
+}

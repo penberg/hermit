@@ -15,13 +15,9 @@ struct Wrapper {
   tag: i32,
 }
 
-fn take(w: Wrapper) -> i32 {
-  return w.tag
-}
-
 fn main() {
   let w = Wrapper { h: Handle { fd: 1 }, tag: 9 }
   let v = w
   // ERROR: w was moved into v; Wrapper is Linear by inference.
-  assert(take(w) == 9)
+  let u = w
 }

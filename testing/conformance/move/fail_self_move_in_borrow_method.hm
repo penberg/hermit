@@ -6,7 +6,7 @@
 // body. Moving `self` into a local would silently duplicate the caller's
 // value.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 
   fn steal(&self) -> i32 {

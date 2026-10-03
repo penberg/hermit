@@ -1,0 +1,28 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: branch ok
+//
+// Both arms consume the Linear binding, so nothing is live after the
+// if/else.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn main() {
+  let h = Handle { fd: 9 }
+  let cond = true
+  if cond {
+    assert(close(h) == 9)
+  } else {
+    match h {
+      Handle { .. } => { print("nope\n") }
+    }
+  }
+  print("branch ok\n")
+}

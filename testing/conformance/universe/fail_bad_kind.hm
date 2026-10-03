@@ -1,8 +1,10 @@
 // RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: expected 'Free' or 'Linear' after ':'
+// CHECK: expected 'Free', 'Affine', or 'Linear' after ':'
 // CHECK: exit=1
+//
+// Only the three universe names are accepted in an annotation.
 
-struct Bad : Affine {
+struct Bad : Unique {
   x: i32,
 }
 

@@ -1,0 +1,29 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: borrow ok
+//
+// `&self` and `&!self` receivers borrow: calling a method on a Linear
+// binding does not consume it, and the method body owes nothing for
+// `self`.
+
+struct Counter : Linear {
+  n: i32,
+
+  fn get(&self) -> i32 {
+    return self.n
+  }
+
+  fn bump(&!self) -> i32 {
+    self.n = self.n + 1
+    return self.n
+  }
+}
+
+fn main() {
+  var c = Counter { n: 1 }
+  assert(c.get() == 1)
+  assert(c.bump() == 2)
+  match c {
+    Counter { n } => { assert(n == 2) }
+  }
+  print("borrow ok\n")
+}

@@ -90,29 +90,45 @@ fn area(s: Shape) -> i32 {
 }
 ```
 
-Every type belongs to one of two universes — `Free` or `Linear`. `Free`
-values are copied and discarded silently; a `Linear` value must be
-consumed exactly once on every path:
+Every type belongs to one of three universes — `Free`, `Affine`, or
+`Linear`. `Free` values are copied and discarded silently. `Affine` and
+`Linear` values are moved instead of copied:
+
+```
+struct Buffer : Affine {
+    len: i32,
+}
+
+fn main() {
+    let b = Buffer { len: 3 }
+    let c = b     // b moves into c; the name b is now dead
+}                 // c is dropped implicitly here
+```
+
+A `Linear` value is never dropped implicitly. It must be consumed exactly
+once on every path, and the only way to finally release one is to
+destructure it with `match`:
 
 ```
 struct Handle : Linear {
     fd: i32,
 }
 
-fn take(h: Handle) -> i32 {
-    return h.fd
+fn close(h: Handle) -> i32 {
+    match h {
+        Handle { fd } => { return fd }
+    }
 }
 
 fn main() {
     let h = Handle { fd: 3 }
-    let g = h     // h moves into g; the name h is now dead
-    take(g)       // g moves into take's parameter
+    close(h)      // h moves into close, which destructures it
 }
 ```
 
-A `Linear` value still live at the end of its scope is dropped implicitly.
-Using a moved name, silently discarding a `Linear` result, or consuming a
-value in only one arm of an `if`/`match` is a compile error.
+Using a moved name, consuming a value in only one arm of an `if`/`match`,
+or leaving a `Linear` value unconsumed at the end of its scope is a compile
+error.
 
 That's the whole language. See [the language specification](SPEC.md) for the details.
 

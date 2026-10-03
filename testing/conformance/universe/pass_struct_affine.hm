@@ -1,0 +1,14 @@
+// RUN: %hc --build %s -o %t && %t
+// CHECK: affine struct
+//
+// An Affine struct moves, and is dropped implicitly at scope exit.
+
+struct Buffer : Affine {
+  len: i32,
+}
+
+fn main() {
+  let b = Buffer { len: 7 }
+  assert(b.len == 7)
+  print("affine struct\n")
+}

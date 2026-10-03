@@ -1,0 +1,23 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear temporary would be discarded
+// CHECK: exit=1
+//
+// A `&self` method borrows its receiver. Calling one on a Linear value
+// that no name holds would discard the value after the call.
+
+struct Handle : Linear {
+  fd: i32,
+
+  fn number(&self) -> i32 {
+    return self.fd
+  }
+}
+
+fn make() -> Handle {
+  return Handle { fd: 3 }
+}
+
+fn main() {
+  // ERROR: the Handle returned by make() is discarded.
+  assert(make().number() == 3)
+}

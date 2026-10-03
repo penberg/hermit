@@ -1,5 +1,7 @@
 // RUN: %hc --build %s -o %t && %t
 // CHECK: linear struct
+//
+// A Linear struct has no implicit drop; it is consumed by destructuring.
 
 struct Handle : Linear {
   fd: i32,
@@ -8,5 +10,8 @@ struct Handle : Linear {
 fn main() {
   let h = Handle { fd: 7 }
   assert(h.fd == 7)
+  match h {
+    Handle { fd } => { assert(fd == 7) }
+  }
   print("linear struct\n")
 }

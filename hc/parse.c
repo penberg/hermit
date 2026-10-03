@@ -1512,6 +1512,8 @@ static struct function_decl *parse_function(struct parser *parser)
 			}
 			strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
 			func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
+			func->params[func->nr_params].line = param.line;
+			func->params[func->nr_params].column = param.column;
 			{
 				struct token colon;
 				if (!parser_next(parser, &colon)) {
@@ -1581,6 +1583,8 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 		}
 		strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
 		func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
+		func->params[func->nr_params].line = param.line;
+		func->params[func->nr_params].column = param.column;
 
 		struct token colon;
 		if (!parser_next(parser, &colon)) {
@@ -1710,14 +1714,16 @@ static void parse_universe_annotation(struct parser *parser, struct type_decl *t
 
 	struct token kind;
 	if (!parser_next(parser, &kind) || kind.type != TOKEN_IDENT) {
-		parse_error(parser, &kind, "expected 'Free' or 'Linear' after ':'");
+		parse_error(parser, &kind, "expected 'Free', 'Affine', or 'Linear' after ':'");
 	}
 	if (strcmp(kind.value, "Free") == 0) {
 		t->universe = UNIV_FREE;
+	} else if (strcmp(kind.value, "Affine") == 0) {
+		t->universe = UNIV_AFFINE;
 	} else if (strcmp(kind.value, "Linear") == 0) {
 		t->universe = UNIV_LINEAR;
 	} else {
-		parse_error(parser, &kind, "expected 'Free' or 'Linear' after ':'");
+		parse_error(parser, &kind, "expected 'Free', 'Affine', or 'Linear' after ':'");
 	}
 	t->universe_explicit = true;
 }

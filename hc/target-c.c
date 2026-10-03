@@ -660,6 +660,96 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 	}
 }
 
+static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int indent, FILE *out);
+
+/*
+ * A struct has a single shape, so a match on it is a plain destructuring:
+ * one arm whose pattern names the struct and binds its fields as locals.
+ */
+static void emit_struct_match(struct statement *stmt, struct type_decl *s,
+                              struct emit_ctx *ctx, int indent, FILE *out)
+{
+	struct expression *subject = stmt->match_statement.subject;
+	struct match_arm *arm = &stmt->match_statement.arms[0];
+	struct variant_decl *v = &s->variants[0];
+
+	if (stmt->match_statement.nr_arms != 1 || strcmp(arm->variant_name, s->name) != 0) {
+		error("match on struct '%s' takes exactly one arm, with pattern '%s { ... }'",
+		      s->name, s->name);
+	}
+	if (!arm->has_bindings) {
+		error("struct pattern '%s' needs braces: write '{ .. }' to ignore or '{ field, ... }' to bind",
+		      s->name);
+	}
+	if (arm->nr_bindings == 0 && !arm->has_rest) {
+		error("empty pattern braces for struct '%s': use '{ .. }' to ignore all fields or list bindings",
+		      s->name);
+	}
+	if (!arm->has_rest) {
+		for (int j = 0; j < v->nr_fields; j++) {
+			bool bound = false;
+			for (int k = 0; k < arm->nr_bindings; k++) {
+				if (strcmp(v->fields[j].name, arm->bindings[k].field_name) == 0) {
+					bound = true;
+					break;
+				}
+			}
+			if (!bound) {
+				error("missing field '%s' of struct '%s' in pattern: bind it or add '..'",
+				      v->fields[j].name, s->name);
+			}
+		}
+	}
+
+	/* Pointer subjects (e.g. `match self`) alias instead of copying;
+	 * value subjects materialize once for stable access. */
+	bool subject_is_pointer = ident_is_pointer(subject, ctx);
+	const char *deref = subject_is_pointer ? "->" : ".";
+	fprintf(out, "{\n");
+	for (int i = 0; i < indent + 1; i++) {
+		fprintf(out, "\t");
+	}
+	fprintf(out, "%s %s__hc_match = ", s->name, subject_is_pointer ? "*" : "");
+	emit_expression(subject, ctx, out);
+	fprintf(out, ";\n");
+
+	int saved_locals = ctx->nr_locals;
+	for (int j = 0; j < arm->nr_bindings; j++) {
+		struct field_binding *b = &arm->bindings[j];
+		struct type_ref field_type = {0};
+		bool found = false;
+		for (int k = 0; k < v->nr_fields; k++) {
+			if (strcmp(v->fields[k].name, b->field_name) == 0) {
+				field_type = v->fields[k].type;
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			error("unknown field '%s' in struct '%s'", b->field_name, s->name);
+		}
+		for (int k = 0; k < indent + 1; k++) {
+			fprintf(out, "\t");
+		}
+		char binding_c_name[MAX_C_NAME_LEN];
+		snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
+		         b->binding_name, ctx__next_local_id(ctx));
+		fprintf(out, "__auto_type %s = __hc_match%s%s;\n",
+		        binding_c_name, deref, b->field_name);
+		ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
+	}
+
+	for (struct statement *body = arm->body; body; body = body->next) {
+		emit_statement(body, ctx, indent + 1, out);
+	}
+	ctx->nr_locals = saved_locals;
+
+	for (int i = 0; i < indent; i++) {
+		fprintf(out, "\t");
+	}
+	fprintf(out, "}\n");
+}
+
 static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int indent, FILE *out)
 {
 	for (int i = 0; i < indent; i++) {
@@ -754,11 +844,16 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		struct expression *subject = stmt->match_statement.subject;
 		struct type_ref subject_type = infer_type(subject, ctx);
 		if (subject_type.primitive != TYPE_STRUCT) {
-			error("match subject is not an enum type");
+			error("match subject is not an enum or struct type");
+		}
+		struct type_decl *s = module__lookup_struct(ctx->mod, subject_type.struct_name);
+		if (s) {
+			emit_struct_match(stmt, s, ctx, indent, out);
+			break;
 		}
 		struct type_decl *e = module__lookup_enum(ctx->mod, subject_type.struct_name);
 		if (!e) {
-			error("match subject is not an enum type: %s", subject_type.struct_name);
+			error("match subject is not an enum or struct type: %s", subject_type.struct_name);
 		}
 		bool subject_is_pointer = ident_is_pointer(subject, ctx);
 

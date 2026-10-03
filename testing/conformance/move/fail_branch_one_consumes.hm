@@ -2,11 +2,11 @@
 // CHECK: branch
 // CHECK: exit=1
 //
-// Branch consistency: a Linear binding live at the head of an if/else
+// Branch consistency: an Affine binding live at the head of an if/else
 // must be consumed in both arms or in neither. Consuming in only one
 // arm is a compile error.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

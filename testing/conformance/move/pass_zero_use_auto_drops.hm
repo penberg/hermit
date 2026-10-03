@@ -1,13 +1,12 @@
 // RUN: %hc --build %s -o %t && %t
 // CHECK: zero use ok
 //
-// A Linear binding that is never referenced at all is still well-formed:
+// An Affine binding that is never referenced at all is still well-formed:
 // it is consumed by the synthesized `drop` at the end of its enclosing
-// block. This differs from Austral, which rejects "used zero times".
-// If Hermit ever adopts the stricter rule, this test will need to flip
-// to a fail_* case and SPEC.md's auto-drop paragraph must be revised.
+// block. A Linear binding has no such drop; see
+// linear/fail_never_consumed.hm.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

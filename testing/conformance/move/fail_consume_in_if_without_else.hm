@@ -6,7 +6,7 @@
 // the binding would still be live on the fall-through path. The error
 // must be worded for the no-else case specifically.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

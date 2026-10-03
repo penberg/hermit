@@ -1,0 +1,16 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot drop() a Linear value
+// CHECK: exit=1
+//
+// drop() runs the synthesized destructor of an Affine value. A Linear
+// value has none: it must be consumed explicitly.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  let h = Handle { fd: 3 }
+  // ERROR: drop() does not accept a Linear value.
+  drop(h)
+}

@@ -1,0 +1,22 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'h' is never consumed
+// CHECK: exit=1
+//
+// A match payload binding owns its field. A Linear payload must be
+// consumed inside the arm.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+struct Owner {
+  h: Handle,
+}
+
+fn main() {
+  let o = Owner { h: Handle { fd: 3 } }
+  match o {
+    // ERROR: h is bound but never consumed.
+    Owner { h } => { assert(h.fd == 3) }
+  }
+}

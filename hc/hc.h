@@ -226,6 +226,8 @@ struct match_statement {
 struct function_param {
 	char name[MAX_IDENT_LEN];
 	struct type_ref type;
+	int line;
+	int column;
 };
 
 struct statement {
@@ -283,8 +285,10 @@ enum type_kind {
 	TYPE_KIND_ENUM,
 };
 
+/* Ordered by strictness: a type takes the strictest universe among its fields. */
 enum universe {
 	UNIV_FREE,
+	UNIV_AFFINE,
 	UNIV_LINEAR,
 };
 

@@ -4,7 +4,7 @@
 //
 // `let g = h` moves h. Any later reference to h is a compile error.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

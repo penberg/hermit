@@ -1,0 +1,27 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: branch
+// CHECK: exit=1
+//
+// Branch consistency holds for Linear bindings as it does for Affine
+// ones: consumed in both arms or in neither.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn main() {
+  let h = Handle { fd: 9 }
+  let cond = true
+  if cond {
+    assert(close(h) == 9)
+  } else {
+    // ERROR: h is not consumed on this path.
+    print("nope\n")
+  }
+}

@@ -1,0 +1,18 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: has a Linear field; cannot annotate as Affine
+// CHECK: exit=1
+//
+// Virality takes the strictest universe among the fields: a type with a
+// Linear field is Linear, and `: Affine` cannot weaken it.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+struct Bad : Affine {
+  h: Handle,
+}
+
+fn main() {
+  print("never\n")
+}

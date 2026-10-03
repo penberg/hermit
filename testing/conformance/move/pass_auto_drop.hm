@@ -1,11 +1,11 @@
 // RUN: %hc --build %s -o %t && %t
 // CHECK: auto drop ok
 //
-// An unconsumed Linear binding is implicitly dropped at the end of its
+// An unconsumed Affine binding is implicitly dropped at the end of its
 // enclosing block. The synthesized drop walks the fields; since fd is
 // Free, the drop is effectively a no-op.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

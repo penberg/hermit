@@ -1,0 +1,23 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: ignores Linear field 'h'
+// CHECK: exit=1
+//
+// Leaving a Linear field out of a pattern with `..` would discard it
+// silently.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+struct Owner {
+  h: Handle,
+  tag: i32,
+}
+
+fn main() {
+  let o = Owner { h: Handle { fd: 3 }, tag: 1 }
+  match o {
+    // ERROR: the pattern drops o.h on the floor.
+    Owner { tag, .. } => { assert(tag == 1) }
+  }
+}

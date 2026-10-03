@@ -1,0 +1,20 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'h' is still live at return
+// CHECK: exit=1
+//
+// A Linear parameter is owned by the callee, which must consume it.
+// Reading a Free field does not.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn peek(h: Handle) -> i32 {
+  // ERROR: h is still live here.
+  return h.fd
+}
+
+fn main() {
+  let h = Handle { fd: 3 }
+  assert(peek(h) == 3)
+}

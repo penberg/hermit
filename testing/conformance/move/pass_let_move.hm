@@ -1,10 +1,10 @@
 // RUN: %hc --build %s -o %t && %t
 // CHECK: let move ok
 //
-// `let g = h` moves the Linear value out of h; the new name g owns it,
+// `let g = h` moves the Affine value out of h; the new name g owns it,
 // and h is no longer accessible.
 
-struct Handle : Linear {
+struct Handle : Affine {
   fd: i32,
 }
 

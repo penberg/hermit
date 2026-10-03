@@ -1,0 +1,20 @@
+// RUN: ( %hc --build %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear temporary would be discarded
+// CHECK: exit=1
+//
+// Reading a field through a Linear value that no name holds would leave
+// the value without an owner.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn make() -> Handle {
+  return Handle { fd: 3 }
+}
+
+fn main() {
+  // ERROR: the Handle returned by make() is discarded.
+  let n = make().fd
+  assert(n == 3)
+}
