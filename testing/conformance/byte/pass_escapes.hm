@@ -1,0 +1,14 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+fn main() {
+  assert('\n' == 10)
+  assert('\t' == 9)
+  assert('\r' == 13)
+  assert('\0' == 0)
+  assert('\\' == 92)
+  assert('\'' == 39)
+  assert('"' == 34)
+  assert('\"' == 34)
+  print("ok\n")
+}
