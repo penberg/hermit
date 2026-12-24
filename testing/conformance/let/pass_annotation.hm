@@ -1,0 +1,33 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: let annotation pass
+//
+// A 'let' or 'var' may give the type of its binding. An integer literal
+// initializer takes the annotated type.
+
+fn main() {
+  let a: i8 = 127
+  let b: i16 = 32767
+  let c: i32 = 2147483647
+  let d: i64 = 9223372036854775807
+  let e: u8 = 255
+  let f: u16 = 65535
+  let g: u32 = 4294967295
+  let h: u64 = 18446744073709551615
+  let i: isize = 9223372036854775807
+  let j: usize = 18446744073709551615
+  let low: i8 = -128
+  let yes: bool = true
+  assert(a == 127)
+  assert(b == 32767)
+  assert(c == 2147483647)
+  assert(d == 9223372036854775807)
+  assert(e == 255)
+  assert(f == 65535)
+  assert(g == 4294967295)
+  assert(h == 18446744073709551615)
+  assert(i == 9223372036854775807)
+  assert(j == 18446744073709551615)
+  assert(low + 127 == -1)
+  assert(yes)
+  print("let annotation pass\n")
+}

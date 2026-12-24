@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'c' is annotated 'u8', which is unsigned, but its initializer is negative
+// CHECK: exit=1
+
+fn main() {
+  let c: u8 = -1
+}

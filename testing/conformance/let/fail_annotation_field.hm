@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'x' is annotated 'u64' but its initializer has type 'i32'
+// CHECK: exit=1
+
+struct Point {
+  x: i32,
+}
+
+fn main() {
+  let p = Point { x: 1 }
+  let x: u64 = p.x
+  assert(x == 1)
+}

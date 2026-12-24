@@ -54,6 +54,10 @@ enum primitive_type {
 	TYPE_STRUCT,
 	/* The return type of a function that declares none. Not nameable in source. */
 	TYPE_VOID,
+	/* Checker only: an expression whose type the checker does not determine. */
+	TYPE_UNKNOWN,
+	/* Checker only: an integer literal, which takes its type from context. */
+	TYPE_INT_LITERAL,
 };
 
 struct type_ref {
@@ -191,6 +195,9 @@ enum statement_type {
  */
 struct binding_statement {
 	char name[MAX_IDENT_LEN];
+	/* The `: type` annotation, if the declaration has one. */
+	bool has_type;
+	struct type_ref type;
 	struct expression *initializer;
 };
 

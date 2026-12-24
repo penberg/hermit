@@ -102,7 +102,7 @@ A branch _terminates_ if its every execution path ends in `return`, `break`, or 
 
 ### Type references
 
-A type annotation appears in a parameter declaration, a return type, or a struct field declaration. A type reference denotes a primitive type, a C ABI type, or a user-defined struct type:
+A type annotation appears in a parameter declaration, a return type, a struct field declaration, or a `let` or `var` declaration. A type reference denotes a primitive type, a C ABI type, or a user-defined struct type:
 
 ```
 type-ref ::=
@@ -543,8 +543,44 @@ print(message)
 A `let` or `var` declaration binds a name to the value of an expression in the enclosing block:
 
 ```
-let-decl ::= 'let' identifier '=' expression
-var-decl ::= 'var' identifier '=' expression
+let-decl ::= 'let' identifier type-annotation? '=' expression
+var-decl ::= 'var' identifier type-annotation? '=' expression
+
+type-annotation ::= ':' type-ref
+```
+
+The optional type annotation gives the type of the binding:
+
+```hermit
+let limit: u64 = 5000000000
+var count: u8 = 0
+let origin: Point = Point { x: 0, y: 0 }
+```
+
+With an annotation, the binding has the annotated type, and the initializer must have that type; there is no implicit conversion. The annotated type must be a primitive type, a C ABI type, or a declared struct or enum. An initializer whose type differs is a compile error:
+
+```hermit
+fn widen(n: i32) -> u64 {
+  let wide: u64 = n   // ERROR: the initializer has type 'i32'
+  return wide
+}
+```
+
+An integer literal has no type of its own and takes the annotated type, which must be an integer type or a C ABI numeric type. A literal whose value does not fit the annotated primitive type is a compile error, as is a negated literal when the annotated type is unsigned:
+
+```hermit
+let a: u8 = 255     // ok
+let b: u8 = 256     // ERROR: 256 does not fit 'u8'
+let c: u8 = -1      // ERROR: 'u8' is unsigned
+```
+
+An arithmetic expression has the type of its operands, where an integer literal operand takes the type of the other operand. Comparisons and the logical operators have type `bool`. So `let next: u8 = count + 1` is accepted when `count` is a `u8`. The compiler does not yet check every expression; where it cannot determine the initializer's type, as for arithmetic on operands of two different types, the annotation is taken as given and the C backend remains the final check.
+
+Without an annotation, the binding takes the type of its initializer. An integer literal initializer gives the binding type `i32`, so a binding that must hold another integer type needs an annotation:
+
+```hermit
+var total = 0         // i32
+var total: u64 = 0    // u64
 ```
 
 A `let` binding is _immutable_: its value never changes after introduction. The name cannot appear on the left-hand side of an [assignment](#assignment-statement), and no field reachable from a let-bound value may be assigned.
@@ -1055,10 +1091,13 @@ local-decl ::=
   var-decl
 
 let-decl ::=
-  'let' identifier '=' expression
+  'let' identifier type-annotation? '=' expression
 
 var-decl ::=
-  'var' identifier '=' expression
+  'var' identifier type-annotation? '=' expression
+
+type-annotation ::=
+  ':' type-ref
 
 statement ::=
   assign-stmt

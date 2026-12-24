@@ -1102,7 +1102,7 @@ static struct expression *parse_expression(struct parser *parser)
 }
 
 /*
- * Parses `<keyword> ident '=' expression` for both `let` and `var`. The two
+ * Parses `<keyword> ident (':' type)? '=' expression` for both `let` and `var`. The two
  * forms share the same body shape; their difference is whether the binding
  * is immutable (`let`, STMT_LET) or mutable (`var`, STMT_VAR).
  */
@@ -1131,6 +1131,14 @@ static struct statement *parse_binding(struct parser *parser, int stmt_type, con
 	}
 	strncpy(stmt->binding_statement.name, name.value, MAX_IDENT_LEN - 1);
 	stmt->binding_statement.name[MAX_IDENT_LEN - 1] = '\0';
+
+	struct token colon;
+	stmt->binding_statement.has_type = false;
+	if (parser_peek(parser, &colon) && token_is_op(&colon, ":")) {
+		parser_next(parser, &colon);
+		stmt->binding_statement.type = parse_type_annotation(parser);
+		stmt->binding_statement.has_type = true;
+	}
 
 	struct token equals;
 	if (!parser_next(parser, &equals)) {

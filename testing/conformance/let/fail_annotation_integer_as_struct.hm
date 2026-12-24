@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'p' is annotated 'Point' but its initializer is an integer
+// CHECK: exit=1
+
+struct Point {
+  x: i32,
+}
+
+fn main() {
+  let p: Point = 0
+}

@@ -1,0 +1,61 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: let annotation expressions pass
+//
+// The initializer must have the annotated type. Bindings, parameters,
+// fields, calls, and arithmetic over them all carry their types.
+
+struct Point {
+  x: i32,
+  y: i32,
+
+  fn sum(&self) -> i32 {
+    return self.x + self.y
+  }
+}
+
+enum Light {
+  Red,
+  Green,
+}
+
+fn times_two(n: u64) -> u64 {
+  return n * 2
+}
+
+fn pick(go: bool) -> Light {
+  if go {
+    return Light.Green
+  }
+  return Light.Red
+}
+
+fn run(n: u64, small: u8) -> u64 {
+  let same: u64 = n
+  let twice: u64 = times_two(same)
+  let next: u8 = small + 1
+  let scaled: u64 = 3 * twice + n
+  let bigger: bool = scaled > twice
+  let both: bool = bigger && !(next == 0)
+  let p: Point = Point { x: 3, y: 4 }
+  let px: i32 = p.x
+  let total: i32 = p.sum() + px
+  let light: Light = pick(both)
+  let red: Light = Light.Red
+  var count: u64 = 0
+  match light {
+    Green => { count = scaled }
+    Red => { count = 0 }
+  }
+  match red {
+    Green => { count = 0 }
+    Red => { count = count + 1 }
+  }
+  assert(next == 8)
+  assert(total == 10)
+  return count
+}
+
+fn main() {
+  assert(run(5, 7) == 36)
+  print("let annotation expressions pass\n")
+}

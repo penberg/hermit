@@ -1,0 +1,8 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'n' is annotated 'i32' but its initializer has type 'bool'
+// CHECK: exit=1
+
+fn main() {
+  let n: i32 = true
+  assert(n == 1)
+}

@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot assign to let binding 'n'
+// CHECK: exit=1
+
+fn main() {
+  // An annotation does not make a let binding mutable.
+  let n: i32 = 1
+  n = 2
+}

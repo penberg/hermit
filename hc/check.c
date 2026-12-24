@@ -96,11 +96,84 @@ static _Noreturn void check_error(struct checker *c, int line, int column,
 	error("%s:%d:%d: error: %s", c->path, line, column, buf);
 }
 
+/*
+ * The type of an expression the checker does not determine. It is Free,
+ * and it is compatible with any type annotation.
+ */
 static struct type_ref free_type(void)
 {
 	struct type_ref t = {0};
-	t.primitive = TYPE_U64;
+	t.primitive = TYPE_UNKNOWN;
 	return t;
+}
+
+static struct type_ref primitive_type_ref(enum primitive_type primitive)
+{
+	struct type_ref t = {0};
+	t.primitive = primitive;
+	return t;
+}
+
+/* The name of a type as written in source, for diagnostics. */
+static const char *type_ref_name(const struct type_ref *ty)
+{
+	switch (ty->primitive) {
+	case TYPE_BOOL: return "bool";
+	case TYPE_I8: return "i8";
+	case TYPE_I16: return "i16";
+	case TYPE_I32: return "i32";
+	case TYPE_I64: return "i64";
+	case TYPE_ISIZE: return "isize";
+	case TYPE_U8: return "u8";
+	case TYPE_U16: return "u16";
+	case TYPE_U32: return "u32";
+	case TYPE_U64: return "u64";
+	case TYPE_USIZE: return "usize";
+	case TYPE_C_CHAR: return "C.char";
+	case TYPE_C_SCHAR: return "C.schar";
+	case TYPE_C_UCHAR: return "C.uchar";
+	case TYPE_C_SHORT: return "C.short";
+	case TYPE_C_USHORT: return "C.ushort";
+	case TYPE_C_INT: return "C.int";
+	case TYPE_C_UINT: return "C.uint";
+	case TYPE_C_LONG: return "C.long";
+	case TYPE_C_ULONG: return "C.ulong";
+	case TYPE_C_LONGLONG: return "C.longlong";
+	case TYPE_C_ULONGLONG: return "C.ulonglong";
+	case TYPE_C_SIZET: return "C.size_t";
+	case TYPE_C_PTRDIFFT: return "C.ptrdiff_t";
+	case TYPE_C_FLOAT: return "C.float";
+	case TYPE_C_DOUBLE: return "C.double";
+	case TYPE_STRUCT: return ty->struct_name;
+	case TYPE_VOID: return "no value";
+	case TYPE_UNKNOWN: return "unknown";
+	case TYPE_INT_LITERAL: return "integer literal";
+	}
+	return "unknown";
+}
+
+/*
+ * The largest value of a fixed-width integer type, and whether it is
+ * unsigned. False for types whose range the checker does not know: `bool`,
+ * structs, and the C ABI types, whose widths depend on the platform.
+ */
+static bool integer_type_range(enum primitive_type primitive,
+                               unsigned long long *max, bool *is_unsigned)
+{
+	switch (primitive) {
+	case TYPE_I8: *max = 127ULL; *is_unsigned = false; return true;
+	case TYPE_I16: *max = 32767ULL; *is_unsigned = false; return true;
+	case TYPE_I32: *max = 2147483647ULL; *is_unsigned = false; return true;
+	case TYPE_I64:
+	case TYPE_ISIZE: *max = 9223372036854775807ULL; *is_unsigned = false; return true;
+	case TYPE_U8: *max = 255ULL; *is_unsigned = true; return true;
+	case TYPE_U16: *max = 65535ULL; *is_unsigned = true; return true;
+	case TYPE_U32: *max = 4294967295ULL; *is_unsigned = true; return true;
+	case TYPE_U64:
+	case TYPE_USIZE: *max = 18446744073709551615ULL; *is_unsigned = true; return true;
+	default:
+		return false;
+	}
 }
 
 static struct type_decl *lookup_type(struct checker *c, const char *name)
@@ -621,16 +694,39 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return b->type;
 	}
 	case EXPR_STRING:
+		return free_type();
 	case EXPR_INTEGER:
+		return primitive_type_ref(TYPE_INT_LITERAL);
 	case EXPR_BOOL:
+		return primitive_type_ref(TYPE_BOOL);
+	case EXPR_UNARY: {
+		struct type_ref operand = check_expr(c, expr->unary_expression.operand);
+		if (strcmp(expr->unary_expression.op, "!") == 0) {
+			return primitive_type_ref(TYPE_BOOL);
+		}
+		return operand;
+	}
+	case EXPR_BINARY: {
+		struct type_ref left = check_expr(c, expr->binary_expression.left);
+		struct type_ref right = check_expr(c, expr->binary_expression.right);
+		const char *op = expr->binary_expression.op;
+		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+		    strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
+		    strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+			return primitive_type_ref(TYPE_BOOL);
+		}
+		/* Arithmetic has the type of its operands; an integer literal
+		 * takes the type of the other operand. Operands of two different
+		 * types are left to the C backend. */
+		if (left.primitive == TYPE_INT_LITERAL) {
+			return right;
+		}
+		if (right.primitive == TYPE_INT_LITERAL || type_ref__equal(&left, &right)) {
+			return left;
+		}
 		return free_type();
-	case EXPR_UNARY:
-		check_expr(c, expr->unary_expression.operand);
-		return free_type();
-	case EXPR_BINARY:
-		check_expr(c, expr->binary_expression.left);
-		check_expr(c, expr->binary_expression.right);
-		return free_type();
+	}
 	case EXPR_FIELD_ACCESS: {
 		struct expression *obj = expr->field_access_expression.object;
 		if (obj->type == EXPR_IDENT && !lookup_binding(c, obj->ident_expression.name)) {
@@ -1037,6 +1133,72 @@ static void check_with(struct checker *c, struct with_statement *w)
 	c->nr_handled -= w->nr_handlers;
 }
 
+static void check_not_effect_type(struct checker *c, const char *path,
+                                  const struct type_ref *ty, int line, int column);
+
+/*
+ * `let name: T = init`: T must be a type, and the initializer must have it.
+ * An integer literal takes the type T, if T is numeric and the value fits.
+ */
+static void check_annotation(struct checker *c, struct statement *stmt,
+                             const struct type_ref *init_type)
+{
+	const struct type_ref *ann = &stmt->binding_statement.type;
+	const char *keyword = stmt->type == STMT_VAR ? "var" : "let";
+	const char *name = stmt->binding_statement.name;
+	struct expression *init = stmt->binding_statement.initializer;
+
+	check_not_effect_type(c, c->path, ann, stmt->line, stmt->column);
+	if (ann->primitive == TYPE_STRUCT && !lookup_type(c, ann->struct_name)) {
+		check_error(c, stmt->line, stmt->column,
+		            "unknown type '%s' in the annotation of %s binding '%s'",
+		            ann->struct_name, keyword, name);
+	}
+
+	if (init_type->primitive == TYPE_UNKNOWN) {
+		return;
+	}
+
+	if (init_type->primitive == TYPE_INT_LITERAL) {
+		if (ann->primitive == TYPE_BOOL || ann->primitive == TYPE_STRUCT) {
+			check_error(c, init->line, init->column,
+			            "%s binding '%s' is annotated '%s' but its initializer is an integer",
+			            keyword, name, type_ref_name(ann));
+		}
+		unsigned long long max;
+		bool is_unsigned;
+		if (!integer_type_range(ann->primitive, &max, &is_unsigned)) {
+			return;
+		}
+		bool negated = init->type == EXPR_UNARY &&
+		               strcmp(init->unary_expression.op, "-") == 0 &&
+		               init->unary_expression.operand->type == EXPR_INTEGER;
+		if (negated && is_unsigned) {
+			check_error(c, init->line, init->column,
+			            "%s binding '%s' is annotated '%s', which is unsigned, but its initializer is negative",
+			            keyword, name, type_ref_name(ann));
+		}
+		if (negated && init->unary_expression.operand->integer_expression.value > max + 1) {
+			check_error(c, init->line, init->column,
+			            "integer literal -%llu does not fit '%s', the annotated type of %s binding '%s'",
+			            init->unary_expression.operand->integer_expression.value,
+			            type_ref_name(ann), keyword, name);
+		}
+		if (init->type == EXPR_INTEGER && init->integer_expression.value > max) {
+			check_error(c, init->line, init->column,
+			            "integer literal %llu does not fit '%s', the annotated type of %s binding '%s'",
+			            init->integer_expression.value, type_ref_name(ann), keyword, name);
+		}
+		return;
+	}
+
+	if (!type_ref__equal(ann, init_type)) {
+		check_error(c, init->line, init->column,
+		            "%s binding '%s' is annotated '%s' but its initializer has type '%s'",
+		            keyword, name, type_ref_name(ann), type_ref_name(init_type));
+	}
+}
+
 static void check_statement(struct checker *c, struct statement *stmt)
 {
 	switch (stmt->type) {
@@ -1045,6 +1207,13 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		struct type_ref rt = check_expr(c, stmt->binding_statement.initializer);
 		if (type_moves(c, &rt)) {
 			consume_if_ident(c, stmt->binding_statement.initializer);
+		}
+		if (stmt->binding_statement.has_type) {
+			check_annotation(c, stmt, &rt);
+			rt = stmt->binding_statement.type;
+		} else if (rt.primitive == TYPE_INT_LITERAL) {
+			/* An integer literal with no annotation is an i32. */
+			rt = primitive_type_ref(TYPE_I32);
 		}
 		add_binding(c, stmt->binding_statement.name, rt, stmt->type == STMT_VAR,
 		            stmt->line, stmt->column);

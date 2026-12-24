@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: integer literal -129 does not fit 'i8', the annotated type of let binding 'b'
+// CHECK: exit=1
+
+fn main() {
+  let b: i8 = -129
+}
