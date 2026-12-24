@@ -1,0 +1,34 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect enum handler pass
+
+effect Clock {
+  fn now() -> u64
+}
+
+enum Source {
+  Fixed { t: u64 },
+  Zero,
+
+  fn now(&self) -> u64 {
+    match self {
+      Fixed { t } => { return t }
+      Zero => { return 0 }
+    }
+  }
+}
+
+fn read() -> u64 / Clock {
+  return Clock.now()
+}
+
+fn main() {
+  let fixed = Source.Fixed { t: 9 }
+  let zero = Source.Zero
+  with Clock = fixed {
+    assert(read() == 9)
+  }
+  with Clock = zero {
+    assert(read() == 0)
+  }
+  print("effect enum handler pass\n")
+}

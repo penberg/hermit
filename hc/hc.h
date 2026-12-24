@@ -16,6 +16,11 @@
 #define MAX_METHODS 32
 #define MAX_LOCALS 64
 #define MAX_VARIANTS 32
+#define MAX_EFFECTS 16
+#define MAX_OPERATIONS 32
+
+/* The built-in effect that stands for standard output; `print` uses it. */
+#define BUILTIN_EFFECT_STDIO "Stdio"
 
 _Noreturn void error(const char *fmt, ...);
 
@@ -170,6 +175,7 @@ enum statement_type {
 	STMT_ASSIGN,
 	STMT_IF,
 	STMT_MATCH,
+	STMT_WITH,
 	STMT_RETURN,
 	STMT_EXPRESSION,
 };
@@ -223,6 +229,20 @@ struct match_statement {
 	struct match_arm arms[MAX_VARIANTS];
 };
 
+/* One `Effect = binding` pair of a `with` statement. */
+struct handler_binding {
+	char effect[MAX_IDENT_LEN];
+	char binding[MAX_IDENT_LEN];
+	int line;
+	int column;
+};
+
+struct with_statement {
+	int nr_handlers;
+	struct handler_binding handlers[MAX_EFFECTS];
+	struct statement *body;
+};
+
 struct function_param {
 	char name[MAX_IDENT_LEN];
 	struct type_ref type;
@@ -240,6 +260,7 @@ struct statement {
 		struct assign_statement assign_statement;
 		struct if_statement if_statement;
 		struct match_statement match_statement;
+		struct with_statement with_statement;
 		struct return_statement return_statement;
 		struct expression_statement expression_statement;
 	};
@@ -248,12 +269,23 @@ struct statement {
 struct statement *statement__new(void);
 void statement__delete(struct statement *stmt);
 
+/* One effect named in a function's effect clause. */
+struct effect_ref {
+	char name[MAX_IDENT_LEN];
+	int line;
+	int column;
+};
+
 struct function_decl {
 	char name[MAX_IDENT_LEN];
 	char path[256];
+	int line;
+	int column;
 	int nr_params;
 	struct function_param params[MAX_ARGS];
 	struct type_ref return_type;
+	int nr_effects;
+	struct effect_ref effects[MAX_EFFECTS];
 	struct statement *body;
 	bool has_self;
 	bool self_mut;
@@ -307,6 +339,23 @@ struct type_decl {
 struct type_decl *type_decl__new(void);
 void type_decl__delete(struct type_decl *t);
 
+/*
+ * An effect is a named set of operations. Each operation is a function
+ * signature without a body, so it reuses function_decl with a NULL body.
+ */
+struct effect_decl {
+	char name[MAX_IDENT_LEN];
+	char path[256];
+	int line;
+	int column;
+	int nr_operations;
+	struct function_decl *operations[MAX_OPERATIONS];
+};
+
+struct effect_decl *effect_decl__new(void);
+void effect_decl__delete(struct effect_decl *e);
+struct function_decl *effect_decl__lookup_operation(struct effect_decl *e, const char *name);
+
 struct import_decl {
 	char name[MAX_IDENT_LEN];
 };
@@ -320,6 +369,8 @@ struct module {
 	int nr_functions;
 	struct type_decl **types;
 	int nr_types;
+	struct effect_decl **effects;
+	int nr_effects;
 };
 
 struct module *module__new(void);
@@ -328,6 +379,22 @@ void module__add_function(struct module *mod, struct function_decl *func);
 void module__add_import(struct module *mod, const char *name);
 void module__add_type(struct module *mod, struct type_decl *t);
 bool module__has_type(struct module *mod, const char *name);
+void module__add_effect(struct module *mod, struct effect_decl *e);
+struct effect_decl *module__lookup_effect(struct module *mod, const char *name);
+
+bool type_ref__equal(const struct type_ref *a, const struct type_ref *b);
+bool function_decl__has_effect(const struct function_decl *f, const char *name);
+/* Built-in effects are provided by the host to `main` and pass no handler. */
+bool effect_is_builtin(const char *name);
+
+/*
+ * Returns the instance method of `t` that implements `op`: same name,
+ * identical parameter and return types, and no effect clause. NULL if
+ * there is none.
+ */
+struct function_decl *type_decl__handler_method(struct type_decl *t, struct function_decl *op);
+/* Whether a value of type `t` is a handler for `e`: every operation has a handler method. */
+bool type_decl__handles(struct type_decl *t, struct effect_decl *e);
 
 /* ======================================================================== */
 /* Parser                                                                   */

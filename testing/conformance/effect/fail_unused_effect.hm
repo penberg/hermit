@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: effect 'Clock' is named in the effect clause of 'pure' but never used; remove it
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+// ERROR: an effect clause is exact; pure never uses Clock.
+fn pure(x: u64) -> u64 / Clock {
+  return x + 1
+}
+
+fn main() {
+  print("never reached\n")
+}

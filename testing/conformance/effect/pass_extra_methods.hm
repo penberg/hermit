@@ -1,0 +1,39 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect extra methods pass
+//
+// Conformance is structural: a handler may have methods beyond the
+// effect's operations, and a type need not declare the effects it handles.
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct Stopwatch {
+  t: u64,
+
+  fn fresh() -> Stopwatch {
+    return Stopwatch { t: 0 }
+  }
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+
+  fn advance(&!self, by: u64) -> u64 {
+    self.t = self.t + by
+    return self.t
+  }
+}
+
+fn read() -> u64 / Clock {
+  return Clock.now()
+}
+
+fn main() {
+  var watch = Stopwatch.fresh()
+  watch.advance(6)
+  with Clock = watch {
+    assert(read() == 6)
+  }
+  print("effect extra methods pass\n")
+}

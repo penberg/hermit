@@ -1,0 +1,28 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: use of moved value 'clock'
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct OwnedClock : Affine {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+fn take(c: OwnedClock) -> u64 {
+  return 0
+}
+
+fn main() {
+  let clock = OwnedClock { t: 1 }
+  take(clock)
+  // ERROR: the handler was moved away.
+  with Clock = clock {
+    assert(Clock.now() == 1)
+  }
+}

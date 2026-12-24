@@ -1,0 +1,42 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect shared handler pass
+//
+// One binding may handle several effects in a single 'with' statement.
+
+effect Fs {
+  fn read(block: u64) -> u64
+}
+
+effect Net {
+  fn send(value: u64) -> u64
+}
+
+struct FakeHost {
+  reads: u64,
+  sent: u64,
+
+  fn read(&!self, block: u64) -> u64 {
+    self.reads = self.reads + 1
+    return block * 2
+  }
+
+  fn send(&!self, value: u64) -> u64 {
+    self.sent = self.sent + value
+    return self.sent
+  }
+}
+
+fn sync(block: u64) -> u64 / Fs, Net {
+  return Net.send(Fs.read(block))
+}
+
+fn main() {
+  var host = FakeHost { reads: 0, sent: 0 }
+  with Fs = host, Net = host {
+    assert(sync(3) == 6)
+    assert(sync(4) == 14)
+  }
+  assert(host.reads == 2)
+  assert(host.sent == 14)
+  print("effect shared handler pass\n")
+}

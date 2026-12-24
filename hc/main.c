@@ -107,6 +107,12 @@ static struct module *parse_module_file(const char *path)
 		}
 	}
 
+	for (int i = 0; i < mod->nr_effects; i++) {
+		struct effect_decl *e = mod->effects[i];
+		strncpy(e->path, mod->path, sizeof(e->path) - 1);
+		e->path[sizeof(e->path) - 1] = '\0';
+	}
+
 	stream__close(stream);
 	return mod;
 }
@@ -185,6 +191,18 @@ static void move_module_decls(struct module *dst, struct module *src)
 	free(src->functions);
 	src->functions = NULL;
 	src->nr_functions = 0;
+
+	for (int i = 0; i < src->nr_effects; i++) {
+		struct effect_decl *e = src->effects[i];
+		if (module__lookup_effect(dst, e->name)) {
+			error("duplicate effect '%s' while importing %s", e->name, src->path);
+		}
+		module__add_effect(dst, e);
+		src->effects[i] = NULL;
+	}
+	free(src->effects);
+	src->effects = NULL;
+	src->nr_effects = 0;
 }
 
 static void load_module_recursive(const char *path,

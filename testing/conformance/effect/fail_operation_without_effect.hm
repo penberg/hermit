@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operation 'Clock.now' uses effect 'Clock', which is not available in 'read'; add '/ Clock' to its signature or handle it with 'with Clock = ...'
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+// ERROR: read performs Clock.now but does not name Clock.
+fn read() -> u64 {
+  return Clock.now()
+}
+
+fn main() {
+  assert(read() == 0)
+}

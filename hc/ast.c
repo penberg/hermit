@@ -25,9 +25,15 @@ void module__delete(struct module *mod)
 			type_decl__delete(mod->types[i]);
 		}
 	}
+	for (int i = 0; i < mod->nr_effects; i++) {
+		if (mod->effects[i]) {
+			effect_decl__delete(mod->effects[i]);
+		}
+	}
 	free(mod->imports);
 	free(mod->functions);
 	free(mod->types);
+	free(mod->effects);
 	free(mod);
 }
 
@@ -68,6 +74,107 @@ bool module__has_type(struct module *mod, const char *name)
 		}
 	}
 	return false;
+}
+
+void module__add_effect(struct module *mod, struct effect_decl *e)
+{
+	mod->effects = realloc(mod->effects, sizeof(struct effect_decl *) * (mod->nr_effects + 1));
+	if (!mod->effects) {
+		error("out of memory");
+	}
+	mod->effects[mod->nr_effects++] = e;
+}
+
+struct effect_decl *module__lookup_effect(struct module *mod, const char *name)
+{
+	for (int i = 0; i < mod->nr_effects; i++) {
+		if (strcmp(mod->effects[i]->name, name) == 0) {
+			return mod->effects[i];
+		}
+	}
+	return NULL;
+}
+
+struct effect_decl *effect_decl__new(void)
+{
+	struct effect_decl *e = malloc(sizeof(*e));
+	if (!e) {
+		error("out of memory");
+	}
+	memset(e, 0, sizeof(*e));
+	return e;
+}
+
+void effect_decl__delete(struct effect_decl *e)
+{
+	for (int i = 0; i < e->nr_operations; i++) {
+		function_decl__delete(e->operations[i]);
+	}
+	free(e);
+}
+
+struct function_decl *effect_decl__lookup_operation(struct effect_decl *e, const char *name)
+{
+	for (int i = 0; i < e->nr_operations; i++) {
+		if (strcmp(e->operations[i]->name, name) == 0) {
+			return e->operations[i];
+		}
+	}
+	return NULL;
+}
+
+bool type_ref__equal(const struct type_ref *a, const struct type_ref *b)
+{
+	if (a->primitive != b->primitive) {
+		return false;
+	}
+	return a->primitive != TYPE_STRUCT || strcmp(a->struct_name, b->struct_name) == 0;
+}
+
+bool effect_is_builtin(const char *name)
+{
+	return strcmp(name, BUILTIN_EFFECT_STDIO) == 0;
+}
+
+bool function_decl__has_effect(const struct function_decl *f, const char *name)
+{
+	for (int i = 0; i < f->nr_effects; i++) {
+		if (strcmp(f->effects[i].name, name) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+struct function_decl *type_decl__handler_method(struct type_decl *t, struct function_decl *op)
+{
+	for (int i = 0; i < t->nr_methods; i++) {
+		struct function_decl *m = t->methods[i];
+		if (strcmp(m->name, op->name) != 0) {
+			continue;
+		}
+		if (!m->has_self || m->nr_effects != 0 || m->nr_params != op->nr_params ||
+		    !type_ref__equal(&m->return_type, &op->return_type)) {
+			return NULL;
+		}
+		for (int j = 0; j < m->nr_params; j++) {
+			if (!type_ref__equal(&m->params[j].type, &op->params[j].type)) {
+				return NULL;
+			}
+		}
+		return m;
+	}
+	return NULL;
+}
+
+bool type_decl__handles(struct type_decl *t, struct effect_decl *e)
+{
+	for (int i = 0; i < e->nr_operations; i++) {
+		if (!type_decl__handler_method(t, e->operations[i])) {
+			return false;
+		}
+	}
+	return true;
 }
 
 struct type_decl *type_decl__new(void)
@@ -144,6 +251,9 @@ void statement__delete(struct statement *stmt)
 		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
 			statement_list__delete(stmt->match_statement.arms[i].body);
 		}
+		break;
+	case STMT_WITH:
+		statement_list__delete(stmt->with_statement.body);
 		break;
 	case STMT_RETURN:
 		expression__delete(stmt->return_statement.expr);

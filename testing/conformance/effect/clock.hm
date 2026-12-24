@@ -1,0 +1,17 @@
+// RUN: %hc -E %s >/dev/null
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FixedClock {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+fn tick() -> u64 / Clock {
+  return Clock.now() + 1
+}

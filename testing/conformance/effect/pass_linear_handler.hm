@@ -1,0 +1,33 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect linear handler pass
+//
+// A 'with' statement borrows its handler; it does not consume it. A Linear
+// handler stays live after the block and must still be consumed.
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct OwnedClock : Linear {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+fn read() -> u64 / Clock {
+  return Clock.now()
+}
+
+fn main() {
+  let owned = OwnedClock { t: 11 }
+  var seen = 0
+  with Clock = owned {
+    seen = read()
+  }
+  match owned {
+    OwnedClock { t } => { assert(t == seen) }
+  }
+  print("effect linear handler pass\n")
+}

@@ -1,0 +1,56 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect operation args pass
+//
+// Operations take parameters and return values of any type, including
+// structs and enums passed by value.
+
+struct Point {
+  x: i32,
+  y: i32,
+}
+
+enum Shape {
+  Circle { radius: i32 },
+  Square { side: i32 },
+}
+
+effect Canvas {
+  fn plot(p: Point, weight: i32) -> Point
+  fn area(s: Shape) -> i32
+  fn origin() -> Point
+}
+
+struct Recorder {
+  plots: i32,
+
+  fn plot(&!self, p: Point, weight: i32) -> Point {
+    self.plots = self.plots + 1
+    return Point { x: p.x * weight, y: p.y * weight }
+  }
+
+  fn area(&self, s: Shape) -> i32 {
+    match s {
+      Circle { radius } => { return 3 * radius * radius }
+      Square { side } => { return side * side }
+    }
+  }
+
+  fn origin(&self) -> Point {
+    return Point { x: 0, y: 0 }
+  }
+}
+
+fn draw() -> i32 / Canvas {
+  let p = Canvas.plot(Point { x: 2, y: 3 }, 10)
+  let o = Canvas.origin()
+  return p.x + p.y + o.x + Canvas.area(Shape.Square { side: 4 }) + Canvas.area(Shape.Circle { radius: 1 })
+}
+
+fn main() {
+  var rec = Recorder { plots: 0 }
+  with Canvas = rec {
+    assert(draw() == 69)
+  }
+  assert(rec.plots == 1)
+  print("effect operation args pass\n")
+}

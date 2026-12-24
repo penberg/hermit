@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: built-in effect 'Stdio' cannot be handled
+// CHECK: exit=1
+
+struct Sink {
+  n: i32,
+}
+
+fn main() {
+  let sink = Sink { n: 0 }
+  with Stdio = sink {
+    print("never reached\n")
+  }
+}

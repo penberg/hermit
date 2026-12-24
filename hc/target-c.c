@@ -204,52 +204,69 @@ static bool function_is_method(struct function_decl *func)
 	return func->self_type[0] != '\0';
 }
 
+/*
+ * Effects lower to evidence passing. A function receives one hidden
+ * `const E__handler *E__h` parameter per effect in its effect clause, after
+ * the receiver and before its own parameters. A `with` block declares a
+ * local of the same name, so inside any function the handler in effect for
+ * `E` is always reachable as `E__h`. Built-in effects are provided by the
+ * host and pass nothing.
+ */
+static void emit_handler_params(struct function_decl *func, bool *first, FILE *out)
+{
+	for (int i = 0; i < func->nr_effects; i++) {
+		const char *effect = func->effects[i].name;
+		if (effect_is_builtin(effect)) {
+			continue;
+		}
+		fprintf(out, "%sconst %s__handler *%s__h", *first ? "" : ", ", effect, effect);
+		*first = false;
+	}
+}
+
+/* The handler arguments a call to `callee` passes, matching emit_handler_params. */
+static void emit_handler_args(struct function_decl *callee, bool *first, FILE *out)
+{
+	for (int i = 0; i < callee->nr_effects; i++) {
+		const char *effect = callee->effects[i].name;
+		if (effect_is_builtin(effect)) {
+			continue;
+		}
+		fprintf(out, "%s%s__h", *first ? "" : ", ", effect);
+		*first = false;
+	}
+}
+
 static void emit_function_signature(struct function_decl *func, FILE *out)
 {
-	bool is_main = strcmp(func->name, "main") == 0;
+	bool is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
 
 	if (is_main) {
 		fprintf(out, "int %s(void)", func->name);
 		return;
 	}
 
+	bool first = true;
 	if (function_is_method(func)) {
 		fprintf(out, "%s %s__%s(", type_ref_c_name(&func->return_type), func->self_type, func->name);
-		bool first = true;
 		if (func->has_self) {
 			/* `&self` lowers to `const T *self` so any future Hermit-side
 			 * mutation hole is caught a second time by the C compiler. */
 			fprintf(out, "%s%s *self", func->self_mut ? "" : "const ", func->self_type);
 			first = false;
 		}
-		if (func->nr_params == 0 && first) {
-			fprintf(out, "void");
-		}
-		for (int i = 0; i < func->nr_params; i++) {
-			if (!first) {
-				fprintf(out, ", ");
-			}
-			fprintf(out, "%s %s",
-			        type_ref_c_name(&func->params[i].type),
-			        func->params[i].name);
-			first = false;
-		}
-		fprintf(out, ")");
-		return;
-	}
-
-	fprintf(out, "%s %s(", type_ref_c_name(&func->return_type), func->name);
-	if (func->nr_params == 0) {
-		fprintf(out, "void");
 	} else {
-		for (int i = 0; i < func->nr_params; i++) {
-			fprintf(out, "%s %s",
-			        type_ref_c_name(&func->params[i].type),
-			        func->params[i].name);
-			if (i < func->nr_params - 1) {
-				fprintf(out, ", ");
-			}
-		}
+		fprintf(out, "%s %s(", type_ref_c_name(&func->return_type), func->name);
+	}
+	emit_handler_params(func, &first, out);
+	for (int i = 0; i < func->nr_params; i++) {
+		fprintf(out, "%s%s %s", first ? "" : ", ",
+		        type_ref_c_name(&func->params[i].type),
+		        func->params[i].name);
+		first = false;
+	}
+	if (first) {
+		fprintf(out, "void");
 	}
 	fprintf(out, ")");
 }
@@ -270,8 +287,13 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 	const char *method_name = callee->field_access_expression.field_name;
 
 	if (recv->type == EXPR_IDENT) {
-		/* Value symbols shadow type names in expression position. */
+		/* Value symbols shadow type and effect names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
+		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
+		if (e) {
+			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
+			return op ? op->return_type : unknown_type();
+		}
 		struct type_decl *t = sym ? NULL : module__lookup_type(ctx->mod, recv->ident_expression.name);
 		if (t) {
 			struct function_decl *m = type_decl__lookup_method(t, method_name);
@@ -423,18 +445,30 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	const char *method_name = callee->field_access_expression.field_name;
 
 	if (recv->type == EXPR_IDENT) {
-		/* Value symbols shadow type names in expression position. */
+		/* Value symbols shadow type and effect names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
+		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
+		if (e) {
+			/* Operation call: dispatch through the handler in effect. */
+			fprintf(out, "%s__h->%s(%s__h->__hc_self", e->name, method_name, e->name);
+			for (int i = 0; i < expr->call_expression.argc; i++) {
+				fprintf(out, ", ");
+				emit_expression(expr->call_expression.args[i], ctx, out);
+			}
+			fprintf(out, ")");
+			return;
+		}
 		struct type_decl *t = sym ? NULL : module__lookup_type(ctx->mod, recv->ident_expression.name);
 		if (t) {
 			struct function_decl *m = type_decl__lookup_method(t, method_name);
 			if (m && !m->has_self) {
+				bool first = true;
 				fprintf(out, "%s__%s(", t->name, method_name);
+				emit_handler_args(m, &first, out);
 				for (int i = 0; i < expr->call_expression.argc; i++) {
+					fprintf(out, "%s", first ? "" : ", ");
 					emit_expression(expr->call_expression.args[i], ctx, out);
-					if (i < expr->call_expression.argc - 1) {
-						fprintf(out, ", ");
-					}
+					first = false;
 				}
 				fprintf(out, ")");
 				return;
@@ -495,6 +529,8 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		emit_expression(recv, ctx, out);
 		fprintf(out, "})[0]");
 	}
+	bool first = false;
+	emit_handler_args(m, &first, out);
 	for (int i = 0; i < expr->call_expression.argc; i++) {
 		fprintf(out, ", ");
 		emit_expression(expr->call_expression.args[i], ctx, out);
@@ -579,10 +615,20 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		}
 		emit_expression(expr->call_expression.callee, ctx, out);
 		fprintf(out, "(");
-		for (int i = 0; i < expr->call_expression.argc; i++) {
-			emit_expression(expr->call_expression.args[i], ctx, out);
-			if (i < expr->call_expression.argc - 1) {
-				fprintf(out, ", ");
+		{
+			bool first = true;
+			struct expression *callee = expr->call_expression.callee;
+			struct function_decl *f = NULL;
+			if (callee->type == EXPR_IDENT && !ctx__lookup(ctx, callee->ident_expression.name)) {
+				f = module__lookup_function(ctx->mod, callee->ident_expression.name);
+			}
+			if (f) {
+				emit_handler_args(f, &first, out);
+			}
+			for (int i = 0; i < expr->call_expression.argc; i++) {
+				fprintf(out, "%s", first ? "" : ", ");
+				emit_expression(expr->call_expression.args[i], ctx, out);
+				first = false;
 			}
 		}
 		fprintf(out, ")");
@@ -991,6 +1037,45 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		fprintf(out, "}\n");
 		break;
 	}
+	case STMT_WITH: {
+		struct with_statement *w = &stmt->with_statement;
+		fprintf(out, "{\n");
+		for (int i = 0; i < w->nr_handlers; i++) {
+			struct handler_binding *h = &w->handlers[i];
+			struct effect_decl *e = module__lookup_effect(ctx->mod, h->effect);
+			struct symbol *sym = ctx__lookup(ctx, h->binding);
+			if (!e || !sym || sym->type.primitive != TYPE_STRUCT) {
+				error("cannot resolve handler '%s' for effect '%s'", h->binding, h->effect);
+			}
+			struct type_decl *t = module__lookup_type(ctx->mod, sym->type.struct_name);
+			if (!t || !type_decl__handles(t, e)) {
+				error("type '%s' is not a handler for effect '%s'",
+				      sym->type.struct_name, h->effect);
+			}
+			for (int k = 0; k < indent + 1; k++) {
+				fprintf(out, "\t");
+			}
+			/* The compound literal lives as long as this block, and the new
+			 * `E__h` shadows any handler from the caller or an outer `with`. */
+			fprintf(out, "const %s__handler *%s__h = &(%s__handler){ .__hc_self = (void *)%s%s",
+			        e->name, e->name, e->name, sym->is_pointer ? "" : "&", sym->c_name);
+			for (int j = 0; j < e->nr_operations; j++) {
+				const char *op = e->operations[j]->name;
+				fprintf(out, ", .%s = %s__%s__%s", op, e->name, t->name, op);
+			}
+			fprintf(out, " };\n");
+		}
+		int saved = ctx->nr_locals;
+		for (struct statement *body = w->body; body; body = body->next) {
+			emit_statement(body, ctx, indent + 1, out);
+		}
+		ctx->nr_locals = saved;
+		for (int i = 0; i < indent; i++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "}\n");
+		break;
+	}
 	case STMT_RETURN:
 		fprintf(out, "return ");
 		emit_expression(stmt->return_statement.expr, ctx, out);
@@ -1029,7 +1114,7 @@ static void emit_function(struct function_decl *func, struct module *mod, FILE *
 		stmt = stmt->next;
 	}
 
-	bool is_main = strcmp(func->name, "main") == 0;
+	bool is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
 	if (is_main || func->return_type.primitive != TYPE_STRUCT) {
 		fprintf(out, "\treturn 0;\n");
 	} else {
@@ -1092,6 +1177,49 @@ static void emit_enum_decl(struct type_decl *e, FILE *out)
 	fprintf(out, "} %s;\n\n", e->name);
 }
 
+/*
+ * A handler is a pointer to the handling value plus one function pointer
+ * per operation.
+ */
+static void emit_effect_decl(struct effect_decl *e, FILE *out)
+{
+	fprintf(out, "typedef struct %s__handler {\n", e->name);
+	fprintf(out, "\tvoid *__hc_self;\n");
+	for (int i = 0; i < e->nr_operations; i++) {
+		struct function_decl *op = e->operations[i];
+		fprintf(out, "\t%s (*%s)(void *__hc_self", type_ref_c_name(&op->return_type), op->name);
+		for (int j = 0; j < op->nr_params; j++) {
+			fprintf(out, ", %s %s", type_ref_c_name(&op->params[j].type), op->params[j].name);
+		}
+		fprintf(out, ");\n");
+	}
+	fprintf(out, "} %s__handler;\n\n", e->name);
+}
+
+/*
+ * A handler method takes a typed receiver, while a handler's function
+ * pointers take `void *`. One thunk per (effect, handling type, operation)
+ * bridges the two without calling through an incompatible pointer type.
+ * Conformance is structural, so thunks are emitted for every type that
+ * could handle the effect, whether or not a `with` statement uses it.
+ */
+static void emit_handler_thunks(struct effect_decl *e, struct type_decl *t, FILE *out)
+{
+	for (int i = 0; i < e->nr_operations; i++) {
+		struct function_decl *op = e->operations[i];
+		fprintf(out, "static %s %s__%s__%s(void *__hc_self", type_ref_c_name(&op->return_type),
+		        e->name, t->name, op->name);
+		for (int j = 0; j < op->nr_params; j++) {
+			fprintf(out, ", %s %s", type_ref_c_name(&op->params[j].type), op->params[j].name);
+		}
+		fprintf(out, ")\n{\n\treturn %s__%s((%s *)__hc_self", t->name, op->name, t->name);
+		for (int j = 0; j < op->nr_params; j++) {
+			fprintf(out, ", %s", op->params[j].name);
+		}
+		fprintf(out, ");\n}\n\n");
+	}
+}
+
 void emit_module(struct module *mod, FILE *out)
 {
 	fprintf(out, "#include <stdio.h>\n");
@@ -1126,6 +1254,10 @@ void emit_module(struct module *mod, FILE *out)
 		}
 	}
 
+	for (int i = 0; i < mod->nr_effects; i++) {
+		emit_effect_decl(mod->effects[i], out);
+	}
+
 	/* Forward-declare top-level functions and methods. */
 	for (int i = 0; i < mod->nr_functions; i++) {
 		emit_function_signature(mod->functions[i], out);
@@ -1139,6 +1271,14 @@ void emit_module(struct module *mod, FILE *out)
 		}
 	}
 	fprintf(out, "\n");
+
+	for (int i = 0; i < mod->nr_effects; i++) {
+		for (int j = 0; j < mod->nr_types; j++) {
+			if (type_decl__handles(mod->types[j], mod->effects[i])) {
+				emit_handler_thunks(mod->effects[i], mod->types[j], out);
+			}
+		}
+	}
 
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];

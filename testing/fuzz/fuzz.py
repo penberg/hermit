@@ -387,9 +387,22 @@ class ProgramGenerator:
                     lines.append("  }")
             lines.append("}")
             lines.append("")
+        # `print` uses the built-in effect Stdio, and an effect clause is exact:
+        # a helper names Stdio exactly when it prints or calls a helper that
+        # does. Calls only appear as whole expression statements, and helpers
+        # only call earlier helpers, so one pass in definition order suffices.
+        uses_stdio: set[str] = set()
+        for fn in funcs:
+            for stmt in fn.body:
+                if stmt.startswith("print(") or any(stmt == f"{name}();" for name in uses_stdio):
+                    uses_stdio.add(fn.name)
+                    break
+
         for fn in funcs:
             if fn.name == "main":
                 lines.append("fn main() {")
+            elif fn.name in uses_stdio:
+                lines.append(f"fn {fn.name}() -> u64 / Stdio {{")
             else:
                 lines.append(f"fn {fn.name}() -> u64 {{")
             for stmt in fn.body:

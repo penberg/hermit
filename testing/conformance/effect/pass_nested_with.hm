@@ -1,0 +1,44 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect nested with pass
+//
+// A nested 'with' for the same effect replaces the handler for the duration
+// of the nested block, including for a function that received the outer one.
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FixedClock {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+fn read() -> u64 / Clock {
+  return Clock.now()
+}
+
+fn read_overridden(inner: FixedClock) -> u64 / Clock {
+  let before = Clock.now()
+  var during = 0
+  with Clock = inner {
+    during = read() + Clock.now()
+  }
+  return before + during + read()
+}
+
+fn main() {
+  let outer = FixedClock { t: 1 }
+  let inner = FixedClock { t: 10 }
+  with Clock = outer {
+    assert(read() == 1)
+    with Clock = inner {
+      assert(read() == 10)
+    }
+    assert(read() == 1)
+    assert(read_overridden(FixedClock { t: 100 }) == 202)
+  }
+  print("effect nested with pass\n")
+}

@@ -1,0 +1,53 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect handler bindings pass
+//
+// A handler binding may be a let or var binding, a function parameter, or
+// a match payload binding. One whose methods all take '&self' need not be
+// a var.
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FixedClock {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+struct Box {
+  clock: FixedClock,
+  bias: u64,
+}
+
+fn read() -> u64 / Clock {
+  return Clock.now()
+}
+
+fn with_param(clock: FixedClock) -> u64 {
+  with Clock = clock {
+    return read()
+  }
+}
+
+fn with_payload(b: Box) -> u64 {
+  match b {
+    Box { clock, bias } => {
+      with Clock = clock {
+        return read() + bias
+      }
+    }
+  }
+}
+
+fn main() {
+  let fixed = FixedClock { t: 3 }
+  with Clock = fixed {
+    assert(read() == 3)
+  }
+  assert(with_param(FixedClock { t: 4 }) == 4)
+  assert(with_payload(Box { clock: FixedClock { t: 5 }, bias: 1 }) == 6)
+  print("effect handler bindings pass\n")
+}
