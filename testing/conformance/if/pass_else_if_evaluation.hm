@@ -1,0 +1,30 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: else if evaluation pass
+//
+// A condition is evaluated only if every condition before it was zero.
+
+struct Probe {
+  calls: i32,
+
+  fn is(&!self, want: bool) -> bool {
+    self.calls = self.calls + 1
+    return want
+  }
+}
+
+fn main() {
+  var p = Probe { calls: 0 }
+  var taken = 0
+  if p.is(false) {
+    taken = 1
+  } else if p.is(true) {
+    taken = 2
+  } else if p.is(true) {
+    taken = 3
+  } else {
+    taken = 4
+  }
+  assert(taken == 2)
+  assert(p.calls == 2)
+  print("else if evaluation pass\n")
+}

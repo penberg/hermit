@@ -1198,7 +1198,22 @@ static struct statement *parse_if_statement(struct parser *parser)
 	}
 	if (token_is_ident(&maybe_else, "else")) {
 		parser_next(parser, &maybe_else);
-		stmt->if_statement.else_body = parse_block(parser);
+
+		/*
+		 * `else if ...` is shorthand for `else { if ... }`: the else body
+		 * becomes a block holding just the nested if statement, so the
+		 * checker and the emitter need no separate case for a chain.
+		 */
+		struct token maybe_if;
+		if (parser_peek(parser, &maybe_if) && token_is_ident(&maybe_if, "if")) {
+			parser_next(parser, &maybe_if);
+			struct statement *nested = parse_if_statement(parser);
+			nested->line = maybe_if.line;
+			nested->column = maybe_if.column;
+			stmt->if_statement.else_body = nested;
+		} else {
+			stmt->if_statement.else_body = parse_block(parser);
+		}
 	}
 
 	return stmt;

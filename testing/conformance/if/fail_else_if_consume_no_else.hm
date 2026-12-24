@@ -1,0 +1,29 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'h' consumed inside if without else; the branch may not run
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn route(h: Handle, n: i32) -> i32 {
+  var out = 0
+  // ERROR: the chain has no final 'else', so its last 'if' is one without
+  // an else, and h is left unconsumed when every condition is zero.
+  if n == 0 {
+    out = close(h)
+  } else if n == 1 {
+    out = close(h)
+  }
+  return out
+}
+
+fn main() {
+  assert(route(Handle { fd: 1 }, 0) == 1)
+}
