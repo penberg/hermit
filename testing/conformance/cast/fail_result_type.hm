@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'wide' is annotated 'u64' but its initializer has type 'u8'
+// CHECK: exit=1
+
+fn main() {
+  let n = 1
+  // ERROR: the cast produces a u8, which is not a u64.
+  let wide: u64 = n as u8
+}

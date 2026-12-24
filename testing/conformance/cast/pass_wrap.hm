@@ -1,0 +1,41 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: cast wrap pass
+//
+// A value the target type cannot represent wraps: the result is the value
+// modulo 2^N, read as two's complement when the target is signed.
+
+fn to_u8(n: u64) -> u8 {
+  return n as u8
+}
+
+fn to_i8(n: u64) -> i8 {
+  return n as i8
+}
+
+fn to_u32(n: i64) -> u32 {
+  return n as u32
+}
+
+fn main() {
+  assert(to_u8(255) == 255)
+  assert(to_u8(256) == 0)
+  assert(to_u8(300) == 44)
+  assert(to_u8(65535) == 255)
+  assert(to_i8(127) == 127)
+  assert(to_i8(128) == -128)
+  assert(to_i8(200) == -56)
+  assert(to_i8(255) == -1)
+  assert(to_u32(4294967296) == 0)
+  assert(to_u32(4294967297) == 1)
+
+  // Integer literals wrap the same way, and are not range-checked.
+  let a: u8 = 300 as u8
+  let b: u8 = -1 as u8
+  let c: i8 = 200 as i8
+  let d: u16 = 65536 as u16
+  assert(a == 44)
+  assert(b == 255)
+  assert(c == -56)
+  assert(d == 0)
+  print("cast wrap pass\n")
+}

@@ -91,6 +91,7 @@ enum expression_type {
 	EXPR_INTEGER,
 	EXPR_BOOL,
 	EXPR_UNARY,
+	EXPR_CAST,
 	EXPR_BINARY,
 	EXPR_CALL,
 	EXPR_STRUCT_LITERAL,
@@ -117,6 +118,12 @@ struct bool_expression {
 struct unary_expression {
 	char op[3];
 	struct expression *operand;
+};
+
+/* `operand as type` */
+struct cast_expression {
+	struct expression *operand;
+	struct type_ref type;
 };
 
 struct binary_expression {
@@ -164,6 +171,7 @@ struct expression {
 		struct integer_expression integer_expression;
 		struct bool_expression bool_expression;
 		struct unary_expression unary_expression;
+		struct cast_expression cast_expression;
 		struct binary_expression binary_expression;
 		struct call_expression call_expression;
 		struct struct_literal_expression struct_literal_expression;

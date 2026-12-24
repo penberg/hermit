@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'product' is annotated 'u8' but its initializer has type 'u64'
+// CHECK: exit=1
+
+fn main() {
+  let a: u64 = 3
+  let b: u64 = 200
+  // ERROR: this is a * (b as u8), whose operands differ; the result is
+  // not narrowed. Write (a * b) as u8.
+  let narrow: u8 = b as u8
+  let product: u8 = a * narrow as u64
+}
