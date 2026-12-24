@@ -1,0 +1,13 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+// A dotted import names a file under the directory of the entry module.
+import pkg.shapes
+import pkg.deep.area
+
+fn main() {
+  let r = Rect { w: 3, h: 4 }
+  assert(rect_area(r) == 12)
+  assert(rect_perimeter(r) == 14)
+  print("ok\n")
+}

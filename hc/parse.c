@@ -2399,11 +2399,31 @@ struct module *parse(struct stream *stream)
 			if (!parser_next(&parser, &import_name) || import_name.type != TOKEN_IDENT) {
 				parse_error(&parser, &import_name, "expected module name after import");
 			}
-			if (strcmp(import_name.value, "C") == 0) {
+			/* `import a.b.c` names the module in a/b/c.hm. */
+			char dotted[256];
+			if (strlen(import_name.value) >= sizeof(dotted)) {
+				parse_error(&parser, &import_name, "module name is too long");
+			}
+			strcpy(dotted, import_name.value);
+			struct token dot;
+			while (parser_peek(&parser, &dot) && token_is_op(&dot, ".")) {
+				struct token part;
+				parser_next(&parser, &dot);
+				if (!parser_next(&parser, &part) || part.type != TOKEN_IDENT ||
+				    is_reserved_ident(part.value)) {
+					parse_error(&parser, &part, "expected module name after '.'");
+				}
+				if (strlen(dotted) + strlen(part.value) + 2 > sizeof(dotted)) {
+					parse_error(&parser, &part, "module name is too long");
+				}
+				strcat(dotted, ".");
+				strcat(dotted, part.value);
+			}
+			if (strcmp(dotted, "C") == 0) {
 				parser.import_c = true;
 				mod->import_c = true;
 			} else {
-				module__add_import(mod, import_name.value);
+				module__add_import(mod, dotted);
 			}
 
 			if (!parser_peek(&parser, &maybe_semi)) {

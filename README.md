@@ -206,6 +206,10 @@ fn main() {
 `print` uses the built-in effect `Stdio`, so a function that prints says
 `/ Stdio`. Only `main` has the built-in effects without naming them.
 
+A program can span files: `import geometry` brings in `geometry.hm`, and
+`import compiler.parser` brings in `compiler/parser.hm`, both found from the
+directory of the file being compiled.
+
 That's the whole language. See [the language specification](SPEC.md) for the details.
 
 ## 📄 License

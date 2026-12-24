@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: failed to resolve import 'shapes'
+// CHECK: exit=1
+
+// `shapes` is in pkg/, and imports are not searched for: the path is
+// always relative to the entry module's directory.
+import shapes
+
+fn main() {
+}

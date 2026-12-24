@@ -1,0 +1,10 @@
+// RUN: %hc -E %s >/dev/null
+
+struct Rect {
+  w: i32,
+  h: i32,
+}
+
+fn rect_perimeter(r: Rect) -> i32 {
+  return 2 * (r.w + r.h)
+}

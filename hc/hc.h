@@ -382,8 +382,9 @@ struct effect_decl *effect_decl__new(void);
 void effect_decl__delete(struct effect_decl *e);
 struct function_decl *effect_decl__lookup_operation(struct effect_decl *e, const char *name);
 
+/* `name` is the dotted module name as written, such as `compiler.parse`. */
 struct import_decl {
-	char name[MAX_IDENT_LEN];
+	char name[256];
 };
 
 struct module {
