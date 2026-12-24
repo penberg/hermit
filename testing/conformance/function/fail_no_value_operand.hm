@@ -1,11 +1,11 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: operation needs a return type annotation
+// CHECK: this call returns no value and cannot be used as one
 // CHECK: exit=1
 
-effect Clock {
-  fn tick()
+fn nothing() {
 }
 
 fn main() {
-  print("never reached\n")
+  var x = 1
+  x = 1 + nothing()
 }

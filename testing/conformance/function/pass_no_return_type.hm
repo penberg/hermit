@@ -1,0 +1,59 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: one
+// CHECK: two
+// CHECK: no return type pass
+//
+// A function, method, or type method without a return type returns no
+// value. A call to one stands alone as an expression statement.
+
+struct Counter {
+  n: i32,
+
+  fn reset(&!self) {
+    self.n = 0
+  }
+
+  fn add(&!self, by: i32) {
+    if by == 0 {
+      return
+    }
+    self.n = self.n + by
+  }
+
+  fn announce() / Stdio {
+    print("two\n")
+  }
+}
+
+fn say() / Stdio {
+  print("one\n")
+}
+
+// Recursion and loops need no value either.
+fn count_down(c: Counter, from: i32) -> i32 {
+  var c = c
+  var i = from
+  while i > 0 {
+    c.add(i)
+    i = i - 1
+  }
+  return c.n
+}
+
+fn nothing() {
+}
+
+fn main() {
+  say()
+  Counter.announce()
+  nothing()
+  var c = Counter { n: 5 }
+  c.add(0)
+  assert(c.n == 5)
+  c.add(3)
+  assert(c.n == 8)
+  c.reset()
+  assert(c.n == 0)
+  assert(count_down(Counter { n: 0 }, 4) == 10)
+  print("no return type pass\n")
+}

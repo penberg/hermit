@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: this call returns no value and cannot be used as one
+// CHECK: exit=1
+
+struct Counter {
+  n: i32,
+
+  fn reset(&!self) {
+    self.n = 0
+  }
+}
+
+fn main() {
+  var c = Counter { n: 1 }
+  let r = c.reset()
+}

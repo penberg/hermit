@@ -1,0 +1,11 @@
+// RUN: %hc %s -o %t && %t; echo "exit=$?"
+// CHECK: exit=0
+//
+// A bare 'return' in 'main' ends the program successfully.
+
+fn main() {
+  if true {
+    return
+  }
+  assert(false)
+}

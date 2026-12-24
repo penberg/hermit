@@ -40,7 +40,7 @@ hc -E hello.hm
 
 ## 📝 A Quick Tour
 
-Hello, world (a source file is `name.hm`, `main` needs no return type):
+Hello, world (a source file is `name.hm`; a function that returns nothing declares no return type):
 
 ```
 fn main() {

@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected '}' after 'return': a function without a return type returns no value
+// CHECK: exit=1
+
+// ERROR: add declares no return type, so it cannot return a value.
+fn add(a: i32, b: i32) {
+  return a + b
+}
+
+fn main() {
+  add(1, 2)
+}

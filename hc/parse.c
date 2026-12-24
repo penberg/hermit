@@ -28,6 +28,9 @@ struct parser {
 	bool no_struct_literal;
 	/* Number of `while` bodies enclosing the current point in a function. */
 	int loop_depth;
+	/* Whether the function being parsed declares a return type, which
+	 * decides whether its `return` statements take an expression. */
+	bool fn_returns_value;
 };
 
 static void parse_error(struct parser *parser, struct token *token, const char *msg)
@@ -1159,12 +1162,34 @@ static struct statement *parse_return_statement(struct parser *parser)
 	stmt->type = STMT_RETURN;
 	stmt->next = NULL;
 
+	struct token token;
+
+	if (!parser->fn_returns_value) {
+		/*
+		 * No value to return. Statements have no terminator, so an
+		 * expression after `return` would read as its value; requiring
+		 * the `return` to end its block rules that out.
+		 */
+		stmt->return_statement.expr = NULL;
+		if (parser_peek(parser, &token) && token_is_op(&token, ";")) {
+			parser_next(parser, &token);
+		}
+		if (!parser_peek(parser, &token) || !token_is_op(&token, "}")) {
+			parse_error(parser, &token,
+			            "expected '}' after 'return': a function without a return type returns no value, and 'return' must end its block");
+		}
+		return stmt;
+	}
+
+	if (parser_peek(parser, &token) && token_is_op(&token, "}")) {
+		parse_error(parser, &token,
+		            "'return' needs a value: the function declares a return type");
+	}
 	stmt->return_statement.expr = parse_expression(parser);
 	if (!stmt->return_statement.expr) {
 		parse_error(parser, NULL, "expected expression");
 	}
 
-	struct token token;
 	if (!parser_peek(parser, &token)) {
 		return stmt;
 	}
@@ -1645,7 +1670,7 @@ static void parse_effect_clause(struct parser *parser, struct function_decl *fun
 static struct function_decl *parse_function(struct parser *parser)
 {
 	struct function_decl *func = function_decl__new();
-	func->return_type.primitive = TYPE_U64;
+	func->return_type.primitive = TYPE_VOID;
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -1727,8 +1752,6 @@ static struct function_decl *parse_function(struct parser *parser)
 			parse_error(parser, &gt, "expected '>' after '-' in return type");
 		}
 		func->return_type = parse_type_annotation(parser);
-	} else if (strcmp(func->name, "main") != 0) {
-		parse_error(parser, &maybe_arrow, "expected return type annotation '-> <type>'");
 	}
 
 	if (strcmp(func->name, "main") == 0 && func->nr_params > 0) {
@@ -1741,6 +1764,7 @@ static struct function_decl *parse_function(struct parser *parser)
 		            "main function cannot have an effect clause; every built-in effect is available in it");
 	}
 
+	parser->fn_returns_value = func->return_type.primitive != TYPE_VOID;
 	func->body = parse_block(parser);
 	return func;
 }
@@ -1789,7 +1813,7 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 static struct function_decl *parse_method(struct parser *parser, const char *type_name)
 {
 	struct function_decl *func = function_decl__new();
-	func->return_type.primitive = TYPE_U64;
+	func->return_type.primitive = TYPE_VOID;
 	func->has_self = false;
 	strncpy(func->self_type, type_name, MAX_IDENT_LEN - 1);
 	func->self_type[MAX_IDENT_LEN - 1] = '\0';
@@ -1875,12 +1899,11 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 			parse_error(parser, &gt, "expected '>' after '-' in return type");
 		}
 		func->return_type = parse_type_annotation(parser);
-	} else {
-		parse_error(parser, &maybe_arrow, "expected return type annotation '-> <type>'");
 	}
 
 	parse_effect_clause(parser, func);
 
+	parser->fn_returns_value = func->return_type.primitive != TYPE_VOID;
 	func->body = parse_block(parser);
 	return func;
 }
@@ -1920,7 +1943,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		}
 
 		struct function_decl *op = function_decl__new();
-		op->return_type.primitive = TYPE_U64;
+		op->return_type.primitive = TYPE_VOID;
 
 		struct token op_name;
 		if (!parser_next(parser, &op_name) || op_name.type != TOKEN_IDENT ||
@@ -1952,13 +1975,15 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 			parse_param_list(parser, op);
 		}
 
-		struct token dash;
-		struct token gt;
-		if (!parser_next(parser, &dash) || !token_is_op(&dash, "-") ||
-		    !parser_next(parser, &gt) || !token_is_op(&gt, ">")) {
-			parse_error(parser, &op_name, "operation needs a return type annotation '-> <type>'");
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "-")) {
+			struct token dash;
+			struct token gt;
+			parser_next(parser, &dash);
+			if (!parser_next(parser, &gt) || !token_is_op(&gt, ">")) {
+				parse_error(parser, &gt, "expected '>' after '-' in return type");
+			}
+			op->return_type = parse_type_annotation(parser);
 		}
-		op->return_type = parse_type_annotation(parser);
 
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "/")) {
 			parse_error(parser, &peek, "an operation cannot have an effect clause");
@@ -2293,6 +2318,7 @@ struct module *parse(struct stream *stream)
 		.import_c = false,
 		.no_struct_literal = false,
 		.loop_depth = 0,
+		.fn_returns_value = false,
 	};
 
 	struct module *mod = module__new();
