@@ -52,6 +52,8 @@ enum primitive_type {
 	TYPE_C_FLOAT,
 	TYPE_C_DOUBLE,
 	TYPE_STRUCT,
+	/* The return type of a function that declares none. Not nameable in source. */
+	TYPE_VOID,
 };
 
 struct type_ref {

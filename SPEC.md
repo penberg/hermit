@@ -164,7 +164,7 @@ module-decl ::=
 
 A source file uses the extension `.hm`.
 
-A module is called an _entry module_ if it defines a public function named `main` that takes no parameters. The `main` function is the process entry point and may omit its return type annotation. Its signature has the form:
+A module is called an _entry module_ if it defines a public function named `main` that takes no parameters. The `main` function is the process entry point. Like any function, it may omit its return type. Its signature has the form:
 
 ```hermit
 fn main() {
@@ -205,7 +205,20 @@ return-type ::=
   '->' type-ref
 ```
 
-A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. Every function except `main` must also declare an explicit return type using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The function body is a block.
+A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The function body is a block.
+
+A function without a return type returns no value. A call to such a function has no value: it may appear only as an [expression statement](#expression-statement), and using it anywhere a value is required — as an initializer, an operand, an argument, a condition, or the expression of a `return` — is a compile error.
+
+```hermit
+fn log(code: i32) / Stdio {
+  if code == 0 {
+    return
+  }
+  print("failed\n")
+}
+```
+
+The same holds for methods and for the operations of an effect.
 
 ## Struct declarations
 
@@ -392,10 +405,10 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type
+  'fn' identifier '(' parameter-list? ')' return-type?
 ```
 
-An effect declares one or more operations. An operation is a function signature without a body: it has a name, zero or more parameters, and an explicit return type. An operation has no receiver and no effect clause. Operation names must be unique within an effect.
+An effect declares one or more operations. An operation is a function signature without a body: it has a name, zero or more parameters, and an optional return type. An operation without a return type returns no value. An operation has no receiver and no effect clause. Operation names must be unique within an effect.
 
 An effect name shares a namespace with struct and enum names: a module may not declare an effect and a type with the same name. An effect is not a type. An effect name may not appear as a type reference, and there are no values of an effect: an effect cannot be stored in a binding or a field, passed as an argument, or returned.
 
@@ -469,7 +482,7 @@ A function whose effect clause names `E` receives, at each call, the handler in 
 A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, for each operation `op` of `E`, an instance method named `op` such that:
 
 - the method's parameter types, in order, are identical to the operation's parameter types,
-- the method's return type is identical to the operation's return type, and
+- the method's return type is identical to the operation's return type, or neither has one, and
 - the method has no effect clause.
 
 The method's receiver may be `&self` or `&!self`. The type `T` may have other methods, and may be a handler for more than one effect. A type does not declare the effects it handles; whether a value is a handler for `E` is checked at each `with` statement that uses it.
@@ -761,12 +774,21 @@ The block is an ordinary block: it introduces a scope, it is executed exactly on
 
 ### Return statement
 
-A return statement yields a value from the enclosing function:
+A return statement ends the enclosing function, yielding a value if the function returns one:
 
 ```
 return-stmt ::=
-  'return' expression
+  'return' expression?
 ```
+
+Whether the expression is present is determined by the enclosing function:
+
+- In a function with a return type, the expression is required, and its value is the function's result.
+- In a function without a return type, the expression is not permitted. Such a `return` must be the last statement of its enclosing block.
+
+The second rule exists because statements are not separated by a terminator: an expression after `return` belongs to the `return`. Requiring a `return` without an expression to end its block keeps `return` followed by an expression from being read two ways, and rules out code that could never run.
+
+A function without a return type also returns when control reaches the end of its body.
 
 ### Expression statement
 
@@ -955,7 +977,7 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type
+  'fn' identifier '(' parameter-list? ')' return-type?
 
 struct-decl ::=
   'struct' identifier universe-annotation? '{' field-list? method-decl* '}'
@@ -1104,7 +1126,7 @@ handler-binding ::=
   identifier '=' identifier
 
 return-stmt ::=
-  'return' expression
+  'return' expression?
 
 expression-stmt ::=
   expression

@@ -1,0 +1,44 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect operation no return type pass
+//
+// An operation may omit its return type. Its handler method must omit it
+// too.
+
+effect Log {
+  fn write(code: i32)
+  fn count() -> i32
+}
+
+struct Memory {
+  n: i32,
+  last: i32,
+
+  fn write(&!self, code: i32) {
+    self.n = self.n + 1
+    self.last = code
+  }
+
+  fn count(&self) -> i32 {
+    return self.n
+  }
+}
+
+fn work(times: i32) / Log {
+  var i = 0
+  while i < times {
+    i = i + 1
+    Log.write(i * 10)
+  }
+}
+
+fn main() {
+  var mem = Memory { n: 0, last: 0 }
+  with Log = mem {
+    work(3)
+    Log.write(7)
+    assert(Log.count() == 4)
+  }
+  assert(mem.n == 4)
+  assert(mem.last == 7)
+  print("effect operation no return type pass\n")
+}

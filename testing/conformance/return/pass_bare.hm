@@ -1,0 +1,58 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: before
+// CHECK: bare return pass
+//
+// In a function without a return type, 'return' takes no expression and
+// ends the function from any block: an 'if', a loop, or a 'match' arm.
+
+enum Step {
+  Go,
+  Halt,
+}
+
+struct Log {
+  n: i32,
+
+  fn note(&!self, limit: i32) {
+    var i = 0
+    while true {
+      i = i + 1
+      if i > limit {
+        return
+      }
+      self.n = self.n + 1
+    }
+  }
+
+  fn step(&!self, s: Step) {
+    match s {
+      Go => { self.n = self.n + 100 }
+      Halt => { return }
+    }
+    self.n = self.n + 1
+  }
+}
+
+fn guard(stop: bool) / Stdio {
+  if stop {
+    return
+  }
+  print("before\n")
+}
+
+fn main() {
+  guard(true)
+  guard(false)
+  var log = Log { n: 0 }
+  log.note(3)
+  assert(log.n == 3)
+  log.step(Step.Halt)
+  assert(log.n == 3)
+  log.step(Step.Go)
+  assert(log.n == 104)
+  print("bare return pass\n")
+  if log.n == 104 {
+    return
+  }
+  print("never reached\n")
+}

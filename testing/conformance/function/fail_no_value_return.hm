@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: this call returns no value and cannot be used as one
+// CHECK: exit=1
+
+fn nothing() {
+}
+
+fn relay() -> i32 {
+  // ERROR: there is no value to return.
+  return nothing()
+}
+
+fn main() {
+  relay()
+}

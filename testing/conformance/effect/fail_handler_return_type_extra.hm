@@ -1,0 +1,24 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'Counting' is not a handler for effect 'Log': no matching method for operation 'write'
+// CHECK: exit=1
+
+effect Log {
+  fn write(code: i32)
+}
+
+struct Counting {
+  n: i32,
+
+  // The operation returns no value; this method returns one.
+  fn write(&!self, code: i32) -> i32 {
+    self.n = self.n + 1
+    return self.n
+  }
+}
+
+fn main() {
+  var c = Counting { n: 0 }
+  with Log = c {
+    Log.write(1)
+  }
+}

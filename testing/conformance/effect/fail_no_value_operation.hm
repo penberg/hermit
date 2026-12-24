@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: this call returns no value and cannot be used as one
+// CHECK: exit=1
+
+effect Log {
+  fn write(code: i32)
+}
+
+fn work() -> i32 / Log {
+  // ERROR: the operation returns no value.
+  return Log.write(1)
+}
+
+fn main() {
+  print("never reached\n")
+}

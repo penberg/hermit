@@ -29,6 +29,9 @@ struct symbol {
 
 struct emit_ctx {
 	struct module *mod;
+	/* Whether the function being emitted is the entry point, which is a
+	 * C `main` returning `int` whatever its Hermit signature says. */
+	bool is_main;
 	struct symbol locals[MAX_LOCALS];
 	int nr_locals;
 	int next_local_id;
@@ -143,6 +146,8 @@ static const char *primitive_type_c_name(enum primitive_type type)
 	switch (type) {
 	case TYPE_STRUCT:
 		error("primitive_type_c_name called with TYPE_STRUCT");
+	case TYPE_VOID:
+		return "void";
 	case TYPE_BOOL:
 		return "int";
 	case TYPE_I8:
@@ -1128,6 +1133,10 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		break;
 	}
 	case STMT_RETURN:
+		if (!stmt->return_statement.expr) {
+			fprintf(out, ctx->is_main ? "return 0;\n" : "return;\n");
+			break;
+		}
 		fprintf(out, "return ");
 		emit_expression(stmt->return_statement.expr, ctx, out);
 		fprintf(out, ";\n");
@@ -1146,6 +1155,7 @@ static void emit_function(struct function_decl *func, struct module *mod, FILE *
 	fprintf(out, "{\n");
 
 	struct emit_ctx ctx = { .mod = mod, .nr_locals = 0, .next_local_id = 0 };
+	ctx.is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
 	if (func->has_self) {
 		struct type_ref self_type = {0};
 		self_type.primitive = TYPE_STRUCT;
@@ -1165,8 +1175,9 @@ static void emit_function(struct function_decl *func, struct module *mod, FILE *
 		stmt = stmt->next;
 	}
 
-	bool is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
-	if (is_main || func->return_type.primitive != TYPE_STRUCT) {
+	if (!ctx.is_main && func->return_type.primitive == TYPE_VOID) {
+		/* Nothing to return when control reaches the end of the body. */
+	} else if (ctx.is_main || func->return_type.primitive != TYPE_STRUCT) {
 		fprintf(out, "\treturn 0;\n");
 	} else {
 		fprintf(out, "\treturn (%s){0};\n", func->return_type.struct_name);
@@ -1263,7 +1274,9 @@ static void emit_handler_thunks(struct effect_decl *e, struct type_decl *t, FILE
 		for (int j = 0; j < op->nr_params; j++) {
 			fprintf(out, ", %s %s", type_ref_c_name(&op->params[j].type), op->params[j].name);
 		}
-		fprintf(out, ")\n{\n\treturn %s__%s((%s *)__hc_self", t->name, op->name, t->name);
+		fprintf(out, ")\n{\n\t%s%s__%s((%s *)__hc_self",
+		        op->return_type.primitive == TYPE_VOID ? "" : "return ",
+		        t->name, op->name, t->name);
 		for (int j = 0; j < op->nr_params; j++) {
 			fprintf(out, ", %s", op->params[j].name);
 		}

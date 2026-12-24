@@ -353,6 +353,7 @@ static bool body_terminates(struct statement *stmt)
 }
 
 static struct type_ref check_expr(struct checker *c, struct expression *expr);
+static struct type_ref check_expr_any(struct checker *c, struct expression *expr);
 static void check_block(struct checker *c, struct statement *stmt);
 
 /*
@@ -582,7 +583,22 @@ static struct type_ref struct_type_ref(const char *name)
 	return t;
 }
 
+/*
+ * Checks an expression whose value is used. A call to a function without a
+ * return type has no value, so it is rejected here; only an expression
+ * statement may hold one, and it goes through check_expr_any.
+ */
 static struct type_ref check_expr(struct checker *c, struct expression *expr)
+{
+	struct type_ref t = check_expr_any(c, expr);
+	if (t.primitive == TYPE_VOID) {
+		check_error(c, expr->line, expr->column,
+		            "this call returns no value and cannot be used as one; the function it calls has no return type");
+	}
+	return t;
+}
+
+static struct type_ref check_expr_any(struct checker *c, struct expression *expr)
 {
 	switch (expr->type) {
 	case EXPR_IDENT: {
@@ -1052,16 +1068,19 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		break;
 	}
 	case STMT_RETURN: {
-		struct type_ref rt = check_expr(c, stmt->return_statement.expr);
-		if (type_moves(c, &rt)) {
-			consume_if_ident(c, stmt->return_statement.expr);
+		/* A function without a return type has a bare `return`. */
+		if (stmt->return_statement.expr) {
+			struct type_ref rt = check_expr(c, stmt->return_statement.expr);
+			if (type_moves(c, &rt)) {
+				consume_if_ident(c, stmt->return_statement.expr);
+			}
 		}
 		check_return(c, stmt);
 		break;
 	}
 	case STMT_EXPRESSION: {
 		struct expression *e = stmt->expression_statement.expr;
-		struct type_ref t = check_expr(c, e);
+		struct type_ref t = check_expr_any(c, e);
 		if (type_is_linear(c, &t)) {
 			check_error(c, e->line, e->column,
 			            "Linear value discarded by expression statement");
