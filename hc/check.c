@@ -952,6 +952,13 @@ static void check_match(struct checker *c, struct match_statement *m)
 		struct match_arm *arm = &m->arms[i];
 		push_scope(c);
 
+		if (strcmp(arm->variant_name, "_") == 0 && type_moves(c, &st)) {
+			/* A wildcard arm would discard whatever it matched. */
+			check_error(c, m->subject->line, m->subject->column,
+			            "a wildcard arm cannot match a value of %s type '%s'; name every variant",
+			            universe_name(type_universe(c, &st)), st.struct_name);
+		}
+
 		struct variant_decl *v = find_pattern_shape(subject_decl, arm->variant_name);
 		if (v) {
 			/* A field the pattern leaves unbound is discarded, which a

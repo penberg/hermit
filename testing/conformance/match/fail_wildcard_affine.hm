@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a wildcard arm cannot match a value of Affine type 'Res'; name every variant
+// CHECK: exit=1
+
+enum Res: Affine {
+  Open { fd: i32 },
+  Closed,
+}
+
+fn main() {
+  let r = Res.Closed
+  match r {
+    Closed => { }
+    _ => { }
+  }
+}

@@ -1,0 +1,35 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+// `break` inside a wildcard arm leaves the enclosing loop.
+enum Step {
+  Go,
+  Skip,
+  Stop,
+}
+
+fn step(i: i32) -> Step {
+  if i == 5 {
+    return Step.Stop
+  }
+  if i % 2 == 0 {
+    return Step.Skip
+  }
+  return Step.Go
+}
+
+fn main() {
+  var i = 0
+  var taken = 0
+  while true {
+    match step(i) {
+      Go => { taken = taken + 1 }
+      Skip => { }
+      _ => { break }
+    }
+    i = i + 1
+  }
+  assert(i == 5)
+  assert(taken == 2)
+  print("ok\n")
+}

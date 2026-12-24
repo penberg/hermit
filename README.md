@@ -134,6 +134,9 @@ fn area(s: Shape) -> i32 {
 }
 ```
 
+A last arm `_ => { ... }` covers every variant not named above it, for an
+enum that is `Free`.
+
 Every type belongs to one of three universes — `Free`, `Affine`, or
 `Linear`. `Free` values are copied and discarded silently. `Affine` and
 `Linear` values are moved instead of copied:

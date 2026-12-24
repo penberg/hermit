@@ -983,8 +983,20 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		bool subject_is_pointer = ident_is_pointer(subject, ctx);
 
 		bool seen[MAX_VARIANTS] = {0};
+		bool has_wildcard = false;
 		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
 			struct match_arm *arm = &stmt->match_statement.arms[i];
+			if (strcmp(arm->variant_name, "_") == 0) {
+				/* The wildcard arm takes every variant not named before it. */
+				if (arm->has_bindings) {
+					error("the wildcard arm '_' takes no pattern braces");
+				}
+				if (i != stmt->match_statement.nr_arms - 1) {
+					error("the wildcard arm '_' must be the last arm of the match");
+				}
+				has_wildcard = true;
+				continue;
+			}
 			int idx = enum_decl__variant_index(e, arm->variant_name);
 			if (idx < 0) {
 				error("unknown variant '%s' in match on enum '%s'",
@@ -1024,7 +1036,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			seen[idx] = true;
 		}
 		for (int i = 0; i < e->nr_variants; i++) {
-			if (!seen[i]) {
+			if (!seen[i] && !has_wildcard) {
 				error("non-exhaustive match: missing variant '%s' of enum '%s'",
 				      e->variants[i].name, e->name);
 			}
@@ -1052,13 +1064,18 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 
 		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
 			struct match_arm *arm = &stmt->match_statement.arms[i];
-			int idx = enum_decl__variant_index(e, arm->variant_name);
+			bool is_wildcard = strcmp(arm->variant_name, "_") == 0;
+			int idx = is_wildcard ? 0 : enum_decl__variant_index(e, arm->variant_name);
 			struct variant_decl *v = &e->variants[idx];
 
 			for (int j = 0; j < indent + 1; j++) {
 				fprintf(out, "\t");
 			}
-			fprintf(out, "case %s__%s: {\n", e->name, v->name);
+			if (is_wildcard) {
+				fprintf(out, "default: {\n");
+			} else {
+				fprintf(out, "case %s__%s: {\n", e->name, v->name);
+			}
 
 			int saved_locals = ctx->nr_locals;
 			for (int j = 0; j < arm->nr_bindings; j++) {
@@ -1105,7 +1122,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		for (int i = 0; i < indent + 1; i++) {
 			fprintf(out, "\t");
 		}
-		fprintf(out, "default: abort();\n");
+		fprintf(out, has_wildcard ? ";\n" : "default: abort();\n");
 		for (int i = 0; i < indent + 1; i++) {
 			fprintf(out, "\t");
 		}

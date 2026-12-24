@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a wildcard arm cannot match a value of Linear type 'Tok'; name every variant
+// CHECK: exit=1
+
+enum Tok: Linear {
+  Held,
+  Free,
+}
+
+fn main() {
+  let t = Tok.Held
+  match t {
+    _ => { }
+  }
+}

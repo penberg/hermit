@@ -722,6 +722,7 @@ match-arm ::=
 match-pattern ::=
   identifier
   identifier '{' pattern-body '}'
+  '_'
 
 pattern-body ::=
   '..'
@@ -741,7 +742,19 @@ The subject expression must have enum or struct type. For an enum subject, each 
 
 A pattern for a _unit_ variant is the bare variant name, written without braces. A pattern for a _record_ variant must use braces. To bind a strict subset of a record variant's fields, the pattern must end with `..`; the pattern `C { .. }` matches the variant while ignoring all fields. Omitting `..` when fields are unbound is an error.
 
-A `match` statement on an enum is _exhaustive_: every variant of the subject's enum type must appear in exactly one arm.
+A `match` statement on an enum is _exhaustive_: every variant of the subject's enum type must be matched by exactly one arm. An arm either names a variant or is the _wildcard arm_, whose pattern is `_`. The wildcard arm matches every variant that no other arm names. It must be the last arm, it takes no braces, and it binds nothing:
+
+```hermit
+fn is_weekend(d: Day) -> bool {
+  match d {
+    Saturday => { return true }
+    Sunday   => { return true }
+    _        => { return false }
+  }
+}
+```
+
+A wildcard arm is permitted only when the subject's type is `Free`. On an `Affine` or `Linear` subject it would discard whatever it matched, so it is a compile error; every variant must be named. A `match` on a struct has no wildcard arm.
 
 For a struct subject, the `match` has exactly one arm, whose pattern is the struct's name followed by braces. The pattern binds the struct's fields under the same rules as a record variant pattern, including `as` and `..`:
 
@@ -1176,6 +1189,7 @@ match-arm ::=
 match-pattern ::=
   identifier
   identifier '{' pattern-body '}'
+  '_'
 
 pattern-body ::=
   '..'
