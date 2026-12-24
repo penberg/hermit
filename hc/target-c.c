@@ -25,11 +25,19 @@ struct symbol {
 	enum binding_kind kind;
 };
 
+#define MAX_LOOP_DEPTH 64
+
 struct emit_ctx {
 	struct module *mod;
 	struct symbol locals[MAX_LOCALS];
 	int nr_locals;
 	int next_local_id;
+	/* Enclosing `while` statements: each one's label id and whether a
+	 * `break` targeted it, so the label is emitted only when used. */
+	int loop_ids[MAX_LOOP_DEPTH];
+	bool loop_breaks[MAX_LOOP_DEPTH];
+	int nr_loops;
+	int next_loop_id;
 };
 
 static void ctx__push(struct emit_ctx *ctx, const char *name, const char *c_name,
@@ -886,6 +894,49 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		fprintf(out, "}\n");
 		break;
 	}
+	case STMT_WHILE: {
+		if (ctx->nr_loops >= MAX_LOOP_DEPTH) {
+			error("loops nested too deeply");
+		}
+		int depth = ctx->nr_loops++;
+		ctx->loop_ids[depth] = ctx->next_loop_id++;
+		ctx->loop_breaks[depth] = false;
+
+		fprintf(out, "while (");
+		emit_expression(stmt->while_statement.condition, ctx, out);
+		fprintf(out, ") {\n");
+		int saved = ctx->nr_locals;
+		for (struct statement *body = stmt->while_statement.body; body; body = body->next) {
+			emit_statement(body, ctx, indent + 1, out);
+		}
+		ctx->nr_locals = saved;
+		for (int i = 0; i < indent; i++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "}\n");
+
+		ctx->nr_loops--;
+		if (ctx->loop_breaks[depth]) {
+			for (int i = 0; i < indent; i++) {
+				fprintf(out, "\t");
+			}
+			fprintf(out, "__hc_break_%d:;\n", ctx->loop_ids[depth]);
+		}
+		break;
+	}
+	case STMT_BREAK:
+		/* A `match` on an enum lowers to a C `switch`, where a C `break`
+		 * would only leave the switch. Jump to the end of the loop instead. */
+		if (ctx->nr_loops == 0) {
+			error("'break' outside of a loop");
+		}
+		ctx->loop_breaks[ctx->nr_loops - 1] = true;
+		fprintf(out, "goto __hc_break_%d;\n", ctx->loop_ids[ctx->nr_loops - 1]);
+		break;
+	case STMT_CONTINUE:
+		/* C's `continue` already skips an enclosing `switch`. */
+		fprintf(out, "continue;\n");
+		break;
 	case STMT_MATCH: {
 		struct expression *subject = stmt->match_statement.subject;
 		struct type_ref subject_type = infer_type(subject, ctx);

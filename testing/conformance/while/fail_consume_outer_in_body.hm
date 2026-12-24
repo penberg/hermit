@@ -1,0 +1,23 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Affine binding 'b' is consumed in a loop body; a loop body may run zero or many times
+// CHECK: exit=1
+
+struct Buffer : Affine {
+  len: i32,
+}
+
+fn take(b: Buffer) -> i32 {
+  match b {
+    Buffer { len } => { return len }
+  }
+}
+
+fn main() {
+  let b = Buffer { len: 1 }
+  var i = 0
+  while i < 3 {
+    // ERROR: the second iteration would consume b again.
+    take(b)
+    i = i + 1
+  }
+}

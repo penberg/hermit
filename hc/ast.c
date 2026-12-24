@@ -246,6 +246,13 @@ void statement__delete(struct statement *stmt)
 		statement_list__delete(stmt->if_statement.then_body);
 		statement_list__delete(stmt->if_statement.else_body);
 		break;
+	case STMT_WHILE:
+		expression__delete(stmt->while_statement.condition);
+		statement_list__delete(stmt->while_statement.body);
+		break;
+	case STMT_BREAK:
+	case STMT_CONTINUE:
+		break;
 	case STMT_MATCH:
 		expression__delete(stmt->match_statement.subject);
 		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {

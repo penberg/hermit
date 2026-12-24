@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected expression
+// CHECK: exit=1
+
+struct Flag {
+  on: bool,
+}
+
+fn main() {
+  // ERROR: a struct literal in the condition must be parenthesized.
+  while Flag { on: false }.on {
+  }
+}

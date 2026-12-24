@@ -174,6 +174,9 @@ enum statement_type {
 	STMT_VAR,
 	STMT_ASSIGN,
 	STMT_IF,
+	STMT_WHILE,
+	STMT_BREAK,
+	STMT_CONTINUE,
 	STMT_MATCH,
 	STMT_WITH,
 	STMT_RETURN,
@@ -207,6 +210,11 @@ struct if_statement {
 	struct expression *condition;
 	struct statement *then_body;
 	struct statement *else_body;
+};
+
+struct while_statement {
+	struct expression *condition;
+	struct statement *body;
 };
 
 struct field_binding {
@@ -259,6 +267,7 @@ struct statement {
 		struct binding_statement binding_statement;
 		struct assign_statement assign_statement;
 		struct if_statement if_statement;
+		struct while_statement while_statement;
 		struct match_statement match_statement;
 		struct with_statement with_statement;
 		struct return_statement return_statement;
