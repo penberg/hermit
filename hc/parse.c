@@ -26,6 +26,8 @@ struct parser {
 	struct token lookahead;
 	bool import_c;
 	bool no_struct_literal;
+	/* Number of `while` bodies enclosing the current point in a function. */
+	int loop_depth;
 };
 
 static void parse_error(struct parser *parser, struct token *token, const char *msg)
@@ -340,6 +342,9 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "import") == 0 ||
 	       strcmp(name, "if") == 0 ||
 	       strcmp(name, "else") == 0 ||
+	       strcmp(name, "while") == 0 ||
+	       strcmp(name, "break") == 0 ||
+	       strcmp(name, "continue") == 0 ||
 	       strcmp(name, "let") == 0 ||
 	       strcmp(name, "var") == 0 ||
 	       strcmp(name, "return") == 0 ||
@@ -1199,6 +1204,49 @@ static struct statement *parse_if_statement(struct parser *parser)
 	return stmt;
 }
 
+static struct statement *parse_block(struct parser *parser);
+
+/* while-stmt ::= 'while' expression block */
+static struct statement *parse_while_statement(struct parser *parser)
+{
+	struct statement *stmt = statement__new();
+	stmt->type = STMT_WHILE;
+	stmt->next = NULL;
+
+	/* As for `if`, a struct literal's `{` would be taken for the block. */
+	bool saved_no_struct_literal = parser->no_struct_literal;
+	parser->no_struct_literal = true;
+	stmt->while_statement.condition = parse_expression(parser);
+	parser->no_struct_literal = saved_no_struct_literal;
+	if (!stmt->while_statement.condition) {
+		parse_error(parser, NULL, "expected while condition");
+	}
+
+	parser->loop_depth++;
+	stmt->while_statement.body = parse_block(parser);
+	parser->loop_depth--;
+	return stmt;
+}
+
+/* break-stmt ::= 'break' and continue-stmt ::= 'continue' */
+static struct statement *parse_loop_exit(struct parser *parser, struct token *keyword, int stmt_type)
+{
+	if (parser->loop_depth == 0) {
+		parse_error(parser, keyword,
+		            stmt_type == STMT_BREAK ? "'break' outside of a loop"
+		                                    : "'continue' outside of a loop");
+	}
+	struct statement *stmt = statement__new();
+	stmt->type = stmt_type;
+	stmt->next = NULL;
+
+	struct token semi;
+	if (parser_peek(parser, &semi) && token_is_op(&semi, ";")) {
+		parser_next(parser, &semi);
+	}
+	return stmt;
+}
+
 static struct statement *parse_match_statement(struct parser *parser)
 {
 	struct statement *stmt = statement__new();
@@ -1433,6 +1481,12 @@ static struct statement *parse_statement(struct parser *parser)
 		stmt = parse_binding(parser, STMT_VAR, "var");
 	} else if (token_is_ident(&first, "if")) {
 		stmt = parse_if_statement(parser);
+	} else if (token_is_ident(&first, "while")) {
+		stmt = parse_while_statement(parser);
+	} else if (token_is_ident(&first, "break")) {
+		stmt = parse_loop_exit(parser, &first, STMT_BREAK);
+	} else if (token_is_ident(&first, "continue")) {
+		stmt = parse_loop_exit(parser, &first, STMT_CONTINUE);
 	} else if (token_is_ident(&first, "match")) {
 		stmt = parse_match_statement(parser);
 	} else if (token_is_ident(&first, "with")) {
@@ -2223,6 +2277,7 @@ struct module *parse(struct stream *stream)
 		.has_lookahead = false,
 		.import_c = false,
 		.no_struct_literal = false,
+		.loop_depth = 0,
 	};
 
 	struct module *mod = module__new();

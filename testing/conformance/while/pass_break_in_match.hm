@@ -1,0 +1,42 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: while break in match pass
+//
+// 'break' and 'continue' inside a 'match' arm leave the loop, not just the
+// match.
+
+enum Step {
+  Add { n: i32 },
+  Skip,
+  Stop,
+}
+
+fn step_for(i: i32) -> Step {
+  if i == 2 {
+    return Step.Skip
+  }
+  if i == 5 {
+    return Step.Stop
+  }
+  return Step.Add { n: i }
+}
+
+fn run() -> i32 {
+  var total = 0
+  var i = 0
+  while i < 100 {
+    i = i + 1
+    match step_for(i) {
+      Add { n } => { total = total + n }
+      Skip => { continue }
+      Stop => { break }
+    }
+    total = total + 100
+  }
+  return total
+}
+
+fn main() {
+  // i = 1, 3, 4 add i + 100 each; i = 2 skips; i = 5 stops.
+  assert(run() == 308)
+  print("while break in match pass\n")
+}

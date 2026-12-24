@@ -1,0 +1,22 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'h' is never consumed
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn main() {
+  var i = 0
+  while i < 3 {
+    // ERROR: h is released at the end of every iteration, unconsumed.
+    let h = Handle { fd: i }
+    i = i + 1
+  }
+}

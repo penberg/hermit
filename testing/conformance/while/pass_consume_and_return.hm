@@ -1,0 +1,32 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: while consume and return pass
+//
+// The block may consume an outer binding on a path that ends in 'return':
+// that path runs at most once and never reaches the next iteration.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn find(h: Handle, target: i32) -> i32 {
+  var i = 0
+  while i < 10 {
+    if i == target {
+      return close(h) + i
+    }
+    i = i + 1
+  }
+  return close(h)
+}
+
+fn main() {
+  assert(find(Handle { fd: 100 }, 3) == 103)
+  assert(find(Handle { fd: 100 }, 50) == 100)
+  print("while consume and return pass\n")
+}

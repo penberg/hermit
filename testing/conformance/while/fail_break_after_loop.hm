@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'break' outside of a loop
+// CHECK: exit=1
+
+fn main() {
+  var i = 0
+  while i < 3 {
+    i = i + 1
+  }
+  // ERROR: the loop has ended.
+  break
+}

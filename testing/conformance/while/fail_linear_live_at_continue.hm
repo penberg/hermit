@@ -1,0 +1,26 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'h' is still live at continue; consume it first
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn main() {
+  var i = 0
+  while i < 3 {
+    i = i + 1
+    let h = Handle { fd: i }
+    if i == 2 {
+      // ERROR: continue leaves the block with h unconsumed.
+      continue
+    }
+    close(h)
+  }
+}

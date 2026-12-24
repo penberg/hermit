@@ -1,0 +1,40 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: while break continue pass
+
+fn first_multiple(of: u64, above: u64) -> u64 {
+  var n = above
+  while true {
+    n = n + 1
+    if n % of != 0 {
+      continue
+    }
+    break
+  }
+  return n
+}
+
+// Sums the odd numbers below limit, stopping early at stop.
+fn sum_odd(limit: i32, stop: i32) -> i32 {
+  var total = 0
+  var i = 0
+  while i < limit {
+    i = i + 1
+    if i == stop {
+      break
+    }
+    if i % 2 == 0 {
+      continue
+    }
+    total = total + i
+  }
+  return total
+}
+
+fn main() {
+  assert(first_multiple(7, 20) == 21)
+  assert(first_multiple(5, 5) == 10)
+  assert(sum_odd(10, 100) == 25)
+  assert(sum_odd(10, 6) == 9)
+  assert(sum_odd(10, 1) == 0)
+  print("while break continue pass\n")
+}

@@ -48,9 +48,22 @@ struct scope {
 
 #define MAX_HANDLED 64
 
+struct snap;
+
+/* One enclosing `while` statement. */
+struct loop {
+	/* Consumption state of every moving binding when the loop was entered. */
+	const struct snap *entry;
+	/* The scope the loop statement sits in; the body's scopes are inside it. */
+	struct scope *outer;
+	struct loop *parent;
+};
+
 struct checker {
 	struct module *mod;
 	struct scope *scope;
+	/* The innermost `while` enclosing the current point, if any. */
+	struct loop *loop;
 	const char *path;
 	/* The function being checked, and whether it is the entry point. */
 	struct function_decl *func;
@@ -299,7 +312,13 @@ static bool stmt_terminates(struct statement *stmt)
 	}
 	switch (stmt->type) {
 	case STMT_RETURN:
+	case STMT_BREAK:
+	case STMT_CONTINUE:
+		/* Control does not reach the statement after any of these. */
 		return true;
+	case STMT_WHILE:
+		/* The body may not run, so control can always fall through. */
+		return false;
 	case STMT_IF:
 		return stmt->if_statement.else_body
 		    && body_terminates(stmt->if_statement.then_body)
@@ -837,6 +856,77 @@ static void check_match(struct checker *c, struct match_statement *m)
 }
 
 /*
+ * A loop body runs zero or more times, so wherever control leaves it other
+ * than by `return`, every moving binding from outside the loop must be in
+ * the state it had on entry: consuming one would either happen twice or
+ * leave it consumed on some paths and live on others.
+ */
+static void check_loop_state(struct checker *c, const struct snap *entry,
+                             int line, int column, const char *where)
+{
+	for (int i = 0; i < entry->n; i++) {
+		struct binding *b = entry->entries[i].b;
+		if (b->is_consumed != entry->entries[i].consumed) {
+			check_error(c, line, column,
+			            "%s binding '%s' is consumed in %s; a loop body may run zero or many times",
+			            universe_name(type_universe(c, &b->type)), b->name, where);
+		}
+	}
+}
+
+/*
+ * `break` and `continue` leave every scope between them and the loop body,
+ * so none may hold a live Linear binding, and the outer bindings must be
+ * as the loop found them.
+ */
+static void check_loop_exit(struct checker *c, struct statement *stmt)
+{
+	const char *keyword = stmt->type == STMT_BREAK ? "break" : "continue";
+	if (!c->loop) {
+		check_error(c, stmt->line, stmt->column, "'%s' outside of a loop", keyword);
+	}
+	for (struct scope *sc = c->scope; sc && sc != c->loop->outer; sc = sc->parent) {
+		for (int i = 0; i < sc->nr_bindings; i++) {
+			struct binding *b = &sc->bindings[i];
+			if (b->is_borrow || b->is_consumed || !type_is_linear(c, &b->type)) {
+				continue;
+			}
+			check_error(c, stmt->line, stmt->column,
+			            "Linear binding '%s' is still live at %s; consume it first",
+			            b->name, keyword);
+		}
+	}
+	check_loop_state(c, c->loop->entry, stmt->line, stmt->column, "a loop body");
+}
+
+static void check_while(struct checker *c, struct statement *stmt)
+{
+	struct while_statement *w = &stmt->while_statement;
+
+	struct snap entry;
+	snap_take(c, &entry);
+
+	/* The condition is evaluated before every iteration. */
+	check_expr(c, w->condition);
+	check_loop_state(c, &entry, w->condition->line, w->condition->column, "a loop condition");
+
+	struct loop loop = { .entry = &entry, .outer = c->scope, .parent = c->loop };
+	c->loop = &loop;
+	push_scope(c);
+	check_block(c, w->body);
+	if (!body_terminates(w->body)) {
+		check_scope_exit(c);
+		check_loop_state(c, &entry, stmt->line, stmt->column, "a loop body");
+	}
+	pop_scope(c);
+	c->loop = loop.parent;
+
+	/* Paths that consumed an outer binding ended in `return`; every path
+	 * that reaches the code after the loop left the bindings as they were. */
+	snap_restore(&entry);
+}
+
+/*
  * `with E = b, ... { block }`: each `b` must be a handler for `E`. Inside
  * the block the effects are available and the handler bindings are
  * inaccessible by name, so each handler has one user at a time.
@@ -984,6 +1074,13 @@ static void check_statement(struct checker *c, struct statement *stmt)
 	case STMT_MATCH:
 		check_match(c, &stmt->match_statement);
 		break;
+	case STMT_WHILE:
+		check_while(c, stmt);
+		break;
+	case STMT_BREAK:
+	case STMT_CONTINUE:
+		check_loop_exit(c, stmt);
+		break;
 	case STMT_WITH:
 		check_with(c, &stmt->with_statement);
 		break;
@@ -1004,6 +1101,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 	c->path = func->path[0] ? func->path : c->mod->path;
 	c->func = func;
 	c->is_main = !self_type_name && strcmp(func->name, "main") == 0;
+	c->loop = NULL;
 	c->nr_handled = 0;
 	for (int i = 0; i < func->nr_effects; i++) {
 		struct effect_ref *ref = &func->effects[i];
