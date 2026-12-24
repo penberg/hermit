@@ -148,6 +148,9 @@ static const char *primitive_type_c_name(enum primitive_type type)
 		error("primitive_type_c_name called with TYPE_STRUCT");
 	case TYPE_VOID:
 		return "void";
+	case TYPE_UNKNOWN:
+	case TYPE_INT_LITERAL:
+		error("primitive_type_c_name called with a checker-only type");
 	case TYPE_BOOL:
 		return "int";
 	case TYPE_I8:
@@ -595,7 +598,10 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		fprintf(out, "\"");
 		break;
 	case EXPR_INTEGER:
-		fprintf(out, "%llu", expr->integer_expression.value);
+		/* A value above the signed 64-bit range has no signed C type;
+		 * say so, or the C compiler warns that it picked unsigned. */
+		fprintf(out, expr->integer_expression.value > 9223372036854775807ULL ? "%lluULL" : "%llu",
+		        expr->integer_expression.value);
 		break;
 	case EXPR_BOOL:
 		fprintf(out, "%d", expr->bool_expression.value ? 1 : 0);
@@ -819,12 +825,20 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 	case STMT_LET:
 	case STMT_VAR: {
 		enum binding_kind kind = stmt->type == STMT_VAR ? BINDING_VAR : BINDING_LET;
-		struct type_ref t = infer_type(stmt->binding_statement.initializer, ctx);
+		bool annotated = stmt->binding_statement.has_type;
+		struct type_ref t = annotated ? stmt->binding_statement.type
+		                              : infer_type(stmt->binding_statement.initializer, ctx);
 		bool is_ptr = ident_is_pointer(stmt->binding_statement.initializer, ctx);
 		char c_name[MAX_C_NAME_LEN];
 		snprintf(c_name, MAX_C_NAME_LEN, "%s__l%d", stmt->binding_statement.name,
 		         ctx__next_local_id(ctx));
-		fprintf(out, "__auto_type %s = ", c_name);
+		if (annotated && !is_ptr) {
+			/* The annotation fixes the C type, so an integer literal
+			 * initializer is stored at the declared width. */
+			fprintf(out, "%s %s = ", type_ref_c_name(&t), c_name);
+		} else {
+			fprintf(out, "__auto_type %s = ", c_name);
+		}
 		emit_expression(stmt->binding_statement.initializer, ctx, out);
 		fprintf(out, ";\n");
 		ctx__push(ctx, stmt->binding_statement.name, c_name, t, is_ptr, kind);

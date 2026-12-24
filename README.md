@@ -56,6 +56,13 @@ var y = 2
 y = y + x
 ```
 
+A binding can state its type; an integer literal takes it:
+
+```
+let limit: u64 = 5000000000
+var count: u8 = 0
+```
+
 Control flow:
 
 ```

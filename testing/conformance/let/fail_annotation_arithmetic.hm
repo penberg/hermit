@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'next' is annotated 'u64' but its initializer has type 'u8'
+// CHECK: exit=1
+
+fn bump(small: u8) -> u64 {
+  // ERROR: the literal takes the type of 'small', so the sum is a u8.
+  let next: u64 = small + 1
+  return next
+}
+
+fn main() {
+  assert(bump(1) == 2)
+}

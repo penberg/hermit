@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'wide' is annotated 'u64' but its initializer has type 'i32'
+// CHECK: exit=1
+
+fn widen(n: i32) -> u64 {
+  // ERROR: there is no implicit conversion from i32 to u64.
+  let wide: u64 = n
+  return wide
+}
+
+fn main() {
+  assert(widen(1) == 1)
+}

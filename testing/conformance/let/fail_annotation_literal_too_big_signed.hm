@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: integer literal 128 does not fit 'i8', the annotated type of var binding 'b'
+// CHECK: exit=1
+
+fn main() {
+  var b: i8 = 128
+}

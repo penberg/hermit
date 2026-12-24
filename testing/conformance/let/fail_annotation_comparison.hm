@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'less' is annotated 'i32' but its initializer has type 'bool'
+// CHECK: exit=1
+
+fn main() {
+  let a = 1
+  let less: i32 = a < 2
+  assert(less == 1)
+}
