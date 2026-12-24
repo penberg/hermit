@@ -66,6 +66,21 @@ if y > 5 {
 }
 ```
 
+`while` loops, with `break` and `continue`:
+
+```
+var i = 0
+while i < 10 {
+    i = i + 1
+    if i % 2 == 0 {
+        continue
+    }
+    if i > 7 {
+        break
+    }
+}
+```
+
 Structs hold data, methods hang off them. `&self` reads, `&!self` writes:
 
 ```

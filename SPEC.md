@@ -80,9 +80,12 @@ fn close(h: Handle) -> i32 {
 
 - `if c { A } else { B }` — every such binding must be consumed in both `A` and `B`, or in neither.
 - `if c { A }` (no else) — `A` may not consume any such binding from the outer scope.
+- `while c { A }` — neither `c` nor `A` may consume any such binding, because `A` runs zero or more times. More precisely, at every point where control leaves `A` other than by `return` — the end of `A`, a `break`, or a `continue` — every such binding must be in the state it was in when the loop was entered.
 - `match e { arm₁ ... armₙ }` — every such binding must be consumed in every arm, or in none.
 
-A branch whose every execution path ends in `return` does not participate in the consistency check on subsequent code. This includes a branch whose last statement is itself an `if` with an `else` whose then-arm and else-arm both terminate, or a `match` whose every arm terminates.
+A branch _terminates_ if its every execution path ends in `return`, `break`, or `continue`. A terminating branch does not participate in the consistency check on subsequent code. This includes a branch whose last statement is itself an `if` with an `else` whose then-arm and else-arm both terminate, or a `match` whose every arm terminates. A `while` statement never terminates in this sense, since its body may not run.
+
+**Leaving a loop body.** A `break` or `continue` leaves every scope between it and the body of its loop, in the same way that `return` leaves every scope of the function. An `Affine` binding declared in those scopes and still live is dropped. A `Linear` binding declared in those scopes and still live at a `break` or `continue` is a compile error.
 
 **Field access on values of moving type.** Given a value `e` and a field `f`:
 
@@ -231,7 +234,7 @@ A struct body contains zero or more field declarations followed by zero or more 
 
 The optional `universe-annotation` declares the struct's universe (see [Types](#types)): `: Linear` forces the struct to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any field is `Linear`; `: Free` is rejected if any field is `Affine` or `Linear`. Without an annotation the universe is inferred from the fields.
 
-A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if`; parenthesize the expression when one is required there.
+A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if` or a `while`; parenthesize the expression when one is required there.
 
 Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value. A struct value is destructured into its fields by a [`match` statement](#match-statement).
 
@@ -504,6 +507,9 @@ local-decl ::=
 statement ::=
   assign-stmt
   if-stmt
+  while-stmt
+  break-stmt
+  continue-stmt
   match-stmt
   with-stmt
   return-stmt
@@ -572,6 +578,67 @@ if-stmt ::=
   'if' expression block
   'if' expression block 'else' block
 ```
+
+### While statement
+
+A `while` statement executes a block repeatedly for as long as a condition holds:
+
+```
+while-stmt ::=
+  'while' expression block
+```
+
+The condition is evaluated before each execution of the block. If it is non-zero, the block is executed and the statement starts over; otherwise the statement ends. The block may therefore run zero times.
+
+The block is an ordinary block. It introduces a scope that is entered anew for each iteration: bindings declared in the block are released at the end of every iteration, and do not carry a value from one iteration to the next. State that must survive an iteration lives in a `var` binding declared outside the loop.
+
+For example:
+
+```hermit
+fn sum_to(n: u64) -> u64 {
+  var total = 0
+  var i = 1
+  while i <= n {
+    total = total + i
+    i = i + 1
+  }
+  return total
+}
+```
+
+Because the block may run zero times or many times, neither the condition nor the block may consume a binding of moving type declared outside the loop, except on a path that ends in `return`. See [Move semantics](#move-semantics).
+
+### Break and continue statements
+
+A `break` statement ends the innermost enclosing `while` statement. A `continue` statement ends the current iteration of the innermost enclosing `while` statement and starts the next one by evaluating the condition again:
+
+```
+break-stmt ::=
+  'break'
+
+continue-stmt ::=
+  'continue'
+```
+
+A `break` or `continue` that is not inside the block of a `while` statement is a compile error. Both apply to the innermost enclosing loop only; there is no way to name an outer loop.
+
+A `break` or `continue` may appear inside an `if`, `match`, or `with` statement that is itself inside the loop, and leaves it:
+
+```hermit
+fn first_multiple(of: u64, above: u64) -> u64 {
+  var n = above
+  while true {
+    n = n + 1
+    if n % of != 0 {
+      continue
+    }
+    break
+  }
+  return n
+}
+```
+
+A `Linear` binding declared inside the loop and still live at a `break` or `continue` is a compile error; see [Move semantics](#move-semantics).
 
 ### Match statement
 
@@ -669,9 +736,9 @@ Within the block:
 
 After the block, each handler binding is accessible again, and observes every change that operations made to it.
 
-A `with` statement borrows its handler bindings; it does not consume them. A handler binding of moving type remains live throughout the block and after it, and the rules of [Move semantics](#move-semantics) apply to it unchanged. In particular, a `return` inside the block is a compile error if a handler binding has `Linear` type.
+A `with` statement borrows its handler bindings; it does not consume them. A handler binding of moving type remains live throughout the block and after it, and the rules of [Move semantics](#move-semantics) apply to it unchanged. In particular, a `return` inside the block is a compile error if a handler binding has `Linear` type, and so is a `break` or `continue` that leaves the block if the handler binding was declared inside the loop.
 
-The block is an ordinary block: it introduces a scope, it is executed exactly once, and a `return` inside it returns from the enclosing function. A `with` statement whose block ends in `return` on every execution path is itself terminating for the purposes of [branch consistency](#move-semantics).
+The block is an ordinary block: it introduces a scope, it is executed exactly once, and a `return` inside it returns from the enclosing function. A `with` statement whose block terminates is itself terminating for the purposes of [branch consistency](#move-semantics).
 
 ### Return statement
 
@@ -955,6 +1022,9 @@ var-decl ::=
 statement ::=
   assign-stmt
   if-stmt
+  while-stmt
+  break-stmt
+  continue-stmt
   match-stmt
   with-stmt
   return-stmt
@@ -970,6 +1040,15 @@ lvalue ::=
 if-stmt ::=
   'if' expression block
   'if' expression block 'else' block
+
+while-stmt ::=
+  'while' expression block
+
+break-stmt ::=
+  'break'
+
+continue-stmt ::=
+  'continue'
 
 match-stmt ::=
   'match' expression '{' match-arm+ '}'
