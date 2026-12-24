@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected expression
+// CHECK: exit=1
+
+fn main() {
+  if false {
+    print("a\n")
+  } else {
+    print("b\n")
+  } else if true {
+    print("c\n")
+  }
+}

@@ -1,0 +1,30 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'h' consumed in only one branch of if/else
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn route(h: Handle, n: i32) -> i32 {
+  var out = 0
+  if n == 0 {
+    out = close(h)
+  } else if n == 1 {
+    // ERROR: this branch leaves h live while the others consume it.
+    out = 1
+  } else {
+    out = close(h)
+  }
+  return out
+}
+
+fn main() {
+  assert(route(Handle { fd: 1 }, 0) == 1)
+}

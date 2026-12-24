@@ -61,6 +61,8 @@ Control flow:
 ```
 if y > 5 {
     print("big\n")
+} else if y > 2 {
+    print("medium\n")
 } else {
     print("small\n")
 }

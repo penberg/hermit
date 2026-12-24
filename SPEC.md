@@ -571,13 +571,32 @@ Calling an instance method declared with a `&!self` receiver follows the same ru
 
 ### If statement
 
-An `if` statement evaluates a condition and executes the first block when the condition is non-zero. An optional `else` clause provides the alternative block:
+An `if` statement evaluates a condition and executes the first block when the condition is non-zero. An optional `else` clause provides the alternative, which is either a block or another `if` statement:
 
 ```
 if-stmt ::=
   'if' expression block
   'if' expression block 'else' block
+  'if' expression block 'else' if-stmt
 ```
+
+The form `if c { A } else if d { B } ...` chains conditions without nesting a block for each one. It means exactly `if c { A } else { if d { B } ... }`: the conditions are evaluated in order, the block of the first non-zero one is executed, and the rest are skipped. A final `else` block, if present, runs when every condition is zero.
+
+For example:
+
+```hermit
+fn sign(n: i32) -> i32 {
+  if n < 0 {
+    return 0 - 1
+  } else if n == 0 {
+    return 0
+  } else {
+    return 1
+  }
+}
+```
+
+Because a chain is shorthand for nested `if` statements, every other rule applies to it through that nesting. In particular, the [branch consistency](#move-semantics) rules treat a chain that lacks a final `else` as ending in an `if` without an `else`, whose block may not consume a binding of moving type from the outer scope.
 
 ### While statement
 
@@ -1040,6 +1059,7 @@ lvalue ::=
 if-stmt ::=
   'if' expression block
   'if' expression block 'else' block
+  'if' expression block 'else' if-stmt
 
 while-stmt ::=
   'while' expression block
