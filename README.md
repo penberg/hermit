@@ -143,6 +143,38 @@ Using a moved name, consuming a value in only one arm of an `if`/`match`,
 or leaving a `Linear` value unconsumed at the end of its scope is a compile
 error.
 
+An effect is a set of operations whose implementation the caller chooses.
+A function lists the effects it uses after `/`, and `with` supplies a
+handler — any struct or enum with matching methods — for a block:
+
+```
+effect Clock {
+    fn now() -> u64
+}
+
+fn elapsed(since: u64) -> u64 / Clock {
+    return Clock.now() - since
+}
+
+struct FakeClock {
+    t: u64,
+
+    fn now(&self) -> u64 {
+        return self.t
+    }
+}
+
+fn main() {
+    let fake = FakeClock { t: 100 }
+    with Clock = fake {
+        assert(elapsed(40) == 60)
+    }
+}
+```
+
+`print` uses the built-in effect `Stdio`, so a function that prints says
+`/ Stdio`. Only `main` has the built-in effects without naming them.
+
 That's the whole language. See [the language specification](SPEC.md) for the details.
 
 ## 📄 License

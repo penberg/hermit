@@ -156,6 +156,7 @@ module-decl ::=
   function-decl
   struct-decl
   enum-decl
+  effect-decl
 ```
 
 A source file uses the extension `.hm`.
@@ -166,6 +167,8 @@ A module is called an _entry module_ if it defines a public function named `main
 fn main() {
 }
 ```
+
+The `main` function is special with respect to [effects](#effects): every [built-in effect](#built-in-effects) is available in its body without being named, and it may not carry an effect clause.
 
 ## Import declarations
 
@@ -186,7 +189,7 @@ A function declaration introduces a named function at module scope. It has the f
 
 ```
 function-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type? block
+  'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
 
 parameter-list ::=
   parameter
@@ -199,7 +202,7 @@ return-type ::=
   '->' type-ref
 ```
 
-A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. Every function except `main` must also declare an explicit return type using `-> type`. The function body is a block.
+A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. Every function except `main` must also declare an explicit return type using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The function body is a block.
 
 ## Struct declarations
 
@@ -287,16 +290,18 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type? block
+  'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
 
 instance-method-decl ::=
-  'fn' identifier '(' receiver (',' parameter-list)? ')' return-type? block
+  'fn' identifier '(' receiver (',' parameter-list)? ')' return-type? effect-clause? block
 
 receiver ::= (one of)
   '&self'  '&!self'
 ```
 
 The receiver form determines what the method may do with `self`. A `&self` receiver is an _immutable borrow_: the method may read `self` and its fields but may not assign to them. A `&!self` receiver is a _mutable borrow_: the method may also assign to fields reachable from `self`. See [Assignment statement](#assignment-statement).
+
+A method may carry an effect clause under the same rules as a function; see [Effect clauses](#effect-clauses).
 
 Method names must be unique within their enclosing type. Inside an enum, a method name must also not collide with any variant name, because both share the `EnumName.identifier` form at the call site.
 
@@ -335,6 +340,151 @@ enum Shape {
 
 A type method is called by qualifying the enclosing type's name with `.` and the method name: `Point.origin()`, `Shape.unit_circle()`. An instance method is called the same way on a value of that type: `p.squared_length()`, `s.area()`. Inside an instance method, `self` refers to the receiver and has the enclosing type. An instance method on an enum may use `match self { ... }` to dispatch on the receiver's variant.
 
+## Effects
+
+An _effect_ is a named set of _operations_. A function that uses an effect does not choose how its operations are implemented; its caller does. Three constructs work together:
+
+- An [effect declaration](#effect-declarations) names an effect and gives the signatures of its operations.
+- An [effect clause](#effect-clauses) on a function lists the effects the function uses.
+- A [`with` statement](#with-statement) supplies an implementation of an effect, called a _handler_, for the duration of a block.
+
+For example:
+
+```hermit
+effect Clock {
+  fn now() -> u64
+}
+
+fn elapsed(since: u64) -> u64 / Clock {
+  return Clock.now() - since
+}
+
+struct FakeClock {
+  t: u64,
+  calls: u32,
+
+  fn now(&!self) -> u64 {
+    self.calls = self.calls + 1
+    return self.t
+  }
+}
+
+fn test_elapsed() -> bool {
+  var fake = FakeClock { t: 100, calls: 0 }
+  with Clock = fake {
+    assert(elapsed(40) == 60)
+  }
+  return fake.calls == 1
+}
+```
+
+The function `elapsed` uses `Clock` and says so in its signature. The function `test_elapsed` handles `Clock` itself, so its own signature has no effect clause.
+
+### Effect declarations
+
+An effect declaration introduces a named effect at module scope. It has the form:
+
+```
+effect-decl ::=
+  'effect' identifier '{' operation-decl+ '}'
+
+operation-decl ::=
+  'fn' identifier '(' parameter-list? ')' return-type
+```
+
+An effect declares one or more operations. An operation is a function signature without a body: it has a name, zero or more parameters, and an explicit return type. An operation has no receiver and no effect clause. Operation names must be unique within an effect.
+
+An effect name shares a namespace with struct and enum names: a module may not declare an effect and a type with the same name. An effect is not a type. An effect name may not appear as a type reference, and there are no values of an effect: an effect cannot be stored in a binding or a field, passed as an argument, or returned.
+
+### Effect clauses
+
+An _effect clause_ lists the effects a function or method uses. It follows the return type, or the parameter list if there is no return type, and is introduced by `/`:
+
+```
+effect-clause ::=
+  '/' effect-list
+
+effect-list ::=
+  identifier
+  effect-list ',' identifier
+```
+
+Each identifier must name a declared effect or a [built-in effect](#built-in-effects). The order of the list is not significant. Naming the same effect twice is a compile error.
+
+For example:
+
+```hermit
+fn elapsed(since: u64) -> u64 / Clock {
+  return Clock.now() - since
+}
+
+fn sync(dir: Path) -> i32 / Fs, Net {
+  return Net.send(Fs.read(dir))
+}
+
+fn report() -> i32 / Stdio {
+  print("done\n")
+  return 0
+}
+```
+
+The effect clause is read together with the return type: `elapsed` returns a `u64` and uses `Clock`.
+
+A call _requires_ an effect `E` if either of the following holds:
+
+- The call is an [operation call](#operation-calls) `E.op(...)`.
+- The call invokes a function or method whose effect clause names `E`.
+
+An effect `E` is _available_ at a point in a function body if either of the following holds:
+
+- The effect clause of the enclosing function names `E`.
+- `E` is a built-in effect and the enclosing function is `main`.
+- The point is inside the block of a [`with` statement](#with-statement) for `E`.
+
+The effect clause of a function is exact:
+
+- Every effect that a call requires must be available at that call. Otherwise the call is a compile error.
+- Every effect named in an effect clause must be required by at least one call in the function body that is not inside the block of a `with` statement for that effect. Otherwise the clause is a compile error.
+
+The compiler does not infer effect clauses. A function without an effect clause uses no effects. The one exception is `main`, which has no effect clause and may use any built-in effect.
+
+### Operation calls
+
+An operation of an effect `E` is called by qualifying the operation name with the effect name: `E.op(e₁, ..., eₙ)`. This is the same form as a call to a type method. Arguments are passed as in any function call; an argument of moving type is moved into the operation.
+
+An operation call invokes the method named `op` on the handler that is in effect for `E`, passes it the arguments, and yields the method's result. An operation always returns to its caller exactly once: a handler cannot abandon the computation that called it, and cannot resume it more than once.
+
+The handler in effect for `E` at a call is determined as follows:
+
+- Inside the block of a `with` statement for `E`, it is the handler named by the innermost such statement.
+- Otherwise, it is the handler that the enclosing function received from its own caller.
+
+A function whose effect clause names `E` receives, at each call, the handler in effect for `E` at that call.
+
+### Handlers
+
+A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, for each operation `op` of `E`, an instance method named `op` such that:
+
+- the method's parameter types, in order, are identical to the operation's parameter types,
+- the method's return type is identical to the operation's return type, and
+- the method has no effect clause.
+
+The method's receiver may be `&self` or `&!self`. The type `T` may have other methods, and may be a handler for more than one effect. A type does not declare the effects it handles; whether a value is a handler for `E` is checked at each `with` statement that uses it.
+
+### Built-in effects
+
+The built-in effects stand for the facilities of the host system. There is one built-in effect:
+
+- `Stdio` — access to standard output.
+
+A built-in effect is in scope in every module without a declaration. A module may not declare an effect or a type with the name of a built-in effect.
+
+A built-in effect has no operations that a program can call directly. It is required by calling a prelude function that uses it; see [Standard Library](#standard-library). A built-in effect is handled only by the host system, on behalf of `main`: every built-in effect is available in the body of `main` without an effect clause, and every other function must name the built-in effects it uses and obtains them from its caller in the usual way. Naming a built-in effect in a `with` statement is a compile error.
+
+A function other than `main` whose effect clause does not name a built-in effect therefore cannot use the corresponding host facility.
+
+**Not yet specified.** A handler method that itself uses effects, handling a built-in effect, and operations that do not return to their caller are not yet specified.
+
 ## Block items
 
 A function body is a block. A block is delimited by `{` and `}` and contains zero or more _block items_; semicolons are not required between them. Each block item is either a local declaration or a statement:
@@ -355,6 +505,7 @@ statement ::=
   assign-stmt
   if-stmt
   match-stmt
+  with-stmt
   return-stmt
   expression-stmt
 ```
@@ -479,6 +630,48 @@ fn area(s: Shape) -> i32 {
   }
 }
 ```
+
+### With statement
+
+A `with` statement supplies handlers for one or more effects for the duration of a block:
+
+```
+with-stmt ::=
+  'with' handler-list block
+
+handler-list ::=
+  handler-binding
+  handler-list ',' handler-binding
+
+handler-binding ::=
+  identifier '=' identifier
+```
+
+In each `handler-binding`, the first identifier names an effect `E`, which must be a declared effect and not a built-in effect. The second identifier names the _handler binding_: a `let` or `var` binding, a function parameter, or a `match` payload binding that is in scope. The name `self` is not permitted. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+
+If any method that implements an operation of `E` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
+
+Naming the same effect twice in one `handler-list` is a compile error. The same handler binding may be named for several effects in one `handler-list`:
+
+```hermit
+with Fs = host, Net = host {
+  run()
+}
+```
+
+The order of a `handler-list` is not significant. Apart from allowing one binding to handle several effects, a `with` statement that names several effects behaves as the same statements nested, one effect each.
+
+Within the block:
+
+- Each named effect `E` is available, so calls that require `E` are permitted regardless of the effect clause of the enclosing function.
+- Each handler binding is inaccessible by name. Any reference to it is a compile error. This includes naming it in a nested `with` statement.
+- A nested `with` statement for the same effect `E` replaces the handler for the duration of the nested block.
+
+After the block, each handler binding is accessible again, and observes every change that operations made to it.
+
+A `with` statement borrows its handler bindings; it does not consume them. A handler binding of moving type remains live throughout the block and after it, and the rules of [Move semantics](#move-semantics) apply to it unchanged. In particular, a `return` inside the block is a compile error if a handler binding has `Linear` type.
+
+The block is an ordinary block: it introduces a scope, it is executed exactly once, and a `return` inside it returns from the enclosing function. A `with` statement whose block ends in `return` on every execution path is itself terminating for the purposes of [branch consistency](#move-semantics).
 
 ### Return statement
 
@@ -629,10 +822,10 @@ For a unit variant, no field initializer list is given (`Direction.North`). For 
 
 Every module is compiled with an implicit prelude in scope. The prelude provides the following functions:
 
-- `print(s)`: writes the string `s` to standard output.
-- `assert(cond)`: aborts execution if `cond` evaluates to zero.
+- `print(s)`: writes the string `s` to standard output. Uses the built-in effect `Stdio`.
+- `assert(cond)`: aborts execution if `cond` evaluates to zero. Uses no effects.
 
-`print` and `assert` are ordinary functions, not language keywords.
+`print` and `assert` are ordinary functions, not language keywords. Because `print` uses `Stdio`, every function that calls it must name `Stdio` in its effect clause. The exception is `main`, in which every built-in effect is available; see [Effects](#effects).
 
 ## Appendix: Grammar
 
@@ -647,12 +840,13 @@ module-decl ::=
   function-decl
   struct-decl
   enum-decl
+  effect-decl
 
 import-decl ::=
   'import' identifier
 
 function-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type? block
+  'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
 
 parameter-list ::=
   parameter
@@ -663,6 +857,19 @@ parameter ::=
 
 return-type ::=
   '->' type-ref
+
+effect-clause ::=
+  '/' effect-list
+
+effect-list ::=
+  identifier
+  effect-list ',' identifier
+
+effect-decl ::=
+  'effect' identifier '{' operation-decl+ '}'
+
+operation-decl ::=
+  'fn' identifier '(' parameter-list? ')' return-type
 
 struct-decl ::=
   'struct' identifier universe-annotation? '{' field-list? method-decl* '}'
@@ -698,10 +905,10 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type? block
+  'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
 
 instance-method-decl ::=
-  'fn' identifier '(' receiver (',' parameter-list)? ')' return-type? block
+  'fn' identifier '(' receiver (',' parameter-list)? ')' return-type? effect-clause? block
 
 receiver ::= (one of)
   '&self'  '&!self'
@@ -749,6 +956,7 @@ statement ::=
   assign-stmt
   if-stmt
   match-stmt
+  with-stmt
   return-stmt
   expression-stmt
 
@@ -785,6 +993,16 @@ field-binding-list ::=
 field-binding ::=
   identifier
   identifier 'as' identifier
+
+with-stmt ::=
+  'with' handler-list block
+
+handler-list ::=
+  handler-binding
+  handler-list ',' handler-binding
+
+handler-binding ::=
+  identifier '=' identifier
 
 return-stmt ::=
   'return' expression
