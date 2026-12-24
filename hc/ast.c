@@ -131,6 +131,24 @@ bool type_ref__equal(const struct type_ref *a, const struct type_ref *b)
 	return a->primitive != TYPE_STRUCT || strcmp(a->struct_name, b->struct_name) == 0;
 }
 
+bool str_method(const char *name, int *nr_params, struct type_ref *ret)
+{
+	struct type_ref t = {0};
+	if (strcmp(name, "len") == 0) {
+		*nr_params = 0;
+		t.primitive = TYPE_USIZE;
+		*ret = t;
+		return true;
+	}
+	if (strcmp(name, "slice") == 0) {
+		*nr_params = 2;
+		t.primitive = TYPE_STR;
+		*ret = t;
+		return true;
+	}
+	return false;
+}
+
 bool effect_is_builtin(const char *name)
 {
 	return strcmp(name, BUILTIN_EFFECT_STDIO) == 0;
@@ -300,6 +318,10 @@ void expression__delete(struct expression *expr)
 		break;
 	case EXPR_CAST:
 		expression__delete(expr->cast_expression.operand);
+		break;
+	case EXPR_INDEX:
+		expression__delete(expr->index_expression.object);
+		expression__delete(expr->index_expression.index);
 		break;
 	case EXPR_BINARY:
 		expression__delete(expr->binary_expression.left);

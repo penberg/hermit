@@ -1,0 +1,7 @@
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stdout %T/stderr; test $code -ne 0 )
+// CHECK: string slice out of range
+
+fn main() {
+  let s = "abc"
+  print(s.slice(2, 5))
+}

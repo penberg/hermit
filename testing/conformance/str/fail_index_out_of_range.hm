@@ -1,0 +1,8 @@
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stdout %T/stderr; test $code -ne 0 )
+// CHECK: string index out of range
+
+fn main() {
+  let s = "abc"
+  let b = s[3]
+  assert(b == 0)
+}

@@ -1,0 +1,19 @@
+// RUN: %hc %s -o %t && %t
+
+// Slicing and concatenating keep every byte, and a slice may be empty.
+fn main() {
+  let s = "hermit crab"
+  let crab = s.slice(7, s.len())
+  assert(crab == "crab")
+  assert(crab.len() == 4)
+  assert(s.slice(3, 3) == "")
+  assert((s.slice(0, 6) + " " + crab) == s)
+  var out = ""
+  var i: usize = 0
+  while i < crab.len() {
+    out = out + crab.slice(i, i + 1)
+    i = i + 1
+  }
+  assert(out == crab)
+  assert(out[3] == 98)
+}

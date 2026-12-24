@@ -59,7 +59,7 @@ static bool is_op_char(int ch)
 {
 	return ch == '(' || ch == ')' || ch == '{' || ch == '}' ||
 	       ch == ',' || ch == ';' || ch == '=' || ch == ':' || ch == '>' ||
-	       ch == '<' || ch == '.';
+	       ch == '<' || ch == '.' || ch == '[' || ch == ']';
 }
 
 static bool is_digit(int ch)
@@ -369,6 +369,10 @@ static bool token_to_primitive_type(struct token *token, enum primitive_type *ou
 
 	if (strcmp(token->value, "bool") == 0) {
 		*out_type = TYPE_BOOL;
+		return true;
+	}
+	if (strcmp(token->value, "str") == 0) {
+		*out_type = TYPE_STR;
 		return true;
 	}
 	if (strcmp(token->value, "i8") == 0) {
@@ -861,6 +865,25 @@ static struct expression *parse_postfix(struct parser *parser)
 
 		if (token_is_op(&token, "(")) {
 			expr = parse_call(parser, expr);
+			continue;
+		}
+
+		if (token_is_op(&token, "[")) {
+			bool saved_no_struct_literal = parser->no_struct_literal;
+			parser->no_struct_literal = false;
+			struct expression *index = parse_expression(parser);
+			parser->no_struct_literal = saved_no_struct_literal;
+			struct token close;
+			if (!parser_next(parser, &close) || !token_is_op(&close, "]")) {
+				parse_error(parser, &close, "expected ']' after index");
+			}
+			struct expression *access = expression__new();
+			access->type = EXPR_INDEX;
+			access->line = expr->line;
+			access->column = expr->column;
+			access->index_expression.object = expr;
+			access->index_expression.index = index;
+			expr = access;
 			continue;
 		}
 

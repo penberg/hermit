@@ -206,6 +206,23 @@ fn main() {
 `print` uses the built-in effect `Stdio`, so a function that prints says
 `/ Stdio`. Only `main` has the built-in effects without naming them.
 
+A `str` is an immutable string of bytes. It has a length, its bytes are read
+by index, and `+`, `==` and `!=` work on it:
+
+```
+fn greet(name: str) -> str {
+    return "hello, " + name + "!\n"
+}
+
+fn main() {
+    let s = "hermit crab"
+    assert(s.len() == 11)
+    assert(s[0] == 104)
+    assert(s.slice(7, 11) == "crab")
+    print(greet(s.slice(0, 6)))
+}
+```
+
 That's the whole language. See [the language specification](SPEC.md) for the details.
 
 ## 📄 License

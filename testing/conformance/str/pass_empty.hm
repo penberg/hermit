@@ -1,0 +1,13 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+fn main() {
+  let e = ""
+  assert(e.len() == 0)
+  assert(e == "")
+  assert(e + e == "")
+  assert("abc".slice(1, 1) == "")
+  assert("abc".slice(0, 3) == "abc")
+  assert("abc".slice(3, 3).len() == 0)
+  print("ok\n")
+}

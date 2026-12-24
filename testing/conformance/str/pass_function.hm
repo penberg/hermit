@@ -1,0 +1,29 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: hello, crab!
+// CHECK: same
+
+fn greet(name: str) -> str {
+  return "hello, " + name + "!\n"
+}
+
+fn pick(first: bool, a: str, b: str) -> str {
+  if first {
+    return a
+  }
+  return b
+}
+
+fn show(s: str) / Stdio {
+  print(s)
+}
+
+fn main() {
+  show(greet("crab"))
+  let same = pick(true, "x", "y") == "x"
+  let differ = pick(false, "x", "y") != "x"
+  assert(same)
+  assert(differ)
+  if same && differ {
+    print("same\n")
+  }
+}

@@ -1,0 +1,15 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+fn greeting() -> str {
+  return "hi"
+}
+
+fn main() {
+  let a: str = "hi"
+  let b: str = greeting()
+  var c: str = a + b
+  c = c + "!"
+  assert(c == "hihi!")
+  print("ok\n")
+}

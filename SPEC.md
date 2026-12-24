@@ -115,16 +115,45 @@ The third alternative, an identifier, names a struct or enum previously declared
 
 ### Primitive types
 
-Hermit provides a fixed set of primitive types: the boolean type `bool`, the signed integers, and the unsigned integers.
+Hermit provides a fixed set of primitive types: the boolean type `bool`, the signed integers, the unsigned integers, and the string type `str`.
 
 ```
 primitive-type ::= (one of)
   bool
   i8 i16 i32 i64 isize
   u8 u16 u32 u64 usize
+  str
 ```
 
 These are the recommended types for regular Hermit code.
+
+### Strings
+
+A value of type `str` is an immutable sequence of bytes. A [string literal](#literals) has type `str`. A string carries its length, and it may contain any byte.
+
+A string is `Free`: it is copied freely, and a copy denotes the same bytes. No operation changes the bytes of an existing string; operations that produce text produce a new string.
+
+The following operations are defined on a string `s`:
+
+| Operation | Type | Meaning |
+|---|---|---|
+| `s.len()` | `usize` | The number of bytes in `s`. |
+| `s[i]` | `u8` | The byte at index `i`, counting from zero. |
+| `s.slice(start, end)` | `str` | The bytes from index `start` up to, but not including, `end`. |
+| `a + b` | `str` | The bytes of `a` followed by the bytes of `b`. |
+| `a == b`, `a != b` | `bool` | Whether `a` and `b` have the same length and the same bytes. |
+
+Indexing a string outside `0 .. s.len()`, and slicing with `start > end` or `end > s.len()`, abort execution. No other operator is defined on strings; in particular, strings are not ordered by `<`. Both operands of `+`, `==`, and `!=` must be strings: nothing converts to a string implicitly.
+
+```hermit
+fn shout(name: str) -> str {
+  return "HEY " + name.slice(0, 3) + "!"
+}
+```
+
+The storage of a string made by `+` is never released while the program runs.
+
+**Not yet specified.** Text encoding, iteration over characters, conversion between numbers and strings, building a string from bytes, and releasing a string's storage are not yet specified.
 
 ### C ABI types
 
@@ -605,7 +634,7 @@ lvalue ::=
   lvalue '.' identifier
 ```
 
-The left-hand side is an _lvalue_: an identifier, or a chain of field accesses rooted at an identifier. The assignment is permitted only when the root identifier names a _mutable_ binding. The mutable bindings are:
+The left-hand side is an _lvalue_: an identifier, or a chain of field accesses rooted at an identifier. A byte of a string, `s[i]`, is not an lvalue. The assignment is permitted only when the root identifier names a _mutable_ binding. The mutable bindings are:
 
 - a `var` binding,
 - the `&!self` receiver of an instance method.
@@ -877,6 +906,7 @@ postfix-expr ::=
   primary-expr
   postfix-expr '(' argument-list? ')'
   postfix-expr '.' identifier
+  postfix-expr '[' expression ']'
 
 primary-expr ::=
   identifier
@@ -896,7 +926,7 @@ An integer literal is a non-negative integer, written in decimal or with a lower
 
 A boolean literal is `true` or `false`.
 
-A string literal is double-quoted text. The escape sequence `\n` denotes a newline.
+A string literal is double-quoted text, and has type `str`. Within it, the escape sequences `\n`, `\t`, and `\r` denote a newline, a tab, and a carriage return, `\\` denotes a backslash, and `\"` denotes a double quote.
 
 ### Operators
 
@@ -921,6 +951,8 @@ comparison-op ::= (one of)
 ```
 
 Below comparison sit `&&` (logical and) and `||` (logical or), which appear directly in the expression grammar.
+
+The arithmetic and comparison operators apply to integers. On [strings](#strings), `+` concatenates, and `==` and `!=` compare contents; no other operator applies to a string.
 
 ### Cast expression
 
@@ -953,6 +985,10 @@ let d: i64 = (0 - 5) as i64    // -5: widening keeps the value
 ```
 
 A cast binds tighter than the binary operators and looser than the unary operators, and casts chain from left to right. So `a * b as u64` means `a * (b as u64)`, `-x as u8` means `(-x) as u8`, and `x as u8 as u64` means `(x as u8) as u64`. An integer literal operand is not checked against the range of `T`: the cast states that wrapping is intended.
+
+### Index expression
+
+An index expression `e[i]` selects one byte of a [string](#strings). The operand `e` must have type `str`, and the index `i` must have an integer type. The expression has type `u8`. Indexes count from zero, and an index that is not less than the length of the string aborts execution. An index expression is not a place: it cannot be assigned.
 
 ### Call expression
 
@@ -1002,7 +1038,7 @@ For a unit variant, no field initializer list is given (`Direction.North`). For 
 
 Every module is compiled with an implicit prelude in scope. The prelude provides the following functions:
 
-- `print(s)`: writes the string `s` to standard output. Uses the built-in effect `Stdio`.
+- `print(s: str)`: writes the string `s` to standard output. Uses the built-in effect `Stdio`.
 - `assert(cond)`: aborts execution if `cond` evaluates to zero. Uses no effects.
 
 `print` and `assert` are ordinary functions, not language keywords. Because `print` uses `Stdio`, every function that calls it must name `Stdio` in its effect clause. The exception is `main`, in which every built-in effect is available; see [Effects](#effects).
@@ -1253,6 +1289,7 @@ postfix-expr ::=
   primary-expr
   postfix-expr '(' argument-list? ')'
   postfix-expr '.' identifier
+  postfix-expr '[' expression ']'
 
 argument-list ::=
   expression
@@ -1307,6 +1344,10 @@ string-literal ::=
 
 escape ::=
   '\n'
+  '\t'
+  '\r'
+  '\\'
+  '\"'
 
 identifier ::=
   ident-start ident-continue*

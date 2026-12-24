@@ -1,0 +1,23 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: hello, world
+// CHECK: len=5
+// CHECK: slice=ell
+// CHECK: eq
+// CHECK: ne
+
+fn main() {
+  let a = "hello"
+  let b = a + ", world\n"
+  print(b)
+  assert(a.len() == 5)
+  assert(b.len() == 13)
+  print("len=5\n")
+  let mid = a.slice(1, 4)
+  print("slice=" + mid + "\n")
+  if mid == "ell" {
+    print("eq\n")
+  }
+  if mid != a {
+    print("ne\n")
+  }
+}

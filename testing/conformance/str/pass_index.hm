@@ -1,0 +1,23 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+// Indexing a string yields its bytes as u8 values.
+fn count(s: str, ch: u8) -> i32 {
+  var n = 0
+  var i = 0
+  while i < s.len() {
+    if s[i] == ch {
+      n = n + 1
+    }
+    i = i + 1
+  }
+  return n
+}
+
+fn main() {
+  assert(count("banana", 97) == 3)
+  assert(count("banana", 122) == 0)
+  let first: u8 = "hi"[0]
+  assert(first == 104)
+  print("ok\n")
+}

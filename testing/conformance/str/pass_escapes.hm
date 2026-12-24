@@ -1,0 +1,17 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: tab	end
+// CHECK: quote " backslash \
+// CHECK: 7
+
+fn main() {
+  print("tab\tend\n")
+  print("quote \" backslash \\\n")
+  let s = "a\tb\r\n\\\""
+  assert(s.len() == 7)
+  assert(s[1] == 9)
+  assert(s[3] == 13)
+  assert(s[4] == 10)
+  assert(s[5] == 92)
+  assert(s[6] == 34)
+  print("7\n")
+}

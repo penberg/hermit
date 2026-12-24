@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: method 'slice' of 'str' takes integer arguments, not a value of type 'bool'
+// CHECK: exit=1
+
+fn main() {
+  let s = "abc".slice(true, 2)
+}

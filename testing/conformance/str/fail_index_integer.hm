@@ -1,0 +1,8 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot index a value of type 'i32': only a 'str' is indexed
+// CHECK: exit=1
+
+fn main() {
+  let n: i32 = 7
+  let b = n[0]
+}

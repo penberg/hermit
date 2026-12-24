@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: method 'slice' of 'str' takes 2 argument(s), but 1 given
+// CHECK: exit=1
+
+fn main() {
+  let s = "abc".slice(1)
+}

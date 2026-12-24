@@ -51,6 +51,8 @@ enum primitive_type {
 	TYPE_C_PTRDIFFT,
 	TYPE_C_FLOAT,
 	TYPE_C_DOUBLE,
+	/* `str`: an immutable sequence of bytes. */
+	TYPE_STR,
 	TYPE_STRUCT,
 	/* The return type of a function that declares none. Not nameable in source. */
 	TYPE_VOID,
@@ -92,6 +94,7 @@ enum expression_type {
 	EXPR_BOOL,
 	EXPR_UNARY,
 	EXPR_CAST,
+	EXPR_INDEX,
 	EXPR_BINARY,
 	EXPR_CALL,
 	EXPR_STRUCT_LITERAL,
@@ -124,6 +127,12 @@ struct unary_expression {
 struct cast_expression {
 	struct expression *operand;
 	struct type_ref type;
+};
+
+/* `object[index]` */
+struct index_expression {
+	struct expression *object;
+	struct expression *index;
 };
 
 struct binary_expression {
@@ -172,6 +181,7 @@ struct expression {
 		struct bool_expression bool_expression;
 		struct unary_expression unary_expression;
 		struct cast_expression cast_expression;
+		struct index_expression index_expression;
 		struct binary_expression binary_expression;
 		struct call_expression call_expression;
 		struct struct_literal_expression struct_literal_expression;
@@ -412,6 +422,12 @@ bool type_ref__equal(const struct type_ref *a, const struct type_ref *b);
 bool function_decl__has_effect(const struct function_decl *f, const char *name);
 /* Built-in effects are provided by the host to `main` and pass no handler. */
 bool effect_is_builtin(const char *name);
+
+/*
+ * The built-in methods of a `str` value. Returns false if there is no
+ * method `name`.
+ */
+bool str_method(const char *name, int *nr_params, struct type_ref *ret);
 
 /*
  * Returns the instance method of `t` that implements `op`: same name,

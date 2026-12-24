@@ -148,6 +148,8 @@ static const char *primitive_type_c_name(enum primitive_type type)
 		error("primitive_type_c_name called with TYPE_STRUCT");
 	case TYPE_VOID:
 		return "void";
+	case TYPE_STR:
+		return "hc_str";
 	case TYPE_UNKNOWN:
 	case TYPE_INT_LITERAL:
 		error("primitive_type_c_name called with a checker-only type");
@@ -320,6 +322,14 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 	}
 
 	struct type_ref recv_type = infer_type(recv, ctx);
+	if (recv_type.primitive == TYPE_STR) {
+		int nr_params;
+		struct type_ref ret;
+		if (str_method(method_name, &nr_params, &ret)) {
+			return ret;
+		}
+		return unknown_type();
+	}
 	if (recv_type.primitive == TYPE_STRUCT) {
 		struct type_decl *t = module__lookup_type(ctx->mod, recv_type.struct_name);
 		if (t) {
@@ -343,7 +353,11 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		out.primitive = TYPE_BOOL;
 		return out;
 	case EXPR_STRING:
-		out.primitive = TYPE_C_CHAR;
+		out.primitive = TYPE_STR;
+		return out;
+	case EXPR_INDEX:
+		/* Only a string is indexed, and its elements are bytes. */
+		out.primitive = TYPE_U8;
 		return out;
 	case EXPR_IDENT: {
 		struct symbol *sym = ctx__lookup(ctx, expr->ident_expression.name);
@@ -401,9 +415,21 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		}
 		return out;
 	}
-	case EXPR_BINARY:
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 || strcmp(op, "<") == 0 ||
+		    strcmp(op, "<=") == 0 || strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
+		    strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+			out.primitive = TYPE_BOOL;
+			return out;
+		}
 		return infer_type(expr->binary_expression.left, ctx);
+	}
 	case EXPR_UNARY:
+		if (strcmp(expr->unary_expression.op, "!") == 0) {
+			out.primitive = TYPE_BOOL;
+			return out;
+		}
 		return infer_type(expr->unary_expression.operand, ctx);
 	case EXPR_CAST:
 		return expr->cast_expression.type;
@@ -495,6 +521,22 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	}
 
 	struct type_ref recv_type = infer_type(recv, ctx);
+	if (recv_type.primitive == TYPE_STR) {
+		int nr_params;
+		struct type_ref ret;
+		if (!str_method(method_name, &nr_params, &ret)) {
+			error("unknown method '%s' on str", method_name);
+		}
+		fprintf(out, "hc_str_%s(", method_name);
+		emit_expression(recv, ctx, out);
+		for (int i = 0; i < expr->call_expression.argc; i++) {
+			fprintf(out, ", (size_t)(");
+			emit_expression(expr->call_expression.args[i], ctx, out);
+			fprintf(out, ")");
+		}
+		fprintf(out, ")");
+		return;
+	}
 	if (recv_type.primitive != TYPE_STRUCT) {
 		error("method call receiver has no resolved type: .%s", method_name);
 	}
@@ -573,8 +615,15 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		fprintf(out, "%s", sym ? sym->c_name : name);
 		break;
 	}
+	case EXPR_INDEX:
+		fprintf(out, "hc_str_at(");
+		emit_expression(expr->index_expression.object, ctx, out);
+		fprintf(out, ", (size_t)(");
+		emit_expression(expr->index_expression.index, ctx, out);
+		fprintf(out, "))");
+		break;
 	case EXPR_STRING:
-		fprintf(out, "\"");
+		fprintf(out, "HC_STR(\"");
 		for (int i = 0; expr->string_expression.value[i]; i++) {
 			switch (expr->string_expression.value[i]) {
 			case '\n':
@@ -597,7 +646,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				break;
 			}
 		}
-		fprintf(out, "\"");
+		fprintf(out, "\")");
 		break;
 	case EXPR_INTEGER:
 		/* A value above the signed 64-bit range has no signed C type;
@@ -620,13 +669,34 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		emit_expression(expr->cast_expression.operand, ctx, out);
 		fprintf(out, ")");
 		break;
-	case EXPR_BINARY:
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		struct expression *left = expr->binary_expression.left;
+		struct expression *right = expr->binary_expression.right;
+		if (infer_type(left, ctx).primitive == TYPE_STR ||
+		    infer_type(right, ctx).primitive == TYPE_STR) {
+			if (strcmp(op, "+") == 0) {
+				fprintf(out, "hc_str_concat(");
+			} else if (strcmp(op, "==") == 0) {
+				fprintf(out, "hc_str_eq(");
+			} else if (strcmp(op, "!=") == 0) {
+				fprintf(out, "(!hc_str_eq(");
+			} else {
+				error("operator '%s' is not defined for 'str'", op);
+			}
+			emit_expression(left, ctx, out);
+			fprintf(out, ", ");
+			emit_expression(right, ctx, out);
+			fprintf(out, strcmp(op, "!=") == 0 ? "))" : ")");
+			break;
+		}
 		fprintf(out, "(");
-		emit_expression(expr->binary_expression.left, ctx, out);
-		fprintf(out, " %s ", expr->binary_expression.op);
-		emit_expression(expr->binary_expression.right, ctx, out);
+		emit_expression(left, ctx, out);
+		fprintf(out, " %s ", op);
+		emit_expression(right, ctx, out);
 		fprintf(out, ")");
 		break;
+	}
 	case EXPR_CALL:
 		if (expr->call_expression.callee->type == EXPR_FIELD_ACCESS) {
 			emit_method_call(expr, ctx, out);
@@ -1200,6 +1270,8 @@ static void emit_function(struct function_decl *func, struct module *mod, FILE *
 
 	if (!ctx.is_main && func->return_type.primitive == TYPE_VOID) {
 		/* Nothing to return when control reaches the end of the body. */
+	} else if (!ctx.is_main && func->return_type.primitive == TYPE_STR) {
+		fprintf(out, "\treturn HC_STR(\"\");\n");
 	} else if (ctx.is_main || func->return_type.primitive != TYPE_STRUCT) {
 		fprintf(out, "\treturn 0;\n");
 	} else {
@@ -1307,16 +1379,96 @@ static void emit_handler_thunks(struct effect_decl *e, struct type_decl *t, FILE
 	}
 }
 
+/*
+ * The string runtime. A `str` is a pointer and a length; the bytes are
+ * never changed and never released.
+ */
+static void emit_str_runtime(FILE *out)
+{
+	static const char *const lines[] = {
+		"#define HC_UNUSED __attribute__((unused))",
+		"",
+		"typedef struct hc_str {",
+		"\tconst char *ptr;",
+		"\tsize_t len;",
+		"} hc_str;",
+		"",
+		"#define HC_STR(s) ((hc_str){ \"\" s, sizeof(s) - 1 })",
+		"",
+		"static HC_UNUSED _Noreturn void hc_panic(const char *msg)",
+		"{",
+		"\tfflush(stdout);",
+		"\tfprintf(stderr, \"hermit: %s\\n\", msg);",
+		"\tabort();",
+		"}",
+		"",
+		"static HC_UNUSED void hermit_print(hc_str s)",
+		"{",
+		"\tfwrite(s.ptr, 1, s.len, stdout);",
+		"}",
+		"",
+		"static HC_UNUSED size_t hc_str_len(hc_str s)",
+		"{",
+		"\treturn s.len;",
+		"}",
+		"",
+		"static HC_UNUSED uint8_t hc_str_at(hc_str s, size_t i)",
+		"{",
+		"\tif (i >= s.len) {",
+		"\t\thc_panic(\"string index out of range\");",
+		"\t}",
+		"\treturn (uint8_t)s.ptr[i];",
+		"}",
+		"",
+		"static HC_UNUSED hc_str hc_str_slice(hc_str s, size_t start, size_t end)",
+		"{",
+		"\tif (start > end || end > s.len) {",
+		"\t\thc_panic(\"string slice out of range\");",
+		"\t}",
+		"\treturn (hc_str){ s.ptr + start, end - start };",
+		"}",
+		"",
+		"static HC_UNUSED int hc_str_eq(hc_str a, hc_str b)",
+		"{",
+		"\tif (a.len != b.len) {",
+		"\t\treturn 0;",
+		"\t}",
+		"\tfor (size_t i = 0; i < a.len; i++) {",
+		"\t\tif (a.ptr[i] != b.ptr[i]) {",
+		"\t\t\treturn 0;",
+		"\t\t}",
+		"\t}",
+		"\treturn 1;",
+		"}",
+		"",
+		"static HC_UNUSED hc_str hc_str_concat(hc_str a, hc_str b)",
+		"{",
+		"\tchar *p = malloc(a.len + b.len ? a.len + b.len : 1);",
+		"\tif (!p) {",
+		"\t\thc_panic(\"out of memory\");",
+		"\t}",
+		"\tfor (size_t i = 0; i < a.len; i++) {",
+		"\t\tp[i] = a.ptr[i];",
+		"\t}",
+		"\tfor (size_t i = 0; i < b.len; i++) {",
+		"\t\tp[a.len + i] = b.ptr[i];",
+		"\t}",
+		"\treturn (hc_str){ p, a.len + b.len };",
+		"}",
+		"",
+	};
+	for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+		fprintf(out, "%s\n", lines[i]);
+	}
+}
+
 void emit_module(struct module *mod, FILE *out)
 {
 	fprintf(out, "#include <stdio.h>\n");
 	fprintf(out, "#include <stdlib.h>\n\n");
 	fprintf(out, "#include <stdint.h>\n\n");
 	fprintf(out, "#include <stddef.h>\n\n");
-	fprintf(out, "static void hermit_print(const char *s)\n");
-	fprintf(out, "{\n");
-	fprintf(out, "\tfputs(s, stdout);\n");
-	fprintf(out, "}\n\n");
+	emit_str_runtime(out);
 	fprintf(out, "static void hermit_assert(int cond)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tif (!cond) {\n");

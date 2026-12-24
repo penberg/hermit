@@ -118,6 +118,7 @@ static struct type_ref primitive_type_ref(enum primitive_type primitive)
 static const char *type_ref_name(const struct type_ref *ty)
 {
 	switch (ty->primitive) {
+	case TYPE_STR: return "str";
 	case TYPE_BOOL: return "bool";
 	case TYPE_I8: return "i8";
 	case TYPE_I16: return "i16";
@@ -590,6 +591,11 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 		if (recv->type == EXPR_IDENT && !lookup_binding(c, recv->ident_expression.name)) {
 			effect = module__lookup_effect(c->mod, recv->ident_expression.name);
 		}
+		if (recv->type == EXPR_IDENT && strcmp(recv->ident_expression.name, "str") == 0 &&
+		    !lookup_binding(c, "str") && !lookup_type(c, "str")) {
+			check_error(c, expr->line, expr->column,
+			            "type 'str' has no method '%s'", member);
+		}
 		if (effect) {
 			/* Operation call: requires the effect itself. */
 			struct function_decl *op = effect_decl__lookup_operation(effect, member);
@@ -623,6 +629,31 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 			check_linear_temporary(c, recv, &rt);
 			if (rt.primitive == TYPE_STRUCT) {
 				recv_type = lookup_type(c, rt.struct_name);
+			}
+			if (rt.primitive == TYPE_STR) {
+				/* Built-in method of a string. */
+				int nr_params = 0;
+				struct type_ref ret;
+				if (!str_method(member, &nr_params, &ret)) {
+					check_error(c, expr->line, expr->column,
+					            "type 'str' has no method '%s'", member);
+				}
+				if (expr->call_expression.argc != nr_params) {
+					check_error(c, expr->line, expr->column,
+					            "method '%s' of 'str' takes %d argument(s), but %d given",
+					            member, nr_params, expr->call_expression.argc);
+				}
+				for (int i = 0; i < expr->call_expression.argc; i++) {
+					struct expression *arg = expr->call_expression.args[i];
+					struct type_ref at = check_expr(c, arg);
+					if (at.primitive != TYPE_UNKNOWN && at.primitive != TYPE_INT_LITERAL &&
+					    !type_is_integer(&at)) {
+						check_error(c, arg->line, arg->column,
+						            "method '%s' of 'str' takes integer arguments, not a value of type '%s'",
+						            member, type_ref_name(&at));
+					}
+				}
+				return ret;
 			}
 		}
 		fn = lookup_method(recv_type, member);
@@ -663,6 +694,16 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 		if (type_moves(c, &arg_type)) {
 			consume_if_ident(c, arg);
 		}
+		if (is_print && !fn && arg_type.primitive != TYPE_UNKNOWN &&
+		    arg_type.primitive != TYPE_STR) {
+			check_error(c, arg->line, arg->column,
+			            "print takes a 'str', not %s",
+			            arg_type.primitive == TYPE_INT_LITERAL ? "an integer" :
+			            type_ref_name(&arg_type));
+		}
+	}
+	if (is_print && !fn && expr->call_expression.argc != 1) {
+		check_error(c, expr->line, expr->column, "print takes exactly one argument");
 	}
 
 	/* The prelude's `print` writes to standard output. */
@@ -727,7 +768,29 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return b->type;
 	}
 	case EXPR_STRING:
+		return primitive_type_ref(TYPE_STR);
+	case EXPR_INDEX: {
+		struct expression *obj = expr->index_expression.object;
+		struct expression *index = expr->index_expression.index;
+		struct type_ref obj_type = check_expr(c, obj);
+		struct type_ref index_type = check_expr(c, index);
+		if (index_type.primitive != TYPE_UNKNOWN && index_type.primitive != TYPE_INT_LITERAL &&
+		    !type_is_integer(&index_type)) {
+			check_error(c, index->line, index->column,
+			            "an index must be an integer, not a value of type '%s'",
+			            type_ref_name(&index_type));
+		}
+		if (obj_type.primitive == TYPE_STR) {
+			return primitive_type_ref(TYPE_U8);
+		}
+		if (obj_type.primitive != TYPE_UNKNOWN) {
+			check_error(c, obj->line, obj->column,
+			            "cannot index a value of type '%s': only a 'str' is indexed",
+			            obj_type.primitive == TYPE_INT_LITERAL ? "integer" :
+			            type_ref_name(&obj_type));
+		}
 		return free_type();
+	}
 	case EXPR_INTEGER:
 		return primitive_type_ref(TYPE_INT_LITERAL);
 	case EXPR_BOOL:
@@ -761,6 +824,24 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		struct type_ref left = check_expr(c, expr->binary_expression.left);
 		struct type_ref right = check_expr(c, expr->binary_expression.right);
 		const char *op = expr->binary_expression.op;
+		if (left.primitive == TYPE_STR || right.primitive == TYPE_STR) {
+			/* Strings concatenate with `+` and compare with `==` and `!=`. */
+			struct expression *other_expr = left.primitive == TYPE_STR
+			                                        ? expr->binary_expression.right
+			                                        : expr->binary_expression.left;
+			struct type_ref *other = left.primitive == TYPE_STR ? &right : &left;
+			if (strcmp(op, "+") != 0 && strcmp(op, "==") != 0 && strcmp(op, "!=") != 0) {
+				check_error(c, expr->line, expr->column,
+				            "operator '%s' is not defined for 'str'", op);
+			}
+			if (other->primitive != TYPE_UNKNOWN && other->primitive != TYPE_STR) {
+				check_error(c, other_expr->line, other_expr->column,
+				            "operator '%s' needs a 'str' on both sides, not %s", op,
+				            other->primitive == TYPE_INT_LITERAL ? "an integer" :
+				            type_ref_name(other));
+			}
+			return primitive_type_ref(strcmp(op, "+") == 0 ? TYPE_STR : TYPE_BOOL);
+		}
 		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
 		    strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
 		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
@@ -1211,7 +1292,8 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 	}
 
 	if (init_type->primitive == TYPE_INT_LITERAL) {
-		if (ann->primitive == TYPE_BOOL || ann->primitive == TYPE_STRUCT) {
+		if (ann->primitive == TYPE_BOOL || ann->primitive == TYPE_STRUCT ||
+		    ann->primitive == TYPE_STR) {
 			check_error(c, init->line, init->column,
 			            "%s binding '%s' is annotated '%s' but its initializer is an integer",
 			            keyword, name, type_ref_name(ann));
@@ -1281,6 +1363,10 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			}
 		}
 		check_expr(c, lhs);
+		if (lhs->type == EXPR_INDEX) {
+			check_error(c, lhs->line, lhs->column,
+			            "cannot assign to a byte of a 'str'; strings are immutable");
+		}
 		struct type_ref rt = check_expr(c, stmt->assign_statement.rhs);
 		if (type_moves(c, &rt)) {
 			consume_if_ident(c, stmt->assign_statement.rhs);

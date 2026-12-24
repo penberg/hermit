@@ -1,0 +1,19 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ada lovelace
+
+// A str is Free: it is copied in and out of struct fields.
+struct Person {
+  first: str,
+  last: str,
+
+  fn full(&self) -> str {
+    return self.first + " " + self.last
+  }
+}
+
+fn main() {
+  let p = Person { first: "ada", last: "lovelace" }
+  let q = p
+  print(q.full() + "\n")
+  assert(p.first == q.first)
+}

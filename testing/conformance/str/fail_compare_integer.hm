@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operator '==' needs a 'str' on both sides, not i32
+// CHECK: exit=1
+
+fn main() {
+  let n: i32 = 1
+  if "1" == n {
+  }
+}
