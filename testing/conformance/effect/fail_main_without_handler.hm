@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: call to 'read' uses effect 'Clock', which is not available in 'main'; handle it with 'with Clock = ...'
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+fn read() -> u64 / Clock {
+  return Clock.now()
+}
+
+// ERROR: only built-in effects are available in main without a handler.
+fn main() {
+  assert(read() == 0)
+}

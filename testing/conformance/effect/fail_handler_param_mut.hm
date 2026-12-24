@@ -1,0 +1,28 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: handler 'fake' must be a 'var' binding: operation 'Clock.now' is implemented by a '&!self' method
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FakeClock {
+  t: u64,
+  calls: u32,
+
+  fn now(&!self) -> u64 {
+    self.calls = self.calls + 1
+    return self.t
+  }
+}
+
+// ERROR: a value parameter is not mutable.
+fn run(fake: FakeClock) -> u64 {
+  with Clock = fake {
+    return Clock.now()
+  }
+}
+
+fn main() {
+  assert(run(FakeClock { t: 1, calls: 0 }) == 1)
+}

@@ -1,0 +1,26 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'self' cannot be used as a handler
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct Owner {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+
+  fn run(&self) -> u64 {
+    with Clock = self {
+      return Clock.now()
+    }
+  }
+}
+
+fn main() {
+  let o = Owner { t: 1 }
+  assert(o.run() == 1)
+}

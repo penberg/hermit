@@ -16,9 +16,12 @@
  * Affine value is dropped implicitly, a Linear value is a compile error.
  *
  * The checker is intentionally permissive about everything that isn't
- * about moves: unknown identifiers, mismatched arities, and other
- * shape issues are still left to the C backend's diagnostics. Only the
- * move discipline is enforced here.
+ * about moves or effects: unknown identifiers, mismatched arities, and
+ * other shape issues are still left to the C backend's diagnostics.
+ *
+ * It also enforces the rules under "Effects" in SPEC.md: every effect a
+ * call requires must be available at the call, every effect a function
+ * names must be used, and a `with` statement must name real handlers.
  */
 
 #define MAX_BINDINGS_PER_SCOPE 64
@@ -31,6 +34,8 @@ struct binding {
 	bool is_var;
 	bool is_consumed;
 	bool is_borrow;
+	/* Number of enclosing `with` statements using this binding as a handler. */
+	int handling;
 	int line;
 	int column;
 };
@@ -41,10 +46,20 @@ struct scope {
 	struct scope *parent;
 };
 
+#define MAX_HANDLED 64
+
 struct checker {
 	struct module *mod;
 	struct scope *scope;
 	const char *path;
+	/* The function being checked, and whether it is the entry point. */
+	struct function_decl *func;
+	bool is_main;
+	/* Which effects of func's effect clause a call has required so far. */
+	bool effect_used[MAX_EFFECTS];
+	/* Effects handled by the `with` statements enclosing the current point. */
+	const char *handled[MAX_HANDLED];
+	int nr_handled;
 };
 
 struct snap_entry {
@@ -199,6 +214,7 @@ static struct binding *add_binding(struct checker *c, const char *name,
 	b->is_var = is_var;
 	b->is_consumed = false;
 	b->is_borrow = false;
+	b->handling = 0;
 	b->line = line;
 	b->column = column;
 	return b;
@@ -288,6 +304,8 @@ static bool stmt_terminates(struct statement *stmt)
 		return stmt->if_statement.else_body
 		    && body_terminates(stmt->if_statement.then_body)
 		    && body_terminates(stmt->if_statement.else_body);
+	case STMT_WITH:
+		return body_terminates(stmt->with_statement.body);
 	case STMT_MATCH: {
 		struct match_statement *m = &stmt->match_statement;
 		if (m->nr_arms == 0) {
@@ -385,21 +403,92 @@ static void consume_if_ident(struct checker *c, struct expression *expr)
 	b->is_consumed = true;
 }
 
+/*
+ * A call at (line, column) requires `effect`. It must be available there:
+ * handled by an enclosing `with`, named in the enclosing function's effect
+ * clause, or built-in and inside `main`. `what` describes the call.
+ */
+static void require_effect(struct checker *c, const char *effect, int line, int column,
+                           const char *what, const char *name)
+{
+	for (int i = c->nr_handled - 1; i >= 0; i--) {
+		if (strcmp(c->handled[i], effect) == 0) {
+			return;
+		}
+	}
+	for (int i = 0; i < c->func->nr_effects; i++) {
+		if (strcmp(c->func->effects[i].name, effect) == 0) {
+			c->effect_used[i] = true;
+			return;
+		}
+	}
+	if (effect_is_builtin(effect)) {
+		if (c->is_main) {
+			return;
+		}
+		check_error(c, line, column,
+		            "%s '%s' uses effect '%s', which is not available in '%s'; add '/ %s' to its signature",
+		            what, name, effect, c->func->name, effect);
+	}
+	if (c->is_main) {
+		check_error(c, line, column,
+		            "%s '%s' uses effect '%s', which is not available in 'main'; handle it with 'with %s = ...'",
+		            what, name, effect, effect);
+	}
+	check_error(c, line, column,
+	            "%s '%s' uses effect '%s', which is not available in '%s'; add '/ %s' to its signature or handle it with 'with %s = ...'",
+	            what, name, effect, c->func->name, effect, effect);
+}
+
 static struct type_ref check_call(struct checker *c, struct expression *expr)
 {
 	struct expression *callee = expr->call_expression.callee;
 	struct function_decl *fn = NULL;
 	bool is_drop = callee->type == EXPR_IDENT &&
 	               strcmp(callee->ident_expression.name, "drop") == 0;
+	bool is_print = callee->type == EXPR_IDENT &&
+	                strcmp(callee->ident_expression.name, "print") == 0;
+	char call_name[2 * MAX_IDENT_LEN + 2] = "";
 
 	if (callee->type == EXPR_FIELD_ACCESS) {
 		/*
-		 * Method call. The receiver may be a type name (`Point.origin()`)
-		 * or a value expression (`p.translate(...)`). Type names aren't
-		 * bindings, so don't walk them through check_expr.
+		 * Method call. The receiver may be a type name (`Point.origin()`),
+		 * an effect name (`Clock.now()`), or a value expression
+		 * (`p.translate(...)`). Type and effect names aren't bindings, so
+		 * don't walk them through check_expr. A local binding shadows both.
 		 */
 		struct expression *recv = callee->field_access_expression.object;
+		const char *member = callee->field_access_expression.field_name;
 		struct type_decl *recv_type = NULL;
+		struct effect_decl *effect = NULL;
+		if (recv->type == EXPR_IDENT && !lookup_binding(c, recv->ident_expression.name)) {
+			effect = module__lookup_effect(c->mod, recv->ident_expression.name);
+		}
+		if (effect) {
+			/* Operation call: requires the effect itself. */
+			struct function_decl *op = effect_decl__lookup_operation(effect, member);
+			if (!op) {
+				check_error(c, expr->line, expr->column,
+				            "effect '%s' has no operation '%s'", effect->name, member);
+			}
+			if (expr->call_expression.argc != op->nr_params) {
+				check_error(c, expr->line, expr->column,
+				            "operation '%s.%s' takes %d argument(s), but %d given",
+				            effect->name, member, op->nr_params,
+				            expr->call_expression.argc);
+			}
+			snprintf(call_name, sizeof(call_name), "%s.%s", effect->name, member);
+			require_effect(c, effect->name, expr->line, expr->column,
+			               "operation", call_name);
+			for (int i = 0; i < expr->call_expression.argc; i++) {
+				struct expression *arg = expr->call_expression.args[i];
+				struct type_ref arg_type = check_expr(c, arg);
+				if (type_moves(c, &arg_type)) {
+					consume_if_ident(c, arg);
+				}
+			}
+			return op->return_type;
+		}
 		if (recv->type == EXPR_IDENT &&
 		    (recv_type = lookup_type(c, recv->ident_expression.name))) {
 			/* Type method: nothing to check on the receiver side. */
@@ -410,9 +499,13 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 				recv_type = lookup_type(c, rt.struct_name);
 			}
 		}
-		fn = lookup_method(recv_type, callee->field_access_expression.field_name);
+		fn = lookup_method(recv_type, member);
+		if (fn) {
+			snprintf(call_name, sizeof(call_name), "%s.%s", recv_type->name, member);
+		}
 	} else if (callee->type == EXPR_IDENT && !is_drop) {
 		fn = lookup_function(c, callee->ident_expression.name);
+		snprintf(call_name, sizeof(call_name), "%s", callee->ident_expression.name);
 	} else if (!is_drop) {
 		check_expr(c, callee);
 	}
@@ -446,7 +539,16 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 		}
 	}
 
+	/* The prelude's `print` writes to standard output. */
+	if (is_print && !fn) {
+		require_effect(c, BUILTIN_EFFECT_STDIO, expr->line, expr->column, "call to", "print");
+	}
+
 	if (fn) {
+		for (int i = 0; i < fn->nr_effects; i++) {
+			require_effect(c, fn->effects[i].name, expr->line, expr->column,
+			               "call to", call_name);
+		}
 		return fn->return_type;
 	}
 	return free_type();
@@ -471,6 +573,11 @@ static struct type_ref check_expr(struct checker *c, struct expression *expr)
 			 * Defer to the C backend. */
 			return free_type();
 		}
+		if (b->handling > 0) {
+			check_error(c, expr->line, expr->column,
+			            "'%s' is in use as a handler and cannot be accessed inside the 'with' block",
+			            expr->ident_expression.name);
+		}
 		if (type_moves(c, &b->type) && b->is_consumed) {
 			check_error(c, expr->line, expr->column,
 			            "use of moved value '%s'",
@@ -490,6 +597,14 @@ static struct type_ref check_expr(struct checker *c, struct expression *expr)
 		check_expr(c, expr->binary_expression.right);
 		return free_type();
 	case EXPR_FIELD_ACCESS: {
+		struct expression *obj = expr->field_access_expression.object;
+		if (obj->type == EXPR_IDENT && !lookup_binding(c, obj->ident_expression.name)) {
+			/* `Enum.Variant` constructs a unit variant of the enum. */
+			struct type_decl *e = lookup_type(c, obj->ident_expression.name);
+			if (e && e->kind == TYPE_KIND_ENUM) {
+				return struct_type_ref(e->name);
+			}
+		}
 		struct type_ref obj_type = check_expr(c, expr->field_access_expression.object);
 		check_linear_temporary(c, expr->field_access_expression.object, &obj_type);
 		struct field_decl *fd = lookup_struct_field(c, &obj_type,
@@ -721,6 +836,101 @@ static void check_match(struct checker *c, struct match_statement *m)
 	}
 }
 
+/*
+ * `with E = b, ... { block }`: each `b` must be a handler for `E`. Inside
+ * the block the effects are available and the handler bindings are
+ * inaccessible by name, so each handler has one user at a time.
+ */
+static void check_with(struct checker *c, struct with_statement *w)
+{
+	struct binding *bindings[MAX_EFFECTS];
+
+	for (int i = 0; i < w->nr_handlers; i++) {
+		struct handler_binding *h = &w->handlers[i];
+
+		if (effect_is_builtin(h->effect)) {
+			check_error(c, h->line, h->column,
+			            "built-in effect '%s' cannot be handled; only 'main' provides it",
+			            h->effect);
+		}
+		struct effect_decl *effect = module__lookup_effect(c->mod, h->effect);
+		if (!effect) {
+			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
+		}
+
+		struct binding *b = lookup_binding(c, h->binding);
+		if (strcmp(h->binding, "self") == 0 || (b && b->is_borrow)) {
+			check_error(c, h->line, h->column, "'self' cannot be used as a handler");
+		}
+		if (!b) {
+			check_error(c, h->line, h->column,
+			            "unknown binding '%s' in 'with' statement; a handler must be a local binding or parameter",
+			            h->binding);
+		}
+		if (b->handling > 0) {
+			check_error(c, h->line, h->column,
+			            "'%s' is in use as a handler and cannot be accessed inside the 'with' block",
+			            h->binding);
+		}
+		if (type_moves(c, &b->type) && b->is_consumed) {
+			check_error(c, h->line, h->column, "use of moved value '%s'", h->binding);
+		}
+
+		struct type_decl *t = b->type.primitive == TYPE_STRUCT
+		                          ? lookup_type(c, b->type.struct_name) : NULL;
+		if (!t) {
+			check_error(c, h->line, h->column,
+			            "'%s' cannot handle effect '%s': a handler must be a struct or enum value",
+			            h->binding, effect->name);
+		}
+
+		char missing[512] = "";
+		const char *mut_op = NULL;
+		for (int j = 0; j < effect->nr_operations; j++) {
+			struct function_decl *op = effect->operations[j];
+			struct function_decl *m = type_decl__handler_method(t, op);
+			if (!m) {
+				size_t len = strlen(missing);
+				snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
+				         len ? ", " : "", op->name);
+			} else if (m->self_mut && !mut_op) {
+				mut_op = op->name;
+			}
+		}
+		if (missing[0]) {
+			check_error(c, h->line, h->column,
+			            "type '%s' is not a handler for effect '%s': no matching method for operation %s",
+			            t->name, effect->name, missing);
+		}
+		if (mut_op && !b->is_var) {
+			check_error(c, h->line, h->column,
+			            "handler '%s' must be a 'var' binding: operation '%s.%s' is implemented by a '&!self' method",
+			            h->binding, effect->name, mut_op);
+		}
+		bindings[i] = b;
+	}
+
+	if (c->nr_handled + w->nr_handlers > MAX_HANDLED) {
+		error("'with' statements nested too deeply");
+	}
+	for (int i = 0; i < w->nr_handlers; i++) {
+		bindings[i]->handling++;
+		c->handled[c->nr_handled++] = w->handlers[i].effect;
+	}
+
+	push_scope(c);
+	check_block(c, w->body);
+	if (!body_terminates(w->body)) {
+		check_scope_exit(c);
+	}
+	pop_scope(c);
+
+	for (int i = 0; i < w->nr_handlers; i++) {
+		bindings[i]->handling--;
+	}
+	c->nr_handled -= w->nr_handlers;
+}
+
 static void check_statement(struct checker *c, struct statement *stmt)
 {
 	switch (stmt->type) {
@@ -774,6 +984,9 @@ static void check_statement(struct checker *c, struct statement *stmt)
 	case STMT_MATCH:
 		check_match(c, &stmt->match_statement);
 		break;
+	case STMT_WITH:
+		check_with(c, &stmt->with_statement);
+		break;
 	}
 }
 
@@ -789,6 +1002,16 @@ static void check_function(struct checker *c, struct function_decl *func,
                            const char *self_type_name)
 {
 	c->path = func->path[0] ? func->path : c->mod->path;
+	c->func = func;
+	c->is_main = !self_type_name && strcmp(func->name, "main") == 0;
+	c->nr_handled = 0;
+	for (int i = 0; i < func->nr_effects; i++) {
+		struct effect_ref *ref = &func->effects[i];
+		c->effect_used[i] = false;
+		if (!effect_is_builtin(ref->name) && !module__lookup_effect(c->mod, ref->name)) {
+			check_error(c, ref->line, ref->column, "unknown effect '%s'", ref->name);
+		}
+	}
 	push_scope(c);
 	if (func->has_self && self_type_name) {
 		struct binding *b = add_binding(c, "self",
@@ -805,6 +1028,81 @@ static void check_function(struct checker *c, struct function_decl *func,
 		check_scope_exit(c);
 	}
 	pop_scope(c);
+
+	/* An effect clause is exact: it may not name an effect no call requires. */
+	for (int i = 0; i < func->nr_effects; i++) {
+		struct effect_ref *ref = &func->effects[i];
+		if (!c->effect_used[i]) {
+			check_error(c, ref->line, ref->column,
+			            "effect '%s' is named in the effect clause of '%s' but never used; remove it",
+			            ref->name, func->name);
+		}
+	}
+}
+
+/* An effect is not a type: its name may not appear as a type reference. */
+static void check_not_effect_type(struct checker *c, const char *path,
+                                  const struct type_ref *ty, int line, int column)
+{
+	if (ty->primitive != TYPE_STRUCT) {
+		return;
+	}
+	if (effect_is_builtin(ty->struct_name) || module__lookup_effect(c->mod, ty->struct_name)) {
+		if (line == 0) {
+			/* Field declarations carry no source position. */
+			error("%s: error: effect '%s' is not a type",
+			      path[0] ? path : c->mod->path, ty->struct_name);
+		}
+		error("%s:%d:%d: error: effect '%s' is not a type",
+		      path[0] ? path : c->mod->path, line, column, ty->struct_name);
+	}
+}
+
+static void check_signature_types(struct checker *c, const char *path, struct function_decl *f)
+{
+	for (int i = 0; i < f->nr_params; i++) {
+		check_not_effect_type(c, path, &f->params[i].type,
+		                      f->params[i].line, f->params[i].column);
+	}
+	check_not_effect_type(c, path, &f->return_type, f->line, f->column);
+}
+
+/* Effects share a namespace with types, and built-in effect names are taken. */
+static void check_effect_decls(struct checker *c)
+{
+	for (int i = 0; i < c->mod->nr_effects; i++) {
+		struct effect_decl *e = c->mod->effects[i];
+		const char *path = e->path[0] ? e->path : c->mod->path;
+		if (effect_is_builtin(e->name)) {
+			error("%s:%d:%d: error: '%s' is a built-in effect and cannot be declared",
+			      path, e->line, e->column, e->name);
+		}
+		if (lookup_type(c, e->name)) {
+			error("%s:%d:%d: error: effect '%s' has the same name as a type",
+			      path, e->line, e->column, e->name);
+		}
+		for (int j = 0; j < e->nr_operations; j++) {
+			check_signature_types(c, e->path, e->operations[j]);
+		}
+	}
+	for (int i = 0; i < c->mod->nr_functions; i++) {
+		check_signature_types(c, c->mod->functions[i]->path, c->mod->functions[i]);
+	}
+	for (int i = 0; i < c->mod->nr_types; i++) {
+		struct type_decl *t = c->mod->types[i];
+		if (effect_is_builtin(t->name)) {
+			error("%s: error: type '%s' has the name of a built-in effect",
+			      t->path[0] ? t->path : c->mod->path, t->name);
+		}
+		for (int v = 0; v < t->nr_variants; v++) {
+			for (int f = 0; f < t->variants[v].nr_fields; f++) {
+				check_not_effect_type(c, t->path, &t->variants[v].fields[f].type, 0, 0);
+			}
+		}
+		for (int j = 0; j < t->nr_methods; j++) {
+			check_signature_types(c, t->path, t->methods[j]);
+		}
+	}
 }
 
 /*
@@ -849,6 +1147,7 @@ void check_module(struct module *mod)
 {
 	struct checker c = { .mod = mod, .scope = NULL, .path = mod->path };
 	finalize_universes(&c);
+	check_effect_decls(&c);
 	for (int i = 0; i < mod->nr_functions; i++) {
 		check_function(&c, mod->functions[i], NULL);
 	}

@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: effect 'Clock' is not a type
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+// ERROR: an effect cannot be passed as an argument.
+fn read(c: Clock) -> u64 {
+  return 0
+}
+
+fn main() {
+  print("never reached\n")
+}

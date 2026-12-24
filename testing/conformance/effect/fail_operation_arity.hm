@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operation 'Clock.now' takes 0 argument(s), but 1 given
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+fn read() -> u64 / Clock {
+  return Clock.now(1)
+}
+
+fn main() {
+  print("never reached\n")
+}

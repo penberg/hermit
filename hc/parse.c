@@ -346,6 +346,8 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "struct") == 0 ||
 	       strcmp(name, "enum") == 0 ||
 	       strcmp(name, "match") == 0 ||
+	       strcmp(name, "effect") == 0 ||
+	       strcmp(name, "with") == 0 ||
 	       strcmp(name, "as") == 0 ||
 	       strcmp(name, "true") == 0 ||
 	       strcmp(name, "false") == 0;
@@ -1359,6 +1361,63 @@ static struct statement *parse_match_statement(struct parser *parser)
 	return stmt;
 }
 
+static struct statement *parse_block(struct parser *parser);
+
+/*
+ * with-stmt ::= 'with' handler-list block
+ *
+ * A handler is always a plain binding name, never an expression, so the
+ * `{` after the last pair can only open the block.
+ */
+static struct statement *parse_with_statement(struct parser *parser)
+{
+	struct statement *stmt = statement__new();
+	stmt->type = STMT_WITH;
+	stmt->next = NULL;
+	struct with_statement *w = &stmt->with_statement;
+
+	while (1) {
+		struct token effect;
+		if (!parser_next(parser, &effect) || effect.type != TOKEN_IDENT ||
+		    is_reserved_ident(effect.value)) {
+			parse_error(parser, &effect, "expected effect name after 'with'");
+		}
+		struct token eq;
+		if (!parser_next(parser, &eq) || !token_is_op(&eq, "=")) {
+			parse_error(parser, &eq, "expected '=' after effect name");
+		}
+		struct token binding;
+		if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
+		    is_reserved_ident(binding.value)) {
+			parse_error(parser, &binding, "expected handler binding name after '='");
+		}
+		if (w->nr_handlers >= MAX_EFFECTS) {
+			parse_error(parser, &effect, "too many effects in 'with' statement");
+		}
+		for (int i = 0; i < w->nr_handlers; i++) {
+			if (strcmp(w->handlers[i].effect, effect.value) == 0) {
+				parse_error(parser, &effect, "effect is named twice in 'with' statement");
+			}
+		}
+		struct handler_binding *h = &w->handlers[w->nr_handlers++];
+		strncpy(h->effect, effect.value, MAX_IDENT_LEN - 1);
+		h->effect[MAX_IDENT_LEN - 1] = '\0';
+		strncpy(h->binding, binding.value, MAX_IDENT_LEN - 1);
+		h->binding[MAX_IDENT_LEN - 1] = '\0';
+		h->line = effect.line;
+		h->column = effect.column;
+
+		struct token sep;
+		if (!parser_peek(parser, &sep) || !token_is_op(&sep, ",")) {
+			break;
+		}
+		parser_next(parser, &sep);
+	}
+
+	w->body = parse_block(parser);
+	return stmt;
+}
+
 static struct statement *parse_statement(struct parser *parser)
 {
 	struct token first;
@@ -1376,6 +1435,8 @@ static struct statement *parse_statement(struct parser *parser)
 		stmt = parse_if_statement(parser);
 	} else if (token_is_ident(&first, "match")) {
 		stmt = parse_match_statement(parser);
+	} else if (token_is_ident(&first, "with")) {
+		stmt = parse_with_statement(parser);
 	} else if (token_is_ident(&first, "return")) {
 		stmt = parse_return_statement(parser);
 	}
@@ -1473,6 +1534,45 @@ static struct statement *parse_block(struct parser *parser)
 	return first;
 }
 
+/*
+ * effect-clause ::= '/' effect-list
+ *
+ * Follows the return type, or the parameter list when there is none.
+ */
+static void parse_effect_clause(struct parser *parser, struct function_decl *func)
+{
+	struct token slash;
+	if (!parser_peek(parser, &slash) || !token_is_op(&slash, "/")) {
+		return;
+	}
+	parser_next(parser, &slash);
+
+	while (1) {
+		struct token effect;
+		if (!parser_next(parser, &effect) || effect.type != TOKEN_IDENT ||
+		    is_reserved_ident(effect.value)) {
+			parse_error(parser, &effect, "expected effect name in effect clause");
+		}
+		if (func->nr_effects >= MAX_EFFECTS) {
+			parse_error(parser, &effect, "too many effects in effect clause");
+		}
+		if (function_decl__has_effect(func, effect.value)) {
+			parse_error(parser, &effect, "effect is named twice in effect clause");
+		}
+		struct effect_ref *ref = &func->effects[func->nr_effects++];
+		strncpy(ref->name, effect.value, MAX_IDENT_LEN - 1);
+		ref->name[MAX_IDENT_LEN - 1] = '\0';
+		ref->line = effect.line;
+		ref->column = effect.column;
+
+		struct token sep;
+		if (!parser_peek(parser, &sep) || !token_is_op(&sep, ",")) {
+			return;
+		}
+		parser_next(parser, &sep);
+	}
+}
+
 static struct function_decl *parse_function(struct parser *parser)
 {
 	struct function_decl *func = function_decl__new();
@@ -1487,6 +1587,8 @@ static struct function_decl *parse_function(struct parser *parser)
 	}
 	strncpy(func->name, name.value, MAX_IDENT_LEN - 1);
 	func->name[MAX_IDENT_LEN - 1] = '\0';
+	func->line = name.line;
+	func->column = name.column;
 
 	struct token open_paren;
 	if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
@@ -1564,6 +1666,12 @@ static struct function_decl *parse_function(struct parser *parser)
 		parse_error(parser, &name, "main function cannot have parameters");
 	}
 
+	parse_effect_clause(parser, func);
+	if (strcmp(func->name, "main") == 0 && func->nr_effects > 0) {
+		parse_error(parser, &name,
+		            "main function cannot have an effect clause; every built-in effect is available in it");
+	}
+
 	func->body = parse_block(parser);
 	return func;
 }
@@ -1626,6 +1734,8 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	}
 	strncpy(func->name, name.value, MAX_IDENT_LEN - 1);
 	func->name[MAX_IDENT_LEN - 1] = '\0';
+	func->line = name.line;
+	func->column = name.column;
 
 	struct token open_paren;
 	if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
@@ -1700,8 +1810,104 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 		parse_error(parser, &maybe_arrow, "expected return type annotation '-> <type>'");
 	}
 
+	parse_effect_clause(parser, func);
+
 	func->body = parse_block(parser);
 	return func;
+}
+
+/*
+ * effect-decl ::= 'effect' identifier '{' operation-decl+ '}'
+ * operation-decl ::= 'fn' identifier '(' parameter-list? ')' return-type
+ */
+static struct effect_decl *parse_effect_decl(struct parser *parser)
+{
+	struct effect_decl *e = effect_decl__new();
+
+	struct token name;
+	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT || is_reserved_ident(name.value)) {
+		parse_error(parser, &name, "expected effect name");
+	}
+	strncpy(e->name, name.value, MAX_IDENT_LEN - 1);
+	e->name[MAX_IDENT_LEN - 1] = '\0';
+	e->line = name.line;
+	e->column = name.column;
+
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
+		parse_error(parser, &open, "expected '{' after effect name");
+	}
+
+	while (1) {
+		struct token tok;
+		if (!parser_next(parser, &tok) || tok.type == TOKEN_EOF) {
+			parse_error(parser, &tok, "expected operation or '}'");
+		}
+		if (token_is_op(&tok, "}")) {
+			break;
+		}
+		if (!token_is_ident(&tok, "fn")) {
+			parse_error(parser, &tok, "expected 'fn' to start an operation");
+		}
+
+		struct function_decl *op = function_decl__new();
+		op->return_type.primitive = TYPE_U64;
+
+		struct token op_name;
+		if (!parser_next(parser, &op_name) || op_name.type != TOKEN_IDENT ||
+		    is_reserved_ident(op_name.value)) {
+			parse_error(parser, &op_name, "expected operation name");
+		}
+		strncpy(op->name, op_name.value, MAX_IDENT_LEN - 1);
+		op->name[MAX_IDENT_LEN - 1] = '\0';
+		op->line = op_name.line;
+		op->column = op_name.column;
+		if (effect_decl__lookup_operation(e, op->name)) {
+			parse_error(parser, &op_name, "duplicate operation name in effect");
+		}
+
+		struct token open_paren;
+		if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
+			parse_error(parser, &open_paren, "expected '('");
+		}
+		struct token peek;
+		if (!parser_peek(parser, &peek)) {
+			parse_error(parser, NULL, "expected ')' or parameter");
+		}
+		if (token_is_op(&peek, "&")) {
+			parse_error(parser, &peek, "an operation takes no receiver");
+		}
+		if (token_is_op(&peek, ")")) {
+			parser_next(parser, &peek);
+		} else {
+			parse_param_list(parser, op);
+		}
+
+		struct token dash;
+		struct token gt;
+		if (!parser_next(parser, &dash) || !token_is_op(&dash, "-") ||
+		    !parser_next(parser, &gt) || !token_is_op(&gt, ">")) {
+			parse_error(parser, &op_name, "operation needs a return type annotation '-> <type>'");
+		}
+		op->return_type = parse_type_annotation(parser);
+
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "/")) {
+			parse_error(parser, &peek, "an operation cannot have an effect clause");
+		}
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {
+			parse_error(parser, &peek, "an operation has no body");
+		}
+
+		if (e->nr_operations >= MAX_OPERATIONS) {
+			parse_error(parser, &op_name, "too many operations in effect");
+		}
+		e->operations[e->nr_operations++] = op;
+	}
+
+	if (e->nr_operations == 0) {
+		parse_error(parser, &name, "effect must declare at least one operation");
+	}
+	return e;
 }
 
 static void parse_universe_annotation(struct parser *parser, struct type_decl *t)
@@ -2046,6 +2252,15 @@ struct module *parse(struct stream *stream)
 				error("duplicate type '%s'", t->name);
 			}
 			module__add_type(mod, t);
+			continue;
+		}
+		if (token_is_ident(&token, "effect")) {
+			struct effect_decl *e = parse_effect_decl(&parser);
+			if (module__lookup_effect(mod, e->name)) {
+				error("%s:%d:%d: error: duplicate effect '%s'",
+				      stream->path, e->line, e->column, e->name);
+			}
+			module__add_effect(mod, e);
 			continue;
 		}
 		if (token_is_ident(&token, "import")) {

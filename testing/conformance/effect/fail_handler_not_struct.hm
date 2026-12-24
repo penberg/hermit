@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'n' cannot handle effect 'Clock': a handler must be a struct or enum value
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+fn main() {
+  let n = 1
+  with Clock = n {
+    assert(Clock.now() == 0)
+  }
+}

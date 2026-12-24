@@ -1,0 +1,35 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect pass
+
+effect Clock {
+  fn now() -> u64
+}
+
+fn elapsed(since: u64) -> u64 / Clock {
+  return Clock.now() - since
+}
+
+struct FakeClock {
+  t: u64,
+  calls: u32,
+
+  fn now(&!self) -> u64 {
+    self.calls = self.calls + 1
+    return self.t
+  }
+}
+
+fn test_elapsed() -> bool {
+  var fake = FakeClock { t: 100, calls: 0 }
+  with Clock = fake {
+    assert(elapsed(40) == 60)
+    assert(elapsed(100) == 0)
+  }
+  // The handler is accessible again and observes the operations' changes.
+  return fake.calls == 2
+}
+
+fn main() {
+  assert(test_elapsed())
+  print("effect pass\n")
+}

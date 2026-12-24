@@ -1,0 +1,23 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'Wrong' is not a handler for effect 'Counter': no matching method for operation 'bump'
+// CHECK: exit=1
+
+effect Counter {
+  fn bump(by: u64) -> u64
+}
+
+struct Wrong {
+  sum: u64,
+
+  // The operation takes a u64; this method takes an i32.
+  fn bump(&self, by: i32) -> u64 {
+    return self.sum
+  }
+}
+
+fn main() {
+  let wrong = Wrong { sum: 0 }
+  with Counter = wrong {
+    assert(Counter.bump(1) == 0)
+  }
+}

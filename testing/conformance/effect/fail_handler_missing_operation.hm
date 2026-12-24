@@ -1,0 +1,25 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'Half' is not a handler for effect 'Counter': no matching method for operation 'total'
+// CHECK: exit=1
+
+effect Counter {
+  fn bump(by: u64) -> u64
+  fn total() -> u64
+}
+
+struct Half {
+  sum: u64,
+
+  fn bump(&!self, by: u64) -> u64 {
+    self.sum = self.sum + by
+    return self.sum
+  }
+}
+
+fn main() {
+  var half = Half { sum: 0 }
+  // ERROR: Half has no method for the operation 'total'.
+  with Counter = half {
+    assert(Counter.bump(1) == 1)
+  }
+}

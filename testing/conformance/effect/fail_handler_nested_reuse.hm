@@ -1,0 +1,34 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'host' is in use as a handler and cannot be accessed inside the 'with' block
+// CHECK: exit=1
+
+effect Fs {
+  fn read(block: u64) -> u64
+}
+
+effect Net {
+  fn send(value: u64) -> u64
+}
+
+struct FakeHost {
+  n: u64,
+
+  fn read(&self, block: u64) -> u64 {
+    return block
+  }
+
+  fn send(&self, value: u64) -> u64 {
+    return value
+  }
+}
+
+fn main() {
+  let host = FakeHost { n: 0 }
+  with Fs = host {
+    // ERROR: naming the handler in a nested 'with' is a reference to it.
+    // One binding handles two effects only in a single 'with' statement.
+    with Net = host {
+      assert(Net.send(Fs.read(1)) == 1)
+    }
+  }
+}

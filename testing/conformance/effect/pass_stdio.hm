@@ -1,0 +1,33 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: from helper
+// CHECK: from method
+// CHECK: effect stdio pass
+//
+// 'print' uses the built-in effect Stdio. Every function that calls it
+// names Stdio in its effect clause; 'main' has it without naming it.
+
+fn greet() -> i32 / Stdio {
+  print("from helper\n")
+  return 1
+}
+
+fn relay() -> i32 / Stdio {
+  return greet() + 1
+}
+
+struct Logger {
+  count: i32,
+
+  fn log(&!self) -> i32 / Stdio {
+    self.count = self.count + 1
+    print("from method\n")
+    return self.count
+  }
+}
+
+fn main() {
+  assert(relay() == 2)
+  var logger = Logger { count: 0 }
+  assert(logger.log() == 1)
+  print("effect stdio pass\n")
+}

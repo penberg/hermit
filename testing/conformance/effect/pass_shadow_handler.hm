@@ -1,0 +1,35 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect shadow handler pass
+//
+// Inside a 'with' block the handler binding is inaccessible by name, but a
+// new binding may shadow the name. Other bindings stay accessible.
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FakeClock {
+  t: u64,
+  calls: u32,
+
+  fn now(&!self) -> u64 {
+    self.calls = self.calls + 1
+    return self.t
+  }
+}
+
+fn read() -> u64 / Clock {
+  return Clock.now()
+}
+
+fn main() {
+  var fake = FakeClock { t: 8, calls: 0 }
+  var seen = 0
+  with Clock = fake {
+    let fake = 1
+    seen = read() + fake
+  }
+  assert(seen == 9)
+  assert(fake.calls == 1)
+  print("effect shadow handler pass\n")
+}

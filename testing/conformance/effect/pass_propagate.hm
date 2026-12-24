@@ -1,0 +1,56 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect propagate pass
+//
+// An effect passes down a chain of calls, through functions, type methods,
+// and instance methods alike.
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FixedClock {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+fn leaf() -> u64 / Clock {
+  return Clock.now()
+}
+
+fn middle(n: u64) -> u64 / Clock {
+  return leaf() + n
+}
+
+struct Timer {
+  start: u64,
+
+  fn fresh() -> Timer / Clock {
+    return Timer { start: Clock.now() }
+  }
+
+  fn elapsed(&self) -> u64 / Clock {
+    return middle(0) - self.start
+  }
+
+  fn restart(&!self, bias: u64) -> u64 / Clock {
+    self.start = Clock.now() + bias
+    return self.start
+  }
+}
+
+fn main() {
+  let clock = FixedClock { t: 7 }
+  with Clock = clock {
+    assert(leaf() == 7)
+    assert(middle(3) == 10)
+    var timer = Timer.fresh()
+    assert(timer.start == 7)
+    assert(timer.elapsed() == 0)
+    assert(timer.restart(5) == 12)
+    assert(timer.start == 12)
+  }
+  print("effect propagate pass\n")
+}

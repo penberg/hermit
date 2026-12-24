@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: effect is named twice in effect clause
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+fn read() -> u64 / Clock, Clock {
+  return Clock.now()
+}
+
+fn main() {
+  print("never reached\n")
+}

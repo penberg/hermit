@@ -1,0 +1,26 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'fake' is in use as a handler and cannot be accessed inside the 'with' block
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FakeClock {
+  t: u64,
+  calls: u32,
+
+  fn now(&!self) -> u64 {
+    self.calls = self.calls + 1
+    return self.t
+  }
+}
+
+fn main() {
+  var fake = FakeClock { t: 1, calls: 0 }
+  with Clock = fake {
+    assert(Clock.now() == 1)
+    // ERROR: the handler binding is inaccessible by name inside the block.
+    assert(fake.calls == 1)
+  }
+}

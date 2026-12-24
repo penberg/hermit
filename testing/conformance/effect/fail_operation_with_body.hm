@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: an operation has no body
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64 {
+    return 0
+  }
+}
+
+fn main() {
+  print("never reached\n")
+}
