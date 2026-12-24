@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot cast to 'C.Double': a cast converts between integer types
+// CHECK: exit=1
+
+import C
+
+fn main() {
+  let n = 1
+  let d = n as C.Double
+}

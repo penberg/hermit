@@ -129,27 +129,60 @@ static const char *type_ref_name(const struct type_ref *ty)
 	case TYPE_U32: return "u32";
 	case TYPE_U64: return "u64";
 	case TYPE_USIZE: return "usize";
-	case TYPE_C_CHAR: return "C.char";
-	case TYPE_C_SCHAR: return "C.schar";
-	case TYPE_C_UCHAR: return "C.uchar";
-	case TYPE_C_SHORT: return "C.short";
-	case TYPE_C_USHORT: return "C.ushort";
-	case TYPE_C_INT: return "C.int";
-	case TYPE_C_UINT: return "C.uint";
-	case TYPE_C_LONG: return "C.long";
-	case TYPE_C_ULONG: return "C.ulong";
-	case TYPE_C_LONGLONG: return "C.longlong";
-	case TYPE_C_ULONGLONG: return "C.ulonglong";
-	case TYPE_C_SIZET: return "C.size_t";
-	case TYPE_C_PTRDIFFT: return "C.ptrdiff_t";
-	case TYPE_C_FLOAT: return "C.float";
-	case TYPE_C_DOUBLE: return "C.double";
+	case TYPE_C_CHAR: return "C.Char";
+	case TYPE_C_SCHAR: return "C.SChar";
+	case TYPE_C_UCHAR: return "C.UChar";
+	case TYPE_C_SHORT: return "C.Short";
+	case TYPE_C_USHORT: return "C.UShort";
+	case TYPE_C_INT: return "C.Int";
+	case TYPE_C_UINT: return "C.UInt";
+	case TYPE_C_LONG: return "C.Long";
+	case TYPE_C_ULONG: return "C.ULong";
+	case TYPE_C_LONGLONG: return "C.LongLong";
+	case TYPE_C_ULONGLONG: return "C.ULongLong";
+	case TYPE_C_SIZET: return "C.SizeT";
+	case TYPE_C_PTRDIFFT: return "C.PtrDiffT";
+	case TYPE_C_FLOAT: return "C.Float";
+	case TYPE_C_DOUBLE: return "C.Double";
 	case TYPE_STRUCT: return ty->struct_name;
 	case TYPE_VOID: return "no value";
 	case TYPE_UNKNOWN: return "unknown";
 	case TYPE_INT_LITERAL: return "integer literal";
 	}
 	return "unknown";
+}
+
+/* Whether a type is an integer type: a cast converts only between these. */
+static bool type_is_integer(const struct type_ref *ty)
+{
+	switch (ty->primitive) {
+	case TYPE_I8:
+	case TYPE_I16:
+	case TYPE_I32:
+	case TYPE_I64:
+	case TYPE_ISIZE:
+	case TYPE_U8:
+	case TYPE_U16:
+	case TYPE_U32:
+	case TYPE_U64:
+	case TYPE_USIZE:
+	case TYPE_C_CHAR:
+	case TYPE_C_SCHAR:
+	case TYPE_C_UCHAR:
+	case TYPE_C_SHORT:
+	case TYPE_C_USHORT:
+	case TYPE_C_INT:
+	case TYPE_C_UINT:
+	case TYPE_C_LONG:
+	case TYPE_C_ULONG:
+	case TYPE_C_LONGLONG:
+	case TYPE_C_ULONGLONG:
+	case TYPE_C_SIZET:
+	case TYPE_C_PTRDIFFT:
+		return true;
+	default:
+		return false;
+	}
 }
 
 /*
@@ -705,6 +738,24 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			return primitive_type_ref(TYPE_BOOL);
 		}
 		return operand;
+	}
+	case EXPR_CAST: {
+		const struct type_ref *target = &expr->cast_expression.type;
+		struct type_ref operand = check_expr(c, expr->cast_expression.operand);
+		if (!type_is_integer(target)) {
+			check_error(c, expr->line, expr->column,
+			            "cannot cast to '%s': a cast converts between integer types",
+			            type_ref_name(target));
+		}
+		/* An operand whose type is not determined is left to the C backend. */
+		if (operand.primitive != TYPE_UNKNOWN && operand.primitive != TYPE_INT_LITERAL &&
+		    !type_is_integer(&operand)) {
+			check_error(c, expr->cast_expression.operand->line,
+			            expr->cast_expression.operand->column,
+			            "cannot cast a value of type '%s': a cast converts between integer types",
+			            type_ref_name(&operand));
+		}
+		return *target;
 	}
 	case EXPR_BINARY: {
 		struct type_ref left = check_expr(c, expr->binary_expression.left);

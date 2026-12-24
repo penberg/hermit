@@ -298,6 +298,9 @@ void expression__delete(struct expression *expr)
 	case EXPR_UNARY:
 		expression__delete(expr->unary_expression.operand);
 		break;
+	case EXPR_CAST:
+		expression__delete(expr->cast_expression.operand);
+		break;
 	case EXPR_BINARY:
 		expression__delete(expr->binary_expression.left);
 		expression__delete(expr->binary_expression.right);

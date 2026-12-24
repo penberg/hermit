@@ -557,11 +557,11 @@ var count: u8 = 0
 let origin: Point = Point { x: 0, y: 0 }
 ```
 
-With an annotation, the binding has the annotated type, and the initializer must have that type; there is no implicit conversion. The annotated type must be a primitive type, a C ABI type, or a declared struct or enum. An initializer whose type differs is a compile error:
+With an annotation, the binding has the annotated type, and the initializer must have that type; there is no implicit conversion, only an explicit [cast](#cast-expression). The annotated type must be a primitive type, a C ABI type, or a declared struct or enum. An initializer whose type differs is a compile error:
 
 ```hermit
 fn widen(n: i32) -> u64 {
-  let wide: u64 = n   // ERROR: the initializer has type 'i32'
+  let wide: u64 = n   // ERROR: the initializer has type 'i32'; write 'n as u64'
   return wide
 }
 ```
@@ -862,8 +862,12 @@ additive-expr ::=
   additive-expr additive-op multiplicative-expr
 
 multiplicative-expr ::=
+  cast-expr
+  multiplicative-expr multiplicative-op cast-expr
+
+cast-expr ::=
   unary-expr
-  multiplicative-expr multiplicative-op unary-expr
+  cast-expr 'as' type-ref
 
 unary-expr ::=
   unary-op unary-expr
@@ -917,6 +921,38 @@ comparison-op ::= (one of)
 ```
 
 Below comparison sit `&&` (logical and) and `||` (logical or), which appear directly in the expression grammar.
+
+### Cast expression
+
+A cast expression `e as T` converts the integer value of `e` to the integer type `T`:
+
+```
+cast-expr ::=
+  unary-expr
+  cast-expr 'as' type-ref
+```
+
+A cast is the only way to convert between integer types; nothing converts implicitly. For example:
+
+```hermit
+fn widen(n: i32) -> u64 {
+  let wide: u64 = n as u64
+  return wide
+}
+```
+
+The target type `T` must be an integer type: one of the primitive integer types, or one of the C ABI integer types. The operand must have an integer type or be an integer literal. Casting to or from `bool`, a struct, an enum, `C.Float`, or `C.Double` is a compile error.
+
+The result has type `T`. Its value is the operand's value if `T` can represent it. Otherwise the value _wraps_: the result is the operand's value modulo 2ᴺ, where N is the width of `T` in bits, read as a two's-complement number when `T` is signed. A cast never fails at run time.
+
+```hermit
+let a: u8 = 300 as u8          // 44: 300 modulo 256
+let b: u8 = -1 as u8           // 255
+let c: i8 = 200 as i8          // -56
+let d: i64 = (0 - 5) as i64    // -5: widening keeps the value
+```
+
+A cast binds tighter than the binary operators and looser than the unary operators, and casts chain from left to right. So `a * b as u64` means `a * (b as u64)`, `-x as u8` means `(-x) as u8`, and `x as u8 as u64` means `(x as u8) as u64`. An integer literal operand is not checked against the range of `T`: the cast states that wrapping is intended.
 
 ### Call expression
 
@@ -1196,11 +1232,15 @@ additive-op ::= (one of)
   + -
 
 multiplicative-expr ::=
-  unary-expr
-  multiplicative-expr multiplicative-op unary-expr
+  cast-expr
+  multiplicative-expr multiplicative-op cast-expr
 
 multiplicative-op ::= (one of)
   * / %
+
+cast-expr ::=
+  unary-expr
+  cast-expr 'as' type-ref
 
 unary-expr ::=
   unary-op unary-expr

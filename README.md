@@ -63,6 +63,13 @@ let limit: u64 = 5000000000
 var count: u8 = 0
 ```
 
+Integer types never convert on their own; `as` casts, and wraps when the value doesn't fit:
+
+```
+let wide: u64 = count as u64
+let low: u8 = limit as u8
+```
+
 Control flow:
 
 ```

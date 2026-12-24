@@ -405,6 +405,8 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		return infer_type(expr->binary_expression.left, ctx);
 	case EXPR_UNARY:
 		return infer_type(expr->unary_expression.operand, ctx);
+	case EXPR_CAST:
+		return expr->cast_expression.type;
 	}
 	return out;
 }
@@ -609,6 +611,13 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 	case EXPR_UNARY:
 		fprintf(out, "(%s", expr->unary_expression.op);
 		emit_expression(expr->unary_expression.operand, ctx, out);
+		fprintf(out, ")");
+		break;
+	case EXPR_CAST:
+		/* A C cast between integer types wraps as the spec requires;
+		 * narrowing to a signed type does so on every compiler hc targets. */
+		fprintf(out, "((%s)", type_ref_c_name(&expr->cast_expression.type));
+		emit_expression(expr->cast_expression.operand, ctx, out);
 		fprintf(out, ")");
 		break;
 	case EXPR_BINARY:

@@ -939,9 +939,34 @@ static struct expression *parse_unary(struct parser *parser)
 	return parse_postfix(parser);
 }
 
+/*
+ * cast-expr ::= unary-expr | cast-expr 'as' type-ref
+ *
+ * A cast binds tighter than the binary operators and looser than the unary
+ * ones, so `a * b as u64` casts `b` and `-x as u8` casts `-x`.
+ */
+static struct expression *parse_cast(struct parser *parser)
+{
+	struct expression *operand = parse_unary(parser);
+
+	struct token token;
+	while (parser_peek(parser, &token) && token_is_ident(&token, "as")) {
+		parser_next(parser, &token);
+		struct expression *cast = expression__new();
+		cast->type = EXPR_CAST;
+		cast->line = token.line;
+		cast->column = token.column;
+		cast->cast_expression.operand = operand;
+		cast->cast_expression.type = parse_type_annotation(parser);
+		operand = cast;
+	}
+
+	return operand;
+}
+
 static struct expression *parse_multiplicative(struct parser *parser)
 {
-	struct expression *left = parse_unary(parser);
+	struct expression *left = parse_cast(parser);
 
 	while (1) {
 		struct token token;
@@ -956,7 +981,7 @@ static struct expression *parse_multiplicative(struct parser *parser)
 			break;
 		}
 
-		struct expression *right = parse_unary(parser);
+		struct expression *right = parse_cast(parser);
 		struct expression *binary = expression__new();
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
