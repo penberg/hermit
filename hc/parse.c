@@ -2423,6 +2423,9 @@ struct module *parse(struct stream *stream)
 			if (strcmp(dotted, "C") == 0) {
 				parser.import_c = true;
 				mod->import_c = true;
+			} else if (strncmp(dotted, "C.", 2) == 0) {
+				parse_error(&parser, &import_name,
+				            "'C' is a built-in namespace and cannot have submodules");
 			} else {
 				module__add_import(mod, dotted);
 			}
