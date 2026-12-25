@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: failed to resolve import 'shapes'
+// CHECK: exit=1
+
+// `pkg.bad_sibling` tries to import its sibling `shapes` by bare name,
+// which must fail because every module resolves imports from the root.
+import pkg.bad_sibling
+
+fn main() {
+}

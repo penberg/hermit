@@ -1,0 +1,9 @@
+// RUN: ( %hc %S/../fail_sibling_import.hm -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: failed to resolve import 'shapes'
+// CHECK: exit=1
+
+import shapes
+
+fn bad_sibling() -> i32 {
+  return 0
+}
