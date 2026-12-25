@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type parameter 'T' of 'make' appears in neither a parameter type nor the return type
+// CHECK: exit=1
+
+fn make<T>() -> i32 {
+  return 0
+}
+
+fn main() {
+}

@@ -1,0 +1,52 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: nested generics pass
+//
+// Generic types and functions use one another.
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+struct Box<T> {
+  inner: Option<T>,
+}
+
+fn wrap<T>(x: T) -> Box<T> {
+  return Box { inner: Option.Some { value: x } }
+}
+
+fn unbox<T: Affine>(b: Box<T>, fallback: T) -> T {
+  match b {
+    Box { inner } => {
+      match inner {
+        None           => { return fallback }
+        Some { value } => { return value }
+      }
+    }
+  }
+}
+
+fn twice<T: Free>(x: T) -> Pair<T, T> {
+  let p = Pair { first: x, second: x }
+  return p
+}
+
+fn main() {
+  let b = wrap(41)
+  assert(unbox(b, 0) == 41)
+  let e: Box<bool> = Box { inner: Option.None }
+  assert(unbox(e, true))
+
+  // An instantiation as a type argument of the same generic.
+  let t = twice(twice(3))
+  assert(t.first.second == 3)
+  let bb = wrap(wrap(7))
+  assert(unbox(unbox(bb, wrap(0)), 1) == 7)
+  print("nested generics pass\n")
+}

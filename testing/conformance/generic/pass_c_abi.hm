@@ -1,0 +1,27 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: C ABI type arguments pass
+//
+// A C ABI type is a type argument like any other.
+
+import C
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn main() {
+  let o: Option<C.Int> = Option.Some { value: 3 }
+  let p: Pair<C.Long, Option<C.UChar>> = Pair { first: 1, second: Option.None }
+  assert(p.first == 1)
+  match o {
+    None           => { assert(false) }
+    Some { value } => { assert(value == 3) }
+  }
+  print("C ABI type arguments pass\n")
+}

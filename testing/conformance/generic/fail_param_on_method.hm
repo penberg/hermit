@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a method declares no type parameters; it uses those of its type
+// CHECK: exit=1
+
+struct Box<T> {
+  value: T,
+
+  fn replace<U>(&self) -> i32 {
+    return 0
+  }
+}
+
+fn main() {
+}

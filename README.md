@@ -212,6 +212,31 @@ fn main() {
 `print` uses the built-in effect `Stdio`, so a function that prints says
 `uses Stdio`. Only `main` has the built-in effects without naming them.
 
+A struct, an enum, or a function can be generic. Type arguments are written
+in types and inferred in expressions. A bound says what the code may do with
+a value of the parameter's type: nothing but move it by default, drop it
+with `: Affine`, copy it with `: Free`:
+
+```
+enum Option<T> {
+    None,
+    Some { value: T },
+}
+
+fn unwrap_or<T: Affine>(o: Option<T>, fallback: T) -> T {
+    match o {
+        None           => { return fallback }
+        Some { value } => { return value }
+    }
+}
+
+fn main() {
+    let none: Option<u8> = Option.None
+    assert(unwrap_or(none, 7) == 7)
+    assert(unwrap_or(Option.Some { value: 3 }, 0) == 3)
+}
+```
+
 A program can span files: `import geometry` brings in `geometry.hm`, and
 `import compiler.parser` brings in `compiler/parser.hm`, both found from the
 directory of the file being compiled.

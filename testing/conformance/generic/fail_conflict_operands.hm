@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type parameter 'T' of 'same' is 'bool' here, but 'u8' elsewhere in the same expression
+// CHECK: exit=1
+
+fn same<T: Free>(a: T, b: T) -> T {
+  return a
+}
+
+fn main() {
+  let small: u8 = 1
+  // ERROR: two operands determine T differently; nothing is converted.
+  let x = same(small, true)
+}

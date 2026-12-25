@@ -1,0 +1,37 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: generic struct and enum pass
+//
+// A generic struct and a generic enum, used at several instantiations.
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn main() {
+  let p: Pair<i32, bool> = Pair { first: 1, second: true }
+  assert(p.first == 1)
+  assert(p.second)
+
+  // Different type arguments give different types of the same shape.
+  let q: Pair<u8, u64> = Pair { first: 255, second: 5000000000 }
+  assert(q.first == 255)
+  assert(q.second == 5000000000)
+
+  let some: Option<i32> = Option.Some { value: 3 }
+  match some {
+    None           => { assert(false) }
+    Some { value } => { assert(value == 3) }
+  }
+  let none: Option<bool> = Option.None
+  match none {
+    None       => { }
+    Some { .. } => { assert(false) }
+  }
+  print("generic struct and enum pass\n")
+}

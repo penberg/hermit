@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a value of type parameter 'T' has no fields
+// CHECK: exit=1
+
+fn x_of<T: Free>(p: T) -> i32 {
+  return p.x
+}
+
+fn main() {
+}

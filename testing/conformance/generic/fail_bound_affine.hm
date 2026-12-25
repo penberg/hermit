@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'Handle' is Linear, but type parameter 'T' of 'discard' is bounded by Affine
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn discard<T: Affine>(x: T) {
+}
+
+fn main() {
+  // ERROR: a Linear value may not be passed for a parameter that the
+  // function is allowed to drop.
+  discard(Handle { fd: 1 })
+}

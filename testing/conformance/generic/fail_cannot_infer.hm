@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot infer type parameter 'T' of 'Option'
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+fn main() {
+  // ERROR: nothing determines T; the binding needs an annotation.
+  let c = Option.None
+}

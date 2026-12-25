@@ -1,0 +1,39 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: infer from operands pass
+//
+// Type arguments are inferred from field initializers and arguments.
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn first<A: Free, B: Free>(p: Pair<A, B>) -> A {
+  return p.first
+}
+
+fn main() {
+  // An integer literal that nothing else determines is an i32.
+  let a = Option.Some { value: 3 }
+  let b: Option<i32> = a
+
+  let small: u8 = 200
+  let c = Pair { first: small, second: true }
+  let d: Pair<u8, bool> = c
+  assert(first(d) == 200)
+
+  // Nested: the inner literal is inferred first.
+  let e = Pair { first: Option.Some { value: small }, second: Pair { first: false, second: 1 } }
+  let f: Pair<Option<u8>, Pair<bool, i32>> = e
+  assert(f.second.second == 1)
+  match b {
+    None           => { assert(false) }
+    Some { value } => { assert(value == 3) }
+  }
+  print("infer from operands pass\n")
+}

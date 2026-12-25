@@ -1,0 +1,17 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'Handle' is Linear, but type parameter 'T' of 'Maybe' is bounded by Free
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+enum Maybe<T: Free> {
+  Nothing,
+  Just { value: T },
+}
+
+fn main() {
+  // ERROR: Maybe accepts only Free types.
+  let m: Maybe<Handle> = Maybe.Nothing
+}

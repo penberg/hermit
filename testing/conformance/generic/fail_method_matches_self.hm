@@ -1,0 +1,20 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot move out of borrowed 'self'
+// CHECK: exit=1
+
+enum Opt<T> {
+  No,
+  Yes { value: T },
+
+  // ERROR: Opt<T> is Linear here, and a borrowed 'self' of moving type may
+  // not be matched. Bound T by Free, or use a function that takes the value.
+  fn is_yes(&self) -> bool {
+    match self {
+      No         => { return false }
+      Yes { .. } => { return true }
+    }
+  }
+}
+
+fn main() {
+}

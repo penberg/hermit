@@ -1,0 +1,76 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: generic methods pass
+//
+// Methods of a generic type use its type parameters. A type method call
+// names the generic type alone.
+
+enum Option<T: Free> {
+  None,
+  Some { value: T },
+
+  fn get_or(&self, fallback: T) -> T {
+    match self {
+      None           => { return fallback }
+      Some { value } => { return value }
+    }
+  }
+}
+
+struct Stack<T: Free> {
+  top: Option<T>,
+  size: u32,
+
+  fn empty() -> Stack<T> {
+    return Stack { top: Option.None, size: 0 }
+  }
+
+  fn of(x: T) -> Stack<T> {
+    return Stack { top: Option.Some { value: x }, size: 1 }
+  }
+
+  fn count(&self) -> u32 {
+    return self.size
+  }
+
+  fn push(&!self, x: T) {
+    self.top = Option.Some { value: x }
+    self.size = self.size + 1
+  }
+
+  fn peek_or(&self, fallback: T) -> T {
+    return self.top.get_or(fallback)
+  }
+}
+
+enum Maybe<T: Free> {
+  Nothing,
+  Just { value: T },
+
+  fn get_or(&self, fallback: T) -> T {
+    match self {
+      Nothing        => { return fallback }
+      Just { value } => { return value }
+    }
+  }
+}
+
+fn main() {
+  // The annotation determines T for a type method that takes no T.
+  var s: Stack<u8> = Stack.empty()
+  assert(s.peek_or(9) == 9)
+  s.push(4)
+  s.push(5)
+  assert(s.count() == 2)
+  assert(s.peek_or(9) == 5)
+
+  // The argument determines T.
+  let t = Stack.of(true)
+  assert(t.count() == 1)
+  assert(t.peek_or(false))
+
+  let m: Maybe<i64> = Maybe.Nothing
+  assert(m.get_or(5) == 5)
+  let j = Maybe.Just { value: 9 }
+  assert(j.get_or(5) == 9)
+  print("generic methods pass\n")
+}

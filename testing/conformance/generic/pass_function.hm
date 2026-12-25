@@ -1,0 +1,35 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: generic function pass
+//
+// A generic function is instantiated once for each choice of type arguments.
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+  match p {
+    Pair { first, second } => { return Pair { first: second, second: first } }
+  }
+}
+
+fn id<T>(x: T) -> T {
+  return x
+}
+
+fn main() {
+  let p: Pair<i32, bool> = Pair { first: 1, second: true }
+  let q = swap(p)
+  assert(q.first)
+  assert(q.second == 1)
+
+  let r = swap(swap(q))
+  assert(r.second == 1)
+
+  assert(id(7) == 7)
+  assert(id(true))
+  let wide: u64 = 5000000000
+  assert(id(wide) == 5000000000)
+  print("generic function pass\n")
+}

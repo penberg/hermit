@@ -1,0 +1,22 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type 'Option<T>', found 'Pair<i32,i32>'
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn is_none<T: Free>(o: Option<T>) -> bool {
+  return false
+}
+
+fn main() {
+  // ERROR: the argument is not an Option at all.
+  assert(is_none(Pair { first: 1, second: 2 }))
+}

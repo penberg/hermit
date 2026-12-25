@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: drop() requires an Affine value
+// CHECK: exit=1
+
+// ERROR: a Free value is never dropped explicitly.
+fn discard<T: Free>(x: T) {
+  drop(x)
+}
+
+fn main() {
+}

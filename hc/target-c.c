@@ -354,13 +354,13 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 	}
 	case EXPR_STRUCT_LITERAL:
 		out.primitive = TYPE_STRUCT;
-		strncpy(out.struct_name, expr->struct_literal_expression.type_name, MAX_IDENT_LEN - 1);
-		out.struct_name[MAX_IDENT_LEN - 1] = '\0';
+		snprintf(out.struct_name, sizeof(out.struct_name), "%s",
+		         expr->struct_literal_expression.type_name);
 		return out;
 	case EXPR_ENUM_CONSTRUCTOR:
 		out.primitive = TYPE_STRUCT;
-		strncpy(out.struct_name, expr->enum_constructor_expression.enum_name, MAX_IDENT_LEN - 1);
-		out.struct_name[MAX_IDENT_LEN - 1] = '\0';
+		snprintf(out.struct_name, sizeof(out.struct_name), "%s",
+		         expr->enum_constructor_expression.enum_name);
 		return out;
 	case EXPR_FIELD_ACCESS: {
 		struct expression *obj = expr->field_access_expression.object;
@@ -368,8 +368,7 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 			struct type_decl *e = module__lookup_enum(ctx->mod, obj->ident_expression.name);
 			if (e) {
 				out.primitive = TYPE_STRUCT;
-				strncpy(out.struct_name, e->name, MAX_IDENT_LEN - 1);
-				out.struct_name[MAX_IDENT_LEN - 1] = '\0';
+				snprintf(out.struct_name, sizeof(out.struct_name), "%s", e->name);
 				return out;
 			}
 		}
@@ -1199,8 +1198,7 @@ static void emit_function(struct function_decl *func, struct module *mod, FILE *
 	if (func->has_self) {
 		struct type_ref self_type = {0};
 		self_type.primitive = TYPE_STRUCT;
-		strncpy(self_type.struct_name, func->self_type, MAX_IDENT_LEN - 1);
-		self_type.struct_name[MAX_IDENT_LEN - 1] = '\0';
+		snprintf(self_type.struct_name, sizeof(self_type.struct_name), "%s", func->self_type);
 		ctx__push(&ctx, "self", "self", self_type, true,
 		          func->self_mut ? BINDING_SELF_MUT : BINDING_SELF_IMMUT);
 	}

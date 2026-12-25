@@ -1,0 +1,29 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: unused generic declaration pass
+//
+// A generic declaration that nothing instantiates is still checked, and
+// adds nothing to the program.
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+fn never_called<T: Affine>(o: Option<T>, fallback: T) -> T {
+  match o {
+    None           => { return fallback }
+    Some { value } => { return value }
+  }
+}
+
+struct Unused<T> {
+  value: T,
+
+  fn make(value: T) -> Unused<T> {
+    return Unused { value: value }
+  }
+}
+
+fn main() {
+  print("unused generic declaration pass\n")
+}

@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'b' is annotated 'Option<u32>' but its initializer has type 'Option<i32>'
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+fn main() {
+  let a: Option<i32> = Option.Some { value: 1 }
+  // ERROR: Option<i32> and Option<u32> are different types.
+  let b: Option<u32> = a
+}

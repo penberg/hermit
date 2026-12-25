@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'id' takes 1 argument(s), but 2 given
+// CHECK: exit=1
+
+fn id<T>(x: T) -> T {
+  return x
+}
+
+fn main() {
+  // ERROR: a generic call is checked for its number of arguments.
+  assert(id(1, 2) == 1)
+}

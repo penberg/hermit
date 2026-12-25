@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type arguments are not written in an expression
+// CHECK: exit=1
+
+fn id<T>(x: T) -> T {
+  return x
+}
+
+fn main() {
+  // ERROR: the argument determines T.
+  assert(id<i32>(1) == 1)
+}

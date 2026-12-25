@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a type parameter without a bound already accepts a Linear type
+// CHECK: exit=1
+
+fn id<T: Linear>(x: T) -> T {
+  return x
+}
+
+fn main() {
+}

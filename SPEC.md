@@ -12,7 +12,7 @@ Every Hermit type belongs to exactly one of three _universes_: `Free`, `Affine`,
 
 The universes are ordered by strictness: `Free`, then `Affine`, then `Linear`.
 
-The primitive types and the C ABI types are `Free`. A user-defined struct or enum takes the strictest universe among its fields: it is `Free` if every field has a `Free` type, `Linear` if any field has a `Linear` type, and `Affine` otherwise. This rule is _viral_: a type that contains a `Linear` field is itself `Linear`, and a type that contains an `Affine` field is at least `Affine`.
+The primitive types and the C ABI types are `Free`. A user-defined struct or enum takes the strictest universe among its fields: it is `Free` if every field has a `Free` type, `Linear` if any field has a `Linear` type, and `Affine` otherwise. This rule is _viral_: a type that contains a `Linear` field is itself `Linear`, and a type that contains an `Affine` field is at least `Affine`. For a generic struct or enum the rule applies to each instantiation separately; see [Generics](#generics).
 
 A struct or enum may carry an explicit _universe annotation_; see [Struct declarations](#struct-declarations) and [Enum declarations](#enum-declarations) for the grammar. An annotation may strengthen the universe inferred from the fields but never weaken it:
 
@@ -102,16 +102,17 @@ A branch _terminates_ if its every execution path ends in `return`, `break`, or 
 
 ### Type references
 
-A type annotation appears in a parameter declaration, a return type, a struct field declaration, or a `let` or `var` declaration. A type reference denotes a primitive type, a C ABI type, or a user-defined struct type:
+A type annotation appears in a parameter declaration, a return type, a struct field declaration, or a `let` or `var` declaration. A type reference denotes a primitive type, a C ABI type, a user-defined struct or enum type, or a type parameter:
 
 ```
 type-ref ::=
   primitive-type
   c-abi-type
   identifier
+  identifier type-args
 ```
 
-The third alternative, an identifier, names a struct or enum previously declared in the module. The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
+The third alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The fourth alternative names a generic struct or enum together with its [type arguments](#type-arguments). The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
 
 ### Primitive types
 
@@ -200,7 +201,7 @@ A function declaration introduces a named function at module scope. It has the f
 
 ```
 function-decl ::=
-  'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
+  'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
 
 parameter-list ::=
   parameter
@@ -213,7 +214,7 @@ return-type ::=
   '->' type-ref
 ```
 
-A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The function body is a block.
+A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
 
 A function without a return type returns no value. A call to such a function has no value: it may appear only as an [expression statement](#expression-statement), and using it anywhere a value is required — as an initializer, an operand, an argument, a condition, or the expression of a `return` — is a compile error.
 
@@ -234,7 +235,7 @@ A struct declaration introduces a user-defined aggregate type at module scope. I
 
 ```
 struct-decl ::=
-  'struct' identifier universe-annotation? '{' field-list? method-decl* '}'
+  'struct' identifier type-params? universe-annotation? '{' field-list? method-decl* '}'
 
 universe-annotation ::=
   ':' kind
@@ -255,6 +256,8 @@ A struct body contains zero or more field declarations followed by zero or more 
 
 The optional `universe-annotation` declares the struct's universe (see [Types](#types)): `: Linear` forces the struct to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any field is `Linear`; `: Free` is rejected if any field is `Affine` or `Linear`. Without an annotation the universe is inferred from the fields.
 
+The optional `type-params` makes the struct generic; see [Generics](#generics).
+
 A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if` or a `while`; parenthesize the expression when one is required there.
 
 Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value. A struct value is destructured into its fields by a [`match` statement](#match-statement).
@@ -265,7 +268,7 @@ An enum declaration introduces a tagged union type at module scope. It has the f
 
 ```
 enum-decl ::=
-  'enum' identifier universe-annotation? '{' variant-decl-list? method-decl* '}'
+  'enum' identifier type-params? universe-annotation? '{' variant-decl-list? method-decl* '}'
 
 variant-decl-list ::=
   variant-decl
@@ -280,6 +283,8 @@ variant-decl ::=
 An enum is a disjoint union of named _variants_. A variant is either a _unit variant_ (no payload) or a _record variant_ (a named payload field list with the same grammar as a struct's field list). Variant names must be unique within an enum. A trailing comma is permitted after the last variant.
 
 The optional `universe-annotation` declares the enum's universe under the same rules as for structs: `: Linear` forces the enum to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any variant payload field has a `Linear` type; `: Free` is rejected if any variant payload field has an `Affine` or `Linear` type. Without an annotation the universe is inferred from the variant payload fields.
+
+The optional `type-params` makes the enum generic; see [Generics](#generics).
 
 An enum body may include zero or more method declarations after its variants; methods are described under [Methods](#methods).
 
@@ -363,6 +368,214 @@ enum Shape {
 ```
 
 A type method is called by qualifying the enclosing type's name with `.` and the method name: `Point.origin()`, `Shape.unit_circle()`. An instance method is called the same way on a value of that type: `p.squared_length()`, `s.area()`. Inside an instance method, `self` refers to the receiver and has the enclosing type. An instance method on an enum may use `match self { ... }` to dispatch on the receiver's variant.
+
+## Generics
+
+A struct, an enum, or a function may be _generic_. A generic declaration has one or more _type parameters_ and stands for a family of types or functions: one for each choice of _type arguments_.
+
+```hermit
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+  match p {
+    Pair { first, second } => { return Pair { first: second, second: first } }
+  }
+}
+
+fn main() {
+  let p: Pair<i32, bool> = Pair { first: 1, second: true }
+  let q = swap(p)                        // Pair<bool, i32>
+  let none: Option<u8> = Option.None
+}
+```
+
+### Type parameters
+
+A type parameter list follows the name of a struct, an enum, or a function:
+
+```
+type-params ::=
+  '<' type-param-list ','? '>'
+
+type-param-list ::=
+  type-param
+  type-param-list ',' type-param
+
+type-param ::=
+  identifier universe-bound?
+
+universe-bound ::=
+  ':' bound
+
+bound ::= (one of)
+  Free Affine
+```
+
+A type parameter is a type name. Its scope is the declaration that introduces it: for a struct or an enum, the field types and the signatures and bodies of the methods; for a function, the parameter types, the return type, and the body. Within its scope it is used wherever a [type reference](#type-references) may appear.
+
+The following are compile errors:
+
+- two type parameters of one declaration with the same name;
+- a type parameter with the name of a primitive type, or of a struct, an enum, or an effect declared in the program;
+- type arguments applied to a type parameter, as in `T<i32>`;
+- a type parameter of a function that appears neither in a parameter type nor in the return type, since no call could determine it.
+
+A type parameter of a struct or an enum need not appear in any field. Such a parameter distinguishes instantiations without changing what they hold:
+
+```hermit
+struct Id<T> {
+  index: u32,
+}
+```
+
+A method uses the type parameters of its enclosing type and declares none of its own. The `main` function and the operations of an effect have no type parameters.
+
+### Type arguments
+
+A generic struct or enum is used as a type by giving it type arguments:
+
+```
+type-args ::=
+  '<' type-arg-list '>'
+
+type-arg-list ::=
+  type-ref
+  type-arg-list ',' type-ref
+```
+
+The result, such as `Option<i32>` or `Pair<u8, Option<bool>>`, is an _instantiation_ of the generic type. An instantiation is an ordinary type: it has the fields, variants, and methods of its declaration, with every type parameter replaced by the corresponding type argument.
+
+- The number of type arguments must equal the number of type parameters.
+- A type argument is any type: a primitive type, a C ABI type, a struct or enum, another instantiation, or a type parameter in scope. The name of an effect is not a type.
+- Each type argument must satisfy the bound of its type parameter; see [Universes of type parameters](#universes-of-type-parameters).
+- In a type reference, a generic struct or enum is always written with its type arguments, also inside its own declaration: a method of `Pair<A, B>` that returns its own type declares the return type `Pair<A, B>`. The bare name `Pair` is not a type.
+- Giving type arguments to a struct or enum that is not generic is a compile error.
+
+Two instantiations are the same type if they instantiate the same declaration with the same type arguments. `Option<i32>` and `Option<u32>` are different types, and nothing converts between them.
+
+Inside a type argument list, the characters `>=` are read as `>` followed by `=`, so `let x: Option<i32>= e` needs no space. A [cast](#cast-expression) converts only to integer types, so the type after `as` never takes type arguments, and `n as u64 < limit` is a comparison.
+
+### Universes of type parameters
+
+The bound of a type parameter says which types may be its argument, and how the declaration may treat a value of that type:
+
+| Parameter | Accepted type arguments | Inside the declaration, the parameter is |
+|---|---|---|
+| `T` | a type of any universe | `Linear` |
+| `T: Affine` | a `Free` or `Affine` type | `Affine` |
+| `T: Free` | a `Free` type | `Free` |
+
+A bound is an upper limit on strictness. Passing a type argument whose universe is stricter than the bound is a compile error. When the type argument is itself a type parameter, its universe is the one in the third column for its own bound.
+
+**A generic declaration is checked once.** Its fields, signatures, and bodies are checked with each type parameter standing for an unknown type of the universe in the third column, under the rules of [Move semantics](#move-semantics). The check does not depend on how the declaration is used, and a declaration that passes it is correct for every type argument that satisfies the bounds. A program that passes a `Free` type for an unbounded parameter is accepted, because every rule for a `Linear` value is also met by a `Free` one.
+
+So the body of a function with an unbounded parameter must move each value of that type exactly once, and may neither copy it nor let it go out of scope. A bound relaxes this:
+
+```hermit
+fn unwrap_or<T: Affine>(o: Option<T>, fallback: T) -> T {
+  match o {
+    None           => { return fallback }
+    Some { value } => { return value }      // 'fallback' is dropped here
+  }
+}
+
+fn both<T: Free>(x: T) -> Pair<T, T> {
+  return Pair { first: x, second: x }       // 'x' is copied
+}
+```
+
+Without `: Affine`, `unwrap_or` is a compile error, because `fallback` is still live at the second `return`. Without `: Free`, `both` is a compile error, because `x` is used after it has been moved.
+
+**The universe of an instantiation** is found by the rule under [Types](#types), applied to the fields after the type arguments have been substituted: `Option<i32>` is `Free`, and `Option<Handle>` is `Linear` when `Handle` is. Inside a generic declaration, the same rule is applied with each type parameter at the universe of its bound, so `Option<T>` is `Linear` in the body of a function whose `T` is unbounded.
+
+**A universe annotation on a generic struct or enum** applies to every instantiation, and is checked once against the bounds:
+
+- `: Linear` makes every instantiation `Linear`.
+- `: Affine` is a compile error if a field has `Linear` type, which includes a field whose type is an unbounded type parameter. Every instantiation is then `Affine`.
+- `: Free` is a compile error unless every field has `Free` type, which requires every type parameter that appears in a field to be bounded by `Free`.
+
+**Methods that read `self`.** A borrowed `self` of moving type may not be matched, and a field of moving type may not be read through it; see [Move semantics](#move-semantics). These rules apply to a generic type as written, so a method of `Option<T>` may match on `self` only if `T` is bounded by `Free`:
+
+```hermit
+enum Maybe<T: Free> {
+  Nothing,
+  Just { value: T },
+
+  fn get_or(&self, fallback: T) -> T {
+    match self {
+      Nothing        => { return fallback }
+      Just { value } => { return value }
+    }
+  }
+}
+```
+
+A generic type whose parameter is not `Free` is taken apart by a function that receives it by move, as `unwrap_or` does.
+
+### Values of parameter type
+
+Inside a generic declaration, nothing is known about a type parameter except its universe. A value whose type is a type parameter may be:
+
+- bound by `let` or `var`, passed as an argument, returned, and stored in a struct literal or an enum constructor;
+- copied, if the parameter is bounded by `Free`;
+- released by going out of scope, if the parameter is bounded by `Affine` or by `Free`;
+- released by `drop`, if the parameter is bounded by `Affine`.
+
+Every other use is a compile error: an operator, including `==`; a [cast](#cast-expression) to or from the parameter type; a field access; a method call; a `match` on the value; and a struct literal or enum constructor of the parameter type. An integer, boolean, or string literal does not have a parameter type.
+
+### Inference of type arguments
+
+Type arguments are written only in type references. An expression never contains them: a struct literal, an enum constructor, a type method call, and a call to a generic function name the generic declaration alone, and the type arguments are _inferred_. Writing `Pair<i32, bool> { ... }`, `Option<u8>.None`, or `swap<i32, bool>(p)` is a compile error.
+
+Each type parameter is determined from two sources.
+
+**The operands.** The type of each field initializer or argument is matched against the declared type of its field or parameter. In `Pair { first: 1, second: true }`, `B` is `bool`. In `swap(p)` with `p` a `Pair<i32, bool>`, the parameter type `Pair<A, B>` gives `A` as `i32` and `B` as `bool`.
+
+**The expected type.** An expression has an _expected type_ when it is:
+
+- the initializer of a `let` or `var` that has a type annotation;
+- the right-hand side of an assignment;
+- the expression of a `return`, in a function that declares a return type;
+- an argument, where the parameter type is known;
+- a field initializer in a struct literal or an enum constructor.
+
+The expected type is matched against the type the expression would have: the instantiation, for a struct literal or an enum constructor, and the declared return type, for a call. In `let none: Option<u8> = Option.None`, the annotation gives `T` as `u8`.
+
+The following rules complete the inference:
+
+- Every type parameter must be determined. Otherwise the expression is a compile error, and the remedy is a type annotation on the binding that receives it.
+- If both sources determine a parameter, or two operands do, they must agree; otherwise the expression is a compile error. Nothing is converted to make them agree.
+- An integer literal has no type of its own and determines nothing. If its field or parameter type is a type parameter that something else determines, the literal takes that type, which must be an integer type or a C ABI numeric type, and must fit. If nothing else determines that parameter, it is `i32`, as for a `let` without an annotation.
+- An expected type that still contains an undetermined type parameter determines nothing. In `swap(Pair { first: 1, second: Option.None })`, the inner `Option.None` has nothing to determine its `T`, which is a compile error.
+
+```hermit
+let a = Option.Some { value: 3 }                // Option<i32>
+let b: Option<u8> = Option.Some { value: 3 }    // Option<u8>
+let c = Option.None                             // ERROR: cannot infer 'T'; annotate 'c'
+let d: Option<u8> = Option.Some { value: a }    // ERROR: 'value' has type 'Option<i32>', expected 'u8'
+```
+
+An instance method call infers nothing: the type of the receiver is an instantiation, and it fixes the type arguments. A `match` pattern names a struct or a variant without type arguments, as for a type that is not generic.
+
+### Instantiation
+
+A program uses a generic declaration at finitely many instantiations. A program in which a generic function would call itself with ever larger type arguments, as in a function `grow<T>` whose body calls `grow` with an argument of type `Option<T>`, is rejected.
+
+An instantiation of a generic struct or enum may be a [handler](#handlers) for an effect. Whether it is one is decided for the instantiation, with the type arguments substituted into the signatures of its methods.
+
+A generic function and a method of a generic type may carry an [effect clause](#effect-clauses), under the same rules as any other function.
+
+This specification does not say how generic code is compiled. An implementation may compile each instantiation separately or share code between them; the two are not distinguishable by a program.
+
+**Not yet specified.** Type arguments written in expressions, type parameters on methods, generic effects, default type arguments, and bounds other than universes, which would let generic code call methods or use operators on a value of parameter type, are not yet specified.
 
 ## Effects
 
@@ -565,7 +778,7 @@ var count: u8 = 0
 let origin: Point = Point { x: 0, y: 0 }
 ```
 
-With an annotation, the binding has the annotated type, and the initializer must have that type; there is no implicit conversion, only an explicit [cast](#cast-expression). The annotated type must be a primitive type, a C ABI type, or a declared struct or enum. An initializer whose type differs is a compile error:
+With an annotation, the binding has the annotated type, and the initializer must have that type; there is no implicit conversion, only an explicit [cast](#cast-expression). The annotated type must be a primitive type, a C ABI type, a declared struct or enum, or a type parameter in scope; a generic struct or enum is written with its type arguments. An initializer whose type differs is a compile error:
 
 ```hermit
 fn widen(n: i32) -> u64 {
@@ -1014,7 +1227,7 @@ field-init ::=
   identifier ':' expression
 ```
 
-The rules for field initialization order, completeness, and trailing commas are given under [Struct declarations](#struct-declarations).
+The rules for field initialization order, completeness, and trailing commas are given under [Struct declarations](#struct-declarations). A literal of a generic struct names the struct without type arguments; they are inferred, as described under [Inference of type arguments](#inference-of-type-arguments).
 
 ### Enum constructor
 
@@ -1026,7 +1239,7 @@ enum-constructor ::=
   identifier '.' identifier '{' field-init-list ','? '}'
 ```
 
-For a unit variant, no field initializer list is given (`Direction.North`). For a record variant, the field initializer list has the same form as a struct literal (`Shape.Circle { radius: 5 }`).
+For a unit variant, no field initializer list is given (`Direction.North`). For a record variant, the field initializer list has the same form as a struct literal (`Shape.Circle { radius: 5 }`). A constructor of a generic enum names the enum without type arguments; they are inferred, as described under [Inference of type arguments](#inference-of-type-arguments).
 
 ## Standard Library
 
@@ -1060,7 +1273,7 @@ module-path ::=
   module-path '.' identifier
 
 function-decl ::=
-  'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
+  'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
 
 parameter-list ::=
   parameter
@@ -1086,7 +1299,7 @@ operation-decl ::=
   'fn' identifier '(' parameter-list? ')' return-type?
 
 struct-decl ::=
-  'struct' identifier universe-annotation? '{' field-list? method-decl* '}'
+  'struct' identifier type-params? universe-annotation? '{' field-list? method-decl* '}'
 
 universe-annotation ::=
   ':' kind
@@ -1103,7 +1316,7 @@ field-decl ::=
   identifier ':' type-ref
 
 enum-decl ::=
-  'enum' identifier universe-annotation? '{' variant-decl-list? method-decl* '}'
+  'enum' identifier type-params? universe-annotation? '{' variant-decl-list? method-decl* '}'
 
 variant-decl-list ::=
   variant-decl
@@ -1127,10 +1340,34 @@ instance-method-decl ::=
 receiver ::= (one of)
   '&self'  '&!self'
 
+type-params ::=
+  '<' type-param-list ','? '>'
+
+type-param-list ::=
+  type-param
+  type-param-list ',' type-param
+
+type-param ::=
+  identifier universe-bound?
+
+universe-bound ::=
+  ':' bound
+
+bound ::= (one of)
+  Free Affine
+
 type-ref ::=
   primitive-type
   c-abi-type
   identifier
+  identifier type-args
+
+type-args ::=
+  '<' type-arg-list '>'
+
+type-arg-list ::=
+  type-ref
+  type-arg-list ',' type-ref
 
 primitive-type ::= (one of)
   bool

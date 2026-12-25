@@ -1,0 +1,73 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: universe bounds pass
+//
+// A bound says which types a type parameter accepts and what the body may
+// do with a value of that type.
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+struct Token : Affine {
+  id: i32,
+}
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+// Unbounded: accepts any type, and moves the value exactly once.
+fn id<T>(x: T) -> T {
+  return x
+}
+
+// Affine: the value may be dropped.
+fn unwrap_or<T: Affine>(o: Option<T>, fallback: T) -> T {
+  match o {
+    None           => { return fallback }
+    Some { value } => { return value }
+  }
+}
+
+fn discard<T: Affine>(x: T) {
+  drop(x)
+}
+
+// Free: the value may be copied.
+fn both<T: Free>(x: T) -> Pair<T, T> {
+  return Pair { first: x, second: x }
+}
+
+fn main() {
+  // A Free type satisfies every bound.
+  assert(id(1) == 1)
+  assert(unwrap_or(Option.None, 2) == 2)
+  let b = both(3)
+  assert(b.first + b.second == 6)
+
+  // An Affine type satisfies no bound and the Affine bound.
+  let t = id(Token { id: 4 })
+  let u = unwrap_or(Option.Some { value: t }, Token { id: 0 })
+  discard(u)
+
+  // A Linear type satisfies only an unbounded parameter.
+  let h = id(Handle { fd: 5 })
+  let o = Option.Some { value: h }
+  match o {
+    None           => { }
+    Some { value } => { assert(close(value) == 5) }
+  }
+  print("universe bounds pass\n")
+}

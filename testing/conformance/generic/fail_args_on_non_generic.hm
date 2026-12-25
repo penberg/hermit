@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'Point' is not generic and takes no type arguments
+// CHECK: exit=1
+
+struct Point {
+  x: i32,
+}
+
+fn x_of(p: Point<i32>) -> i32 {
+  return 0
+}
+
+fn main() {
+}

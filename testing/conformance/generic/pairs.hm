@@ -1,0 +1,14 @@
+// RUN: %hc -E %s >/dev/null
+
+import option
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn first_or<A: Affine, B: Affine>(p: Pair<Option<A>, B>, fallback: A) -> A {
+  match p {
+    Pair { first, .. } => { return or_else(first, fallback) }
+  }
+}

@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot construct a value of type parameter 'T'
+// CHECK: exit=1
+
+fn make<T: Free>(like: T) -> T {
+  return T { x: 1 }
+}
+
+fn main() {
+}

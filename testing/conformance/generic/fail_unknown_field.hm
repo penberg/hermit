@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'Pair' has no field 'third'
+// CHECK: exit=1
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn main() {
+  let p = Pair { first: 1, second: 2, third: 3 }
+}

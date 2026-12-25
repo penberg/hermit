@@ -5,6 +5,13 @@
 #include <stdio.h>
 
 #define MAX_IDENT_LEN 64
+/*
+ * A type or function name. An instantiation of a generic declaration is
+ * named by its declaration and its type arguments, as in `Pair<u8,Option<bool>>`,
+ * so these names are longer than an identifier.
+ */
+#define MAX_TYPE_NAME 256
+#define MAX_TYPE_PARAMS 8
 #define MAX_IMPORT_LEN 256
 /*
  * Headroom for mangled local names ("<ident>__l<id>") so two shadowed
@@ -63,7 +70,25 @@ enum primitive_type {
 
 struct type_ref {
 	enum primitive_type primitive;
-	char struct_name[MAX_IDENT_LEN];
+	char struct_name[MAX_TYPE_NAME];
+};
+
+/* Ordered by strictness: a type takes the strictest universe among its fields. */
+enum universe {
+	UNIV_FREE,
+	UNIV_AFFINE,
+	UNIV_LINEAR,
+};
+
+/*
+ * A type parameter of a generic declaration. The bound is the strictest
+ * universe a type argument may have; an unbounded parameter is Linear.
+ */
+struct type_param {
+	char name[MAX_IDENT_LEN];
+	enum universe bound;
+	int line;
+	int column;
 };
 
 /* ======================================================================== */
@@ -101,7 +126,7 @@ enum expression_type {
 };
 
 struct ident_expression {
-	char name[MAX_IDENT_LEN];
+	char name[MAX_TYPE_NAME];
 };
 
 struct string_expression {
@@ -145,13 +170,13 @@ struct field_init {
 };
 
 struct struct_literal_expression {
-	char type_name[MAX_IDENT_LEN];
+	char type_name[MAX_TYPE_NAME];
 	int nr_fields;
 	struct field_init fields[MAX_FIELDS];
 };
 
 struct enum_constructor_expression {
-	char enum_name[MAX_IDENT_LEN];
+	char enum_name[MAX_TYPE_NAME];
 	char variant_name[MAX_IDENT_LEN];
 	int nr_fields;
 	struct field_init fields[MAX_FIELDS];
@@ -241,7 +266,7 @@ struct field_binding {
 };
 
 struct match_arm {
-	char variant_name[MAX_IDENT_LEN];
+	char variant_name[MAX_TYPE_NAME];
 	bool has_bindings;
 	bool has_rest;
 	int nr_bindings;
@@ -304,7 +329,7 @@ struct effect_ref {
 };
 
 struct function_decl {
-	char name[MAX_IDENT_LEN];
+	char name[MAX_TYPE_NAME];
 	char path[256];
 	int line;
 	int column;
@@ -316,7 +341,19 @@ struct function_decl {
 	struct statement *body;
 	bool has_self;
 	bool self_mut;
-	char self_type[MAX_IDENT_LEN];
+	char self_type[MAX_TYPE_NAME];
+	/* A generic function has type parameters and is never emitted itself. */
+	int nr_type_params;
+	struct type_param type_params[MAX_TYPE_PARAMS];
+	/* Set on an instantiation of a generic function. */
+	bool is_instance;
+	/*
+	 * Set on an instantiation whose type arguments mention the type
+	 * parameters of the generic declaration `scope`. It exists only while
+	 * that declaration is checked, and has no body.
+	 */
+	const void *scope;
+	bool checked;
 };
 
 struct function_decl *function_decl__new(void);
@@ -325,6 +362,8 @@ void function_decl__delete(struct function_decl *f);
 struct field_decl {
 	char name[MAX_IDENT_LEN];
 	struct type_ref type;
+	int line;
+	int column;
 };
 
 /*
@@ -344,19 +383,28 @@ enum type_kind {
 	TYPE_KIND_ENUM,
 };
 
-/* Ordered by strictness: a type takes the strictest universe among its fields. */
-enum universe {
-	UNIV_FREE,
-	UNIV_AFFINE,
-	UNIV_LINEAR,
-};
-
 struct type_decl {
-	char name[MAX_IDENT_LEN];
+	char name[MAX_TYPE_NAME];
 	char path[256];
+	int line;
+	int column;
 	enum type_kind kind;
 	enum universe universe;
 	bool universe_explicit;
+	/* A generic type has type parameters and is never emitted itself. */
+	int nr_type_params;
+	struct type_param type_params[MAX_TYPE_PARAMS];
+	/* The generic declaration this type instantiates, if it is an instantiation. */
+	struct type_decl *generic;
+	/* Stands for a type parameter while its generic declaration is checked. */
+	bool is_param;
+	/*
+	 * Set on a type parameter, and on an instantiation whose type arguments
+	 * mention one: the generic declaration it belongs to. Such a type exists
+	 * only while that declaration is checked.
+	 */
+	const void *scope;
+	bool checked;
 	int nr_variants;
 	struct variant_decl variants[MAX_VARIANTS];
 	int nr_methods;
@@ -411,6 +459,47 @@ void module__add_effect(struct module *mod, struct effect_decl *e);
 struct effect_decl *module__lookup_effect(struct module *mod, const char *name);
 
 bool type_ref__equal(const struct type_ref *a, const struct type_ref *b);
+/* The name of a type as written in source, without spaces. */
+const char *type_ref__name(const struct type_ref *ty);
+/* The inverse of type_ref__name. */
+struct type_ref type_ref__from_name(const char *name);
+
+/* ======================================================================== */
+/* Generics                                                                 */
+/* ======================================================================== */
+
+/*
+ * Splits `Base<A,B<C>>` into `Base` and its top-level type arguments.
+ * Returns false if `name` has no type arguments.
+ */
+bool type_name__split(const char *name, char *base,
+                      char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME], int *nr_args);
+/* How deeply type arguments nest in `name`: 0 for `Point`, 2 for `A<B<C>>`. */
+int type_name__depth(const char *name);
+/* Whether the identifier `ident` occurs in the type name `name`. */
+bool type_name__mentions(const char *name, const char *ident);
+/*
+ * Replaces each type parameter in `src` with the name of its type argument.
+ * Returns false if the result does not fit.
+ */
+bool type_name__subst(char *dst, size_t size, const char *src,
+                      const struct type_param *params, const struct type_ref *args, int n);
+struct type_ref type_ref__subst(const struct type_ref *ty, const struct type_param *params,
+                                const struct type_ref *args, int n);
+/*
+ * A copy of `f` with its type parameters replaced by `args`, in its
+ * signature and, if `with_body`, in a copy of its body.
+ */
+struct function_decl *function_decl__instantiate(const struct function_decl *f,
+                                                 const struct type_param *params,
+                                                 const struct type_ref *args, int n,
+                                                 bool with_body);
+/*
+ * Run after checking. Removes the generic declarations, leaving their
+ * instantiations under names that are C identifiers, and orders the types
+ * so that each is defined before a type that holds it.
+ */
+void lower_generics(struct module *mod);
 bool function_decl__has_effect(const struct function_decl *f, const char *name);
 /* Built-in effects are provided by the host to `main` and pass no handler. */
 bool effect_is_builtin(const char *name);
