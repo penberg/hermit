@@ -52,8 +52,8 @@ void module__add_import(struct module *mod, const char *name)
 	if (!mod->imports) {
 		error("out of memory");
 	}
-	strncpy(mod->imports[mod->nr_imports].name, name, MAX_IDENT_LEN - 1);
-	mod->imports[mod->nr_imports].name[MAX_IDENT_LEN - 1] = '\0';
+	strncpy(mod->imports[mod->nr_imports].name, name, sizeof(mod->imports[0].name) - 1);
+	mod->imports[mod->nr_imports].name[sizeof(mod->imports[0].name) - 1] = '\0';
 	mod->nr_imports++;
 }
 

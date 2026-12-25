@@ -1,0 +1,9 @@
+// RUN: ( %hc %S/../fail_cycle.hm -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: circular import detected
+// CHECK: exit=1
+
+import cycle.one
+
+fn two() -> i32 {
+  return 2
+}

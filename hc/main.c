@@ -11,6 +11,9 @@
 
 static const char *program;
 
+/* The directory of the entry module. Imports are resolved against it. */
+static char root_dir[PATH_MAX];
+
 _Noreturn void error(const char *fmt, ...)
 {
 	va_list args;
@@ -139,20 +142,23 @@ static bool try_import_candidate(const char *dir,
 	return true;
 }
 
-static bool resolve_import_path(const char *from_module_path,
-                                const char *import_name,
+/*
+ * `import a.b.c` names the file a/b/c.hm under the directory of the entry
+ * module, whichever module the import appears in.
+ */
+static bool resolve_import_path(const char *import_name,
                                 char *out_path,
                                 size_t out_size)
 {
-	char dirbuf[PATH_MAX];
-	strncpy(dirbuf, from_module_path, sizeof(dirbuf) - 1);
-	dirbuf[sizeof(dirbuf) - 1] = '\0';
-	char *dir = dirname(dirbuf);
-
-	if (try_import_candidate(dir, import_name, ".hm", out_path, out_size)) {
-		return true;
+	char relative[MAX_IMPORT_LEN];
+	strncpy(relative, import_name, sizeof(relative) - 1);
+	relative[sizeof(relative) - 1] = '\0';
+	for (char *p = relative; *p; p++) {
+		if (*p == '.') {
+			*p = '/';
+		}
 	}
-	return false;
+	return try_import_candidate(root_dir, relative, ".hm", out_path, out_size);
 }
 
 static bool module_has_function(struct module *mod, const char *name)
@@ -229,7 +235,7 @@ static void load_module_recursive(const char *path,
 
 	for (int i = 0; i < mod->nr_imports; i++) {
 		char import_path[PATH_MAX];
-		if (!resolve_import_path(mod->path, mod->imports[i].name, import_path, sizeof(import_path))) {
+		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
 		}
 		load_module_recursive(import_path, amalgamated, loaded, loading);
@@ -334,6 +340,13 @@ int main(int argc, char *argv[])
 	struct module *mod = module__new();
 	struct string_list loaded = {0};
 	struct string_list loading = {0};
+
+	char resolved_input[PATH_MAX];
+	if (!realpath(input_file, resolved_input)) {
+		error("failed to open input file: %s", input_file);
+	}
+	strncpy(root_dir, dirname(resolved_input), sizeof(root_dir) - 1);
+	root_dir[sizeof(root_dir) - 1] = '\0';
 
 	load_module_recursive(input_file, mod, &loaded, &loading);
 	strncpy(mod->path, input_file, sizeof(mod->path) - 1);

@@ -179,10 +179,18 @@ An import declaration brings another module into the current module's scope. It 
 
 ```
 import-decl ::=
-  'import' identifier
+  'import' module-path
+
+module-path ::=
+  identifier
+  module-path '.' identifier
 ```
 
-The imported name is resolved to a sibling source file `name.hm`. Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit.
+A module path names a source file relative to the _root directory_ of the program, which is the directory that holds the entry module. Each identifier but the last names a directory, and the last names the file: `import geometry` resolves to `geometry.hm` in the root directory, and `import compiler.parser` resolves to `compiler/parser.hm`. Every module of a program resolves its imports against the same root directory, whatever directory the importing module is in.
+
+Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit. The declarations of all modules share one namespace, so two modules of a program may not declare a function, a type, or an effect with the same name. A module is merged after the modules it imports, and a module that is imported more than once is merged once. A cycle of imports is a compile error.
+
+**Not yet specified.** Namespaces, visibility of declarations, and importing from outside the root directory are not yet specified.
 
 The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types listed under [C ABI types](#c-abi-types) into scope.
 
@@ -1023,7 +1031,11 @@ module-decl ::=
   effect-decl
 
 import-decl ::=
-  'import' identifier
+  'import' module-path
+
+module-path ::=
+  identifier
+  module-path '.' identifier
 
 function-decl ::=
   'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
