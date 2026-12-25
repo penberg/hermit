@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #define MAX_IDENT_LEN 64
+#define MAX_IMPORT_LEN 256
 /*
  * Headroom for mangled local names ("<ident>__l<id>") so two shadowed
  * bindings with long source names don't collide after snprintf truncation.
@@ -384,7 +385,7 @@ struct function_decl *effect_decl__lookup_operation(struct effect_decl *e, const
 
 /* `name` is the dotted module name as written, such as `compiler.parse`. */
 struct import_decl {
-	char name[256];
+	char name[MAX_IMPORT_LEN];
 };
 
 struct module {

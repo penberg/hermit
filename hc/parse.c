@@ -2401,7 +2401,7 @@ struct module *parse(struct stream *stream)
 				parse_error(&parser, &import_name, "expected module name after import");
 			}
 			/* `import a.b.c` names the module in a/b/c.hm. */
-			char dotted[256];
+			char dotted[MAX_IMPORT_LEN];
 			if (strlen(import_name.value) >= sizeof(dotted)) {
 				parse_error(&parser, &import_name, "module name is too long");
 			}

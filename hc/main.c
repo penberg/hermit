@@ -150,7 +150,7 @@ static bool resolve_import_path(const char *import_name,
                                 char *out_path,
                                 size_t out_size)
 {
-	char relative[256];
+	char relative[MAX_IMPORT_LEN];
 	strncpy(relative, import_name, sizeof(relative) - 1);
 	relative[sizeof(relative) - 1] = '\0';
 	for (char *p = relative; *p; p++) {
@@ -346,6 +346,7 @@ int main(int argc, char *argv[])
 		error("failed to open input file: %s", input_file);
 	}
 	strncpy(root_dir, dirname(resolved_input), sizeof(root_dir) - 1);
+	root_dir[sizeof(root_dir) - 1] = '\0';
 
 	load_module_recursive(input_file, mod, &loaded, &loading);
 	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
