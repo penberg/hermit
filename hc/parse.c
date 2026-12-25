@@ -2396,7 +2396,8 @@ struct module *parse(struct stream *stream)
 			struct token import_name;
 			struct token maybe_semi;
 
-			if (!parser_next(&parser, &import_name) || import_name.type != TOKEN_IDENT) {
+			if (!parser_next(&parser, &import_name) || import_name.type != TOKEN_IDENT ||
+			    is_reserved_ident(import_name.value)) {
 				parse_error(&parser, &import_name, "expected module name after import");
 			}
 			/* `import a.b.c` names the module in a/b/c.hm. */
