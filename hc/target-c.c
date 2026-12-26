@@ -227,26 +227,36 @@ static bool function_is_method(struct function_decl *func)
  * local of the same name, so inside any function the handler in effect for
  * `E` is always reachable as `E__h`.
  */
-static void emit_handler_params(struct function_decl *func, bool *first, FILE *out)
+static void emit_handler_params(struct function_decl *func, struct module *mod,
+                                bool *first, FILE *out)
 {
 	for (int i = 0; i < func->nr_effects; i++) {
 		const char *effect = func->effects[i].name;
+		struct effect_decl *e = module__lookup_effect(mod, effect);
+		if (e && e->intrinsic[0]) {
+			continue;
+		}
 		fprintf(out, "%sconst %s__handler *%s__h", *first ? "" : ", ", effect, effect);
 		*first = false;
 	}
 }
 
 /* The handler arguments a call to `callee` passes, matching emit_handler_params. */
-static void emit_handler_args(struct function_decl *callee, bool *first, FILE *out)
+static void emit_handler_args(struct function_decl *callee, struct module *mod,
+                              bool *first, FILE *out)
 {
 	for (int i = 0; i < callee->nr_effects; i++) {
 		const char *effect = callee->effects[i].name;
+		struct effect_decl *e = module__lookup_effect(mod, effect);
+		if (e && e->intrinsic[0]) {
+			continue;
+		}
 		fprintf(out, "%s%s__h", *first ? "" : ", ", effect);
 		*first = false;
 	}
 }
 
-static void emit_function_signature(struct function_decl *func, FILE *out)
+static void emit_function_signature(struct function_decl *func, struct module *mod, FILE *out)
 {
 	bool is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
 
@@ -267,7 +277,7 @@ static void emit_function_signature(struct function_decl *func, FILE *out)
 	} else {
 		fprintf(out, "%s %s(", type_ref_c_name(&func->return_type), func->name);
 	}
-	emit_handler_params(func, &first, out);
+	emit_handler_params(func, mod, &first, out);
 	for (int i = 0; i < func->nr_params; i++) {
 		fprintf(out, "%s%s %s", first ? "" : ", ",
 		        type_ref_c_name(&func->params[i].type),
@@ -474,7 +484,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 			if (m && !m->has_self) {
 				bool first = true;
 				fprintf(out, "%s__%s(", t->name, method_name);
-				emit_handler_args(m, &first, out);
+				emit_handler_args(m, ctx->mod, &first, out);
 				for (int i = 0; i < expr->call_expression.argc; i++) {
 					fprintf(out, "%s", first ? "" : ", ");
 					emit_expression(expr->call_expression.args[i], ctx, out);
@@ -540,7 +550,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		fprintf(out, "})[0]");
 	}
 	bool first = false;
-	emit_handler_args(m, &first, out);
+	emit_handler_args(m, ctx->mod, &first, out);
 	for (int i = 0; i < expr->call_expression.argc; i++) {
 		fprintf(out, ", ");
 		emit_expression(expr->call_expression.args[i], ctx, out);
@@ -643,7 +653,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				f = module__lookup_function(ctx->mod, callee->ident_expression.name);
 			}
 			if (f) {
-				emit_handler_args(f, &first, out);
+				emit_handler_args(f, ctx->mod, &first, out);
 			}
 			for (int i = 0; i < expr->call_expression.argc; i++) {
 				fprintf(out, "%s", first ? "" : ", ");
@@ -1185,11 +1195,22 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 	}
 }
 
+static void emit_intrinsic_body(struct function_decl *func, FILE *out)
+{
+	(void)out;
+	error("unknown compiler intrinsic '%s'", func->intrinsic);
+}
+
 static void emit_function(struct function_decl *func, struct module *mod, FILE *out)
 {
-	emit_function_signature(func, out);
+	emit_function_signature(func, mod, out);
 	fprintf(out, "\n");
 	fprintf(out, "{\n");
+	if (func->intrinsic[0]) {
+		emit_intrinsic_body(func, out);
+		fprintf(out, "}\n\n");
+		return;
+	}
 
 	struct emit_ctx ctx = { .mod = mod, .nr_locals = 0, .next_local_id = 0 };
 	ctx.is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
@@ -1347,6 +1368,9 @@ void emit_module(struct module *mod, FILE *out)
 
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
+		if (t->intrinsic[0]) {
+			continue;
+		}
 		if (t->kind == TYPE_KIND_ENUM) {
 			emit_enum_decl(t, out);
 		} else {
@@ -1355,24 +1379,30 @@ void emit_module(struct module *mod, FILE *out)
 	}
 
 	for (int i = 0; i < mod->nr_effects; i++) {
+		if (mod->effects[i]->intrinsic[0]) {
+			continue;
+		}
 		emit_effect_decl(mod->effects[i], out);
 	}
 
 	/* Forward-declare top-level functions and methods. */
 	for (int i = 0; i < mod->nr_functions; i++) {
-		emit_function_signature(mod->functions[i], out);
+		emit_function_signature(mod->functions[i], mod, out);
 		fprintf(out, ";\n");
 	}
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		for (int j = 0; j < t->nr_methods; j++) {
-			emit_function_signature(t->methods[j], out);
+			emit_function_signature(t->methods[j], mod, out);
 			fprintf(out, ";\n");
 		}
 	}
 	fprintf(out, "\n");
 
 	for (int i = 0; i < mod->nr_effects; i++) {
+		if (mod->effects[i]->intrinsic[0]) {
+			continue;
+		}
 		for (int j = 0; j < mod->nr_types; j++) {
 			if (type_decl__handles(mod->types[j], mod->effects[i])) {
 				emit_handler_thunks(mod->effects[i], mod->types[j], out);

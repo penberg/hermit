@@ -1497,6 +1497,10 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 		check_error(c, expr->line, expr->column,
 		            "cannot construct a value of type parameter '%s'", t->name);
 	}
+	if (t && t->intrinsic[0]) {
+		check_error(c, expr->line, expr->column,
+		            "cannot construct opaque intrinsic type '%s' with a struct literal", t->name);
+	}
 	if (!t || t->nr_type_params == 0) {
 		check_field_inits(c, NULL, t && t->kind == TYPE_KIND_STRUCT ? &t->variants[0] : NULL,
 		                  lit->fields, lit->nr_fields, lit->type_name);
@@ -1847,6 +1851,10 @@ static void check_match(struct checker *c, struct match_statement *m)
 	if (subject_decl && subject_decl->is_param) {
 		check_error(c, m->subject->line, m->subject->column,
 		            "cannot match on a value of type parameter '%s'", subject_decl->name);
+	}
+	if (subject_decl && subject_decl->intrinsic[0]) {
+		check_error(c, m->subject->line, m->subject->column,
+		            "cannot match on opaque intrinsic type '%s'", subject_decl->name);
 	}
 
 	struct snap pre;
@@ -2311,6 +2319,9 @@ static void check_function(struct checker *c, struct function_decl *func,
 			check_error(c, ref->line, ref->column, "unknown effect '%s'", ref->name);
 		}
 	}
+	if (func->intrinsic[0]) {
+		return;
+	}
 	push_scope(c);
 	if (func->has_self && self_type_name) {
 		struct binding *b = add_binding(c, "self",
@@ -2375,6 +2386,9 @@ static void check_effect_decls(struct checker *c)
 		if (lookup_type(c, e->name)) {
 			error("%s:%d:%d: error: effect '%s' has the same name as a type",
 			      path, e->line, e->column, e->name);
+		}
+		if (e->intrinsic[0]) {
+			continue;
 		}
 		for (int j = 0; j < e->nr_operations; j++) {
 			check_signature_types(c, e->path, e->operations[j]);
