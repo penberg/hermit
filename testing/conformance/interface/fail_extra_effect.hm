@@ -1,0 +1,24 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'UnsafeImpl' does not implement interface 'SafeOp' (required by type parameter 'S' of 'go'): no matching method for 'run'
+// CHECK: exit=1
+//
+// A concrete method cannot require an effect not declared by the interface.
+
+interface SafeOp {
+  fn run(&self) -> i32
+}
+
+struct UnsafeImpl {
+  fn run(&self) uses Unsafe -> i32 {
+    let p = RawPtr.from_addr(0)
+    return p.addr() as i32
+  }
+}
+
+fn go<S: Free + SafeOp>(s: S) -> i32 {
+  return s.run()
+}
+
+fn main() {
+  assert(go(UnsafeImpl {}) == 0)
+}

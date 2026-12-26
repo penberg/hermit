@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: uses effect 'Unsafe'
+// CHECK: exit=1
+//
+// Calling an interface method declared `uses Unsafe` requires Unsafe to be available.
+
+interface RawOp {
+  fn peek(&self, addr: usize) uses Unsafe -> usize
+}
+
+fn bad<R: Free + RawOp>(r: R) -> usize {
+  return r.peek(0)
+}
+
+fn main() {
+}

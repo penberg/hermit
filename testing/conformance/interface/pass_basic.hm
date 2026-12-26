@@ -1,0 +1,65 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: interface basic pass
+
+interface Counter {
+  fn get(&self) -> i32
+  fn bump(&!self, delta: i32) -> i32
+}
+
+struct Simple {
+  n: i32,
+
+  fn get(&self) -> i32 {
+    return self.n
+  }
+
+  fn bump(&!self, delta: i32) -> i32 {
+    self.n = self.n + delta
+    return self.n
+  }
+
+  // Extra methods are allowed.
+  fn doubled(&self) -> i32 {
+    return self.n * 2
+  }
+}
+
+struct Scaled {
+  n: i32,
+  scale: i32,
+
+  fn get(&self) -> i32 {
+    return self.n
+  }
+
+  fn bump(&!self, delta: i32) -> i32 {
+    self.n = self.n + delta * self.scale
+    return self.n
+  }
+}
+
+fn read_value<T: Free + Counter>(c: T) -> i32 {
+  return c.get()
+}
+
+fn step_twice<T: Affine + Counter>(c: T, step: i32) -> i32 {
+  var m = c
+  let a = m.bump(step)
+  let b = m.bump(step)
+  return a + b + m.get()
+}
+
+fn main() {
+  let s = Simple { n: 10 }
+  assert(read_value(s) == 10)
+  assert(s.doubled() == 20)
+  // 13 + 16 + 16 = 45
+  assert(step_twice(s, 3) == 45)
+
+  let sc = Scaled { n: 1, scale: 10 }
+  assert(read_value(sc) == 1)
+  // 21 + 41 + 41 = 103
+  assert(step_twice(sc, 2) == 103)
+
+  print("interface basic pass\n")
+}

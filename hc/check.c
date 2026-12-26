@@ -292,6 +292,46 @@ static void check_bound(struct checker *c, const char *arg_name, enum universe u
 	}
 }
 
+/* A type argument must implement every interface bound on its type parameter. */
+static void check_interface_bounds(struct checker *c, const char *arg_name,
+                                   struct type_decl *arg_decl,
+                                   const struct type_param *param, const char *base)
+{
+	for (int i = 0; i < param->nr_interfaces; i++) {
+		struct interface_decl *iface = module__lookup_interface(c->mod, param->interfaces[i]);
+		if (!iface) {
+			continue;
+		}
+		if (!arg_decl) {
+			check_error(c, c->line, c->column,
+			            "type argument '%s' does not implement interface '%s' (required by type parameter '%s' of '%s'): primitive and C ABI types have no methods",
+			            arg_name, iface->name, param->name, base);
+		}
+		if (arg_decl->is_param) {
+			if (!type_decl__implements(arg_decl, iface)) {
+				check_error(c, c->line, c->column,
+				            "type argument '%s' does not implement interface '%s' (required by type parameter '%s' of '%s')",
+				            arg_name, iface->name, param->name, base);
+			}
+			continue;
+		}
+		char missing[512] = "";
+		for (int j = 0; j < iface->nr_methods; j++) {
+			struct function_decl *im = iface->methods[j];
+			if (!type_decl__interface_method(arg_decl, im)) {
+				size_t len = strlen(missing);
+				snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
+				         len ? ", " : "", im->name);
+			}
+		}
+		if (missing[0]) {
+			check_error(c, c->line, c->column,
+			            "type argument '%s' does not implement interface '%s' (required by type parameter '%s' of '%s'): no matching method for %s",
+			            arg_name, iface->name, param->name, base, missing);
+		}
+	}
+}
+
 /*
  * Resolves the type arguments of the instantiation `name` of the generic
  * declaration `base`. Each must be a type, and no stricter than the bound
@@ -315,11 +355,15 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 	*abstract = false;
 	for (int i = 0; i < nr_args; i++) {
 		enum universe u = UNIV_FREE;
+		struct type_decl *d = NULL;
 		args[i] = type_ref__from_name(arg_names[i]);
 		if (args[i].primitive == TYPE_STRUCT) {
-			struct type_decl *d = lookup_type(c, arg_names[i]);
+			d = lookup_type(c, arg_names[i]);
 			if (!d && module__lookup_effect(c->mod, arg_names[i])) {
 				check_error(c, c->line, c->column, "effect '%s' is not a type", arg_names[i]);
+			}
+			if (!d && module__lookup_interface(c->mod, arg_names[i])) {
+				check_error(c, c->line, c->column, "interface '%s' is not a type", arg_names[i]);
 			}
 			if (!d) {
 				check_error(c, c->line, c->column, "unknown type '%s' in the type arguments of '%s'",
@@ -336,6 +380,7 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 			}
 		}
 		check_bound(c, arg_names[i], u, &params[i], base);
+		check_interface_bounds(c, arg_names[i], d, &params[i], base);
 	}
 }
 
@@ -1294,9 +1339,55 @@ static void check_field_inits(struct checker *c, struct inference *inf, struct v
 	operands_end(c, &ops);
 }
 
+/* Checks that an argument to an interface method matches its parameter type. */
+static void check_interface_arg(struct checker *c, const struct type_ref *slot,
+                                const struct type_ref *actual, struct expression *arg)
+{
+	if (actual->primitive == TYPE_UNKNOWN || actual->primitive == TYPE_VOID) {
+		return;
+	}
+	if (actual->primitive == TYPE_INT_LITERAL) {
+		if (slot->primitive == TYPE_BOOL || slot->primitive == TYPE_STRUCT) {
+			check_error(c, arg->line, arg->column,
+			            "expected a value of type '%s', found an integer",
+			            type_ref_name(slot));
+		}
+		unsigned long long max;
+		bool is_unsigned;
+		if (!integer_type_range(slot->primitive, &max, &is_unsigned)) {
+			return;
+		}
+		bool negated = arg->type == EXPR_UNARY &&
+		               strcmp(arg->unary_expression.op, "-") == 0 &&
+		               arg->unary_expression.operand->type == EXPR_INTEGER;
+		if (negated && is_unsigned) {
+			check_error(c, arg->line, arg->column,
+			            "expected a value of unsigned type '%s', found a negative integer",
+			            type_ref_name(slot));
+		}
+		if (negated && arg->unary_expression.operand->integer_expression.value > max + 1) {
+			check_error(c, arg->line, arg->column,
+			            "integer literal -%llu does not fit '%s'",
+			            arg->unary_expression.operand->integer_expression.value,
+			            type_ref_name(slot));
+		}
+		if (arg->type == EXPR_INTEGER && arg->integer_expression.value > max) {
+			check_error(c, arg->line, arg->column,
+			            "integer literal %llu does not fit '%s'",
+			            arg->integer_expression.value, type_ref_name(slot));
+		}
+		return;
+	}
+	if (!type_ref__equal(slot, actual)) {
+		check_error(c, arg->line, arg->column,
+		            "expected a value of type '%s', found '%s'",
+		            type_ref_name(slot), type_ref_name(actual));
+	}
+}
+
 /* The same for the arguments of a call to `fn`, which may be unknown. */
 static void check_args(struct checker *c, struct inference *inf, struct function_decl *fn,
-                       struct expression *call)
+                       struct expression *call, bool strict_types)
 {
 	struct operands ops;
 	operands_begin(c, &ops, call->call_expression.argc);
@@ -1326,6 +1417,9 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 				infer_operand(c, inf, pattern, &arg_type, arg);
 			} else if (pattern) {
 				check_param_slot(c, pattern, &arg_type, arg);
+				if (strict_types) {
+					check_interface_arg(c, pattern, &arg_type, arg);
+				}
 			}
 		}
 	}
@@ -1351,7 +1445,7 @@ static void check_generic_call(struct checker *c, struct expression *call, const
 	if (expected && fn->return_type.primitive != TYPE_VOID) {
 		infer_unify(c, &inf, &fn->return_type, expected, NULL);
 	}
-	check_args(c, &inf, fn, call);
+	check_args(c, &inf, fn, call, false);
 	infer_finish(c, &inf, base, call, name);
 }
 
@@ -1371,7 +1465,7 @@ static struct type_ref check_builtin_call(struct checker *c, struct expression *
 		sig.params[i].type = params[i];
 	}
 	sig.return_type = ret;
-	check_args(c, NULL, &sig, call);
+	check_args(c, NULL, &sig, call, false);
 	return sig.return_type;
 }
 
@@ -1472,6 +1566,84 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
 	}
 }
 
+/*
+ * Looks up a method on a type parameter `param` across all of its interface
+ * bounds. Multiple bounds declaring the same method name must agree on
+ * parameter types, return type, and effects; if one bound guarantees `&self`,
+ * that signature is selected so immutable callers are accepted.
+ */
+static struct function_decl *lookup_param_method(struct checker *c, struct type_decl *param,
+                                                 const char *method_name, bool want_self,
+                                                 int line, int column)
+{
+	struct function_decl *found = NULL;
+	const char *found_iface = NULL;
+	bool saw_wrong_kind = false;
+
+	for (int i = 0; i < param->nr_interfaces; i++) {
+		struct interface_decl *iface = module__lookup_interface(c->mod, param->interfaces[i]);
+		if (!iface) {
+			continue;
+		}
+		struct function_decl *m = interface_decl__lookup_method(iface, method_name);
+		if (!m) {
+			continue;
+		}
+		if (m->has_self != want_self) {
+			saw_wrong_kind = true;
+			continue;
+		}
+		if (!found) {
+			found = m;
+			found_iface = iface->name;
+			continue;
+		}
+		bool same = m->nr_params == found->nr_params &&
+		            type_ref__equal(&m->return_type, &found->return_type) &&
+		            m->nr_effects == found->nr_effects;
+		for (int j = 0; same && j < m->nr_params; j++) {
+			same = type_ref__equal(&m->params[j].type, &found->params[j].type);
+		}
+		for (int j = 0; same && j < m->nr_effects; j++) {
+			same = function_decl__has_effect(found, m->effects[j].name);
+		}
+		if (!same) {
+			check_error(c, line, column,
+			            "method '%s' on type parameter '%s' has conflicting signatures in interfaces '%s' and '%s'",
+			            method_name, param->name, found_iface, iface->name);
+		}
+		if (want_self && found->self_mut && !m->self_mut) {
+			found = m;
+			found_iface = iface->name;
+		}
+	}
+
+	if (!found) {
+		if (param->nr_interfaces == 0) {
+			if (want_self) {
+				check_error(c, line, column,
+				            "a value of type parameter '%s' has no methods", param->name);
+			}
+			check_error(c, line, column,
+			            "type parameter '%s' has no methods", param->name);
+		}
+		if (saw_wrong_kind) {
+			if (want_self) {
+				check_error(c, line, column,
+				            "'%s.%s' is a type method, not an instance method; call it as '%s.%s(...)'",
+				            param->name, method_name, param->name, method_name);
+			}
+			check_error(c, line, column,
+			            "'%s.%s' is an instance method and requires a receiver value",
+			            param->name, method_name);
+		}
+		check_error(c, line, column,
+		            "type parameter '%s' has no %s method '%s' in its interface bounds",
+		            param->name, want_self ? "instance" : "type", method_name);
+	}
+	return found;
+}
+
 static struct type_ref check_call(struct checker *c, struct expression *expr,
                                   const struct type_ref *expected)
 {
@@ -1479,6 +1651,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	struct function_decl *fn = NULL;
 	/* Set once the arguments of a generic call have been checked. */
 	bool args_done = false;
+	bool strict_args = false;
 	bool is_drop = callee->type == EXPR_IDENT &&
 	               strcmp(callee->ident_expression.name, "drop") == 0;
 	char call_name[2 * MAX_TYPE_NAME + 2] = "";
@@ -1494,7 +1667,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		const char *member = callee->field_access_expression.field_name;
 		struct type_decl *recv_type = NULL;
 		struct effect_decl *effect = NULL;
-		if (recv->type == EXPR_IDENT && !lookup_binding(c, recv->ident_expression.name)) {
+		bool recv_is_binding = recv->type == EXPR_IDENT &&
+		                       lookup_binding(c, recv->ident_expression.name) != NULL;
+		if (recv->type == EXPR_IDENT && !recv_is_binding) {
 			if (strcmp(recv->ident_expression.name, "C") == 0) {
 				return check_c_call(c, expr, member);
 			}
@@ -1555,17 +1730,26 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				expr->call_expression.bitcast_to = *expected;
 				return *expected;
 			}
-			check_args(c, NULL, op, expr);
+			check_args(c, NULL, op, expr, false);
 			return op->return_type;
 		}
-		if (recv->type == EXPR_IDENT &&
+		if (recv->type == EXPR_IDENT && !recv_is_binding) {
+			struct interface_decl *iface =
+				module__lookup_interface(c->mod, recv->ident_expression.name);
+			if (iface) {
+				check_error(c, expr->line, expr->column,
+				            "interface '%s' is not a type or effect; call '%s' on a value or type parameter bounded by '%s'",
+				            iface->name, member, iface->name);
+			}
+		}
+		if (recv->type == EXPR_IDENT && !recv_is_binding &&
 		    (recv_type = lookup_type(c, recv->ident_expression.name))) {
 			/* Type method: nothing to check on the receiver side. */
 			if (recv_type->is_param) {
-				check_error(c, expr->line, expr->column,
-				            "type parameter '%s' has no methods", recv_type->name);
-			}
-			if (recv_type->nr_type_params > 0) {
+				fn = lookup_param_method(c, recv_type, member, false,
+				                         expr->line, expr->column);
+				strict_args = true;
+			} else if (recv_type->nr_type_params > 0) {
 				/* The call names the generic type alone; its type
 				 * arguments come from the arguments and the context. */
 				struct function_decl *tm = lookup_method(recv_type, member);
@@ -1581,6 +1765,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				snprintf(recv->ident_expression.name, sizeof(recv->ident_expression.name),
 				         "%s", name);
 				args_done = true;
+				fn = lookup_method(recv_type, member);
+			} else {
+				fn = lookup_method(recv_type, member);
 			}
 		} else {
 			struct type_ref rt = check_method_receiver(c, recv);
@@ -1588,12 +1775,20 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				recv_type = lookup_type(c, rt.struct_name);
 			}
 			if (recv_type && recv_type->is_param) {
-				check_error(c, expr->line, expr->column,
-				            "a value of type parameter '%s' has no methods", recv_type->name);
+				fn = lookup_param_method(c, recv_type, member, true,
+				                         expr->line, expr->column);
+				strict_args = true;
+			} else {
+				fn = lookup_method(recv_type, member);
 			}
 		}
-		fn = lookup_method(recv_type, member);
 		if (fn) {
+			if (strict_args && expr->call_expression.argc != fn->nr_params) {
+				check_error(c, expr->line, expr->column,
+				            "method '%s.%s' takes %d argument(s), but %d given",
+				            recv_type->name, member, fn->nr_params,
+				            expr->call_expression.argc);
+			}
 			if (fn->has_self && fn->self_mut) {
 				check_mut_receiver(c, recv, recv_type->name, member,
 				                   expr->line, expr->column);
@@ -1643,7 +1838,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	}
 
 	if (!args_done) {
-		check_args(c, NULL, fn, expr);
+		check_args(c, NULL, fn, expr, strict_args);
 	}
 
 	if (fn) {
@@ -1673,6 +1868,10 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 	if (t && t->is_param) {
 		check_error(c, expr->line, expr->column,
 		            "cannot construct a value of type parameter '%s'", t->name);
+	}
+	if (!t && module__lookup_interface(c->mod, lit->type_name)) {
+		check_error(c, expr->line, expr->column,
+		            "interface '%s' is not a type and cannot be constructed", lit->type_name);
 	}
 	if (t && t->intrinsic[0]) {
 		check_error(c, expr->line, expr->column,
@@ -2207,6 +2406,10 @@ static void check_with(struct checker *c, struct with_statement *w)
 
 		struct effect_decl *effect = module__lookup_effect(c->mod, h->effect);
 		if (!effect) {
+			if (module__lookup_interface(c->mod, h->effect)) {
+				check_error(c, h->line, h->column,
+				            "'%s' is an interface, not an effect", h->effect);
+			}
 			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
 		}
 		if (effect->intrinsic[0]) {
@@ -2321,7 +2524,7 @@ static void check_with(struct checker *c, struct with_statement *w)
 	c->nr_handled -= w->nr_handlers;
 
 	for (int i = 0; i < w->nr_handlers; i++) {
-		if (is_intrinsic[i] && !used[i]) {
+		if (is_intrinsic[i] && !used[i] && !c->in_instance) {
 			struct handler_binding *h = &w->handlers[i];
 			check_error(c, h->line, h->column,
 			            "unnecessary '%s' in 'with' statement: body performs no '%s' operations",
@@ -2541,6 +2744,10 @@ static void check_function(struct checker *c, struct function_decl *func,
 		struct effect_ref *ref = &func->effects[i];
 		c->effect_used[i] = false;
 		if (!module__lookup_effect(c->mod, ref->name)) {
+			if (module__lookup_interface(c->mod, ref->name)) {
+				check_error(c, ref->line, ref->column,
+				            "'%s' is an interface, not an effect", ref->name);
+			}
 			check_error(c, ref->line, ref->column, "unknown effect '%s'", ref->name);
 		}
 	}
@@ -2565,32 +2772,42 @@ static void check_function(struct checker *c, struct function_decl *func,
 	}
 	pop_scope(c);
 
-	/* An effect clause is exact: it may not name an effect no call requires. */
-	for (int i = 0; i < func->nr_effects; i++) {
-		struct effect_ref *ref = &func->effects[i];
-		if (!c->effect_used[i]) {
-			check_error(c, ref->line, ref->column,
-			            "effect '%s' is named in the effect clause of '%s' but never used; remove it",
-			            ref->name, func->name);
+	/* An effect clause is exact: it may not name an effect no call requires.
+	 * Concrete instantiations are exempt because an interface method's effect
+	 * clause is an upper bound and a concrete implementation may use fewer effects. */
+	if (!c->in_instance) {
+		for (int i = 0; i < func->nr_effects; i++) {
+			struct effect_ref *ref = &func->effects[i];
+			if (!c->effect_used[i]) {
+				check_error(c, ref->line, ref->column,
+				            "effect '%s' is named in the effect clause of '%s' but never used; remove it",
+				            ref->name, func->name);
+			}
 		}
 	}
 }
 
-/* An effect is not a type: its name may not appear as a type reference. */
+/* Neither an effect nor an interface is a type. */
 static void check_not_effect_type(struct checker *c, const char *path,
                                   const struct type_ref *ty, int line, int column)
 {
 	if (ty->primitive != TYPE_STRUCT) {
 		return;
 	}
+	const char *kind = NULL;
 	if (module__lookup_effect(c->mod, ty->struct_name)) {
+		kind = "effect";
+	} else if (module__lookup_interface(c->mod, ty->struct_name)) {
+		kind = "interface";
+	}
+	if (kind) {
 		if (line == 0) {
 			/* Field declarations carry no source position. */
-			error("%s: error: effect '%s' is not a type",
-			      path[0] ? path : c->mod->path, ty->struct_name);
+			error("%s: error: %s '%s' is not a type",
+			      path[0] ? path : c->mod->path, kind, ty->struct_name);
 		}
-		error("%s:%d:%d: error: effect '%s' is not a type",
-		      path[0] ? path : c->mod->path, line, column, ty->struct_name);
+		error("%s:%d:%d: error: %s '%s' is not a type",
+		      path[0] ? path : c->mod->path, line, column, kind, ty->struct_name);
 	}
 }
 
@@ -2641,6 +2858,38 @@ static void check_effect_decls(struct checker *c)
 		}
 		for (int j = 0; j < t->nr_methods; j++) {
 			check_signature_types(c, t->path, t->methods[j]);
+		}
+	}
+}
+
+/* Interfaces share a namespace with types and effects. */
+static void check_interface_decls(struct checker *c)
+{
+	for (int i = 0; i < c->mod->nr_interfaces; i++) {
+		struct interface_decl *iface = c->mod->interfaces[i];
+		const char *path = iface->path[0] ? iface->path : c->mod->path;
+		if (lookup_type(c, iface->name)) {
+			error("%s:%d:%d: error: interface '%s' has the same name as a type",
+			      path, iface->line, iface->column, iface->name);
+		}
+		if (module__lookup_effect(c->mod, iface->name)) {
+			error("%s:%d:%d: error: interface '%s' has the same name as an effect",
+			      path, iface->line, iface->column, iface->name);
+		}
+		for (int j = 0; j < iface->nr_methods; j++) {
+			struct function_decl *m = iface->methods[j];
+			check_signature_types(c, iface->path, m);
+			for (int k = 0; k < m->nr_effects; k++) {
+				struct effect_ref *ref = &m->effects[k];
+				if (!module__lookup_effect(c->mod, ref->name)) {
+					if (module__lookup_interface(c->mod, ref->name)) {
+						error("%s:%d:%d: error: '%s' is an interface, not an effect",
+						      path, ref->line, ref->column, ref->name);
+					}
+					error("%s:%d:%d: error: unknown effect '%s'",
+					      path, ref->line, ref->column, ref->name);
+				}
+			}
 		}
 	}
 }
@@ -2697,12 +2946,38 @@ static void check_type_params(struct checker *c, const struct type_param *params
 			check_error(c, p->line, p->column, "type parameter '%s' has the name of an effect",
 			            p->name);
 		}
+		if (module__lookup_interface(c->mod, p->name)) {
+			check_error(c, p->line, p->column, "type parameter '%s' has the name of an interface",
+			            p->name);
+		}
 		for (int j = 0; j < c->mod->nr_types; j++) {
 			struct type_decl *t = c->mod->types[j];
 			if (!t->scope && strcmp(t->name, p->name) == 0) {
 				check_error(c, p->line, p->column, "type parameter '%s' has the name of a type",
 				            p->name);
 			}
+		}
+		for (int k = 0; k < p->nr_interfaces; k++) {
+			const char *bname = p->interfaces[k];
+			if (module__lookup_interface(c->mod, bname)) {
+				continue;
+			}
+			if (module__lookup_effect(c->mod, bname)) {
+				check_error(c, p->interface_lines[k], p->interface_columns[k],
+				            "effect '%s' is not an interface; only 'Free', 'Affine', and interfaces may bound a type parameter",
+				            bname);
+			}
+			for (int j = 0; j < c->mod->nr_types; j++) {
+				struct type_decl *t = c->mod->types[j];
+				if (!t->scope && strcmp(t->name, bname) == 0) {
+					check_error(c, p->interface_lines[k], p->interface_columns[k],
+					            "type '%s' is not an interface; only 'Free', 'Affine', and interfaces may bound a type parameter",
+					            bname);
+				}
+			}
+			check_error(c, p->interface_lines[k], p->interface_columns[k],
+			            "unknown interface '%s' in bound of type parameter '%s'",
+			            bname, p->name);
 		}
 	}
 }
@@ -2724,6 +2999,11 @@ static void enter_generic(struct checker *c, const void *decl, const char *path,
 		t->is_param = true;
 		t->universe = params[i].bound;
 		t->universe_explicit = true;
+		t->nr_interfaces = params[i].nr_interfaces;
+		for (int k = 0; k < params[i].nr_interfaces; k++) {
+			snprintf(t->interfaces[k], sizeof(t->interfaces[k]), "%s",
+			         params[i].interfaces[k]);
+		}
 		t->scope = decl;
 		module__add_type(c->mod, t);
 	}
@@ -2842,6 +3122,18 @@ static void check_declared_types(struct checker *c)
 			check_type_ref(c, &op->return_type, op->line, op->column);
 		}
 	}
+	for (int i = 0; i < c->mod->nr_interfaces; i++) {
+		struct interface_decl *iface = c->mod->interfaces[i];
+		c->path = iface->path[0] ? iface->path : c->mod->path;
+		for (int j = 0; j < iface->nr_methods; j++) {
+			struct function_decl *m = iface->methods[j];
+			for (int k = 0; k < m->nr_params; k++) {
+				check_type_ref(c, &m->params[k].type, m->params[k].line,
+				               m->params[k].column);
+			}
+			check_type_ref(c, &m->return_type, m->line, m->column);
+		}
+	}
 }
 
 void check_module(struct module *mod)
@@ -2859,8 +3151,9 @@ void check_module(struct module *mod)
 		check_type_params(&c, f->type_params, f->nr_type_params);
 	}
 	c.path = mod->path;
-	finalize_universes(&c);
 	check_effect_decls(&c);
+	check_interface_decls(&c);
+	finalize_universes(&c);
 	check_declared_types(&c);
 
 	/* Generic declarations first, each once and whether or not it is used. */

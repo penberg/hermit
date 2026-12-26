@@ -1,0 +1,23 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'TypeOnly' does not implement interface 'Counter' (required by type parameter 'T' of 'read'): no matching method for 'get'
+// CHECK: exit=1
+//
+// A type method does not satisfy an instance method requirement.
+
+interface Counter {
+  fn get(&self) -> i32
+}
+
+struct TypeOnly {
+  fn get() -> i32 {
+    return 1
+  }
+}
+
+fn read<T: Free + Counter>(c: T) -> i32 {
+  return c.get()
+}
+
+fn main() {
+  assert(read(TypeOnly {}) == 1)
+}

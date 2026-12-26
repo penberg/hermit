@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: effect 'Clock' is not an interface
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+fn bad<T: Clock>(x: T) -> T {
+  return x
+}
+
+fn main() {
+}

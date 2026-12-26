@@ -1,0 +1,21 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'Wrong' does not implement interface 'Adder' (required by type parameter 'A' of 'run'): no matching method for 'add'
+// CHECK: exit=1
+
+interface Adder {
+  fn add(&self, n: i32) -> i32
+}
+
+struct Wrong {
+  fn add(&self, n: u64) -> u64 {
+    return n
+  }
+}
+
+fn run<A: Free + Adder>(a: A) -> i32 {
+  return a.add(1)
+}
+
+fn main() {
+  assert(run(Wrong {}) == 1)
+}
