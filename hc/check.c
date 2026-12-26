@@ -193,6 +193,7 @@ static bool integer_type_range(enum primitive_type primitive,
 	}
 }
 
+static struct type_ref struct_type_ref(const char *name);
 static struct type_decl *instantiate_type(struct checker *c, const char *name);
 static struct function_decl *instantiate_function(struct checker *c, const char *name);
 
@@ -773,7 +774,22 @@ struct inference {
 	struct expression *literals[MAX_OPERANDS];
 	int literal_param[MAX_OPERANDS];
 	int nr_literals;
+	/* Whether the expected type leaves this parameter to an integer literal. */
+	bool literal_expected[MAX_TYPE_PARAMS];
 };
+
+/*
+ * Stands in an expected type for a type parameter that only integer
+ * literals have had so far: an operand that determines the type parameter
+ * is free to, and one that does not takes the default of a literal, i32.
+ * No type has this name.
+ */
+#define LITERAL_HOLE "?"
+
+static bool is_literal_hole(const struct type_ref *ty)
+{
+	return ty->primitive == TYPE_STRUCT && strcmp(ty->struct_name, LITERAL_HOLE) == 0;
+}
 
 static void infer_init(struct inference *inf, const char *what,
                        const struct type_param *params, int n)
@@ -811,6 +827,14 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 	}
 	int idx = infer_param_index(inf, pattern->struct_name);
 	if (idx >= 0) {
+		if (is_literal_hole(actual)) {
+			inf->literal_expected[idx] = true;
+			return true;
+		}
+		if (actual->primitive == TYPE_STRUCT && strstr(actual->struct_name, LITERAL_HOLE)) {
+			/* A type that is still open somewhere determines nothing. */
+			return true;
+		}
 		if (actual->primitive == TYPE_INT_LITERAL) {
 			/* A literal has no type of its own and determines nothing. */
 			if (at && inf->nr_literals < MAX_OPERANDS) {
@@ -873,27 +897,26 @@ static void infer_operand(struct checker *c, struct inference *inf, const struct
 
 /*
  * The type the declaration expects of an operand, once every type parameter
- * it mentions is determined. Until then it determines nothing.
+ * it mentions is determined. Until then it determines nothing. With
+ * `literal_holes`, a type parameter that only integer literals have had so
+ * far is left open in the expected type, for the operand to determine.
  */
 static bool infer_expected(struct inference *inf, const struct type_ref *pattern,
-                           bool default_literals, struct type_ref *out)
+                           bool literal_holes, struct type_ref *out)
 {
-	if (pattern->primitive == TYPE_STRUCT) {
-		for (int i = 0; i < inf->n; i++) {
-			if (inf->bound[i] ||
-			    !type_name__mentions(pattern->struct_name, inf->params[i].name)) {
-				continue;
-			}
-			if (!default_literals || !inf->has_literal[i]) {
-				return false;
-			}
-			/* Only an integer literal has had this type so far, and
-			 * nothing else determined it: it is an i32. */
-			inf->args[i] = primitive_type_ref(TYPE_I32);
-			inf->bound[i] = true;
+	struct type_ref args[MAX_TYPE_PARAMS];
+	for (int i = 0; i < inf->n; i++) {
+		args[i] = inf->args[i];
+		if (inf->bound[i] || pattern->primitive != TYPE_STRUCT ||
+		    !type_name__mentions(pattern->struct_name, inf->params[i].name)) {
+			continue;
 		}
+		if (!literal_holes || (!inf->has_literal[i] && !inf->literal_expected[i])) {
+			return false;
+		}
+		args[i] = struct_type_ref(LITERAL_HOLE);
 	}
-	*out = type_ref__subst(pattern, inf->params, inf->args, inf->n);
+	*out = type_ref__subst(pattern, inf->params, args, inf->n);
 	return true;
 }
 
@@ -968,7 +991,7 @@ static void infer_finish(struct checker *c, struct inference *inf, const char *b
 {
 	for (int i = 0; i < inf->n; i++) {
 		if (!inf->bound[i]) {
-			if (!inf->has_literal[i]) {
+			if (!inf->has_literal[i] && !inf->literal_expected[i]) {
 				check_error(c, at->line, at->column,
 				            "cannot infer type parameter '%s' of '%s'; add a type annotation to the binding that receives this value",
 				            inf->params[i].name, inf->what);
