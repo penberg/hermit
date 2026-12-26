@@ -393,6 +393,7 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "enum") == 0 ||
 	       strcmp(name, "match") == 0 ||
 	       strcmp(name, "effect") == 0 ||
+	       strcmp(name, "interface") == 0 ||
 	       strcmp(name, "uses") == 0 ||
 	       strcmp(name, "with") == 0 ||
 	       strcmp(name, "as") == 0 ||
@@ -619,22 +620,60 @@ static int parse_type_params(struct parser *parser, struct type_param *out)
 			parse_error(parser, NULL, "expected ',' or '>' in type parameters");
 		}
 		if (token_is_op(&sep, ":")) {
-			struct token kind;
-			if (!parser_next(parser, &kind) || kind.type != TOKEN_IDENT) {
-				parse_error(parser, &kind, "expected 'Free' or 'Affine' after ':'");
-			}
-			if (strcmp(kind.value, "Free") == 0) {
-				p->bound = UNIV_FREE;
-			} else if (strcmp(kind.value, "Affine") == 0) {
-				p->bound = UNIV_AFFINE;
-			} else if (strcmp(kind.value, "Linear") == 0) {
-				parse_error(parser, &kind,
-				            "a type parameter without a bound already accepts a Linear type; remove ': Linear'");
-			} else {
-				parse_error(parser, &kind, "expected 'Free' or 'Affine' after ':'");
-			}
-			if (!parser_next(parser, &sep)) {
-				parse_error(parser, NULL, "expected ',' or '>' in type parameters");
+			bool saw_universe = false;
+			while (1) {
+				struct token bound;
+				enum primitive_type bprim;
+				if (!parser_next(parser, &bound) || bound.type != TOKEN_IDENT ||
+				    is_reserved_ident(bound.value)) {
+					parse_error(parser, &bound,
+					            "expected 'Free', 'Affine', or interface name in bound");
+				}
+				if (token_to_primitive_type(&bound, &bprim) ||
+				    strcmp(bound.value, "C") == 0) {
+					parse_error(parser, &bound,
+					            "a built-in type cannot be used as a bound");
+				}
+				if (strcmp(bound.value, "Free") == 0) {
+					if (saw_universe) {
+						parse_error(parser, &bound,
+						            "duplicate universe bound on type parameter");
+					}
+					p->bound = UNIV_FREE;
+					saw_universe = true;
+				} else if (strcmp(bound.value, "Affine") == 0) {
+					if (saw_universe) {
+						parse_error(parser, &bound,
+						            "duplicate universe bound on type parameter");
+					}
+					p->bound = UNIV_AFFINE;
+					saw_universe = true;
+				} else if (strcmp(bound.value, "Linear") == 0) {
+					parse_error(parser, &bound,
+					            "a type parameter without a bound already accepts a Linear type; remove ': Linear'");
+				} else {
+					for (int i = 0; i < p->nr_interfaces; i++) {
+						if (strcmp(p->interfaces[i], bound.value) == 0) {
+							parse_error(parser, &bound,
+							            "duplicate interface bound on type parameter");
+						}
+					}
+					if (p->nr_interfaces >= MAX_INTERFACE_BOUNDS) {
+						parse_error(parser, &bound,
+						            "too many interface bounds on type parameter");
+					}
+					strcpy(p->interfaces[p->nr_interfaces], bound.value);
+					p->interface_lines[p->nr_interfaces] = bound.line;
+					p->interface_columns[p->nr_interfaces] = bound.column;
+					p->nr_interfaces++;
+				}
+				if (!parser_next(parser, &sep)) {
+					parse_error(parser, NULL,
+					            "expected '+', ',', or '>' in type parameters");
+				}
+				if (!token_is_op(&sep, "+")) {
+					break;
+				}
 			}
 		}
 		if (token_is_op(&sep, ">")) {
@@ -2319,6 +2358,143 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 	return e;
 }
 
+/*
+ * interface-decl ::= 'interface' identifier '{' interface-method-decl+ '}'
+ * interface-method-decl ::=
+ *   'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type?
+ *   'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
+ */
+static struct interface_decl *parse_interface_decl(struct parser *parser)
+{
+	struct interface_decl *iface = interface_decl__new();
+
+	struct token name;
+	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT || is_reserved_ident(name.value)) {
+		parse_error(parser, &name, "expected interface name");
+	}
+	strncpy(iface->name, name.value, MAX_IDENT_LEN - 1);
+	iface->name[MAX_IDENT_LEN - 1] = '\0';
+	iface->line = name.line;
+	iface->column = name.column;
+
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
+		parse_error(parser, &open, "expected '{' after interface name");
+	}
+
+	while (1) {
+		struct token tok;
+		if (!parser_next(parser, &tok) || tok.type == TOKEN_EOF) {
+			parse_error(parser, &tok, "expected method or '}'");
+		}
+		if (token_is_op(&tok, "}")) {
+			break;
+		}
+		if (!token_is_ident(&tok, "fn")) {
+			parse_error(parser, &tok, "expected 'fn' to start an interface method");
+		}
+
+		struct function_decl *m = function_decl__new();
+		m->return_type.primitive = TYPE_VOID;
+
+		struct token m_name;
+		if (!parser_next(parser, &m_name) || m_name.type != TOKEN_IDENT ||
+		    is_reserved_ident(m_name.value)) {
+			parse_error(parser, &m_name, "expected method name");
+		}
+		strncpy(m->name, m_name.value, MAX_IDENT_LEN - 1);
+		m->name[MAX_IDENT_LEN - 1] = '\0';
+		m->line = m_name.line;
+		m->column = m_name.column;
+		if (interface_decl__lookup_method(iface, m->name)) {
+			parse_error(parser, &m_name, "duplicate method name in interface");
+		}
+
+		struct token open_paren;
+		if (!parser_next(parser, &open_paren)) {
+			parse_error(parser, NULL, "expected '('");
+		}
+		if (token_is_op(&open_paren, "<")) {
+			parse_error(parser, &open_paren,
+			            "an interface method declares no type parameters");
+		}
+		if (!token_is_op(&open_paren, "(")) {
+			parse_error(parser, &open_paren, "expected '('");
+		}
+
+		struct token peek;
+		if (!parser_peek(parser, &peek)) {
+			parse_error(parser, NULL, "expected ')' or parameter");
+		}
+
+		bool params_consumed = false;
+		if (token_is_op(&peek, "&")) {
+			parser_next(parser, &peek);
+			struct token maybe_bang;
+			if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
+				parser_next(parser, &maybe_bang);
+				m->self_mut = true;
+			}
+			const char *expected_after = m->self_mut ? "expected 'self' after '&!'"
+			                                         : "expected 'self' after '&'";
+			struct token self_tok;
+			if (!parser_next(parser, &self_tok) || self_tok.type != TOKEN_IDENT ||
+			    strcmp(self_tok.value, "self") != 0) {
+				parse_error(parser, &self_tok, expected_after);
+			}
+			m->has_self = true;
+
+			struct token after;
+			if (!parser_next(parser, &after)) {
+				parse_error(parser, NULL, "expected ')' or ',' after receiver");
+			}
+			if (token_is_op(&after, ")")) {
+				params_consumed = true;
+			} else if (!token_is_op(&after, ",")) {
+				parse_error(parser, &after, "expected ',' or ')' after receiver");
+			}
+		} else if (token_is_op(&peek, ")")) {
+			parser_next(parser, &peek);
+			params_consumed = true;
+		}
+
+		if (!params_consumed) {
+			parse_param_list(parser, m);
+		}
+
+		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
+			parse_effect_clause(parser, m);
+		}
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "-")) {
+			struct token dash;
+			struct token gt;
+			parser_next(parser, &dash);
+			if (!parser_next(parser, &gt) || !token_is_op(&gt, ">")) {
+				parse_error(parser, &gt, "expected '>' after '-' in return type");
+			}
+			m->return_type = parse_type_annotation(parser);
+		}
+
+		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
+			parse_error(parser, &peek,
+			            "an interface method effect clause must appear before the return type");
+		}
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {
+			parse_error(parser, &peek, "an interface method has no body");
+		}
+
+		if (iface->nr_methods >= MAX_METHODS) {
+			parse_error(parser, &m_name, "too many methods in interface");
+		}
+		iface->methods[iface->nr_methods++] = m;
+	}
+
+	if (iface->nr_methods == 0) {
+		parse_error(parser, &name, "interface must declare at least one method");
+	}
+	return iface;
+}
+
 static void parse_universe_annotation(struct parser *parser, struct type_decl *t)
 {
 	struct token peek;
@@ -2690,6 +2866,15 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 				      stream->path, e->line, e->column, e->name);
 			}
 			module__add_effect(mod, e);
+			continue;
+		}
+		if (token_is_ident(&token, "interface")) {
+			struct interface_decl *iface = parse_interface_decl(&parser);
+			if (module__lookup_interface(mod, iface->name)) {
+				error("%s:%d:%d: error: duplicate interface '%s'",
+				      stream->path, iface->line, iface->column, iface->name);
+			}
+			module__add_interface(mod, iface);
 			continue;
 		}
 		if (token_is_ident(&token, "import")) {
