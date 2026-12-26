@@ -1217,7 +1217,7 @@ A struct literal constructs a struct value of a named type:
 
 ```
 struct-literal ::=
-  identifier '{' field-init-list ','? '}'
+  identifier '{' field-init-list? ','? '}'
 
 field-init-list ::=
   field-init
@@ -1545,7 +1545,7 @@ enum-constructor ::=
   identifier '.' identifier '{' field-init-list ','? '}'
 
 struct-literal ::=
-  identifier '{' field-init-list ','? '}'
+  identifier '{' field-init-list? ','? '}'
 
 field-init-list ::=
   field-init
