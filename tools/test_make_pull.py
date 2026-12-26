@@ -119,6 +119,37 @@ class TestCommitMessageValidation(unittest.TestCase):
         self.assertTrue(any("verified" in e.lower() for e in errs), errs)
 
 
+class TestPRTitleValidation(unittest.TestCase):
+    def test_plain_title_passes_without_area_prefix(self) -> None:
+        self.assertEqual(
+            make_pull.validate_pr_title("Add support for interfaces and interface bounds"),
+            [],
+        )
+
+    def test_area_prefixed_title_is_allowed_but_not_required(self) -> None:
+        self.assertEqual(make_pull.validate_pr_title("Docs: Add notes"), [])
+
+    def test_lowercase_title_rejected(self) -> None:
+        errs = make_pull.validate_pr_title("add support for interfaces")
+        self.assertTrue(any("capitalized" in e for e in errs), errs)
+
+    def test_trailing_period_rejected(self) -> None:
+        errs = make_pull.validate_pr_title("Add support for interfaces.")
+        self.assertTrue(any("period" in e for e in errs), errs)
+
+    def test_too_long_title_rejected(self) -> None:
+        errs = make_pull.validate_pr_title("A" * 73)
+        self.assertTrue(any("max 72" in e for e in errs), errs)
+
+    def test_wip_title_rejected(self) -> None:
+        errs = make_pull.validate_pr_title("WIP: Add support")
+        self.assertTrue(any("forbidden prefix" in e for e in errs), errs)
+
+    def test_empty_title_rejected(self) -> None:
+        errs = make_pull.validate_pr_title("")
+        self.assertTrue(any("empty" in e for e in errs), errs)
+
+
 class TestCommitDiffValidation(unittest.TestCase):
     def test_nfc_mixing_hc_and_conformance_fails(self) -> None:
         errs = make_pull.validate_commit_diff(
@@ -264,7 +295,7 @@ class TestCLIEndToEnd(unittest.TestCase):
                     "--base",
                     "main",
                     "--title",
-                    "docs: Add notes",
+                    "Add notes",
                     "--body-file",
                     str(body_path),
                 ],
