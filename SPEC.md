@@ -998,9 +998,12 @@ handler-list ::=
 
 handler-binding ::=
   identifier '=' identifier
+  identifier
 ```
 
-In each `handler-binding`, the first identifier names a declared effect `E`. The second identifier names the _handler binding_: a `let` or `var` binding, a function parameter, or a `match` payload binding that is in scope. The name `self` is not permitted. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+In each `handler-binding` of the form `E = b`, the first identifier names a declared effect `E`, and the second names the _handler binding_: a `let` or `var` binding, a function parameter, or a `match` payload binding that is in scope. The name `self` is not permitted. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+
+The bare form `E` (with no `= binding`) is used for prelude intrinsic capability effects (such as `Unsafe`), making the capability available for the duration of the block with zero runtime cost. Using the bare form for a regular effect, or supplying `= b` for an intrinsic effect, is a compile error. A bare intrinsic capability in `with` is exact: it is a compile error if the capability is already available (via `uses` or an enclosing `with`), or if the block performs no operation that requires it.
 
 If any method that implements an operation of `E` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
 
@@ -1455,6 +1458,7 @@ handler-list ::=
 
 handler-binding ::=
   identifier '=' identifier
+  identifier
 
 return-stmt ::=
   'return' expression?

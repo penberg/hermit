@@ -86,6 +86,7 @@ struct checker {
 	bool effect_used[MAX_EFFECTS];
 	/* Effects handled by the `with` statements enclosing the current point. */
 	const char *handled[MAX_HANDLED];
+	bool handled_used[MAX_HANDLED];
 	int nr_handled;
 	/* The generic declaration being checked, if any. Its type parameters,
 	 * and the types that mention them, are visible only meanwhile. */
@@ -757,6 +758,7 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 {
 	for (int i = c->nr_handled - 1; i >= 0; i--) {
 		if (strcmp(c->handled[i], effect) == 0) {
+			c->handled_used[i] = true;
 			return;
 		}
 	}
@@ -765,6 +767,17 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 			c->effect_used[i] = true;
 			return;
 		}
+	}
+	struct effect_decl *decl = module__lookup_effect(c->mod, effect);
+	if (decl && decl->intrinsic[0]) {
+		if (c->is_main) {
+			check_error(c, line, column,
+			            "%s '%s' uses effect '%s', which is not available in 'main'; wrap it in 'with %s { ... }'",
+			            what, name, effect, effect);
+		}
+		check_error(c, line, column,
+		            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or wrap it in 'with %s { ... }'",
+		            what, name, effect, c->func->name, effect, effect);
 	}
 	if (c->is_main) {
 		check_error(c, line, column,
@@ -2023,6 +2036,7 @@ static void check_while(struct checker *c, struct statement *stmt)
 static void check_with(struct checker *c, struct with_statement *w)
 {
 	struct binding *bindings[MAX_EFFECTS];
+	bool is_intrinsic[MAX_EFFECTS] = {0};
 
 	for (int i = 0; i < w->nr_handlers; i++) {
 		struct handler_binding *h = &w->handlers[i];
@@ -2030,6 +2044,35 @@ static void check_with(struct checker *c, struct with_statement *w)
 		struct effect_decl *effect = module__lookup_effect(c->mod, h->effect);
 		if (!effect) {
 			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
+		}
+		if (effect->intrinsic[0]) {
+			if (h->binding[0] != '\0') {
+				check_error(c, h->line, h->column,
+				            "intrinsic effect '%s' takes no handler; write 'with %s { ... }'",
+				            effect->name, effect->name);
+			}
+			for (int j = c->nr_handled - 1; j >= 0; j--) {
+				if (strcmp(c->handled[j], effect->name) == 0) {
+					check_error(c, h->line, h->column,
+					            "redundant '%s' in 'with' statement: '%s' is already available here",
+					            effect->name, effect->name);
+				}
+			}
+			for (int j = 0; j < c->func->nr_effects; j++) {
+				if (strcmp(c->func->effects[j].name, effect->name) == 0) {
+					check_error(c, h->line, h->column,
+					            "redundant '%s' in 'with' statement: '%s' already has 'uses %s'",
+					            effect->name, c->func->name, effect->name);
+				}
+			}
+			bindings[i] = NULL;
+			is_intrinsic[i] = true;
+			continue;
+		}
+		if (h->binding[0] == '\0') {
+			check_error(c, h->line, h->column,
+			            "effect '%s' requires a handler; write 'with %s = ...'",
+			            effect->name, effect->name);
 		}
 
 		struct binding *b = lookup_binding(c, h->binding);
@@ -2087,9 +2130,14 @@ static void check_with(struct checker *c, struct with_statement *w)
 	if (c->nr_handled + w->nr_handlers > MAX_HANDLED) {
 		error("'with' statements nested too deeply");
 	}
+	int base = c->nr_handled;
 	for (int i = 0; i < w->nr_handlers; i++) {
-		bindings[i]->handling++;
-		c->handled[c->nr_handled++] = w->handlers[i].effect;
+		if (bindings[i]) {
+			bindings[i]->handling++;
+		}
+		int slot = c->nr_handled++;
+		c->handled_used[slot] = false;
+		c->handled[slot] = w->handlers[i].effect;
 	}
 
 	push_scope(c);
@@ -2099,10 +2147,23 @@ static void check_with(struct checker *c, struct with_statement *w)
 	}
 	pop_scope(c);
 
+	bool used[MAX_EFFECTS] = {0};
 	for (int i = 0; i < w->nr_handlers; i++) {
-		bindings[i]->handling--;
+		used[i] = c->handled_used[base + i];
+		if (bindings[i]) {
+			bindings[i]->handling--;
+		}
 	}
 	c->nr_handled -= w->nr_handlers;
+
+	for (int i = 0; i < w->nr_handlers; i++) {
+		if (is_intrinsic[i] && !used[i]) {
+			struct handler_binding *h = &w->handlers[i];
+			check_error(c, h->line, h->column,
+			            "unnecessary '%s' in 'with' statement: body performs no '%s' operations",
+			            h->effect, h->effect);
+		}
+	}
 }
 
 static void check_not_effect_type(struct checker *c, const char *path,

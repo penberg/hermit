@@ -1146,6 +1146,9 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		for (int i = 0; i < w->nr_handlers; i++) {
 			struct handler_binding *h = &w->handlers[i];
 			struct effect_decl *e = module__lookup_effect(ctx->mod, h->effect);
+			if (e && e->intrinsic[0]) {
+				continue;
+			}
 			struct symbol *sym = ctx__lookup(ctx, h->binding);
 			if (!e || !sym || sym->type.primitive != TYPE_STRUCT) {
 				error("cannot resolve handler '%s' for effect '%s'", h->binding, h->effect);

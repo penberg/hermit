@@ -1706,14 +1706,20 @@ static struct statement *parse_with_statement(struct parser *parser)
 		    is_reserved_ident(effect.value)) {
 			parse_error(parser, &effect, "expected effect name after 'with'");
 		}
-		struct token eq;
-		if (!parser_next(parser, &eq) || !token_is_op(&eq, "=")) {
-			parse_error(parser, &eq, "expected '=' after effect name");
-		}
-		struct token binding;
-		if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
-		    is_reserved_ident(binding.value)) {
-			parse_error(parser, &binding, "expected handler binding name after '='");
+		char binding_name[MAX_IDENT_LEN] = "";
+		struct token peek;
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "=")) {
+			parser_next(parser, &peek);
+			struct token binding;
+			if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
+			    is_reserved_ident(binding.value)) {
+				parse_error(parser, &binding, "expected handler binding name after '='");
+			}
+			strncpy(binding_name, binding.value, MAX_IDENT_LEN - 1);
+			binding_name[MAX_IDENT_LEN - 1] = '\0';
+		} else if (!parser_peek(parser, &peek) ||
+		           (!token_is_op(&peek, ",") && !token_is_op(&peek, "{"))) {
+			parse_error(parser, &peek, "expected '=' after effect name");
 		}
 		if (w->nr_handlers >= MAX_EFFECTS) {
 			parse_error(parser, &effect, "too many effects in 'with' statement");
@@ -1726,7 +1732,7 @@ static struct statement *parse_with_statement(struct parser *parser)
 		struct handler_binding *h = &w->handlers[w->nr_handlers++];
 		strncpy(h->effect, effect.value, MAX_IDENT_LEN - 1);
 		h->effect[MAX_IDENT_LEN - 1] = '\0';
-		strncpy(h->binding, binding.value, MAX_IDENT_LEN - 1);
+		strncpy(h->binding, binding_name, MAX_IDENT_LEN - 1);
 		h->binding[MAX_IDENT_LEN - 1] = '\0';
 		h->line = effect.line;
 		h->column = effect.column;
