@@ -1,0 +1,35 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: weekend
+// CHECK: weekday
+// CHECK: ok
+
+enum Day {
+  Mon,
+  Tue,
+  Sat,
+  Sun,
+}
+
+fn is_weekend(d: Day) -> bool {
+  match d {
+    Sat => { return true }
+    Sun => { return true }
+    _ => { return false }
+  }
+}
+
+fn main() {
+  if is_weekend(Day.Sun) {
+    print("weekend\n")
+  }
+  if !is_weekend(Day.Tue) {
+    print("weekday\n")
+  }
+  // A wildcard may be the only arm.
+  var n = 0
+  match Day.Mon {
+    _ => { n = 1 }
+  }
+  assert(n == 1)
+  print("ok\n")
+}

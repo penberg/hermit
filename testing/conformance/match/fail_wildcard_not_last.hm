@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: the wildcard arm '_' must be the last arm of the match
+// CHECK: exit=1
+
+enum Light {
+  Red,
+  Green,
+}
+
+fn main() {
+  match Light.Red {
+    _ => { }
+    Green => { }
+  }
+}
