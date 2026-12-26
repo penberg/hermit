@@ -721,6 +721,9 @@ void lower_generics(struct module *mod)
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		rename_name(&l, t->name, sizeof(t->name));
+		for (int k = 0; k < t->nr_type_args; k++) {
+			rename_type(&l, &t->type_args[k]);
+		}
 		for (int v = 0; v < t->nr_variants; v++) {
 			for (int f = 0; f < t->variants[v].nr_fields; f++) {
 				rename_type(&l, &t->variants[v].fields[f].type);
