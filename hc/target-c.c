@@ -320,6 +320,20 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 	if (recv->type == EXPR_IDENT) {
 		/* Value symbols shadow type and effect names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
+		if (!sym && strcmp(recv->ident_expression.name, "C") == 0) {
+			struct type_ref out = {0};
+			if (strcmp(method_name, "malloc") == 0 ||
+			    strcmp(method_name, "aligned_alloc") == 0 ||
+			    strcmp(method_name, "realloc") == 0) {
+				out.primitive = TYPE_STRUCT;
+				snprintf(out.struct_name, sizeof(out.struct_name), "RawPtr");
+				return out;
+			}
+			if (strcmp(method_name, "free") == 0) {
+				out.primitive = TYPE_VOID;
+				return out;
+			}
+		}
 		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
@@ -604,6 +618,37 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	if (recv->type == EXPR_IDENT) {
 		/* Value symbols shadow type and effect names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
+		if (!sym && strcmp(recv->ident_expression.name, "C") == 0) {
+			if (strcmp(method_name, "malloc") == 0) {
+				fprintf(out, "malloc(");
+				emit_expression(expr->call_expression.args[0], ctx, out);
+				fprintf(out, ")");
+				return;
+			}
+			if (strcmp(method_name, "aligned_alloc") == 0) {
+				fprintf(out, "aligned_alloc(");
+				emit_expression(expr->call_expression.args[0], ctx, out);
+				fprintf(out, ", ");
+				emit_expression(expr->call_expression.args[1], ctx, out);
+				fprintf(out, ")");
+				return;
+			}
+			if (strcmp(method_name, "realloc") == 0) {
+				fprintf(out, "realloc(");
+				emit_expression(expr->call_expression.args[0], ctx, out);
+				fprintf(out, ", ");
+				emit_expression(expr->call_expression.args[1], ctx, out);
+				fprintf(out, ")");
+				return;
+			}
+			if (strcmp(method_name, "free") == 0) {
+				fprintf(out, "free(");
+				emit_expression(expr->call_expression.args[0], ctx, out);
+				fprintf(out, ")");
+				return;
+			}
+			error("unknown C operation: %s", method_name);
+		}
 		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);

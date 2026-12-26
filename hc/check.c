@@ -1353,6 +1353,60 @@ static void check_generic_call(struct checker *c, struct expression *call, const
 	infer_finish(c, &inf, base, call, name);
 }
 
+static struct type_ref check_builtin_call(struct checker *c, struct expression *call,
+                                          const char *name, const struct type_ref *params,
+                                          int nr_params, struct type_ref ret)
+{
+	if (call->call_expression.argc != nr_params) {
+		check_error(c, call->line, call->column,
+		            "'%s' takes %d argument(s), but %d given",
+		            name, nr_params, call->call_expression.argc);
+	}
+	struct function_decl sig = {0};
+	snprintf(sig.name, sizeof(sig.name), "%s", name);
+	sig.nr_params = nr_params;
+	for (int i = 0; i < nr_params; i++) {
+		sig.params[i].type = params[i];
+	}
+	sig.return_type = ret;
+	check_args(c, NULL, &sig, call);
+	return sig.return_type;
+}
+
+static struct type_ref check_c_call(struct checker *c, struct expression *expr, const char *member)
+{
+	if (!c->func || !c->func->import_c) {
+		check_error(c, expr->line, expr->column, "C operations require 'import C'");
+	}
+	struct type_ref rawptr = struct_type_ref("RawPtr");
+	struct type_ref sizet = primitive_type_ref(TYPE_C_SIZET);
+	if (strcmp(member, "malloc") == 0) {
+		require_effect(c, "Unsafe", expr->line, expr->column,
+		               "call to", "C.malloc");
+		const struct type_ref p[] = { sizet };
+		return check_builtin_call(c, expr, "C.malloc", p, 1, rawptr);
+	}
+	if (strcmp(member, "aligned_alloc") == 0) {
+		require_effect(c, "Unsafe", expr->line, expr->column,
+		               "call to", "C.aligned_alloc");
+		const struct type_ref p[] = { sizet, sizet };
+		return check_builtin_call(c, expr, "C.aligned_alloc", p, 2, rawptr);
+	}
+	if (strcmp(member, "realloc") == 0) {
+		require_effect(c, "Unsafe", expr->line, expr->column,
+		               "call to", "C.realloc");
+		const struct type_ref p[] = { rawptr, sizet };
+		return check_builtin_call(c, expr, "C.realloc", p, 2, rawptr);
+	}
+	if (strcmp(member, "free") == 0) {
+		require_effect(c, "Unsafe", expr->line, expr->column,
+		               "call to", "C.free");
+		const struct type_ref p[] = { rawptr };
+		return check_builtin_call(c, expr, "C.free", p, 1, primitive_type_ref(TYPE_VOID));
+	}
+	check_error(c, expr->line, expr->column, "unknown C operation '%s'", member);
+}
+
 static struct type_ref check_call(struct checker *c, struct expression *expr,
                                   const struct type_ref *expected)
 {
@@ -1376,6 +1430,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		struct type_decl *recv_type = NULL;
 		struct effect_decl *effect = NULL;
 		if (recv->type == EXPR_IDENT && !lookup_binding(c, recv->ident_expression.name)) {
+			if (strcmp(recv->ident_expression.name, "C") == 0) {
+				return check_c_call(c, expr, member);
+			}
 			effect = module__lookup_effect(c->mod, recv->ident_expression.name);
 		}
 		if (effect) {

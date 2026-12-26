@@ -147,6 +147,13 @@ c-abi-name ::= (one of)
 
 C ABI types are intended for interoperability boundaries. Regular Hermit code should prefer the primitive types (`i*`, `u*`, `bool`).
 
+Importing `C` also exposes standard C17 `<stdlib.h>` memory functions directly. Calling any C function requires the `Unsafe` effect:
+
+- `C.malloc(size: C.SizeT) uses Unsafe -> RawPtr` — calls `malloc(size)`.
+- `C.aligned_alloc(align: C.SizeT, size: C.SizeT) uses Unsafe -> RawPtr` — calls `aligned_alloc(align, size)` (`size` must be a multiple of `align`).
+- `C.realloc(ptr: RawPtr, size: C.SizeT) uses Unsafe -> RawPtr` — calls `realloc(ptr, size)`.
+- `C.free(ptr: RawPtr) uses Unsafe` — calls `free(ptr)`.
+
 ## Modules
 
 An Hermit program organizes code into _modules_. A module is a collection of declarations defined in a single source file. A source file has the form:
@@ -193,7 +200,7 @@ Compilation uses an amalgamation strategy: all imported modules are merged into 
 
 **Not yet specified.** Namespaces, visibility of declarations, and importing from outside the root directory are not yet specified.
 
-The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types listed under [C ABI types](#c-abi-types) into scope.
+The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types and memory operations listed under [C ABI types](#c-abi-types) into scope.
 
 Imports whose path begins with `std.` resolve against the bundled standard library (`HERMIT_STD` if set, otherwise `std/` relative to the compiler).
 
