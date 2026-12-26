@@ -402,7 +402,7 @@ class ProgramGenerator:
             if fn.name == "main":
                 lines.append("fn main() {")
             elif fn.name in uses_stdio:
-                lines.append(f"fn {fn.name}() -> u64 / Stdio {{")
+                lines.append(f"fn {fn.name}() uses Stdio -> u64 {{")
             else:
                 lines.append(f"fn {fn.name}() -> u64 {{")
             for stmt in fn.body:

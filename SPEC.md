@@ -200,7 +200,7 @@ A function declaration introduces a named function at module scope. It has the f
 
 ```
 function-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
+  'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
 
 parameter-list ::=
   parameter
@@ -218,7 +218,7 @@ A function takes zero or more parameters. Each parameter must carry a type annot
 A function without a return type returns no value. A call to such a function has no value: it may appear only as an [expression statement](#expression-statement), and using it anywhere a value is required — as an initializer, an operand, an argument, a condition, or the expression of a `return` — is a compile error.
 
 ```hermit
-fn log(code: i32) / Stdio {
+fn log(code: i32) uses Stdio {
   if code == 0 {
     return
   }
@@ -314,10 +314,10 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
+  'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
 
 instance-method-decl ::=
-  'fn' identifier '(' receiver (',' parameter-list)? ')' return-type? effect-clause? block
+  'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
 
 receiver ::= (one of)
   '&self'  '&!self'
@@ -379,7 +379,7 @@ effect Clock {
   fn now() -> u64
 }
 
-fn elapsed(since: u64) -> u64 / Clock {
+fn elapsed(since: u64) uses Clock -> u64 {
   return Clock.now() - since
 }
 
@@ -422,11 +422,11 @@ An effect name shares a namespace with struct and enum names: a module may not d
 
 ### Effect clauses
 
-An _effect clause_ lists the effects a function or method uses. It follows the return type, or the parameter list if there is no return type, and is introduced by `/`:
+An _effect clause_ lists the effects a function or method uses. It follows the parameter list, before the optional return type, and is introduced by `uses`:
 
 ```
 effect-clause ::=
-  '/' effect-list
+  'uses' effect-list
 
 effect-list ::=
   identifier
@@ -438,21 +438,21 @@ Each identifier must name a declared effect or a [built-in effect](#built-in-eff
 For example:
 
 ```hermit
-fn elapsed(since: u64) -> u64 / Clock {
+fn elapsed(since: u64) uses Clock -> u64 {
   return Clock.now() - since
 }
 
-fn sync(dir: Path) -> i32 / Fs, Net {
+fn sync(dir: Path) uses Fs, Net -> i32 {
   return Net.send(Fs.read(dir))
 }
 
-fn report() -> i32 / Stdio {
+fn report() uses Stdio -> i32 {
   print("done\n")
   return 0
 }
 ```
 
-The effect clause is read together with the return type: `elapsed` returns a `u64` and uses `Clock`.
+The effect clause is read together with the signature: `elapsed` takes a `u64`, uses `Clock`, and returns a `u64`.
 
 A call _requires_ an effect `E` if either of the following holds:
 
@@ -1047,7 +1047,7 @@ module-path ::=
   module-path '.' identifier
 
 function-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
+  'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
 
 parameter-list ::=
   parameter
@@ -1060,7 +1060,7 @@ return-type ::=
   '->' type-ref
 
 effect-clause ::=
-  '/' effect-list
+  'uses' effect-list
 
 effect-list ::=
   identifier
@@ -1106,10 +1106,10 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type? effect-clause? block
+  'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
 
 instance-method-decl ::=
-  'fn' identifier '(' receiver (',' parameter-list)? ')' return-type? effect-clause? block
+  'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
 
 receiver ::= (one of)
   '&self'  '&!self'

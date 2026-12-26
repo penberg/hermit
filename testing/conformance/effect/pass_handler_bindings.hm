@@ -22,7 +22,7 @@ struct Box {
   bias: u64,
 }
 
-fn read() -> u64 / Clock {
+fn read() uses Clock -> u64 {
   return Clock.now()
 }
 

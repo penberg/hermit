@@ -392,6 +392,7 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "enum") == 0 ||
 	       strcmp(name, "match") == 0 ||
 	       strcmp(name, "effect") == 0 ||
+	       strcmp(name, "uses") == 0 ||
 	       strcmp(name, "with") == 0 ||
 	       strcmp(name, "as") == 0 ||
 	       strcmp(name, "true") == 0 ||
@@ -1699,17 +1700,17 @@ static struct statement *parse_block(struct parser *parser)
 }
 
 /*
- * effect-clause ::= '/' effect-list
+ * effect-clause ::= 'uses' effect-list
  *
- * Follows the return type, or the parameter list when there is none.
+ * Follows the parameter list and precedes the optional return type.
  */
 static void parse_effect_clause(struct parser *parser, struct function_decl *func)
 {
-	struct token slash;
-	if (!parser_peek(parser, &slash) || !token_is_op(&slash, "/")) {
+	struct token kw;
+	if (!parser_peek(parser, &kw) || !token_is_ident(&kw, "uses")) {
 		return;
 	}
-	parser_next(parser, &slash);
+	parser_next(parser, &kw);
 
 	while (1) {
 		struct token effect;
@@ -1807,6 +1808,16 @@ static struct function_decl *parse_function(struct parser *parser)
 		parser_next(parser, &token);
 	}
 
+	if (strcmp(func->name, "main") == 0 && func->nr_params > 0) {
+		parse_error(parser, &name, "main function cannot have parameters");
+	}
+
+	parse_effect_clause(parser, func);
+	if (strcmp(func->name, "main") == 0 && func->nr_effects > 0) {
+		parse_error(parser, &name,
+		            "main function cannot have an effect clause; every built-in effect is available in it");
+	}
+
 	struct token maybe_arrow;
 	if (!parser_peek(parser, &maybe_arrow)) {
 		parse_error(parser, NULL, "expected '{' or return type");
@@ -1822,16 +1833,12 @@ static struct function_decl *parse_function(struct parser *parser)
 			parse_error(parser, &gt, "expected '>' after '-' in return type");
 		}
 		func->return_type = parse_type_annotation(parser);
-	}
 
-	if (strcmp(func->name, "main") == 0 && func->nr_params > 0) {
-		parse_error(parser, &name, "main function cannot have parameters");
-	}
-
-	parse_effect_clause(parser, func);
-	if (strcmp(func->name, "main") == 0 && func->nr_effects > 0) {
-		parse_error(parser, &name,
-		            "main function cannot have an effect clause; every built-in effect is available in it");
+		struct token after_ret;
+		if (parser_peek(parser, &after_ret) && token_is_ident(&after_ret, "uses")) {
+			parse_error(parser, &after_ret,
+			            "effect clause must appear before return type ('uses ... -> ...')");
+		}
 	}
 
 	parser->fn_returns_value = func->return_type.primitive != TYPE_VOID;
@@ -1954,6 +1961,8 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 		parse_param_list(parser, func);
 	}
 
+	parse_effect_clause(parser, func);
+
 	struct token maybe_arrow;
 	if (!parser_peek(parser, &maybe_arrow)) {
 		parse_error(parser, NULL, "expected '{' or return type");
@@ -1969,9 +1978,13 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 			parse_error(parser, &gt, "expected '>' after '-' in return type");
 		}
 		func->return_type = parse_type_annotation(parser);
-	}
 
-	parse_effect_clause(parser, func);
+		struct token after_ret;
+		if (parser_peek(parser, &after_ret) && token_is_ident(&after_ret, "uses")) {
+			parse_error(parser, &after_ret,
+			            "effect clause must appear before return type ('uses ... -> ...')");
+		}
+	}
 
 	parser->fn_returns_value = func->return_type.primitive != TYPE_VOID;
 	func->body = parse_block(parser);
@@ -2045,6 +2058,9 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 			parse_param_list(parser, op);
 		}
 
+		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
+			parse_error(parser, &peek, "an operation cannot have an effect clause");
+		}
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "-")) {
 			struct token dash;
 			struct token gt;
@@ -2055,7 +2071,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 			op->return_type = parse_type_annotation(parser);
 		}
 
-		if (parser_peek(parser, &peek) && token_is_op(&peek, "/")) {
+		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
 			parse_error(parser, &peek, "an operation cannot have an effect clause");
 		}
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {

@@ -31,12 +31,12 @@ struct Tally {
   }
 }
 
-fn stamp() -> u64 / Clock, Counter {
+fn stamp() uses Clock, Counter -> u64 {
   return Counter.bump(Clock.now())
 }
 
 // The order of an effect clause is not significant.
-fn stamp_twice() -> u64 / Counter, Clock {
+fn stamp_twice() uses Counter, Clock -> u64 {
   stamp()
   return stamp()
 }

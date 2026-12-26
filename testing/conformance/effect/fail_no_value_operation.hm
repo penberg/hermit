@@ -6,7 +6,7 @@ effect Log {
   fn write(code: i32)
 }
 
-fn work() -> i32 / Log {
+fn work() uses Log -> i32 {
   // ERROR: the operation returns no value.
   return Log.write(1)
 }

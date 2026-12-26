@@ -6,19 +6,19 @@
 // 'print' uses the built-in effect Stdio. Every function that calls it
 // names Stdio in its effect clause; 'main' has it without naming it.
 
-fn greet() -> i32 / Stdio {
+fn greet() uses Stdio -> i32 {
   print("from helper\n")
   return 1
 }
 
-fn relay() -> i32 / Stdio {
+fn relay() uses Stdio -> i32 {
   return greet() + 1
 }
 
 struct Logger {
   count: i32,
 
-  fn log(&!self) -> i32 / Stdio {
+  fn log(&!self) uses Stdio -> i32 {
     self.count = self.count + 1
     print("from method\n")
     return self.count

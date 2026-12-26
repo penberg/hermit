@@ -7,7 +7,7 @@ effect Clock {
 }
 
 // ERROR: an effect clause is exact; pure never uses Clock.
-fn pure(x: u64) -> u64 / Clock {
+fn pure(x: u64) uses Clock -> u64 {
   return x + 1
 }
 

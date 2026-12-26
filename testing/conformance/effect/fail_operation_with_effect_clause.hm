@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64 / Stdio
+  fn now() uses Stdio -> u64
 }
 
 fn main() {

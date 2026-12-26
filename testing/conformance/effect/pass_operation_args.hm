@@ -40,7 +40,7 @@ struct Recorder {
   }
 }
 
-fn draw() -> i32 / Canvas {
+fn draw() uses Canvas -> i32 {
   let p = Canvas.plot(Point { x: 2, y: 3 }, 10)
   let o = Canvas.origin()
   return p.x + p.y + o.x + Canvas.area(Shape.Square { side: 4 }) + Canvas.area(Shape.Circle { radius: 1 })
