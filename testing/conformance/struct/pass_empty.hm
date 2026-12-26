@@ -1,0 +1,17 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: empty struct pass
+
+struct Unit {}
+
+struct Token : Linear {}
+
+struct WithMethod {
+  fn answer() -> i32 {
+    return 42
+  }
+}
+
+fn main() {
+  assert(WithMethod.answer() == 42)
+  print("empty struct pass\n")
+}
