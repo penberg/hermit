@@ -2209,8 +2209,9 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			}
 		}
 		struct type_ref lt = check_expr(c, lhs);
-		struct type_ref rt = check_expr_expecting(c, stmt->assign_statement.rhs,
-		                                          lt.primitive == TYPE_STRUCT ? &lt : NULL);
+		const struct type_ref *lhs_expected =
+			(lt.primitive != TYPE_UNKNOWN && lt.primitive != TYPE_VOID) ? &lt : NULL;
+		struct type_ref rt = check_expr_expecting(c, stmt->assign_statement.rhs, lhs_expected);
 		check_param_slot(c, &lt, &rt, stmt->assign_statement.rhs);
 		if (type_moves(c, &rt)) {
 			consume_if_ident(c, stmt->assign_statement.rhs);
