@@ -1,0 +1,23 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: empty struct match pass
+//
+// A struct with no fields may be matched with empty braces; there is
+// nothing to bind and no '..' is required.
+
+struct Unit {
+  fn answer() -> i32 {
+    return 42
+  }
+}
+
+fn check(u: Unit) -> i32 {
+  match u {
+    Unit {} => { return Unit.answer() }
+  }
+}
+
+fn main() {
+  let u = Unit {}
+  assert(check(u) == 42)
+  print("empty struct match pass\n")
+}
