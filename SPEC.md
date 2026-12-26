@@ -1357,9 +1357,9 @@ struct RawPtr = intrinsic("rawptr") {
 - `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
 - `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `addr`) requires no effects; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` require `Unsafe`.
 
-### Allocator effect (`prelude/allocator.hm`)
+### Allocator interface (`prelude/allocator.hm`)
 
-The prelude also brings the fallible memory allocation effect and its result type into scope from `prelude/allocator.hm`:
+The prelude also brings the fallible memory allocation interface and its result type into scope from `prelude/allocator.hm`:
 
 ```hermit
 enum AllocResult {
@@ -1367,22 +1367,22 @@ enum AllocResult {
   OutOfMemory,
 }
 
-effect Allocator {
-  fn alloc(size: usize, align: usize) uses Unsafe -> AllocResult
-  fn realloc(ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
-  fn free(ptr: RawPtr, size: usize, align: usize) uses Unsafe
+interface Allocator {
+  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult
+  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
+  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe
 }
 ```
 
-`Allocator` is a regular user-handleable effect: neither `main` nor any other function has `Allocator` available without an explicit `with Allocator = ...` handler or a `uses Allocator` clause. Because its operations work on untyped `RawPtr` values, calling them also requires `Unsafe`.
+`Allocator` is a structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations, preventing accidental cross-allocator frees. Because `&self` satisfies `&!self` in interface conformance, both stateless allocators (`SystemAllocator` with `&self` methods) and stateful allocators (with `&!self` methods) implement `Allocator`. Because its methods work on untyped `RawPtr` values, calling them directly requires `Unsafe`, while safe data structures encapsulate `with Unsafe { ... }` internally.
 
-- `Allocator.alloc(size, align)` returns `AllocResult.Ok { ptr }` on success or `AllocResult.OutOfMemory` on failure.
-- `Allocator.realloc(ptr, old_size, new_size, align)` resizes a live allocation, preserving `min(old_size, new_size)` bytes. On `AllocResult.OutOfMemory`, `ptr` remains valid and untouched.
-- `Allocator.free(ptr, size, align)` releases a live allocation and is infallible.
+- `alloc(&!self, size, align)` returns `AllocResult.Ok { ptr }` on success or `AllocResult.OutOfMemory` on failure.
+- `realloc(&!self, ptr, old_size, new_size, align)` resizes a live allocation, preserving `min(old_size, new_size)` bytes. On `AllocResult.OutOfMemory`, `ptr` remains valid and untouched.
+- `free(&!self, ptr, size, align)` releases a live allocation and is infallible.
 
 ### Standard library modules
 
-- `std.alloc` — provides `SystemAllocator`, a stateless struct handler for `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
+- `std.alloc` — provides `SystemAllocator`, a stateless implementation of `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
 
 ## Appendix: Grammar
 
