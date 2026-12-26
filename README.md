@@ -24,10 +24,11 @@ verifiable code.
 - **Typed effects.** Functions are pure by default and declare every effect
   they use with `uses`. Callers supply handlers lexically with `with`, making
   side effects visible in signatures and easy to test deterministically.
-- **Generics with universe bounds.** Structs, enums, and functions can be
-  generic, with type arguments inferred in expressions. Type parameters accept
-  any universe by default (or `: Affine` to drop and `: Free` to copy), and
-  every generic declaration is checked once against its bounds.
+- **Generics with universe and interface bounds.** Structs, enums, and
+  functions can be generic, with type arguments inferred in expressions. Type
+  parameters accept any universe by default (or `: Affine` to drop and `: Free`
+  to copy), can be bounded by structural `interface` declarations, and every
+  generic declaration is checked once against its bounds.
 
 ## Getting Started
 
