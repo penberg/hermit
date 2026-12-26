@@ -117,6 +117,11 @@ static struct module *parse_module_file(const char *path, bool is_prelude)
 		strncpy(e->path, mod->path, sizeof(e->path) - 1);
 		e->path[sizeof(e->path) - 1] = '\0';
 	}
+	for (int i = 0; i < mod->nr_interfaces; i++) {
+		struct interface_decl *iface = mod->interfaces[i];
+		strncpy(iface->path, mod->path, sizeof(iface->path) - 1);
+		iface->path[sizeof(iface->path) - 1] = '\0';
+	}
 
 	stream__close(stream);
 	return mod;
@@ -241,6 +246,18 @@ static void move_module_decls(struct module *dst, struct module *src)
 	free(src->effects);
 	src->effects = NULL;
 	src->nr_effects = 0;
+
+	for (int i = 0; i < src->nr_interfaces; i++) {
+		struct interface_decl *iface = src->interfaces[i];
+		if (module__lookup_interface(dst, iface->name)) {
+			error("duplicate interface '%s' while importing %s", iface->name, src->path);
+		}
+		module__add_interface(dst, iface);
+		src->interfaces[i] = NULL;
+	}
+	free(src->interfaces);
+	src->interfaces = NULL;
+	src->nr_interfaces = 0;
 }
 
 static void load_module_recursive(const char *path,

@@ -225,14 +225,49 @@ struct subst {
 	const struct type_param *params;
 	const struct type_ref *args;
 	int n;
+	/* Local names currently in scope that shadow a type parameter name. */
+	const char *shadowed[MAX_LOCALS];
+	int nr_shadowed;
 };
+
+static void subst_push_shadow(struct subst *s, const char *name)
+{
+	for (int i = 0; i < s->n; i++) {
+		if (strcmp(s->params[i].name, name) == 0) {
+			if (s->nr_shadowed < MAX_LOCALS) {
+				s->shadowed[s->nr_shadowed++] = name;
+			}
+			return;
+		}
+	}
+}
+
+static bool subst_is_unshadowed_param(const struct subst *s, const char *name)
+{
+	bool is_param = false;
+	for (int i = 0; i < s->n; i++) {
+		if (strcmp(s->params[i].name, name) == 0) {
+			is_param = true;
+			break;
+		}
+	}
+	if (!is_param) {
+		return false;
+	}
+	for (int i = 0; i < s->nr_shadowed; i++) {
+		if (strcmp(s->shadowed[i], name) == 0) {
+			return false;
+		}
+	}
+	return true;
+}
 
 static void subst_type(struct type_ref *ty, const struct subst *s)
 {
 	*ty = type_ref__subst(ty, s->params, s->args, s->n);
 }
 
-static struct statement *statement_list__clone(const struct statement *stmt, const struct subst *s);
+static struct statement *statement_list__clone(const struct statement *stmt, struct subst *s);
 
 static struct expression *expression__clone(const struct expression *expr, const struct subst *s)
 {
@@ -269,6 +304,20 @@ static struct expression *expression__clone(const struct expression *expr, const
 		break;
 	case EXPR_CALL:
 		c->call_expression.callee = expression__clone(expr->call_expression.callee, s);
+		/* A type method call `T.method(...)` on a type parameter `T`
+		 * has no `<` in `T`, so substitute it here unless shadowed. */
+		if (c->call_expression.callee &&
+		    c->call_expression.callee->type == EXPR_FIELD_ACCESS &&
+		    c->call_expression.callee->field_access_expression.object &&
+		    c->call_expression.callee->field_access_expression.object->type == EXPR_IDENT) {
+			char *obj_name =
+				c->call_expression.callee->field_access_expression.object->ident_expression.name;
+			if (!strchr(obj_name, '<') && subst_is_unshadowed_param(s, obj_name)) {
+				subst_name(obj_name,
+				           sizeof(c->call_expression.callee->field_access_expression.object->ident_expression.name),
+				           s->params, s->args, s->n);
+			}
+		}
 		for (int i = 0; i < c->call_expression.argc; i++) {
 			c->call_expression.args[i] = expression__clone(expr->call_expression.args[i], s);
 		}
@@ -301,7 +350,7 @@ static struct expression *expression__clone(const struct expression *expr, const
 	return c;
 }
 
-static struct statement *statement__clone(const struct statement *stmt, const struct subst *s)
+static struct statement *statement__clone(const struct statement *stmt, struct subst *s)
 {
 	struct statement *c = statement__new();
 	*c = *stmt;
@@ -315,6 +364,7 @@ static struct statement *statement__clone(const struct statement *stmt, const st
 		if (c->binding_statement.has_type) {
 			subst_type(&c->binding_statement.type, s);
 		}
+		subst_push_shadow(s, stmt->binding_statement.name);
 		break;
 	case STMT_ASSIGN:
 		c->assign_statement.lhs = expression__clone(stmt->assign_statement.lhs, s);
@@ -340,7 +390,12 @@ static struct statement *statement__clone(const struct statement *stmt, const st
 				subst_name(arm->variant_name, sizeof(arm->variant_name),
 				           s->params, s->args, s->n);
 			}
+			int saved_shadowed = s->nr_shadowed;
+			for (int j = 0; j < arm->nr_bindings; j++) {
+				subst_push_shadow(s, arm->bindings[j].binding_name);
+			}
 			arm->body = statement_list__clone(stmt->match_statement.arms[i].body, s);
+			s->nr_shadowed = saved_shadowed;
 		}
 		break;
 	case STMT_WITH:
@@ -356,14 +411,16 @@ static struct statement *statement__clone(const struct statement *stmt, const st
 	return c;
 }
 
-static struct statement *statement_list__clone(const struct statement *stmt, const struct subst *s)
+static struct statement *statement_list__clone(const struct statement *stmt, struct subst *s)
 {
+	int saved_shadowed = s->nr_shadowed;
 	struct statement *head = NULL;
 	struct statement **tail = &head;
 	for (; stmt; stmt = stmt->next) {
 		*tail = statement__clone(stmt, s);
 		tail = &(*tail)->next;
 	}
+	s->nr_shadowed = saved_shadowed;
 	return head;
 }
 
@@ -380,6 +437,7 @@ struct function_decl *function_decl__instantiate(const struct function_decl *f,
 	c->scope = NULL;
 	for (int i = 0; i < c->nr_params; i++) {
 		subst_type(&c->params[i].type, &s);
+		subst_push_shadow(&s, c->params[i].name);
 	}
 	subst_type(&c->return_type, &s);
 	if (c->self_type[0]) {

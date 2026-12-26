@@ -1,0 +1,27 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'Box<bool>' does not implement interface 'IntGetter' (required by type parameter 'G' of 'read_int'): no matching method for 'get'
+// CHECK: exit=1
+//
+// A generic struct instantiation only satisfies an interface when its
+// substituted method signatures match.
+
+interface IntGetter {
+  fn get(&self) -> i32
+}
+
+struct Box<T: Free> {
+  v: T,
+
+  fn get(&self) -> T {
+    return self.v
+  }
+}
+
+fn read_int<G: Free + IntGetter>(g: G) -> i32 {
+  return g.get()
+}
+
+fn main() {
+  let b = Box { v: true }
+  assert(read_int(b) == 0)
+}

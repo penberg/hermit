@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: duplicate method name in interface
+// CHECK: exit=1
+
+interface Foo {
+  fn a(&self) -> i32
+  fn a(&self) -> i32
+}
+
+fn main() {
+}

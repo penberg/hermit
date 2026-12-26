@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: interface 'Counter' is not a type
+// CHECK: exit=1
+
+interface Counter {
+  fn get(&self) -> i32
+}
+
+fn bad(c: Counter) -> i32 {
+  return 0
+}
+
+fn main() {
+}

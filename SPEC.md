@@ -92,7 +92,7 @@ A branch _terminates_ if its every execution path ends in `return`, `break`, or 
 - If `f` has `Free` type, `e.f` yields a copy of the field and `e` remains live.
 - If `f` has `Affine` or `Linear` type, `e.f` is a compile error. The field can only be obtained by destructuring `e` with `match`.
 
-**Method calls on values of moving type.** The currently available receivers (`&self`, `&!self`) borrow rather than consume; calling such a method on a value of moving type does not consume it. A consuming receiver is not yet specified.
+**Method calls on values of moving type.** The currently available receivers (`&self`, `&!self`) borrow rather than consume; calling such a method on a value of moving type does not consume it. A field chain rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)`) may likewise be borrowed in place as the receiver of a `&self` or `&!self` method call even when a field along the chain has `Affine` or `Linear` type. A consuming receiver is not yet specified.
 
 **Borrowed `self` may not be moved.** Inside the body of a `&self` or `&!self` method, the name `self` denotes a borrow. Any consuming operation on `self` — `let x = self`, `var x = self`, `return self`, passing `self` to a function whose parameter takes the value by move, embedding `self` in a struct literal or enum constructor, or using `self` as the subject of `match` — is a compile error when the type of `self` is a moving type. Bindings introduced inside the method body follow the normal rules and may be moved.
 
@@ -168,6 +168,7 @@ module-decl ::=
   struct-decl
   enum-decl
   effect-decl
+  interface-decl
 ```
 
 A source file uses the extension `.hm`.
@@ -196,7 +197,7 @@ module-path ::=
 
 A module path names a source file relative to the _root directory_ of the program, which is the directory that holds the entry module. Each identifier but the last names a directory, and the last names the file: `import geometry` resolves to `geometry.hm` in the root directory, and `import compiler.parser` resolves to `compiler/parser.hm`. Every module of a program resolves its imports against the same root directory, whatever directory the importing module is in.
 
-Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit. The declarations of all modules share one namespace, so two modules of a program may not declare a function, a type, or an effect with the same name. A module is merged after the modules it imports, and a module that is imported more than once is merged once. A cycle of imports is a compile error.
+Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit. The declarations of all modules share one namespace, so two modules of a program may not declare a function, a type, an effect, or an interface with the same name. A module is merged after the modules it imports, and a module that is imported more than once is merged once. A cycle of imports is a compile error.
 
 **Not yet specified.** Namespaces, visibility of declarations, and importing from outside the root directory are not yet specified.
 
@@ -419,21 +420,29 @@ type-param-list ::=
   type-param-list ',' type-param
 
 type-param ::=
-  identifier universe-bound?
+  identifier bound-clause?
 
-universe-bound ::=
-  ':' bound
+bound-clause ::=
+  ':' bound-list
 
-bound ::= (one of)
-  Free Affine
+bound-list ::=
+  bound
+  bound-list '+' bound
+
+bound ::=
+  'Free'
+  'Affine'
+  identifier
 ```
 
 A type parameter is a type name. Its scope is the declaration that introduces it: for a struct or an enum, the field types and the signatures and bodies of the methods; for a function, the parameter types, the return type, and the body. Within its scope it is used wherever a [type reference](#type-references) may appear.
 
+A `bound-clause` lists one or more bounds separated by `+`: at most one universe bound (`Free` or `Affine`) and any number of distinct [interface](#interfaces) names, in any order. Naming two universe bounds, naming `Linear`, naming the same interface twice, or naming something that is not an interface is a compile error.
+
 The following are compile errors:
 
 - two type parameters of one declaration with the same name;
-- a type parameter with the name of a primitive type, or of a struct, an enum, or an effect declared in the program;
+- a type parameter with the name of a primitive type, or of a struct, an enum, an effect, or an interface declared in the program;
 - type arguments applied to a type parameter, as in `T<i32>`;
 - a type parameter of a function that appears neither in a parameter type nor in the return type, since no call could determine it.
 
@@ -463,8 +472,8 @@ type-arg-list ::=
 The result, such as `Option<i32>` or `Pair<u8, Option<bool>>`, is an _instantiation_ of the generic type. An instantiation is an ordinary type: it has the fields, variants, and methods of its declaration, with every type parameter replaced by the corresponding type argument.
 
 - The number of type arguments must equal the number of type parameters.
-- A type argument is any type: a primitive type, a C ABI type, a struct or enum, another instantiation, or a type parameter in scope. The name of an effect is not a type.
-- Each type argument must satisfy the bound of its type parameter; see [Universes of type parameters](#universes-of-type-parameters).
+- A type argument is any type: a primitive type, a C ABI type, a struct or enum, another instantiation, or a type parameter in scope. The name of an effect or an interface is not a type.
+- Each type argument must satisfy every bound of its type parameter; see [Universes of type parameters](#universes-of-type-parameters) and [Interfaces](#interfaces).
 - In a type reference, a generic struct or enum is always written with its type arguments, also inside its own declaration: a method of `Pair<A, B>` that returns its own type declares the return type `Pair<A, B>`. The bare name `Pair` is not a type.
 - Giving type arguments to a struct or enum that is not generic is a compile error.
 
@@ -531,14 +540,15 @@ A generic type whose parameter is not `Free` is taken apart by a function that r
 
 ### Values of parameter type
 
-Inside a generic declaration, nothing is known about a type parameter except its universe. A value whose type is a type parameter may be:
+Inside a generic declaration, nothing is known about a type parameter except its universe and its [interface](#interfaces) bounds. A value whose type is a type parameter may be:
 
 - bound by `let` or `var`, passed as an argument, returned, and stored in a struct literal or an enum constructor;
 - copied, if the parameter is bounded by `Free`;
 - released by going out of scope, if the parameter is bounded by `Affine` or by `Free`;
-- released by `drop`, if the parameter is bounded by `Affine`.
+- released by `drop`, if the parameter is bounded by `Affine`;
+- the receiver of an instance method declared by an interface in the parameter's bounds (and a type method declared by such an interface may be called on the parameter name itself).
 
-Every other use is a compile error: an operator, including `==`; a [cast](#cast-expression) to or from the parameter type; a field access; a method call; a `match` on the value; and a struct literal or enum constructor of the parameter type. An integer, boolean, or string literal does not have a parameter type.
+Every other use is a compile error: an operator, including `==`; a [cast](#cast-expression) to or from the parameter type; a field access; a method call not in the parameter's interface bounds; a `match` on the value; and a struct literal or enum constructor of the parameter type. An integer, boolean, or string literal does not have a parameter type.
 
 ### Inference of type arguments
 
@@ -584,7 +594,81 @@ A generic function and a method of a generic type may carry an [effect clause](#
 
 This specification does not say how generic code is compiled. An implementation may compile each instantiation separately or share code between them; the two are not distinguishable by a program.
 
-**Not yet specified.** Type arguments written in expressions, type parameters on methods, generic effects, default type arguments, and bounds other than universes, which would let generic code call methods or use operators on a value of parameter type, are not yet specified.
+**Not yet specified.** Type arguments written in expressions, type parameters on methods, generic effects, default type arguments, and operator bounds on type parameters are not yet specified.
+
+## Interfaces
+
+An _interface_ is a named set of method signatures used to bound [type parameters](#type-parameters) of generic structs, enums, and functions. Interfaces provide static dispatch via monomorphization with zero runtime overhead and integrate directly with Hermit's ownership universes.
+
+For example:
+
+```hermit
+interface Counter {
+  fn get(&self) -> i32
+  fn bump(&!self, delta: i32) -> i32
+}
+
+struct Simple {
+  n: i32,
+
+  fn get(&self) -> i32 {
+    return self.n
+  }
+
+  fn bump(&!self, delta: i32) -> i32 {
+    self.n = self.n + delta
+    return self.n
+  }
+}
+
+fn step_twice<T: Affine + Counter>(c: T, step: i32) -> i32 {
+  var m = c
+  let a = m.bump(step)
+  let b = m.bump(step)
+  return a + b + m.get()
+}
+```
+
+### Interface declarations
+
+An interface declaration introduces a named interface at module scope:
+
+```
+interface-decl ::=
+  'interface' identifier '{' interface-method-decl+ '}'
+
+interface-method-decl ::=
+  'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type?
+  'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
+```
+
+An interface declares one or more method signatures without bodies. Each method may be an instance method (`&self` or `&!self`) or a type method (no receiver), may carry a `uses` effect clause before the optional return type, and declares no type parameters of its own. Method names must be unique within an interface.
+
+An interface shares a namespace with structs, enums, and effects: a program may not declare an interface with the same name as a type or an effect. An interface is neither a type nor an effect: naming an interface as a type reference, in a struct literal, in `uses`, in `with`, or as the direct receiver of a call is a compile error.
+
+### Conformance
+
+Interface conformance is _structural_. A struct or enum type `T` (including an instantiation of a generic struct or enum, with its type arguments substituted into its method signatures) satisfies an interface `I` if, for every method `im` declared in `I`, `T` has a method `m` with the same name such that:
+
+- `m` is an instance method if `im` is an instance method, and a type method if `im` is a type method;
+- if `im` takes `&self`, `m` takes `&self` (a `&!self` method cannot satisfy `&self`); if `im` takes `&!self`, `m` may take either `&self` or `&!self`;
+- `m`'s parameter types, in order, are identical to `im`'s parameter types;
+- `m`'s return type is identical to `im`'s return type, or neither has one;
+- every effect in `m`'s effect clause is also in `im`'s effect clause (`m` may use fewer effects, including none).
+
+A type may have additional methods and may satisfy multiple interfaces. Primitive types and C ABI types have no methods and satisfy no interface. A type parameter `U` satisfies `I` if and only if `I` appears in `U`'s own bounds.
+
+### Calling interface methods
+
+Inside a generic declaration whose type parameter `T` is bounded by an interface `I`:
+
+- An instance method `im` of `I` is called on a value of type `T` (`x.im(...)`). If `im` declares `&!self`, the receiver must have a mutable root (`var` or `&!self`), just as for any `&!self` method call, even if a particular instantiation uses a `&self` implementation.
+- A type method `im` of `I` is called on `T` itself (`T.im(...)`), unless a local binding named `T` shadows it.
+- Any effects declared in `im`'s `uses` clause must be available at the call site.
+
+If two interface bounds on the same type parameter declare a method with the same name, their parameter types, return type, receiver kind, and effect clauses must agree (otherwise calling the method is a compile error); if one bound guarantees `&self` and another `&!self`, `&self` applies.
+
+**Not yet specified.** Generic interfaces, a `Self` type in interface signatures, default method implementations, superinterfaces, and dynamic dispatch via interface values are not yet specified.
 
 ## Effects
 
@@ -1314,6 +1398,7 @@ module-decl ::=
   struct-decl
   enum-decl
   effect-decl
+  interface-decl
 
 import-decl ::=
   'import' module-path
@@ -1346,7 +1431,14 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type?
+  'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
+
+interface-decl ::=
+  'interface' identifier '{' interface-method-decl+ '}'
+
+interface-method-decl ::=
+  'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type?
+  'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
 
 struct-decl ::=
   'struct' identifier type-params? universe-annotation? '{' field-list? method-decl* '}'
@@ -1398,13 +1490,19 @@ type-param-list ::=
   type-param-list ',' type-param
 
 type-param ::=
-  identifier universe-bound?
+  identifier bound-clause?
 
-universe-bound ::=
-  ':' bound
+bound-clause ::=
+  ':' bound-list
 
-bound ::= (one of)
-  Free Affine
+bound-list ::=
+  bound
+  bound-list '+' bound
+
+bound ::=
+  'Free'
+  'Affine'
+  identifier
 
 type-ref ::=
   primitive-type

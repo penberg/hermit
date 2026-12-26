@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: interface must declare at least one method
+// CHECK: exit=1
+
+interface Empty {
+}
+
+fn main() {
+}

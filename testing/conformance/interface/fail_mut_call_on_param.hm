@@ -1,0 +1,26 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot call mutating method 'G.next' on value parameter 'g'
+// CHECK: exit=1
+//
+// Calling a `&!self` interface method on an immutable receiver is rejected
+// when checking the generic declaration, even if instantiated with a `&self` type.
+
+interface Generator {
+  fn next(&!self) -> i32
+}
+
+struct Constant {
+  v: i32,
+
+  fn next(&self) -> i32 {
+    return self.v
+  }
+}
+
+fn bad<G: Free + Generator>(g: G) -> i32 {
+  return g.next()
+}
+
+fn main() {
+  assert(bad(Constant { v: 1 }) == 1)
+}

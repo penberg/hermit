@@ -26,6 +26,7 @@
 #define MAX_VARIANTS 32
 #define MAX_EFFECTS 16
 #define MAX_OPERATIONS 32
+#define MAX_INTERFACE_BOUNDS 8
 
 _Noreturn void error(const char *fmt, ...);
 
@@ -84,6 +85,10 @@ enum universe {
 struct type_param {
 	char name[MAX_IDENT_LEN];
 	enum universe bound;
+	int nr_interfaces;
+	char interfaces[MAX_INTERFACE_BOUNDS][MAX_IDENT_LEN];
+	int interface_lines[MAX_INTERFACE_BOUNDS];
+	int interface_columns[MAX_INTERFACE_BOUNDS];
 	int line;
 	int column;
 };
@@ -405,6 +410,9 @@ struct type_decl {
 	struct type_decl *generic;
 	/* Stands for a type parameter while its generic declaration is checked. */
 	bool is_param;
+	/* Interface bounds of a type parameter (only set when is_param is true). */
+	int nr_interfaces;
+	char interfaces[MAX_INTERFACE_BOUNDS][MAX_IDENT_LEN];
 	/*
 	 * Set on a type parameter, and on an instantiation whose type arguments
 	 * mention one: the generic declaration it belongs to. Such a type exists
@@ -440,6 +448,23 @@ struct effect_decl *effect_decl__new(void);
 void effect_decl__delete(struct effect_decl *e);
 struct function_decl *effect_decl__lookup_operation(struct effect_decl *e, const char *name);
 
+/*
+ * An interface is a named set of method signatures. Each method is a
+ * function signature without a body, so it reuses function_decl with a NULL body.
+ */
+struct interface_decl {
+	char name[MAX_IDENT_LEN];
+	char path[256];
+	int line;
+	int column;
+	int nr_methods;
+	struct function_decl *methods[MAX_METHODS];
+};
+
+struct interface_decl *interface_decl__new(void);
+void interface_decl__delete(struct interface_decl *iface);
+struct function_decl *interface_decl__lookup_method(struct interface_decl *iface, const char *name);
+
 /* `name` is the dotted module name as written, such as `compiler.parse`. */
 struct import_decl {
 	char name[MAX_IMPORT_LEN];
@@ -456,6 +481,8 @@ struct module {
 	int nr_types;
 	struct effect_decl **effects;
 	int nr_effects;
+	struct interface_decl **interfaces;
+	int nr_interfaces;
 };
 
 struct module *module__new(void);
@@ -466,6 +493,8 @@ void module__add_type(struct module *mod, struct type_decl *t);
 bool module__has_type(struct module *mod, const char *name);
 void module__add_effect(struct module *mod, struct effect_decl *e);
 struct effect_decl *module__lookup_effect(struct module *mod, const char *name);
+void module__add_interface(struct module *mod, struct interface_decl *iface);
+struct interface_decl *module__lookup_interface(struct module *mod, const char *name);
 
 bool type_ref__equal(const struct type_ref *a, const struct type_ref *b);
 /* The name of a type as written in source, without spaces. */
@@ -526,6 +555,15 @@ bool function_decl__has_effect(const struct function_decl *f, const char *name);
 struct function_decl *type_decl__handler_method(struct type_decl *t, struct function_decl *op);
 /* Whether a value of type `t` is a handler for `e`: every operation has a handler method. */
 bool type_decl__handles(struct type_decl *t, struct effect_decl *e);
+/*
+ * Returns the method of `t` that satisfies interface method `im`: same
+ * name, compatible receiver (`&self` satisfies both `&self` and `&!self`),
+ * identical parameter and return types, and effects a subset of `im`'s.
+ * NULL if there is none.
+ */
+struct function_decl *type_decl__interface_method(struct type_decl *t, struct function_decl *im);
+/* Whether `t` satisfies every method of `iface` (or names it as a bound if a type parameter). */
+bool type_decl__implements(struct type_decl *t, struct interface_decl *iface);
 
 /* ======================================================================== */
 /* Parser                                                                   */

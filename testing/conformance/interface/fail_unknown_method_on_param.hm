@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type parameter 'T' has no instance method 'other' in its interface bounds
+// CHECK: exit=1
+
+interface Counter {
+  fn get(&self) -> i32
+}
+
+fn bad<T: Free + Counter>(c: T) -> i32 {
+  return c.other()
+}
+
+fn main() {
+}

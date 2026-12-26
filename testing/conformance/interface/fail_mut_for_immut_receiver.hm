@@ -1,0 +1,26 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'MutOnly' does not implement interface 'Reader' (required by type parameter 'R' of 'read'): no matching method for 'get'
+// CHECK: exit=1
+//
+// A `&!self` method cannot satisfy an interface method requiring `&self`.
+
+interface Reader {
+  fn get(&self) -> i32
+}
+
+struct MutOnly {
+  n: i32,
+
+  fn get(&!self) -> i32 {
+    self.n = self.n + 1
+    return self.n
+  }
+}
+
+fn read<R: Free + Reader>(r: R) -> i32 {
+  return r.get()
+}
+
+fn main() {
+  assert(read(MutOnly { n: 0 }) == 1)
+}

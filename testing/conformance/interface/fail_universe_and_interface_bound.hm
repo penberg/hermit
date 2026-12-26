@@ -1,0 +1,24 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'LinCounter' is Linear, but type parameter 'T' of 'consume' is bounded by Affine
+// CHECK: exit=1
+
+interface Counter {
+  fn get(&self) -> i32
+}
+
+struct LinCounter : Linear {
+  n: i32,
+
+  fn get(&self) -> i32 {
+    return self.n
+  }
+}
+
+fn consume<T: Affine + Counter>(c: T) -> i32 {
+  return c.get()
+}
+
+fn main() {
+  let c = LinCounter { n: 5 }
+  assert(consume(c) == 5)
+}

@@ -1,0 +1,78 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: interface effects pass
+//
+// Interface methods may declare effects in `uses ...`. Concrete
+// implementations may use those effects or a strict subset (including none).
+
+effect Clock {
+  fn now() -> u64
+}
+
+interface Source {
+  fn read(&!self) uses Clock -> u64
+}
+
+interface RawOp {
+  fn peek(&self, addr: usize) uses Unsafe -> usize
+}
+
+struct LiveClock {
+  fn now(&self) -> u64 {
+    return 100
+  }
+}
+
+struct ClockSource {
+  offset: u64,
+
+  fn read(&!self) uses Clock -> u64 {
+    let t = Clock.now() + self.offset
+    self.offset = self.offset + 1
+    return t
+  }
+}
+
+// Pure implementation: uses fewer effects than `Source.read`.
+struct ConstSource {
+  v: u64,
+
+  fn read(&self) -> u64 {
+    return self.v
+  }
+}
+
+struct RealRaw {
+  fn peek(&self, addr: usize) uses Unsafe -> usize {
+    let p = RawPtr.from_addr(addr)
+    return p.addr()
+  }
+}
+
+struct PureRaw {
+  fn peek(&self, addr: usize) -> usize {
+    return addr + 1
+  }
+}
+
+fn sample<S: Affine + Source>(s: S) uses Clock -> u64 {
+  var src = s
+  return src.read() + src.read()
+}
+
+fn safe_peek<R: Free + RawOp>(r: R, a: usize) -> usize {
+  with Unsafe {
+    return r.peek(a)
+  }
+}
+
+fn main() {
+  let clk = LiveClock {}
+  with Clock = clk {
+    assert(sample(ClockSource { offset: 5 }) == 211)
+    assert(sample(ConstSource { v: 7 }) == 14)
+  }
+
+  assert(safe_peek(RealRaw {}, 64) == 64)
+  assert(safe_peek(PureRaw {}, 64) == 65)
+  print("interface effects pass\n")
+}

@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: duplicate interface bound on type parameter
+// CHECK: exit=1
+
+interface Foo {
+  fn a(&self) -> i32
+}
+
+fn bad<T: Foo + Foo>(x: T) -> T {
+  return x
+}
+
+fn main() {
+}

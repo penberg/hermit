@@ -1,0 +1,41 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: interface receiver subtyping pass
+//
+// A `&self` method satisfies a `&!self` interface requirement, so stateless
+// implementations can keep `&self` while stateful ones use `&!self`.
+
+interface Generator {
+  fn next(&!self) -> i32
+}
+
+struct Constant {
+  value: i32,
+
+  fn next(&self) -> i32 {
+    return self.value
+  }
+}
+
+struct Sequence {
+  current: i32,
+
+  fn next(&!self) -> i32 {
+    let out = self.current
+    self.current = self.current + 1
+    return out
+  }
+}
+
+fn take_three<G: Affine + Generator>(g: G) -> i32 {
+  var gen = g
+  let a = gen.next()
+  let b = gen.next()
+  let c = gen.next()
+  return a + b + c
+}
+
+fn main() {
+  assert(take_three(Constant { value: 7 }) == 21)
+  assert(take_three(Sequence { current: 10 }) == 33)
+  print("interface receiver subtyping pass\n")
+}

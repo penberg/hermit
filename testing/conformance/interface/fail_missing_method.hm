@@ -1,0 +1,22 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'Half' does not implement interface 'PairOps' (required by type parameter 'T' of 'sum'): no matching method for 'second'
+// CHECK: exit=1
+
+interface PairOps {
+  fn first(&self) -> i32
+  fn second(&self) -> i32
+}
+
+struct Half {
+  fn first(&self) -> i32 {
+    return 1
+  }
+}
+
+fn sum<T: Free + PairOps>(x: T) -> i32 {
+  return x.first() + x.second()
+}
+
+fn main() {
+  assert(sum(Half {}) == 1)
+}

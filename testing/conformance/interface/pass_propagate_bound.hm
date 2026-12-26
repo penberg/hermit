@@ -1,0 +1,36 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: interface propagate bound pass
+
+interface Score {
+  fn score(&self) -> i32
+}
+
+struct Entry {
+  pts: i32,
+
+  fn score(&self) -> i32 {
+    return self.pts
+  }
+}
+
+struct Wrapper<T: Score> {
+  item: T,
+
+  fn get(&self) -> i32 {
+    return self.item.score()
+  }
+}
+
+fn inner<A: Free + Score>(a: A) -> i32 {
+  return a.score() + 1
+}
+
+fn outer<B: Free + Score>(b: B) -> i32 {
+  let w = Wrapper { item: b }
+  return inner(b) + w.get()
+}
+
+fn main() {
+  assert(outer(Entry { pts: 20 }) == 41)
+  print("interface propagate bound pass\n")
+}

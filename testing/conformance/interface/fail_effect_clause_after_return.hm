@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: an interface method effect clause must appear before the return type
+// CHECK: exit=1
+
+interface Foo {
+  fn a(&self) -> i32 uses Unsafe
+}
+
+fn main() {
+}
