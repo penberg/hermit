@@ -29,6 +29,8 @@
 #define MAX_ARMS               MAX_VARIANTS
 /* How deeply type arguments may nest, which bounds runaway instantiation. */
 #define MAX_TYPE_DEPTH         16
+/* The most operands an expression has: field initializers or arguments. */
+#define MAX_OPERANDS           (MAX_FIELDS > MAX_ARGS ? MAX_FIELDS : MAX_ARGS)
 
 struct binding {
 	char name[MAX_IDENT_LEN];
@@ -765,8 +767,12 @@ struct inference {
 	int n;
 	struct type_ref args[MAX_TYPE_PARAMS];
 	bool bound[MAX_TYPE_PARAMS];
-	/* An integer literal operand whose slot has this parameter's type. */
-	struct expression *literal[MAX_TYPE_PARAMS];
+	/* Whether an integer literal operand has this parameter's type. */
+	bool has_literal[MAX_TYPE_PARAMS];
+	/* Every such operand, and the type parameter whose type it takes. */
+	struct expression *literals[MAX_OPERANDS];
+	int literal_param[MAX_OPERANDS];
+	int nr_literals;
 };
 
 static void infer_init(struct inference *inf, const char *what,
@@ -807,8 +813,10 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 	if (idx >= 0) {
 		if (actual->primitive == TYPE_INT_LITERAL) {
 			/* A literal has no type of its own and determines nothing. */
-			if (at && !inf->literal[idx]) {
-				inf->literal[idx] = at;
+			if (at && inf->nr_literals < MAX_OPERANDS) {
+				inf->has_literal[idx] = true;
+				inf->literals[inf->nr_literals] = at;
+				inf->literal_param[inf->nr_literals++] = idx;
 			}
 			return true;
 		}
@@ -876,7 +884,7 @@ static bool infer_expected(struct inference *inf, const struct type_ref *pattern
 			    !type_name__mentions(pattern->struct_name, inf->params[i].name)) {
 				continue;
 			}
-			if (!default_literals || !inf->literal[i]) {
+			if (!default_literals || !inf->has_literal[i]) {
 				return false;
 			}
 			/* Only an integer literal has had this type so far, and
@@ -915,9 +923,9 @@ static void infer_from_expected(struct checker *c, struct inference *inf, const 
 }
 
 /* An integer literal takes the type inferred for its type parameter. */
-static void check_inferred_literal(struct checker *c, struct inference *inf, int idx)
+static void check_inferred_literal(struct checker *c, struct inference *inf,
+                                   struct expression *lit, int idx)
 {
-	struct expression *lit = inf->literal[idx];
 	const struct type_ref *ty = &inf->args[idx];
 	unsigned long long max;
 	bool is_unsigned;
@@ -960,7 +968,7 @@ static void infer_finish(struct checker *c, struct inference *inf, const char *b
 {
 	for (int i = 0; i < inf->n; i++) {
 		if (!inf->bound[i]) {
-			if (!inf->literal[i]) {
+			if (!inf->has_literal[i]) {
 				check_error(c, at->line, at->column,
 				            "cannot infer type parameter '%s' of '%s'; add a type annotation to the binding that receives this value",
 				            inf->params[i].name, inf->what);
@@ -969,9 +977,10 @@ static void infer_finish(struct checker *c, struct inference *inf, const char *b
 			inf->args[i] = primitive_type_ref(TYPE_I32);
 			inf->bound[i] = true;
 		}
-		if (inf->literal[i]) {
-			check_inferred_literal(c, inf, i);
-		}
+	}
+	/* Each literal has to fit, not only the first of a type parameter. */
+	for (int i = 0; i < inf->nr_literals; i++) {
+		check_inferred_literal(c, inf, inf->literals[i], inf->literal_param[i]);
 	}
 	size_t len = (size_t)snprintf(name, MAX_TYPE_NAME, "%s<", base);
 	for (int i = 0; i < inf->n; i++) {

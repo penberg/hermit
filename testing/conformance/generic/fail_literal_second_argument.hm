@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: integer literal 300 does not fit 'u8', the type of type parameter 'T' of 'pick'
+// CHECK: exit=1
+
+fn pick<T: Free>(a: T, b: T) -> T {
+  return a
+}
+
+fn main() {
+  // ERROR: the second argument is a u8 as well, and 300 is not one.
+  let x: u8 = pick(1, 300)
+}

@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: an integer cannot have type 'bool', which is type parameter 'T' of 'pick' here
+// CHECK: exit=1
+
+fn pick<T: Free>(a: T, b: T) -> T {
+  return a
+}
+
+fn main() {
+  let flag = true
+  // ERROR: T is bool, so the second argument cannot be an integer literal.
+  let y: bool = pick(flag, 2)
+}
