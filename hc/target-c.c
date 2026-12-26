@@ -759,7 +759,7 @@ static void emit_struct_match(struct statement *stmt, struct type_decl *s,
 		error("struct pattern '%s' needs braces: write '{ .. }' to ignore or '{ field, ... }' to bind",
 		      s->name);
 	}
-	if (arm->nr_bindings == 0 && !arm->has_rest) {
+	if (arm->nr_bindings == 0 && !arm->has_rest && v->nr_fields > 0) {
 		error("empty pattern braces for struct '%s': use '{ .. }' to ignore all fields or list bindings",
 		      s->name);
 	}
