@@ -1273,6 +1273,29 @@ struct RawPtr = intrinsic("rawptr") {
 - `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
 - `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `addr`) requires no effects; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` require `Unsafe`.
 
+### Allocator effect (`prelude/allocator.hm`)
+
+The prelude also brings the fallible memory allocation effect and its result type into scope from `prelude/allocator.hm`:
+
+```hermit
+enum AllocResult {
+  Ok { ptr: RawPtr },
+  OutOfMemory,
+}
+
+effect Allocator {
+  fn alloc(size: usize, align: usize) uses Unsafe -> AllocResult
+  fn realloc(ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
+  fn free(ptr: RawPtr, size: usize, align: usize) uses Unsafe
+}
+```
+
+`Allocator` is a regular user-handleable effect: neither `main` nor any other function has `Allocator` available without an explicit `with Allocator = ...` handler or a `uses Allocator` clause. Because its operations work on untyped `RawPtr` values, calling them also requires `Unsafe`.
+
+- `Allocator.alloc(size, align)` returns `AllocResult.Ok { ptr }` on success or `AllocResult.OutOfMemory` on failure.
+- `Allocator.realloc(ptr, old_size, new_size, align)` resizes a live allocation, preserving `min(old_size, new_size)` bytes. On `AllocResult.OutOfMemory`, `ptr` remains valid and untouched.
+- `Allocator.free(ptr, size, align)` releases a live allocation and is infallible.
+
 ## Appendix: Grammar
 
 The full grammar of Hermit, consolidated from the preceding sections.
