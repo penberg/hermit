@@ -343,6 +343,8 @@ struct function_decl {
 	bool has_self;
 	bool self_mut;
 	char self_type[MAX_TYPE_NAME];
+	/* Whether the module declaring this function imported `C`. */
+	bool import_c;
 	/* Non-empty for compiler-intrinsic functions/methods declared in prelude/. */
 	char intrinsic[MAX_IDENT_LEN];
 	/* A generic function has type parameters and is never emitted itself. */

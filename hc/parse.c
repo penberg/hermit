@@ -1943,6 +1943,7 @@ static struct function_decl *parse_function(struct parser *parser)
 {
 	struct function_decl *func = function_decl__new();
 	func->return_type.primitive = TYPE_VOID;
+	func->import_c = parser->import_c;
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -2101,6 +2102,7 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	struct function_decl *func = function_decl__new();
 	func->return_type.primitive = TYPE_VOID;
 	func->has_self = false;
+	func->import_c = parser->import_c;
 	snprintf(func->self_type, sizeof(func->self_type), "%s", type_name);
 
 	struct token name;
