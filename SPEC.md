@@ -1237,14 +1237,26 @@ Every module is compiled with an implicit prelude in scope. The prelude provides
 
 `print` and `assert` are ordinary functions, not language keywords, and use no effects.
 
-### Unsafe (`prelude/unsafe.hm`)
+### Unsafe and RawPtr (`prelude/unsafe.hm`)
 
-The prelude loads `prelude/unsafe.hm`, which declares the intrinsic `Unsafe` capability effect using compiler-private `= intrinsic("...")` declarations (forbidden in user code):
+The prelude loads `prelude/unsafe.hm`, which declares the intrinsic `Unsafe` capability effect and the opaque `RawPtr` type using compiler-private `= intrinsic("...")` declarations (forbidden in user code):
 
 ```hermit
 effect Unsafe = intrinsic("unsafe") {
   fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
   fn forget<T>(value: T) = intrinsic("unsafe_forget")
+}
+
+struct RawPtr = intrinsic("rawptr") {
+  fn null() -> RawPtr = intrinsic("rawptr_null")
+  fn from_addr(addr: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_from_addr")
+  fn copy(dst: RawPtr, src: RawPtr, len: usize) uses Unsafe = intrinsic("rawptr_copy")
+
+  fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
+  fn addr(&self) -> usize = intrinsic("rawptr_addr")
+  fn add(&self, offset: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_add")
+  fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
+  fn write_u8(&self, offset: usize, value: u8) uses Unsafe = intrinsic("rawptr_write_u8")
 }
 ```
 
@@ -1252,6 +1264,7 @@ effect Unsafe = intrinsic("unsafe") {
 
 - `Unsafe.bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
 - `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
+- `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `addr`) requires no effects; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` require `Unsafe`.
 
 ## Appendix: Grammar
 

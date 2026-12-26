@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot match on opaque intrinsic type 'RawPtr'
+// CHECK: exit=1
+
+fn main() {
+  let p = RawPtr.null()
+  match p {
+    RawPtr { .. } => {}
+  }
+}

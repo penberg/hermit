@@ -1356,8 +1356,26 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 
 static void emit_intrinsic_body(struct function_decl *func, FILE *out)
 {
-	(void)out;
-	error("unknown compiler intrinsic '%s'", func->intrinsic);
+	const char *intr = func->intrinsic;
+	if (strcmp(intr, "rawptr_null") == 0) {
+		fprintf(out, "\treturn NULL;\n");
+	} else if (strcmp(intr, "rawptr_from_addr") == 0) {
+		fprintf(out, "\treturn (void *)addr;\n");
+	} else if (strcmp(intr, "rawptr_copy") == 0) {
+		fprintf(out, "\tif (len > 0) {\n\t\tmemmove(dst, src, (size_t)len);\n\t}\n");
+	} else if (strcmp(intr, "rawptr_is_null") == 0) {
+		fprintf(out, "\treturn *self == NULL;\n");
+	} else if (strcmp(intr, "rawptr_addr") == 0) {
+		fprintf(out, "\treturn (uintptr_t)(*self);\n");
+	} else if (strcmp(intr, "rawptr_add") == 0) {
+		fprintf(out, "\treturn offset == 0 ? *self : (void *)((uint8_t *)(*self) + offset);\n");
+	} else if (strcmp(intr, "rawptr_read_u8") == 0) {
+		fprintf(out, "\treturn ((const uint8_t *)(*self))[offset];\n");
+	} else if (strcmp(intr, "rawptr_write_u8") == 0) {
+		fprintf(out, "\t((uint8_t *)(*self))[offset] = value;\n");
+	} else {
+		error("unknown compiler intrinsic '%s'", intr);
+	}
 }
 
 static void emit_function(struct function_decl *func, struct module *mod,
@@ -1521,7 +1539,12 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "}\n\n");
 
 	for (int i = 0; i < mod->nr_types; i++) {
-		fprintf(out, "typedef struct %s %s;\n", mod->types[i]->name, mod->types[i]->name);
+		struct type_decl *t = mod->types[i];
+		if (strcmp(t->intrinsic, "rawptr") == 0) {
+			fprintf(out, "typedef void *%s;\n", t->name);
+		} else {
+			fprintf(out, "typedef struct %s %s;\n", t->name, t->name);
+		}
 	}
 	if (mod->nr_types > 0) {
 		fprintf(out, "\n");
