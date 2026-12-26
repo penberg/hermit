@@ -159,6 +159,10 @@ struct call_expression {
 	struct expression *callee;
 	int argc;
 	struct expression *args[MAX_ARGS];
+	/* Set by the checker on `Unsafe.bitcast(x)` calls. */
+	bool is_bitcast;
+	struct type_ref bitcast_from;
+	struct type_ref bitcast_to;
 };
 
 struct field_init {

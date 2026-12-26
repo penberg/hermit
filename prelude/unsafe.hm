@@ -2,5 +2,6 @@
 // Zero runtime overhead: discharged lexically with `with Unsafe { ... }`.
 
 effect Unsafe = intrinsic("unsafe") {
+  fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
   fn forget<T>(value: T) = intrinsic("unsafe_forget")
 }

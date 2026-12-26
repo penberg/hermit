@@ -1,0 +1,29 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: unsafe bitcast pass
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn reinterpret_bits(x: i32) uses Unsafe -> u32 {
+  return Unsafe.bitcast(x)
+}
+
+fn main() {
+  // Bitcast primitive integer bits via `uses Unsafe` helper inside `with Unsafe`.
+  var bits: u32 = 0
+  with Unsafe {
+    bits = reinterpret_bits(-1)
+  }
+  assert(bits == 0xffff_ffff)
+
+  // Bitcast a Linear struct into a Free integer (consumes Linear obligation).
+  let h = Handle { fd: 7 }
+  var raw_fd: i32 = 0
+  with Unsafe {
+    raw_fd = Unsafe.bitcast(h)
+  }
+  assert(raw_fd == 7)
+
+  print("unsafe bitcast pass\n")
+}

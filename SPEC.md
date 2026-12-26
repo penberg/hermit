@@ -1243,12 +1243,14 @@ The prelude loads `prelude/unsafe.hm`, which declares the intrinsic `Unsafe` cap
 
 ```hermit
 effect Unsafe = intrinsic("unsafe") {
+  fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
   fn forget<T>(value: T) = intrinsic("unsafe_forget")
 }
 ```
 
 `Unsafe` is a zero-cost, non-ambient capability effect for operations that step outside Hermit's safety checks. A function that propagates unsafe preconditions declares `uses Unsafe`; a function that upholds those invariants internally discharges `Unsafe` with `with Unsafe { ... }`.
 
+- `Unsafe.bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
 - `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
 
 ## Appendix: Grammar

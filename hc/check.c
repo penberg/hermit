@@ -1406,6 +1406,29 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				}
 				return primitive_type_ref(TYPE_VOID);
 			}
+			if (strcmp(op->intrinsic, "unsafe_bitcast") == 0) {
+				if (!expected || expected->primitive == TYPE_UNKNOWN || expected->primitive == TYPE_VOID) {
+					check_error(c, expr->line, expr->column,
+					            "cannot infer target type of Unsafe.bitcast(); annotate the binding or return type");
+				}
+				struct expression *arg = expr->call_expression.args[0];
+				struct type_ref arg_type = check_expr(c, arg);
+				if (arg_type.primitive == TYPE_INT_LITERAL) {
+					check_error(c, arg->line, arg->column,
+					            "cannot bitcast an untyped integer literal; bind it with a type annotation first");
+				}
+				if (arg_type.primitive == TYPE_UNKNOWN || arg_type.primitive == TYPE_VOID) {
+					check_error(c, arg->line, arg->column,
+					            "cannot determine source type of Unsafe.bitcast()");
+				}
+				if (type_moves(c, &arg_type)) {
+					consume_if_ident(c, arg);
+				}
+				expr->call_expression.is_bitcast = true;
+				expr->call_expression.bitcast_from = arg_type;
+				expr->call_expression.bitcast_to = *expected;
+				return *expected;
+			}
 			check_args(c, NULL, op, expr);
 			return op->return_type;
 		}

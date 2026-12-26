@@ -26,9 +26,21 @@ struct symbol {
 };
 
 #define MAX_LOOP_DEPTH 64
+#define MAX_BITCASTS 128
+
+struct bitcast_pair {
+	char from[MAX_TYPE_NAME];
+	char to[MAX_TYPE_NAME];
+};
+
+struct bitcast_list {
+	struct bitcast_pair items[MAX_BITCASTS];
+	int n;
+};
 
 struct emit_ctx {
 	struct module *mod;
+	const struct bitcast_list *bitcasts;
 	/* Whether the function being emitted is the entry point, which is a
 	 * C `main` returning `int` whatever its Hermit signature says. */
 	bool is_main;
@@ -311,6 +323,9 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
+			if (op && strcmp(op->intrinsic, "unsafe_bitcast") == 0) {
+				return call_expr->call_expression.bitcast_to;
+			}
 			return op ? op->return_type : unknown_type();
 		}
 		struct type_decl *t = sym ? NULL : module__lookup_type(ctx->mod, recv->ident_expression.name);
@@ -390,6 +405,9 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		return out;
 	}
 	case EXPR_CALL: {
+		if (expr->call_expression.is_bitcast) {
+			return expr->call_expression.bitcast_to;
+		}
 		struct expression *callee = expr->call_expression.callee;
 		if (callee->type == EXPR_IDENT) {
 			struct function_decl *f = module__lookup_function(ctx->mod, callee->ident_expression.name);
@@ -456,6 +474,125 @@ static struct symbol *lvalue_root_symbol(struct expression *expr, struct emit_ct
 	return ctx__lookup(ctx, expr->ident_expression.name);
 }
 
+static int bitcast_list__find(const struct bitcast_list *list,
+                              const char *from, const char *to)
+{
+	for (int i = 0; i < list->n; i++) {
+		if (strcmp(list->items[i].from, from) == 0 &&
+		    strcmp(list->items[i].to, to) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void bitcast_list__add(struct bitcast_list *list,
+                              const char *from, const char *to)
+{
+	if (bitcast_list__find(list, from, to) >= 0) {
+		return;
+	}
+	if (list->n >= MAX_BITCASTS) {
+		error("too many distinct Unsafe.bitcast() pairs");
+	}
+	snprintf(list->items[list->n].from, sizeof(list->items[list->n].from), "%s", from);
+	snprintf(list->items[list->n].to, sizeof(list->items[list->n].to), "%s", to);
+	list->n++;
+}
+
+static void collect_bitcasts_stmts(struct statement *stmt, struct bitcast_list *list);
+
+static void collect_bitcasts_expr(struct expression *expr, struct bitcast_list *list)
+{
+	if (!expr) {
+		return;
+	}
+	switch (expr->type) {
+	case EXPR_UNARY:
+		collect_bitcasts_expr(expr->unary_expression.operand, list);
+		break;
+	case EXPR_CAST:
+		collect_bitcasts_expr(expr->cast_expression.operand, list);
+		break;
+	case EXPR_BINARY:
+		collect_bitcasts_expr(expr->binary_expression.left, list);
+		collect_bitcasts_expr(expr->binary_expression.right, list);
+		break;
+	case EXPR_CALL:
+		if (expr->call_expression.is_bitcast) {
+			bitcast_list__add(list,
+			                  type_ref_c_name(&expr->call_expression.bitcast_from),
+			                  type_ref_c_name(&expr->call_expression.bitcast_to));
+		}
+		collect_bitcasts_expr(expr->call_expression.callee, list);
+		for (int i = 0; i < expr->call_expression.argc; i++) {
+			collect_bitcasts_expr(expr->call_expression.args[i], list);
+		}
+		break;
+	case EXPR_STRUCT_LITERAL:
+		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
+			collect_bitcasts_expr(expr->struct_literal_expression.fields[i].value, list);
+		}
+		break;
+	case EXPR_ENUM_CONSTRUCTOR:
+		for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+			collect_bitcasts_expr(expr->enum_constructor_expression.fields[i].value, list);
+		}
+		break;
+	case EXPR_FIELD_ACCESS:
+		collect_bitcasts_expr(expr->field_access_expression.object, list);
+		break;
+	case EXPR_IDENT:
+	case EXPR_STRING:
+	case EXPR_INTEGER:
+	case EXPR_BOOL:
+		break;
+	}
+}
+
+static void collect_bitcasts_stmts(struct statement *stmt, struct bitcast_list *list)
+{
+	for (; stmt; stmt = stmt->next) {
+		switch (stmt->type) {
+		case STMT_LET:
+		case STMT_VAR:
+			collect_bitcasts_expr(stmt->binding_statement.initializer, list);
+			break;
+		case STMT_ASSIGN:
+			collect_bitcasts_expr(stmt->assign_statement.lhs, list);
+			collect_bitcasts_expr(stmt->assign_statement.rhs, list);
+			break;
+		case STMT_IF:
+			collect_bitcasts_expr(stmt->if_statement.condition, list);
+			collect_bitcasts_stmts(stmt->if_statement.then_body, list);
+			collect_bitcasts_stmts(stmt->if_statement.else_body, list);
+			break;
+		case STMT_WHILE:
+			collect_bitcasts_expr(stmt->while_statement.condition, list);
+			collect_bitcasts_stmts(stmt->while_statement.body, list);
+			break;
+		case STMT_MATCH:
+			collect_bitcasts_expr(stmt->match_statement.subject, list);
+			for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
+				collect_bitcasts_stmts(stmt->match_statement.arms[i].body, list);
+			}
+			break;
+		case STMT_WITH:
+			collect_bitcasts_stmts(stmt->with_statement.body, list);
+			break;
+		case STMT_RETURN:
+			collect_bitcasts_expr(stmt->return_statement.expr, list);
+			break;
+		case STMT_EXPRESSION:
+			collect_bitcasts_expr(stmt->expression_statement.expr, list);
+			break;
+		case STMT_BREAK:
+		case STMT_CONTINUE:
+			break;
+		}
+	}
+}
+
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out);
 
 static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE *out)
@@ -470,6 +607,18 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
+			if (op && strcmp(op->intrinsic, "unsafe_bitcast") == 0) {
+				const char *from = type_ref_c_name(&expr->call_expression.bitcast_from);
+				const char *to = type_ref_c_name(&expr->call_expression.bitcast_to);
+				int id = bitcast_list__find(ctx->bitcasts, from, to);
+				if (id < 0) {
+					error("internal error: missing bitcast helper");
+				}
+				fprintf(out, "hermit_bitcast_%d(", id);
+				emit_expression(expr->call_expression.args[0], ctx, out);
+				fprintf(out, ")");
+				return;
+			}
 			if (op && strcmp(op->intrinsic, "unsafe_forget") == 0) {
 				fprintf(out, "((void)(");
 				emit_expression(expr->call_expression.args[0], ctx, out);
@@ -1211,7 +1360,8 @@ static void emit_intrinsic_body(struct function_decl *func, FILE *out)
 	error("unknown compiler intrinsic '%s'", func->intrinsic);
 }
 
-static void emit_function(struct function_decl *func, struct module *mod, FILE *out)
+static void emit_function(struct function_decl *func, struct module *mod,
+                          const struct bitcast_list *bitcasts, FILE *out)
 {
 	emit_function_signature(func, mod, out);
 	fprintf(out, "\n");
@@ -1222,7 +1372,7 @@ static void emit_function(struct function_decl *func, struct module *mod, FILE *
 		return;
 	}
 
-	struct emit_ctx ctx = { .mod = mod, .nr_locals = 0, .next_local_id = 0 };
+	struct emit_ctx ctx = { .mod = mod, .bitcasts = bitcasts, .nr_locals = 0, .next_local_id = 0 };
 	ctx.is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
 	if (func->has_self) {
 		struct type_ref self_type = {0};
@@ -1357,6 +1507,7 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "#include <stdlib.h>\n\n");
 	fprintf(out, "#include <stdint.h>\n\n");
 	fprintf(out, "#include <stddef.h>\n\n");
+	fprintf(out, "#include <string.h>\n\n");
 	fprintf(out, "static void hermit_print(const char *s)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tfputs(s, stdout);\n");
@@ -1420,14 +1571,37 @@ void emit_module(struct module *mod, FILE *out)
 		}
 	}
 
+	struct bitcast_list bitcasts = {0};
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		for (int j = 0; j < t->nr_methods; j++) {
-			emit_function(t->methods[j], mod, out);
+			collect_bitcasts_stmts(t->methods[j]->body, &bitcasts);
+		}
+	}
+	for (int i = 0; i < mod->nr_functions; i++) {
+		collect_bitcasts_stmts(mod->functions[i]->body, &bitcasts);
+	}
+	for (int i = 0; i < bitcasts.n; i++) {
+		const char *from = bitcasts.items[i].from;
+		const char *to = bitcasts.items[i].to;
+		fprintf(out, "static %s hermit_bitcast_%d(%s src)\n", to, i, from);
+		fprintf(out, "{\n");
+		fprintf(out, "\t_Static_assert(sizeof(%s) == sizeof(%s), \"Unsafe.bitcast requires types of equal size\");\n",
+		        from, to);
+		fprintf(out, "\t%s dst;\n", to);
+		fprintf(out, "\tmemcpy(&dst, &src, sizeof(dst));\n");
+		fprintf(out, "\treturn dst;\n");
+		fprintf(out, "}\n\n");
+	}
+
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		for (int j = 0; j < t->nr_methods; j++) {
+			emit_function(t->methods[j], mod, &bitcasts, out);
 		}
 	}
 
 	for (int i = 0; i < mod->nr_functions; i++) {
-		emit_function(mod->functions[i], mod, out);
+		emit_function(mod->functions[i], mod, &bitcasts, out);
 	}
 }
