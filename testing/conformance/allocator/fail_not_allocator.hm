@@ -1,0 +1,27 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'IncompleteAllocator' does not implement interface 'Allocator' (required by type parameter 'A' of 'probe'): no matching method for 'free'
+// CHECK: exit=1
+
+struct IncompleteAllocator {
+  fn alloc(&self, size: usize, align: usize) -> AllocResult {
+    return AllocResult.OutOfMemory
+  }
+
+  fn realloc(&self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
+    return AllocResult.OutOfMemory
+  }
+}
+
+fn probe<A: Free + Allocator>(alloc: A) {
+  var a = alloc
+  with Unsafe {
+    match a.alloc(16, 8) {
+      Ok { ptr } => { a.free(ptr, 16, 8) }
+      OutOfMemory => {}
+    }
+  }
+}
+
+fn main() {
+  probe(IncompleteAllocator {})
+}
