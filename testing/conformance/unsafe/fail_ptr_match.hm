@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot match on opaque intrinsic type 'Ptr<i32>'
+// CHECK: exit=1
+
+fn main() {
+  let p: Ptr<i32> = Ptr.null()
+  match p {
+    Ptr {} => {}
+  }
+}

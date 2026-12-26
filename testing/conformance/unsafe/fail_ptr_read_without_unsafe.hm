@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: uses effect 'Unsafe'
+// CHECK: exit=1
+
+fn main() {
+  let p: Ptr<i32> = Ptr.null()
+  let x = p.read(0)
+  assert(x == 0)
+}
