@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: is bounded by Free
+// CHECK: exit=1
+
+import std.alloc
+import std.vec
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  let v: Vec<Handle, SystemAllocator> = Vec.new(SystemAllocator.new())
+  Vec.free(v)
+}

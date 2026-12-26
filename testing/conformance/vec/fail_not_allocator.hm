@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Allocator
+// CHECK: exit=1
+
+import std.vec
+
+struct NotAnAlloc {}
+
+fn main() {
+  let v: Vec<i32, NotAnAlloc> = Vec.new(NotAnAlloc {})
+  Vec.free(v)
+}

@@ -1,0 +1,118 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: vec reserve and oom pass
+
+import std.alloc
+import std.vec
+
+struct CountingAllocator {
+  inner: SystemAllocator,
+  limit: usize,
+  total_allocs: usize,
+  live_allocs: usize,
+  live_bytes: usize,
+
+  fn new(limit: usize) -> CountingAllocator {
+    return CountingAllocator {
+      inner: SystemAllocator.new(),
+      limit: limit,
+      total_allocs: 0,
+      live_allocs: 0,
+      live_bytes: 0,
+    }
+  }
+
+  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult {
+    if self.total_allocs >= self.limit {
+      return AllocResult.OutOfMemory
+    }
+    match self.inner.alloc(size, align) {
+      Ok { ptr } => {
+        self.total_allocs = self.total_allocs + 1
+        self.live_allocs = self.live_allocs + 1
+        self.live_bytes = self.live_bytes + size
+        return AllocResult.Ok { ptr: ptr }
+      }
+      OutOfMemory => {
+        return AllocResult.OutOfMemory
+      }
+    }
+  }
+
+  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult {
+    if self.total_allocs >= self.limit {
+      return AllocResult.OutOfMemory
+    }
+    match self.inner.realloc(ptr, old_size, new_size, align) {
+      Ok { ptr as next } => {
+        self.total_allocs = self.total_allocs + 1
+        self.live_bytes = self.live_bytes - old_size + new_size
+        return AllocResult.Ok { ptr: next }
+      }
+      OutOfMemory => {
+        return AllocResult.OutOfMemory
+      }
+    }
+  }
+
+  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe {
+    self.inner.free(ptr, size, align)
+    self.live_allocs = self.live_allocs - 1
+    self.live_bytes = self.live_bytes - size
+  }
+}
+
+fn main() {
+  // Budget = 0: initial push fails cleanly with OOM; Vec stays empty.
+  var v0: Vec<i32, CountingAllocator> = Vec.new(CountingAllocator.new(0))
+  assert(v0.reserve(0))
+  assert(!v0.push(1))
+  assert(v0.is_empty())
+  assert(v0.capacity() == 0)
+  let zero = Vec.free(v0)
+  assert(zero.total_allocs == 0)
+  assert(zero.live_allocs == 0)
+  assert(zero.live_bytes == 0)
+
+  // Budget = 1: first alloc (cap 4) succeeds; 5th push hits OOM on realloc,
+  // preserving existing 4 elements and freeing cleanly.
+  var v1: Vec<i32, CountingAllocator> = Vec.new(CountingAllocator.new(1))
+  assert(v1.push(10))
+  assert(v1.push(20))
+  assert(v1.push(30))
+  assert(v1.push(40))
+  assert(v1.len() == 4)
+  assert(v1.capacity() == 4)
+
+  assert(!v1.push(50))
+  assert(!v1.reserve(10))
+  assert(v1.len() == 4)
+  assert(v1.capacity() == 4)
+  assert(v1.get(0) == 10)
+  assert(v1.get(1) == 20)
+  assert(v1.get(2) == 30)
+  assert(v1.get(3) == 40)
+
+  let one = Vec.free(v1)
+  assert(one.total_allocs == 1)
+  assert(one.live_allocs == 0)
+  assert(one.live_bytes == 0)
+
+  // Pre-reserving enough space avoids reallocations.
+  var v2: Vec<u64, CountingAllocator> = Vec.new(CountingAllocator.new(1))
+  assert(v2.reserve(10))
+  assert(v2.capacity() >= 10)
+  var i: u64 = 0
+  while i < 10 {
+    assert(v2.push(i + 1))
+    i = i + 1
+  }
+  assert(v2.len() == 10)
+  assert(v2.get(0) == 1)
+  assert(v2.get(9) == 10)
+  let single = Vec.free(v2)
+  assert(single.total_allocs == 1)
+  assert(single.live_allocs == 0)
+  assert(single.live_bytes == 0)
+
+  print("vec reserve and oom pass\n")
+}

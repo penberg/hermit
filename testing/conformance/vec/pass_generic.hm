@@ -1,0 +1,32 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: vec generic pass
+
+import std.alloc
+import std.vec
+
+fn build_pair<T: Free, A: Allocator>(alloc: A, a: T, b: T) -> Vec<T, A> {
+  var v: Vec<T, A> = Vec.new(alloc)
+  assert(v.push(a))
+  assert(v.push(b))
+  return v
+}
+
+fn pop_and_free<T: Free, A: Affine + Allocator>(v: Vec<T, A>) -> T {
+  var owned = v
+  let last = owned.pop()
+  let _alloc = Vec.free(owned)
+  return last
+}
+
+fn main() {
+  let vi = build_pair(SystemAllocator.new(), 10, 20)
+  assert(vi.len() == 2)
+  assert(vi.get(0) == 10)
+  assert(pop_and_free(vi) == 20)
+
+  let vb = build_pair(SystemAllocator.new(), true, false)
+  assert(vb.get(0))
+  assert(!pop_and_free(vb))
+
+  print("vec generic pass\n")
+}

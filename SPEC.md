@@ -1396,6 +1396,16 @@ interface Allocator {
 ### Standard library modules
 
 - `std.alloc` — provides `SystemAllocator`, a stateless implementation of `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
+- `std.vec` — provides `struct Vec<T: Free, A: Allocator> : Linear`, a growable contiguous array that owns its `A` allocator instance so every growth and free goes back to the exact allocator that created its buffer. Operations:
+  - `Vec.new(alloc: A) -> Vec<T, A>` — creates an empty vector owning `alloc` without allocating.
+  - `v.len(&self) -> usize`, `v.capacity(&self) -> usize`, `v.is_empty(&self) -> bool` — inspect length and capacity.
+  - `v.reserve(&!self, additional: usize) -> bool` — ensures space for at least `additional` more elements; returns `false` on `AllocResult.OutOfMemory` or capacity overflow without modifying `v`.
+  - `v.push(&!self, value: T) -> bool` — appends `value`, growing through the owned allocator if needed; returns `false` on allocation failure without modifying `v`.
+  - `v.pop(&!self) -> T` — removes and returns the last element; aborts if empty.
+  - `v.get(&self, index: usize) -> T` — returns a copy of the element at `index`; aborts if `index >= v.len()`.
+  - `v.set(&!self, index: usize, value: T)` — overwrites the element at `index`; aborts if `index >= v.len()`.
+  - `v.clear(&!self)` — resets the length to zero while keeping the allocated buffer.
+  - `Vec.free(v: Vec<T, A>) -> A` — consumes the `Linear` vector, releases its backing buffer through the owned allocator if allocated, and returns `A` to the caller.
 
 ## Appendix: Grammar
 
