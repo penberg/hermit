@@ -661,6 +661,11 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		fprintf(out, ")");
 		break;
 	case EXPR_STRUCT_LITERAL:
+		if (expr->struct_literal_expression.nr_fields == 0) {
+			/* Empty braces are a GNU extension / C23; use {0} for C17. */
+			fprintf(out, "((%s){0})", expr->struct_literal_expression.type_name);
+			break;
+		}
 		fprintf(out, "((%s){", expr->struct_literal_expression.type_name);
 		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
 			struct field_init *f = &expr->struct_literal_expression.fields[i];

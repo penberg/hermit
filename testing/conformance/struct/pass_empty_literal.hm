@@ -1,0 +1,14 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: empty struct literal pass
+
+struct Unit {
+  fn answer() -> i32 {
+    return 42
+  }
+}
+
+fn main() {
+  let u = Unit {}
+  assert(Unit.answer() == 42)
+  print("empty struct literal pass\n")
+}
