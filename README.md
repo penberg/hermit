@@ -1,44 +1,58 @@
 <div align="center">
   <img src=".github/assets/hero.png" width="600" />
   <h1>Hermit</h1>
+  <p>A fast and safe programming language that enables correct and verifiable code.</p>
 </div>
 
-## 🎯 Mission
+> [!NOTE]
+> Hermit is experimental. Syntax, semantics, and the compiler are subject to
+> change without notice.
 
-> "C is quirky, flawed, and an enormous success." — Dennis Ritchie
+## Why Hermit?
 
-Hermit is a systems programming language for people who love C, but want a
-modern type system without sacrificing simplicity or performance.
+Most code today is written by coding agents, yet many existing programming
+languages remain relaxed by design: they prioritize human ergonomics, implicit
+behavior, and typing shortcuts. That makes it hard to produce correct,
+verifiable code.
 
-## 🚧 Status
+## Features
 
-Experimental. The language is not in final shape — syntax, semantics, and the
-compiler itself are all subject to change without notice.
+- **Ownership and resource safety without GC or lifetimes.** Every type belongs
+  to one of three universes: `Free`, `Affine`, or `Linear`. Values move instead
+  of copying silently, and `Linear` resources must be explicitly consumed on
+  every execution path.
+- **Typed effects.** Functions are pure by default and declare every effect
+  they use with `uses`. Callers supply handlers lexically with `with`, making
+  side effects visible in signatures and easy to test deterministically.
+- **Generics with universe bounds.** Structs, enums, and functions can be
+  generic, with type arguments inferred in expressions. Type parameters accept
+  any universe by default (or `: Affine` to drop and `: Free` to copy), and
+  every generic declaration is checked once against its bounds.
 
-## 💻 Getting Started
+## Getting Started
 
-You can install the `hc` transpiler in `$HOME/bin`:
+Install the `hc` compiler in `$HOME/bin`:
 
 ```console
 make install
 ```
 
-Then compile a Hermit program into an executable and run it:
+Compile a Hermit program into an executable and run it:
 
 ```console
 hc hello.hm -o hello
 ./hello
 ```
 
-Without `-o`, the executable is written to `a.out`. `hc` transpiles to C and
-builds it with the system C compiler (`cc`, or `$CC` if set). To see the
-generated C instead, use `-E`:
+Without `-o`, the executable is written to `a.out`. `hc` currently compiles via
+C using the system C compiler (`cc`, or `$CC` if set); pass `-E` to inspect the
+generated C:
 
 ```console
 hc -E hello.hm
 ```
 
-## 📝 A Quick Tour
+## A Quick Tour
 
 Hello, world (a source file is `name.hm`; a function that returns nothing declares no return type):
 
@@ -243,7 +257,7 @@ directory of the file being compiled.
 
 That's the whole language. See [the language specification](SPEC.md) for the details.
 
-## 📄 License
+## License
 
 This project is licensed under the [MIT license].
 
