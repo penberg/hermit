@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type 'i32', found a value of type parameter 'T'
+// CHECK: exit=1
+
+fn first<U: Free>(u: U, n: i32) -> U {
+  return u
+}
+
+// ERROR: the second parameter of `first` is an i32 whatever U is.
+fn call<T: Free>(x: T) -> T {
+  return first(x, x)
+}
+
+fn main() {
+}

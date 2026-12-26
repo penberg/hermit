@@ -887,6 +887,9 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 	return true;
 }
 
+static void check_param_slot(struct checker *c, const struct type_ref *slot,
+                             const struct type_ref *actual, struct expression *at);
+
 /* An operand has to have the declared type of its field or parameter. */
 static void infer_operand(struct checker *c, struct inference *inf, const struct type_ref *pattern,
                           const struct type_ref *actual, struct expression *at)
@@ -894,6 +897,17 @@ static void infer_operand(struct checker *c, struct inference *inf, const struct
 	if (!infer_unify(c, inf, pattern, actual, at)) {
 		check_error(c, at->line, at->column, "expected a value of type '%s', found '%s'",
 		            type_ref_name(pattern), type_ref_name(actual));
+	}
+	/* A slot whose type mentions no type parameter of the declaration
+	 * determines nothing, but a value of parameter type still has to have
+	 * its type; see check_param_slot. */
+	bool generic_slot = false;
+	for (int i = 0; i < inf->n && !generic_slot; i++) {
+		generic_slot = pattern->primitive == TYPE_STRUCT &&
+		               type_name__mentions(pattern->struct_name, inf->params[i].name);
+	}
+	if (!generic_slot) {
+		check_param_slot(c, pattern, actual, at);
 	}
 }
 
@@ -1073,21 +1087,30 @@ static bool expr_wants_expected(struct checker *c, struct expression *e)
 /*
  * Inside a generic declaration, a slot whose type is a type parameter
  * takes only a value of that type. No literal has it, and no other type
- * converts to it. A generic body that is never instantiated never reaches
- * the C compiler, so this is checked here.
+ * converts to it. Nor does a value of parameter type convert to any other
+ * type. A generic body that is never instantiated never reaches the C
+ * compiler, so this is checked here.
  */
 static void check_param_slot(struct checker *c, const struct type_ref *slot,
                              const struct type_ref *actual, struct expression *at)
 {
-	if (!type_is_param(c, slot) || actual->primitive == TYPE_UNKNOWN ||
-	    actual->primitive == TYPE_VOID || type_ref__equal(slot, actual)) {
+	if (slot->primitive == TYPE_UNKNOWN || slot->primitive == TYPE_VOID ||
+	    actual->primitive == TYPE_UNKNOWN || actual->primitive == TYPE_VOID ||
+	    type_ref__equal(slot, actual)) {
 		return;
 	}
-	check_error(c, at->line, at->column,
-	            "expected a value of type parameter '%s', found %s%s%s", slot->struct_name,
-	            actual->primitive == TYPE_INT_LITERAL ? "an integer" : "'",
-	            actual->primitive == TYPE_INT_LITERAL ? "" : type_ref_name(actual),
-	            actual->primitive == TYPE_INT_LITERAL ? "" : "'");
+	if (type_is_param(c, slot)) {
+		check_error(c, at->line, at->column,
+		            "expected a value of type parameter '%s', found %s%s%s", slot->struct_name,
+		            actual->primitive == TYPE_INT_LITERAL ? "an integer" : "'",
+		            actual->primitive == TYPE_INT_LITERAL ? "" : type_ref_name(actual),
+		            actual->primitive == TYPE_INT_LITERAL ? "" : "'");
+	}
+	if (type_is_param(c, actual)) {
+		check_error(c, at->line, at->column,
+		            "expected a value of type '%s', found a value of type parameter '%s'",
+		            type_ref_name(slot), actual->struct_name);
+	}
 }
 
 static struct field_decl *find_field(struct variant_decl *shape, const char *name)

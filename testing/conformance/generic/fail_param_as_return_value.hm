@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type 'bool', found a value of type parameter 'T'
+// CHECK: exit=1
+
+// ERROR: a value of type parameter T is not a bool.
+fn truth<T: Free>(x: T) -> bool {
+  return x
+}
+
+fn main() {
+}
