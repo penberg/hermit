@@ -10,7 +10,7 @@ fn read() uses Clock -> u64 {
   return Clock.now()
 }
 
-// ERROR: only built-in effects are available in main without a handler.
+// ERROR: effects are not available in main without a handler.
 fn main() {
   assert(read() == 0)
 }

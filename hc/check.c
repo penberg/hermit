@@ -316,8 +316,7 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 		args[i] = type_ref__from_name(arg_names[i]);
 		if (args[i].primitive == TYPE_STRUCT) {
 			struct type_decl *d = lookup_type(c, arg_names[i]);
-			if (!d && (effect_is_builtin(arg_names[i]) ||
-			           module__lookup_effect(c->mod, arg_names[i]))) {
+			if (!d && module__lookup_effect(c->mod, arg_names[i])) {
 				check_error(c, c->line, c->column, "effect '%s' is not a type", arg_names[i]);
 			}
 			if (!d) {
@@ -750,8 +749,8 @@ static void consume_if_ident(struct checker *c, struct expression *expr)
 
 /*
  * A call at (line, column) requires `effect`. It must be available there:
- * handled by an enclosing `with`, named in the enclosing function's effect
- * clause, or built-in and inside `main`. `what` describes the call.
+ * handled by an enclosing `with` or named in the enclosing function's effect
+ * clause. `what` describes the call.
  */
 static void require_effect(struct checker *c, const char *effect, int line, int column,
                            const char *what, const char *name)
@@ -766,14 +765,6 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 			c->effect_used[i] = true;
 			return;
 		}
-	}
-	if (effect_is_builtin(effect)) {
-		if (c->is_main) {
-			return;
-		}
-		check_error(c, line, column,
-		            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature",
-		            what, name, effect, c->func->name, effect);
 	}
 	if (c->is_main) {
 		check_error(c, line, column,
@@ -1358,8 +1349,6 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	bool args_done = false;
 	bool is_drop = callee->type == EXPR_IDENT &&
 	               strcmp(callee->ident_expression.name, "drop") == 0;
-	bool is_print = callee->type == EXPR_IDENT &&
-	                strcmp(callee->ident_expression.name, "print") == 0;
 	char call_name[2 * MAX_TYPE_NAME + 2] = "";
 
 	if (callee->type == EXPR_FIELD_ACCESS) {
@@ -1478,11 +1467,6 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 
 	if (!args_done) {
 		check_args(c, NULL, fn, expr);
-	}
-
-	/* The prelude's `print` writes to standard output. */
-	if (is_print && !fn) {
-		require_effect(c, BUILTIN_EFFECT_STDIO, expr->line, expr->column, "call to", "print");
 	}
 
 	if (fn) {
@@ -2035,11 +2019,6 @@ static void check_with(struct checker *c, struct with_statement *w)
 	for (int i = 0; i < w->nr_handlers; i++) {
 		struct handler_binding *h = &w->handlers[i];
 
-		if (effect_is_builtin(h->effect)) {
-			check_error(c, h->line, h->column,
-			            "built-in effect '%s' cannot be handled; only 'main' provides it",
-			            h->effect);
-		}
 		struct effect_decl *effect = module__lookup_effect(c->mod, h->effect);
 		if (!effect) {
 			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
@@ -2327,7 +2306,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 	for (int i = 0; i < func->nr_effects; i++) {
 		struct effect_ref *ref = &func->effects[i];
 		c->effect_used[i] = false;
-		if (!effect_is_builtin(ref->name) && !module__lookup_effect(c->mod, ref->name)) {
+		if (!module__lookup_effect(c->mod, ref->name)) {
 			check_error(c, ref->line, ref->column, "unknown effect '%s'", ref->name);
 		}
 	}
@@ -2366,7 +2345,7 @@ static void check_not_effect_type(struct checker *c, const char *path,
 	if (ty->primitive != TYPE_STRUCT) {
 		return;
 	}
-	if (effect_is_builtin(ty->struct_name) || module__lookup_effect(c->mod, ty->struct_name)) {
+	if (module__lookup_effect(c->mod, ty->struct_name)) {
 		if (line == 0) {
 			/* Field declarations carry no source position. */
 			error("%s: error: effect '%s' is not a type",
@@ -2386,16 +2365,12 @@ static void check_signature_types(struct checker *c, const char *path, struct fu
 	check_not_effect_type(c, path, &f->return_type, f->line, f->column);
 }
 
-/* Effects share a namespace with types, and built-in effect names are taken. */
+/* Effects share a namespace with types. */
 static void check_effect_decls(struct checker *c)
 {
 	for (int i = 0; i < c->mod->nr_effects; i++) {
 		struct effect_decl *e = c->mod->effects[i];
 		const char *path = e->path[0] ? e->path : c->mod->path;
-		if (effect_is_builtin(e->name)) {
-			error("%s:%d:%d: error: '%s' is a built-in effect and cannot be declared",
-			      path, e->line, e->column, e->name);
-		}
 		if (lookup_type(c, e->name)) {
 			error("%s:%d:%d: error: effect '%s' has the same name as a type",
 			      path, e->line, e->column, e->name);
@@ -2409,10 +2384,6 @@ static void check_effect_decls(struct checker *c)
 	}
 	for (int i = 0; i < c->mod->nr_types; i++) {
 		struct type_decl *t = c->mod->types[i];
-		if (effect_is_builtin(t->name)) {
-			error("%s: error: type '%s' has the name of a built-in effect",
-			      t->path[0] ? t->path : c->mod->path, t->name);
-		}
 		for (int v = 0; v < t->nr_variants; v++) {
 			for (int f = 0; f < t->variants[v].nr_fields; f++) {
 				check_not_effect_type(c, t->path, &t->variants[v].fields[f].type, 0, 0);
@@ -2472,7 +2443,7 @@ static void check_type_params(struct checker *c, const struct type_param *params
 {
 	for (int i = 0; i < n; i++) {
 		const struct type_param *p = &params[i];
-		if (effect_is_builtin(p->name) || module__lookup_effect(c->mod, p->name)) {
+		if (module__lookup_effect(c->mod, p->name)) {
 			check_error(c, p->line, p->column, "type parameter '%s' has the name of an effect",
 			            p->name);
 		}

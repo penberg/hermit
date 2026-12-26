@@ -2,8 +2,12 @@
 // CHECK: an operation cannot have an effect clause
 // CHECK: exit=1
 
+effect Log {
+  fn write(n: u64)
+}
+
 effect Clock {
-  fn now() uses Stdio -> u64
+  fn now() uses Log -> u64
 }
 
 fn main() {

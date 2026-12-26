@@ -225,16 +225,12 @@ static bool function_is_method(struct function_decl *func)
  * `const E__handler *E__h` parameter per effect in its effect clause, after
  * the receiver and before its own parameters. A `with` block declares a
  * local of the same name, so inside any function the handler in effect for
- * `E` is always reachable as `E__h`. Built-in effects are provided by the
- * host and pass nothing.
+ * `E` is always reachable as `E__h`.
  */
 static void emit_handler_params(struct function_decl *func, bool *first, FILE *out)
 {
 	for (int i = 0; i < func->nr_effects; i++) {
 		const char *effect = func->effects[i].name;
-		if (effect_is_builtin(effect)) {
-			continue;
-		}
 		fprintf(out, "%sconst %s__handler *%s__h", *first ? "" : ", ", effect, effect);
 		*first = false;
 	}
@@ -245,9 +241,6 @@ static void emit_handler_args(struct function_decl *callee, bool *first, FILE *o
 {
 	for (int i = 0; i < callee->nr_effects; i++) {
 		const char *effect = callee->effects[i].name;
-		if (effect_is_builtin(effect)) {
-			continue;
-		}
 		fprintf(out, "%s%s__h", *first ? "" : ", ", effect);
 		*first = false;
 	}

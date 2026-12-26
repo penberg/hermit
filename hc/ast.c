@@ -131,11 +131,6 @@ bool type_ref__equal(const struct type_ref *a, const struct type_ref *b)
 	return a->primitive != TYPE_STRUCT || strcmp(a->struct_name, b->struct_name) == 0;
 }
 
-bool effect_is_builtin(const char *name)
-{
-	return strcmp(name, BUILTIN_EFFECT_STDIO) == 0;
-}
-
 bool function_decl__has_effect(const struct function_decl *f, const char *name)
 {
 	for (int i = 0; i < f->nr_effects; i++) {
