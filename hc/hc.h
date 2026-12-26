@@ -27,9 +27,6 @@
 #define MAX_EFFECTS 16
 #define MAX_OPERATIONS 32
 
-/* The built-in effect that stands for standard output; `print` uses it. */
-#define BUILTIN_EFFECT_STDIO "Stdio"
-
 _Noreturn void error(const char *fmt, ...);
 
 enum primitive_type {
@@ -508,8 +505,6 @@ struct function_decl *function_decl__instantiate(const struct function_decl *f,
  */
 void lower_generics(struct module *mod);
 bool function_decl__has_effect(const struct function_decl *f, const char *name);
-/* Built-in effects are provided by the host to `main` and pass no handler. */
-bool effect_is_builtin(const char *name);
 
 /*
  * Returns the instance method of `t` that implements `op`: same name,

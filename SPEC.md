@@ -172,7 +172,7 @@ fn main() {
 }
 ```
 
-The `main` function is special with respect to [effects](#effects): every [built-in effect](#built-in-effects) is available in its body without being named, and it may not carry an effect clause.
+The `main` function is special with respect to [effects](#effects): it may not carry an effect clause.
 
 ## Import declarations
 
@@ -219,7 +219,7 @@ A function takes zero or more parameters. Each parameter must carry a type annot
 A function without a return type returns no value. A call to such a function has no value: it may appear only as an [expression statement](#expression-statement), and using it anywhere a value is required — as an initializer, an operand, an argument, a condition, or the expression of a `return` — is a compile error.
 
 ```hermit
-fn log(code: i32) uses Stdio {
+fn log(code: i32) {
   if code == 0 {
     return
   }
@@ -646,7 +646,7 @@ effect-list ::=
   effect-list ',' identifier
 ```
 
-Each identifier must name a declared effect or a [built-in effect](#built-in-effects). The order of the list is not significant. Naming the same effect twice is a compile error.
+Each identifier must name a declared effect. The order of the list is not significant. Naming the same effect twice is a compile error.
 
 For example:
 
@@ -657,11 +657,6 @@ fn elapsed(since: u64) uses Clock -> u64 {
 
 fn sync(dir: Path) uses Fs, Net -> i32 {
   return Net.send(Fs.read(dir))
-}
-
-fn report() uses Stdio -> i32 {
-  print("done\n")
-  return 0
 }
 ```
 
@@ -675,7 +670,6 @@ A call _requires_ an effect `E` if either of the following holds:
 An effect `E` is _available_ at a point in a function body if either of the following holds:
 
 - The effect clause of the enclosing function names `E`.
-- `E` is a built-in effect and the enclosing function is `main`.
 - The point is inside the block of a [`with` statement](#with-statement) for `E`.
 
 The effect clause of a function is exact:
@@ -683,7 +677,7 @@ The effect clause of a function is exact:
 - Every effect that a call requires must be available at that call. Otherwise the call is a compile error.
 - Every effect named in an effect clause must be required by at least one call in the function body that is not inside the block of a `with` statement for that effect. Otherwise the clause is a compile error.
 
-The compiler does not infer effect clauses. A function without an effect clause uses no effects. The one exception is `main`, which has no effect clause and may use any built-in effect.
+The compiler does not infer effect clauses. A function without an effect clause uses no effects.
 
 ### Operation calls
 
@@ -708,19 +702,7 @@ A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, 
 
 The method's receiver may be `&self` or `&!self`. The type `T` may have other methods, and may be a handler for more than one effect. A type does not declare the effects it handles; whether a value is a handler for `E` is checked at each `with` statement that uses it.
 
-### Built-in effects
-
-The built-in effects stand for the facilities of the host system. There is one built-in effect:
-
-- `Stdio` — access to standard output.
-
-A built-in effect is in scope in every module without a declaration. A module may not declare an effect or a type with the name of a built-in effect.
-
-A built-in effect has no operations that a program can call directly. It is required by calling a prelude function that uses it; see [Standard Library](#standard-library). A built-in effect is handled only by the host system, on behalf of `main`: every built-in effect is available in the body of `main` without an effect clause, and every other function must name the built-in effects it uses and obtains them from its caller in the usual way. Naming a built-in effect in a `with` statement is a compile error.
-
-A function other than `main` whose effect clause does not name a built-in effect therefore cannot use the corresponding host facility.
-
-**Not yet specified.** A handler method that itself uses effects, handling a built-in effect, and operations that do not return to their caller are not yet specified.
+**Not yet specified.** A handler method that itself uses effects and operations that do not return to their caller are not yet specified.
 
 ## Block items
 
@@ -1016,7 +998,7 @@ handler-binding ::=
   identifier '=' identifier
 ```
 
-In each `handler-binding`, the first identifier names an effect `E`, which must be a declared effect and not a built-in effect. The second identifier names the _handler binding_: a `let` or `var` binding, a function parameter, or a `match` payload binding that is in scope. The name `self` is not permitted. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+In each `handler-binding`, the first identifier names a declared effect `E`. The second identifier names the _handler binding_: a `let` or `var` binding, a function parameter, or a `match` payload binding that is in scope. The name `self` is not permitted. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
 
 If any method that implements an operation of `E` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
 
@@ -1245,10 +1227,10 @@ For a unit variant, no field initializer list is given (`Direction.North`). For 
 
 Every module is compiled with an implicit prelude in scope. The prelude provides the following functions:
 
-- `print(s)`: writes the string `s` to standard output. Uses the built-in effect `Stdio`.
-- `assert(cond)`: aborts execution if `cond` evaluates to zero. Uses no effects.
+- `print(s)`: writes the string `s` to standard output.
+- `assert(cond)`: aborts execution if `cond` evaluates to zero.
 
-`print` and `assert` are ordinary functions, not language keywords. Because `print` uses `Stdio`, every function that calls it must name `Stdio` in its effect clause. The exception is `main`, in which every built-in effect is available; see [Effects](#effects).
+`print` and `assert` are ordinary functions, not language keywords, and use no effects.
 
 ## Appendix: Grammar
 

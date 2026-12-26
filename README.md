@@ -223,9 +223,6 @@ fn main() {
 }
 ```
 
-`print` uses the built-in effect `Stdio`, so a function that prints says
-`uses Stdio`. Only `main` has the built-in effects without naming them.
-
 A struct, an enum, or a function can be generic. Type arguments are written
 in types and inferred in expressions. A bound says what the code may do with
 a value of the parameter's type: nothing but move it by default, drop it

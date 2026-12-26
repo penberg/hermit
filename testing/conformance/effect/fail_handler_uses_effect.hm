@@ -2,6 +2,10 @@
 // CHECK: type 'Chatty' is not a handler for effect 'Clock': no matching method for operation 'now'
 // CHECK: exit=1
 
+effect Log {
+  fn write(n: u64)
+}
+
 effect Clock {
   fn now() -> u64
 }
@@ -10,8 +14,8 @@ struct Chatty {
   t: u64,
 
   // A handler method may not have an effect clause.
-  fn now(&self) uses Stdio -> u64 {
-    print("now\n")
+  fn now(&self) uses Log -> u64 {
+    Log.write(self.t)
     return self.t
   }
 }

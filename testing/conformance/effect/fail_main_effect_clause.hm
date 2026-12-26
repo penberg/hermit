@@ -2,6 +2,10 @@
 // CHECK: main function cannot have an effect clause
 // CHECK: exit=1
 
-fn main() uses Stdio {
-  print("never reached\n")
+effect Clock {
+  fn now() -> u64
+}
+
+fn main() uses Clock {
+  assert(Clock.now() == 0)
 }

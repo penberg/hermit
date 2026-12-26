@@ -20,12 +20,12 @@ struct Counter {
     self.n = self.n + by
   }
 
-  fn announce() uses Stdio {
+  fn announce() {
     print("two\n")
   }
 }
 
-fn say() uses Stdio {
+fn say() {
   print("one\n")
 }
 

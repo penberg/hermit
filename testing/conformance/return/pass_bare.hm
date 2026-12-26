@@ -33,7 +33,7 @@ struct Log {
   }
 }
 
-fn guard(stop: bool) uses Stdio {
+fn guard(stop: bool) {
   if stop {
     return
   }

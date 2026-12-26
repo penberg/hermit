@@ -1983,8 +1983,7 @@ static struct function_decl *parse_function(struct parser *parser)
 
 	parse_effect_clause(parser, func);
 	if (strcmp(func->name, "main") == 0 && func->nr_effects > 0) {
-		parse_error(parser, &name,
-		            "main function cannot have an effect clause; every built-in effect is available in it");
+		parse_error(parser, &name, "main function cannot have an effect clause");
 	}
 
 	struct token maybe_arrow;
