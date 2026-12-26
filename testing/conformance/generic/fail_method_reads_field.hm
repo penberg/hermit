@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot access Linear field 'value' by '.'
+// CHECK: exit=1
+
+struct Cell<T> {
+  value: T,
+
+  // ERROR: a field of moving type is not read through a borrow.
+  fn get(&self) -> T {
+    return self.value
+  }
+}
+
+fn main() {
+}

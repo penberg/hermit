@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: integer literal 300 does not fit 'u8', the type of type parameter 'T' of 'Two'
+// CHECK: exit=1
+
+struct Two<T> {
+  a: T,
+  b: T,
+}
+
+fn main() {
+  // ERROR: every literal takes the inferred type argument, not only the first.
+  let t: Two<u8> = Two { a: 1, b: 300 }
+}

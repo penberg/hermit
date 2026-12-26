@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type 'i32', found a value of type parameter 'T'
+// CHECK: exit=1
+
+struct Point {
+  x: i32,
+  y: i32,
+}
+
+// ERROR: the field is an i32, and a value of type parameter T is not.
+fn point<T: Free>(v: T) -> Point {
+  return Point { x: v, y: 0 }
+}
+
+fn main() {
+}

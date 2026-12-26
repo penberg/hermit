@@ -1,0 +1,63 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: generics with effects pass
+//
+// A generic function may use effects, and an instantiation of a generic
+// type may be a handler.
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+effect Clock {
+  fn now() -> u64
+}
+
+effect Sink {
+  fn put(o: Option<u64>)
+}
+
+struct Fixed<T: Free> {
+  at: T,
+
+  fn now(&self) -> T {
+    return self.at
+  }
+}
+
+struct Count {
+  n: u64,
+
+  fn put(&!self, o: Option<u64>) {
+    self.n = self.n + 1
+  }
+}
+
+fn stamp<T>(x: T) uses Clock -> Pair<T, u64> {
+  return Pair { first: x, second: Clock.now() }
+}
+
+fn say<T: Affine>(x: T) uses Stdio {
+  print("said\n")
+}
+
+fn main() {
+  // Fixed<u64> is a handler for Clock; Fixed<u8> would not be.
+  let f: Fixed<u64> = Fixed { at: 100 }
+  var c = Count { n: 0 }
+  with Clock = f, Sink = c {
+    let p = stamp(true)
+    assert(p.first)
+    assert(p.second == 100)
+    Sink.put(Option.None)
+    Sink.put(Option.Some { value: p.second })
+  }
+  assert(c.n == 2)
+  say(1)
+  print("generics with effects pass\n")
+}

@@ -27,6 +27,10 @@
 #define MAX_BINDINGS_PER_SCOPE 64
 #define MAX_TRACKED_BINDINGS   256
 #define MAX_ARMS               MAX_VARIANTS
+/* How deeply type arguments may nest, which bounds runaway instantiation. */
+#define MAX_TYPE_DEPTH         16
+/* The most operands an expression has: field initializers or arguments. */
+#define MAX_OPERANDS           (MAX_FIELDS > MAX_ARGS ? MAX_FIELDS : MAX_ARGS)
 
 struct binding {
 	char name[MAX_IDENT_LEN];
@@ -59,6 +63,14 @@ struct loop {
 	struct loop *parent;
 };
 
+/* A read or a move of a moving binding by an expression. */
+struct event {
+	struct binding *b;
+	bool is_move;
+	int line;
+	int column;
+};
+
 struct checker {
 	struct module *mod;
 	struct scope *scope;
@@ -68,11 +80,27 @@ struct checker {
 	/* The function being checked, and whether it is the entry point. */
 	struct function_decl *func;
 	bool is_main;
+	/* Whether func is an instantiation, or a method of one. */
+	bool in_instance;
 	/* Which effects of func's effect clause a call has required so far. */
 	bool effect_used[MAX_EFFECTS];
 	/* Effects handled by the `with` statements enclosing the current point. */
 	const char *handled[MAX_HANDLED];
 	int nr_handled;
+	/* The generic declaration being checked, if any. Its type parameters,
+	 * and the types that mention them, are visible only meanwhile. */
+	const void *tscope;
+	/* Where the checker is, for an error found while naming a type. */
+	int line;
+	int column;
+	/* The type the context expects of the next expression checked, if it
+	 * is known. Type arguments are inferred from it. */
+	const struct type_ref *expected;
+	/* What the expressions of the current statement did to moving
+	 * bindings so far, in the order the checker met it. */
+	struct event *events;
+	int nr_events;
+	int max_events;
 };
 
 struct snap_entry {
@@ -93,6 +121,9 @@ static _Noreturn void check_error(struct checker *c, int line, int column,
 	va_start(args, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
+	if (line == 0) {
+		error("%s: error: %s", c->path, buf);
+	}
 	error("%s:%d:%d: error: %s", c->path, line, column, buf);
 }
 
@@ -117,39 +148,7 @@ static struct type_ref primitive_type_ref(enum primitive_type primitive)
 /* The name of a type as written in source, for diagnostics. */
 static const char *type_ref_name(const struct type_ref *ty)
 {
-	switch (ty->primitive) {
-	case TYPE_BOOL: return "bool";
-	case TYPE_I8: return "i8";
-	case TYPE_I16: return "i16";
-	case TYPE_I32: return "i32";
-	case TYPE_I64: return "i64";
-	case TYPE_ISIZE: return "isize";
-	case TYPE_U8: return "u8";
-	case TYPE_U16: return "u16";
-	case TYPE_U32: return "u32";
-	case TYPE_U64: return "u64";
-	case TYPE_USIZE: return "usize";
-	case TYPE_C_CHAR: return "C.Char";
-	case TYPE_C_SCHAR: return "C.SChar";
-	case TYPE_C_UCHAR: return "C.UChar";
-	case TYPE_C_SHORT: return "C.Short";
-	case TYPE_C_USHORT: return "C.UShort";
-	case TYPE_C_INT: return "C.Int";
-	case TYPE_C_UINT: return "C.UInt";
-	case TYPE_C_LONG: return "C.Long";
-	case TYPE_C_ULONG: return "C.ULong";
-	case TYPE_C_LONGLONG: return "C.LongLong";
-	case TYPE_C_ULONGLONG: return "C.ULongLong";
-	case TYPE_C_SIZET: return "C.SizeT";
-	case TYPE_C_PTRDIFFT: return "C.PtrDiffT";
-	case TYPE_C_FLOAT: return "C.Float";
-	case TYPE_C_DOUBLE: return "C.Double";
-	case TYPE_STRUCT: return ty->struct_name;
-	case TYPE_VOID: return "no value";
-	case TYPE_UNKNOWN: return "unknown";
-	case TYPE_INT_LITERAL: return "integer literal";
-	}
-	return "unknown";
+	return type_ref__name(ty);
 }
 
 /* Whether a type is an integer type: a cast converts only between these. */
@@ -209,24 +208,35 @@ static bool integer_type_range(enum primitive_type primitive,
 	}
 }
 
+static struct type_ref struct_type_ref(const char *name);
+static struct type_decl *instantiate_type(struct checker *c, const char *name);
+static struct function_decl *instantiate_function(struct checker *c, const char *name);
+
+/*
+ * A type parameter, and an instantiation that mentions one, belong to the
+ * generic declaration being checked and are invisible outside it. The name
+ * of an instantiation that does not exist yet creates it.
+ */
 static struct type_decl *lookup_type(struct checker *c, const char *name)
 {
 	for (int i = 0; i < c->mod->nr_types; i++) {
-		if (strcmp(c->mod->types[i]->name, name) == 0) {
-			return c->mod->types[i];
+		struct type_decl *t = c->mod->types[i];
+		if (strcmp(t->name, name) == 0 && (!t->scope || t->scope == c->tscope)) {
+			return t;
 		}
 	}
-	return NULL;
+	return strchr(name, '<') ? instantiate_type(c, name) : NULL;
 }
 
 static struct function_decl *lookup_function(struct checker *c, const char *name)
 {
 	for (int i = 0; i < c->mod->nr_functions; i++) {
-		if (strcmp(c->mod->functions[i]->name, name) == 0) {
-			return c->mod->functions[i];
+		struct function_decl *f = c->mod->functions[i];
+		if (strcmp(f->name, name) == 0 && (!f->scope || f->scope == c->tscope)) {
+			return f;
 		}
 	}
-	return NULL;
+	return strchr(name, '<') ? instantiate_function(c, name) : NULL;
 }
 
 static struct function_decl *lookup_method(struct type_decl *t, const char *name)
@@ -249,6 +259,202 @@ static enum universe type_universe(struct checker *c, const struct type_ref *ty)
 	}
 	struct type_decl *t = lookup_type(c, ty->struct_name);
 	return t ? t->universe : UNIV_FREE;
+}
+
+/* The strictest universe among the fields of a type. */
+static enum universe strictest_field_universe(struct checker *c, struct type_decl *t)
+{
+	enum universe strictest = UNIV_FREE;
+	for (int v = 0; v < t->nr_variants; v++) {
+		struct variant_decl *var = &t->variants[v];
+		for (int f = 0; f < var->nr_fields; f++) {
+			enum universe u = type_universe(c, &var->fields[f].type);
+			if (u > strictest) {
+				strictest = u;
+			}
+		}
+	}
+	return strictest;
+}
+
+static const char *universe_name(enum universe u);
+
+/* A type argument may be no stricter than the bound of its type parameter. */
+static void check_bound(struct checker *c, const char *arg_name, enum universe u,
+                        const struct type_param *param, const char *base)
+{
+	if (u > param->bound) {
+		check_error(c, c->line, c->column,
+		            "type argument '%s' is %s, but type parameter '%s' of '%s' is bounded by %s",
+		            arg_name, universe_name(u), param->name, base, universe_name(param->bound));
+	}
+}
+
+/*
+ * Resolves the type arguments of the instantiation `name` of the generic
+ * declaration `base`. Each must be a type, and no stricter than the bound
+ * of its type parameter. `abstract` is set if an argument mentions a type
+ * parameter of the declaration being checked.
+ */
+static void resolve_type_args(struct checker *c, const char *name, const char *base,
+                              const struct type_param *params, int nr_params,
+                              char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME], int nr_args,
+                              struct type_ref *args, bool *abstract)
+{
+	if (type_name__depth(name) > MAX_TYPE_DEPTH) {
+		check_error(c, c->line, c->column,
+		            "type arguments nest more than %d deep in '%s'; a program may use a generic declaration at finitely many types",
+		            MAX_TYPE_DEPTH, name);
+	}
+	if (nr_args != nr_params) {
+		check_error(c, c->line, c->column, "'%s' takes %d type argument%s, but '%s' gives %d",
+		            base, nr_params, nr_params == 1 ? "" : "s", name, nr_args);
+	}
+	*abstract = false;
+	for (int i = 0; i < nr_args; i++) {
+		enum universe u = UNIV_FREE;
+		args[i] = type_ref__from_name(arg_names[i]);
+		if (args[i].primitive == TYPE_STRUCT) {
+			struct type_decl *d = lookup_type(c, arg_names[i]);
+			if (!d && (effect_is_builtin(arg_names[i]) ||
+			           module__lookup_effect(c->mod, arg_names[i]))) {
+				check_error(c, c->line, c->column, "effect '%s' is not a type", arg_names[i]);
+			}
+			if (!d) {
+				check_error(c, c->line, c->column, "unknown type '%s' in the type arguments of '%s'",
+				            arg_names[i], name);
+			}
+			if (d->nr_type_params > 0) {
+				check_error(c, c->line, c->column,
+				            "generic type '%s' needs type arguments, as in '%s<...>'",
+				            d->name, d->name);
+			}
+			u = d->universe;
+			if (d->scope) {
+				*abstract = true;
+			}
+		}
+		check_bound(c, arg_names[i], u, &params[i], base);
+	}
+}
+
+/*
+ * Creates the instantiation `Base<Args>` of a generic struct or enum: a
+ * copy of the declaration with the type parameters replaced. Returns NULL
+ * if `Base` is not a type at all.
+ */
+static struct type_decl *instantiate_type(struct checker *c, const char *name)
+{
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(name, base, arg_names, &nr_args)) {
+		return NULL;
+	}
+	struct type_decl *g = NULL;
+	for (int i = 0; i < c->mod->nr_types; i++) {
+		struct type_decl *t = c->mod->types[i];
+		if (strcmp(t->name, base) == 0 && (!t->scope || t->scope == c->tscope)) {
+			g = t;
+			break;
+		}
+	}
+	if (!g) {
+		return NULL;
+	}
+	if (g->is_param) {
+		check_error(c, c->line, c->column, "type parameter '%s' takes no type arguments", base);
+	}
+	if (g->nr_type_params == 0) {
+		check_error(c, c->line, c->column, "type '%s' is not generic and takes no type arguments",
+		            base);
+	}
+
+	struct type_ref args[MAX_TYPE_PARAMS];
+	bool abstract;
+	resolve_type_args(c, name, base, g->type_params, g->nr_type_params,
+	                  arg_names, nr_args, args, &abstract);
+
+	struct type_decl *t = type_decl__new();
+	snprintf(t->name, sizeof(t->name), "%s", name);
+	memcpy(t->path, g->path, sizeof(t->path));
+	t->line = g->line;
+	t->column = g->column;
+	t->kind = g->kind;
+	t->generic = g;
+	t->universe_explicit = g->universe_explicit;
+	t->universe = g->universe_explicit ? g->universe : UNIV_FREE;
+	t->scope = abstract ? c->tscope : NULL;
+	t->nr_variants = g->nr_variants;
+	for (int v = 0; v < g->nr_variants; v++) {
+		struct variant_decl *src = &g->variants[v];
+		struct variant_decl *dst = &t->variants[v];
+		memcpy(dst->name, src->name, sizeof(dst->name));
+		dst->has_payload = src->has_payload;
+		dst->nr_fields = src->nr_fields;
+		for (int f = 0; f < src->nr_fields; f++) {
+			dst->fields[f] = src->fields[f];
+			dst->fields[f].type = type_ref__subst(&src->fields[f].type, g->type_params,
+			                                      args, g->nr_type_params);
+		}
+	}
+	/* Registered before its fields are looked at, so that a type that
+	 * mentions itself finds this one instead of instantiating forever. */
+	module__add_type(c->mod, t);
+	for (int j = 0; j < g->nr_methods; j++) {
+		t->methods[t->nr_methods++] = function_decl__instantiate(
+			g->methods[j], g->type_params, args, g->nr_type_params, !abstract);
+	}
+	/* Looking at each field also instantiates the types it names. */
+	enum universe strictest = strictest_field_universe(c, t);
+	if (!t->universe_explicit) {
+		t->universe = strictest;
+	}
+	return t;
+}
+
+/* The same for a generic function. An abstract instantiation has no body. */
+static struct function_decl *instantiate_function(struct checker *c, const char *name)
+{
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(name, base, arg_names, &nr_args)) {
+		return NULL;
+	}
+	struct function_decl *g = NULL;
+	for (int i = 0; i < c->mod->nr_functions; i++) {
+		struct function_decl *f = c->mod->functions[i];
+		if (strcmp(f->name, base) == 0 && f->nr_type_params > 0) {
+			g = f;
+			break;
+		}
+	}
+	if (!g) {
+		return NULL;
+	}
+	struct type_ref args[MAX_TYPE_PARAMS];
+	bool abstract;
+	resolve_type_args(c, name, base, g->type_params, g->nr_type_params,
+	                  arg_names, nr_args, args, &abstract);
+
+	struct function_decl *f = function_decl__instantiate(g, g->type_params, args,
+	                                                     g->nr_type_params, !abstract);
+	snprintf(f->name, sizeof(f->name), "%s", name);
+	f->is_instance = true;
+	f->scope = abstract ? c->tscope : NULL;
+	module__add_function(c->mod, f);
+	return f;
+}
+
+/* Whether a type is a type parameter of the generic declaration being checked. */
+static bool type_is_param(struct checker *c, const struct type_ref *ty)
+{
+	if (ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	struct type_decl *t = lookup_type(c, ty->struct_name);
+	return t && t->is_param;
 }
 
 /* Affine and Linear values move; Free values are copied. */
@@ -512,6 +718,18 @@ static void check_linear_temporary(struct checker *c, struct expression *expr,
 	}
 }
 
+static void log_event(struct checker *c, struct binding *b, bool is_move, int line, int column)
+{
+	if (c->nr_events == c->max_events) {
+		c->max_events = c->max_events ? c->max_events * 2 : 64;
+		c->events = realloc(c->events, (size_t)c->max_events * sizeof(*c->events));
+		if (!c->events) {
+			error("out of memory");
+		}
+	}
+	c->events[c->nr_events++] = (struct event){ b, is_move, line, column };
+}
+
 /* If expr is an identifier referring to an Affine or Linear binding, mark consumed. */
 static void consume_if_ident(struct checker *c, struct expression *expr)
 {
@@ -527,6 +745,7 @@ static void consume_if_ident(struct checker *c, struct expression *expr)
 		            "cannot move out of borrowed '%s'", b->name);
 	}
 	b->is_consumed = true;
+	log_event(c, b, true, expr->line, expr->column);
 }
 
 /*
@@ -566,15 +785,582 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 	            what, name, effect, c->func->name, effect, effect);
 }
 
-static struct type_ref check_call(struct checker *c, struct expression *expr)
+/* ======================================================================== */
+/* Inference of type arguments                                              */
+/* ======================================================================== */
+
+/*
+ * Type arguments are never written in an expression. A struct literal, an
+ * enum constructor, a type method call, and a call to a generic function
+ * name the generic declaration alone, and each type parameter is determined
+ * from the operands and from the type the context expects.
+ */
+struct inference {
+	/* The generic declaration, for diagnostics. */
+	const char *what;
+	const struct type_param *params;
+	int n;
+	struct type_ref args[MAX_TYPE_PARAMS];
+	bool bound[MAX_TYPE_PARAMS];
+	/* Whether an integer literal operand has this parameter's type. */
+	bool has_literal[MAX_TYPE_PARAMS];
+	/* Every such operand, and the type parameter whose type it takes. */
+	struct expression *literals[MAX_OPERANDS];
+	int literal_param[MAX_OPERANDS];
+	int nr_literals;
+	/* Whether the expected type leaves this parameter to an integer literal. */
+	bool literal_expected[MAX_TYPE_PARAMS];
+};
+
+/*
+ * Stands in an expected type for a type parameter that only integer
+ * literals have had so far: an operand that determines the type parameter
+ * is free to, and one that does not takes the default of a literal, i32.
+ * No type has this name.
+ */
+#define LITERAL_HOLE "?"
+
+static bool is_literal_hole(const struct type_ref *ty)
+{
+	return ty->primitive == TYPE_STRUCT && strcmp(ty->struct_name, LITERAL_HOLE) == 0;
+}
+
+static void infer_init(struct inference *inf, const char *what,
+                       const struct type_param *params, int n)
+{
+	memset(inf, 0, sizeof(*inf));
+	inf->what = what;
+	inf->params = params;
+	inf->n = n;
+}
+
+static int infer_param_index(const struct inference *inf, const char *name)
+{
+	for (int i = 0; i < inf->n; i++) {
+		if (strcmp(inf->params[i].name, name) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/*
+ * Matches a declared type, which may mention type parameters, against the
+ * type of a value. Returns false if the two cannot be the same type. `at`
+ * is the operand, or NULL when `actual` is only the expected type, which
+ * may differ without that being the fault of this expression.
+ */
+static bool infer_unify(struct checker *c, struct inference *inf, const struct type_ref *pattern,
+                        const struct type_ref *actual, struct expression *at)
+{
+	if (pattern->primitive != TYPE_STRUCT) {
+		return true;
+	}
+	if (actual->primitive == TYPE_UNKNOWN || actual->primitive == TYPE_VOID) {
+		return true;
+	}
+	int idx = infer_param_index(inf, pattern->struct_name);
+	if (idx >= 0) {
+		if (is_literal_hole(actual)) {
+			inf->literal_expected[idx] = true;
+			return true;
+		}
+		if (actual->primitive == TYPE_STRUCT && strstr(actual->struct_name, LITERAL_HOLE)) {
+			/* A type that is still open somewhere determines nothing. */
+			return true;
+		}
+		if (actual->primitive == TYPE_INT_LITERAL) {
+			/* A literal has no type of its own and determines nothing. */
+			if (at && inf->nr_literals < MAX_OPERANDS) {
+				inf->has_literal[idx] = true;
+				inf->literals[inf->nr_literals] = at;
+				inf->literal_param[inf->nr_literals++] = idx;
+			}
+			return true;
+		}
+		if (!inf->bound[idx]) {
+			inf->args[idx] = *actual;
+			inf->bound[idx] = true;
+			return true;
+		}
+		if (type_ref__equal(&inf->args[idx], actual)) {
+			return true;
+		}
+		if (at) {
+			check_error(c, at->line, at->column,
+			            "type parameter '%s' of '%s' is '%s' here, but '%s' elsewhere in the same expression",
+			            inf->params[idx].name, inf->what, type_ref_name(actual),
+			            type_ref_name(&inf->args[idx]));
+		}
+		return false;
+	}
+
+	char pbase[MAX_TYPE_NAME];
+	char abase[MAX_TYPE_NAME];
+	char pargs[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	char aargs[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int pn = 0;
+	int an = 0;
+	if (!type_name__split(pattern->struct_name, pbase, pargs, &pn)) {
+		return true;
+	}
+	if (actual->primitive != TYPE_STRUCT ||
+	    !type_name__split(actual->struct_name, abase, aargs, &an) ||
+	    strcmp(pbase, abase) != 0 || pn != an) {
+		return false;
+	}
+	for (int i = 0; i < pn; i++) {
+		struct type_ref p = type_ref__from_name(pargs[i]);
+		struct type_ref a = type_ref__from_name(aargs[i]);
+		if (!infer_unify(c, inf, &p, &a, at)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void check_param_slot(struct checker *c, const struct type_ref *slot,
+                             const struct type_ref *actual, struct expression *at);
+
+/* An operand has to have the declared type of its field or parameter. */
+static void infer_operand(struct checker *c, struct inference *inf, const struct type_ref *pattern,
+                          const struct type_ref *actual, struct expression *at)
+{
+	if (!infer_unify(c, inf, pattern, actual, at)) {
+		check_error(c, at->line, at->column, "expected a value of type '%s', found '%s'",
+		            type_ref_name(pattern), type_ref_name(actual));
+	}
+	/* A slot whose type mentions no type parameter of the declaration
+	 * determines nothing, but a value of parameter type still has to have
+	 * its type; see check_param_slot. */
+	bool generic_slot = false;
+	for (int i = 0; i < inf->n && !generic_slot; i++) {
+		generic_slot = pattern->primitive == TYPE_STRUCT &&
+		               type_name__mentions(pattern->struct_name, inf->params[i].name);
+	}
+	if (!generic_slot) {
+		check_param_slot(c, pattern, actual, at);
+	}
+}
+
+/*
+ * The type the declaration expects of an operand, once every type parameter
+ * it mentions is determined. Until then it determines nothing. With
+ * `literal_holes`, a type parameter that only integer literals have had so
+ * far is left open in the expected type, for the operand to determine.
+ */
+static bool infer_expected(struct inference *inf, const struct type_ref *pattern,
+                           bool literal_holes, struct type_ref *out)
+{
+	struct type_ref args[MAX_TYPE_PARAMS];
+	for (int i = 0; i < inf->n; i++) {
+		args[i] = inf->args[i];
+		if (inf->bound[i] || pattern->primitive != TYPE_STRUCT ||
+		    !type_name__mentions(pattern->struct_name, inf->params[i].name)) {
+			continue;
+		}
+		if (!literal_holes || (!inf->has_literal[i] && !inf->literal_expected[i])) {
+			return false;
+		}
+		args[i] = struct_type_ref(LITERAL_HOLE);
+	}
+	*out = type_ref__subst(pattern, inf->params, args, inf->n);
+	return true;
+}
+
+/*
+ * `Base<P1,P2>`: a generic declaration applied to its own type parameters.
+ * The parser has checked that the name of a generic type fits.
+ */
+static void generic_identity(char *out, size_t size, const char *base,
+                             const struct type_param *params, int n)
+{
+	if (!type_name__identity(out, size, base, params, n)) {
+		error("the type parameter names of '%s' are too long", base);
+	}
+}
+
+/* An expected type that instantiates `base` gives its type arguments. */
+static void infer_from_expected(struct checker *c, struct inference *inf, const char *base,
+                                const struct type_ref *expected)
+{
+	if (!expected || expected->primitive != TYPE_STRUCT) {
+		return;
+	}
+	struct type_ref pattern = {0};
+	pattern.primitive = TYPE_STRUCT;
+	generic_identity(pattern.struct_name, sizeof(pattern.struct_name), base, inf->params, inf->n);
+	infer_unify(c, inf, &pattern, expected, NULL);
+}
+
+/* An integer literal takes the type inferred for its type parameter. */
+static void check_inferred_literal(struct checker *c, struct inference *inf,
+                                   struct expression *lit, int idx)
+{
+	const struct type_ref *ty = &inf->args[idx];
+	unsigned long long max;
+	bool is_unsigned;
+
+	if (ty->primitive == TYPE_BOOL || ty->primitive == TYPE_STRUCT) {
+		check_error(c, lit->line, lit->column,
+		            "an integer cannot have type '%s', which is type parameter '%s' of '%s' here",
+		            type_ref_name(ty), inf->params[idx].name, inf->what);
+	}
+	if (!integer_type_range(ty->primitive, &max, &is_unsigned)) {
+		return;
+	}
+	bool negated = lit->type == EXPR_UNARY && strcmp(lit->unary_expression.op, "-") == 0 &&
+	               lit->unary_expression.operand->type == EXPR_INTEGER;
+	if (negated && is_unsigned) {
+		check_error(c, lit->line, lit->column,
+		            "type parameter '%s' of '%s' is '%s', which is unsigned, but this value is negative",
+		            inf->params[idx].name, inf->what, type_ref_name(ty));
+	}
+	if (negated && lit->unary_expression.operand->integer_expression.value > max + 1) {
+		check_error(c, lit->line, lit->column,
+		            "integer literal -%llu does not fit '%s', the type of type parameter '%s' of '%s'",
+		            lit->unary_expression.operand->integer_expression.value,
+		            type_ref_name(ty), inf->params[idx].name, inf->what);
+	}
+	if (lit->type == EXPR_INTEGER && lit->integer_expression.value > max) {
+		check_error(c, lit->line, lit->column,
+		            "integer literal %llu does not fit '%s', the type of type parameter '%s' of '%s'",
+		            lit->integer_expression.value, type_ref_name(ty),
+		            inf->params[idx].name, inf->what);
+	}
+}
+
+/*
+ * Every type parameter must be determined by now. Writes the name of the
+ * instantiation, `Base<Args>`, to `name`.
+ */
+static void infer_finish(struct checker *c, struct inference *inf, const char *base,
+                         struct expression *at, char *name)
+{
+	for (int i = 0; i < inf->n; i++) {
+		if (!inf->bound[i]) {
+			if (!inf->has_literal[i] && !inf->literal_expected[i]) {
+				check_error(c, at->line, at->column,
+				            "cannot infer type parameter '%s' of '%s'; add a type annotation to the binding that receives this value",
+				            inf->params[i].name, inf->what);
+			}
+			/* As for a `let` without an annotation. */
+			inf->args[i] = primitive_type_ref(TYPE_I32);
+			inf->bound[i] = true;
+		}
+	}
+	/* Each literal has to fit, not only the first of a type parameter. */
+	for (int i = 0; i < inf->nr_literals; i++) {
+		check_inferred_literal(c, inf, inf->literals[i], inf->literal_param[i]);
+	}
+	size_t len = (size_t)snprintf(name, MAX_TYPE_NAME, "%s<", base);
+	for (int i = 0; i < inf->n; i++) {
+		const char *arg = type_ref_name(&inf->args[i]);
+		if (len + strlen(arg) + 2 > MAX_TYPE_NAME) {
+			check_error(c, at->line, at->column,
+			            "type arguments nest too deeply in an instantiation of '%s'", inf->what);
+		}
+		len += (size_t)snprintf(name + len, MAX_TYPE_NAME - len, "%s%s", i ? "," : "", arg);
+	}
+	snprintf(name + len, MAX_TYPE_NAME - len, ">");
+	c->line = at->line;
+	c->column = at->column;
+}
+
+static struct type_ref check_expr_expecting(struct checker *c, struct expression *expr,
+                                            const struct type_ref *expected)
+{
+	c->expected = expected;
+	return check_expr(c, expr);
+}
+
+/*
+ * Whether an expression names a generic declaration, so that its type may
+ * depend on the type expected of it. Such operands are checked after the
+ * others, which may determine the type parameters they need.
+ */
+static bool expr_wants_expected(struct checker *c, struct expression *e)
+{
+	struct type_decl *t = NULL;
+	switch (e->type) {
+	case EXPR_STRUCT_LITERAL:
+		t = lookup_type(c, e->struct_literal_expression.type_name);
+		break;
+	case EXPR_ENUM_CONSTRUCTOR:
+		t = lookup_type(c, e->enum_constructor_expression.enum_name);
+		break;
+	case EXPR_FIELD_ACCESS: {
+		struct expression *obj = e->field_access_expression.object;
+		if (obj->type == EXPR_IDENT && !lookup_binding(c, obj->ident_expression.name)) {
+			t = lookup_type(c, obj->ident_expression.name);
+		}
+		break;
+	}
+	case EXPR_CALL: {
+		struct expression *callee = e->call_expression.callee;
+		if (callee->type == EXPR_IDENT) {
+			struct function_decl *f = lookup_function(c, callee->ident_expression.name);
+			return f && f->nr_type_params > 0;
+		}
+		if (callee->type == EXPR_FIELD_ACCESS) {
+			struct expression *recv = callee->field_access_expression.object;
+			if (recv->type == EXPR_IDENT && !lookup_binding(c, recv->ident_expression.name)) {
+				t = lookup_type(c, recv->ident_expression.name);
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	return t && t->nr_type_params > 0;
+}
+
+/*
+ * Inside a generic declaration, a slot whose type is a type parameter
+ * takes only a value of that type. No literal has it, and no other type
+ * converts to it. Nor does a value of parameter type convert to any other
+ * type. A generic body that is never instantiated never reaches the C
+ * compiler, so this is checked here.
+ */
+static void check_param_slot(struct checker *c, const struct type_ref *slot,
+                             const struct type_ref *actual, struct expression *at)
+{
+	if (slot->primitive == TYPE_UNKNOWN || slot->primitive == TYPE_VOID ||
+	    actual->primitive == TYPE_UNKNOWN || actual->primitive == TYPE_VOID ||
+	    type_ref__equal(slot, actual)) {
+		return;
+	}
+	if (type_is_param(c, slot)) {
+		check_error(c, at->line, at->column,
+		            "expected a value of type parameter '%s', found %s%s%s", slot->struct_name,
+		            actual->primitive == TYPE_INT_LITERAL ? "an integer" : "'",
+		            actual->primitive == TYPE_INT_LITERAL ? "" : type_ref_name(actual),
+		            actual->primitive == TYPE_INT_LITERAL ? "" : "'");
+	}
+	if (type_is_param(c, actual)) {
+		check_error(c, at->line, at->column,
+		            "expected a value of type '%s', found a value of type parameter '%s'",
+		            type_ref_name(slot), actual->struct_name);
+	}
+}
+
+/*
+ * The operands of one expression: field initializers or arguments. They
+ * are evaluated in source order, but checked in another: an operand that
+ * names a generic declaration waits for the others, which may determine
+ * its type parameters. Moves follow the source order all the same. Each
+ * operand is checked with the bindings as the operands before it in the
+ * source leave them, as far as those have been checked, and operands_end
+ * accounts for the ones that had not.
+ */
+struct operands {
+	/* The bindings before the first operand is evaluated. */
+	struct snap before;
+	int n;
+	/* The events of each operand: [first, end) in the checker's log. */
+	int first[MAX_OPERANDS];
+	int end[MAX_OPERANDS];
+	/* The position of each operand in the order of checking, from 1. */
+	int order[MAX_OPERANDS];
+	int nr_checked;
+};
+
+static void operands_begin(struct checker *c, struct operands *ops, int n)
+{
+	if (n > MAX_OPERANDS) {
+		error("too many operands in one expression");
+	}
+	snap_take(c, &ops->before);
+	ops->n = n;
+	ops->nr_checked = 0;
+	memset(ops->order, 0, sizeof(ops->order));
+}
+
+static void operand_apply_moves(struct checker *c, const struct operands *ops, int i)
+{
+	for (int e = ops->first[i]; e < ops->end[i]; e++) {
+		if (c->events[e].is_move) {
+			c->events[e].b->is_consumed = true;
+		}
+	}
+}
+
+/* Before operand `i` is checked. */
+static void operand_begin(struct checker *c, struct operands *ops, int i)
+{
+	snap_restore(&ops->before);
+	for (int j = 0; j < i; j++) {
+		if (ops->order[j]) {
+			operand_apply_moves(c, ops, j);
+		}
+	}
+	ops->first[i] = c->nr_events;
+}
+
+/* After operand `i` is checked. */
+static void operand_end(struct checker *c, struct operands *ops, int i)
+{
+	ops->end[i] = c->nr_events;
+	ops->order[i] = ++ops->nr_checked;
+}
+
+/*
+ * After every operand is checked. An operand checked before one that
+ * precedes it in the source did not see what that one moved, so its reads
+ * are checked against those moves here.
+ */
+static void operands_end(struct checker *c, struct operands *ops)
+{
+	for (int i = 0; i < ops->n; i++) {
+		for (int j = 0; j < i; j++) {
+			if (ops->order[j] < ops->order[i]) {
+				continue;
+			}
+			for (int r = ops->first[i]; r < ops->end[i]; r++) {
+				for (int m = ops->first[j]; m < ops->end[j]; m++) {
+					if (c->events[m].is_move && c->events[m].b == c->events[r].b) {
+						check_error(c, c->events[r].line, c->events[r].column,
+						            "use of moved value '%s'", c->events[r].b->name);
+					}
+				}
+			}
+		}
+	}
+	snap_restore(&ops->before);
+	for (int i = 0; i < ops->n; i++) {
+		operand_apply_moves(c, ops, i);
+	}
+}
+
+static struct field_decl *find_field(struct variant_decl *shape, const char *name)
+{
+	for (int i = 0; shape && i < shape->nr_fields; i++) {
+		if (strcmp(shape->fields[i].name, name) == 0) {
+			return &shape->fields[i];
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Checks the field initializers of a struct literal or an enum constructor.
+ * Each field's declared type is the type expected of its initializer. With
+ * `inf`, the declaration is generic and the initializers determine its type
+ * parameters.
+ */
+static void check_field_inits(struct checker *c, struct inference *inf, struct variant_decl *shape,
+                              struct field_init *inits, int nr_inits, const char *owner)
+{
+	struct operands ops;
+	operands_begin(c, &ops, nr_inits);
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < nr_inits; i++) {
+			struct expression *v = inits[i].value;
+			if (expr_wants_expected(c, v) != (pass == 1)) {
+				continue;
+			}
+			struct field_decl *fd = find_field(shape, inits[i].name);
+			if (inf && !fd) {
+				check_error(c, v->line, v->column, "'%s' has no field '%s'", owner, inits[i].name);
+			}
+			struct type_ref expected;
+			bool has_expected = false;
+			if (fd && inf) {
+				has_expected = infer_expected(inf, &fd->type, pass == 1, &expected);
+			} else if (fd) {
+				expected = fd->type;
+				has_expected = true;
+			}
+			operand_begin(c, &ops, i);
+			struct type_ref vt = check_expr_expecting(c, v, has_expected ? &expected : NULL);
+			if (type_moves(c, &vt)) {
+				consume_if_ident(c, v);
+			}
+			operand_end(c, &ops, i);
+			if (inf) {
+				infer_operand(c, inf, &fd->type, &vt, v);
+			} else if (fd) {
+				check_param_slot(c, &fd->type, &vt, v);
+			}
+		}
+	}
+	operands_end(c, &ops);
+}
+
+/* The same for the arguments of a call to `fn`, which may be unknown. */
+static void check_args(struct checker *c, struct inference *inf, struct function_decl *fn,
+                       struct expression *call)
+{
+	struct operands ops;
+	operands_begin(c, &ops, call->call_expression.argc);
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < call->call_expression.argc; i++) {
+			struct expression *arg = call->call_expression.args[i];
+			if (expr_wants_expected(c, arg) != (pass == 1)) {
+				continue;
+			}
+			const struct type_ref *pattern =
+				fn && i < fn->nr_params ? &fn->params[i].type : NULL;
+			struct type_ref expected;
+			bool has_expected = false;
+			if (pattern && inf) {
+				has_expected = infer_expected(inf, pattern, pass == 1, &expected);
+			} else if (pattern) {
+				expected = *pattern;
+				has_expected = true;
+			}
+			operand_begin(c, &ops, i);
+			struct type_ref arg_type = check_expr_expecting(c, arg, has_expected ? &expected : NULL);
+			if (type_moves(c, &arg_type)) {
+				consume_if_ident(c, arg);
+			}
+			operand_end(c, &ops, i);
+			if (inf) {
+				infer_operand(c, inf, pattern, &arg_type, arg);
+			} else if (pattern) {
+				check_param_slot(c, pattern, &arg_type, arg);
+			}
+		}
+	}
+	operands_end(c, &ops);
+}
+
+/*
+ * A call to a generic function, or to a type method of a generic type:
+ * infers the type parameters `params` from the expected type and the
+ * arguments, and writes the name of the instantiation of `base` to `name`.
+ */
+static void check_generic_call(struct checker *c, struct expression *call, const char *base,
+                               const struct type_param *params, int nr_params,
+                               struct function_decl *fn, const struct type_ref *expected,
+                               char *name)
+{
+	struct inference inf;
+	infer_init(&inf, base, params, nr_params);
+	if (call->call_expression.argc != fn->nr_params) {
+		check_error(c, call->line, call->column, "'%s' takes %d argument(s), but %d given",
+		            fn->name, fn->nr_params, call->call_expression.argc);
+	}
+	if (expected && fn->return_type.primitive != TYPE_VOID) {
+		infer_unify(c, &inf, &fn->return_type, expected, NULL);
+	}
+	check_args(c, &inf, fn, call);
+	infer_finish(c, &inf, base, call, name);
+}
+
+static struct type_ref check_call(struct checker *c, struct expression *expr,
+                                  const struct type_ref *expected)
 {
 	struct expression *callee = expr->call_expression.callee;
 	struct function_decl *fn = NULL;
+	/* Set once the arguments of a generic call have been checked. */
+	bool args_done = false;
 	bool is_drop = callee->type == EXPR_IDENT &&
 	               strcmp(callee->ident_expression.name, "drop") == 0;
 	bool is_print = callee->type == EXPR_IDENT &&
 	                strcmp(callee->ident_expression.name, "print") == 0;
-	char call_name[2 * MAX_IDENT_LEN + 2] = "";
+	char call_name[2 * MAX_TYPE_NAME + 2] = "";
 
 	if (callee->type == EXPR_FIELD_ACCESS) {
 		/*
@@ -606,23 +1392,42 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 			snprintf(call_name, sizeof(call_name), "%s.%s", effect->name, member);
 			require_effect(c, effect->name, expr->line, expr->column,
 			               "operation", call_name);
-			for (int i = 0; i < expr->call_expression.argc; i++) {
-				struct expression *arg = expr->call_expression.args[i];
-				struct type_ref arg_type = check_expr(c, arg);
-				if (type_moves(c, &arg_type)) {
-					consume_if_ident(c, arg);
-				}
-			}
+			check_args(c, NULL, op, expr);
 			return op->return_type;
 		}
 		if (recv->type == EXPR_IDENT &&
 		    (recv_type = lookup_type(c, recv->ident_expression.name))) {
 			/* Type method: nothing to check on the receiver side. */
+			if (recv_type->is_param) {
+				check_error(c, expr->line, expr->column,
+				            "type parameter '%s' has no methods", recv_type->name);
+			}
+			if (recv_type->nr_type_params > 0) {
+				/* The call names the generic type alone; its type
+				 * arguments come from the arguments and the context. */
+				struct function_decl *tm = lookup_method(recv_type, member);
+				if (!tm || tm->has_self) {
+					check_error(c, expr->line, expr->column,
+					            "generic type '%s' has no type method '%s'",
+					            recv_type->name, member);
+				}
+				char name[MAX_TYPE_NAME];
+				check_generic_call(c, expr, recv_type->name, recv_type->type_params,
+				                   recv_type->nr_type_params, tm, expected, name);
+				recv_type = lookup_type(c, name);
+				snprintf(recv->ident_expression.name, sizeof(recv->ident_expression.name),
+				         "%s", name);
+				args_done = true;
+			}
 		} else {
 			struct type_ref rt = check_expr(c, recv);
 			check_linear_temporary(c, recv, &rt);
 			if (rt.primitive == TYPE_STRUCT) {
 				recv_type = lookup_type(c, rt.struct_name);
+			}
+			if (recv_type && recv_type->is_param) {
+				check_error(c, expr->line, expr->column,
+				            "a value of type parameter '%s' has no methods", recv_type->name);
 			}
 		}
 		fn = lookup_method(recv_type, member);
@@ -631,6 +1436,15 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 		}
 	} else if (callee->type == EXPR_IDENT && !is_drop) {
 		fn = lookup_function(c, callee->ident_expression.name);
+		if (fn && fn->nr_type_params > 0) {
+			char name[MAX_TYPE_NAME];
+			check_generic_call(c, expr, fn->name, fn->type_params, fn->nr_type_params,
+			                   fn, expected, name);
+			fn = lookup_function(c, name);
+			snprintf(callee->ident_expression.name, sizeof(callee->ident_expression.name),
+			         "%s", name);
+			args_done = true;
+		}
 		snprintf(call_name, sizeof(call_name), "%s", callee->ident_expression.name);
 	} else if (!is_drop) {
 		check_expr(c, callee);
@@ -645,6 +1459,11 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 		struct type_ref arg_type = check_expr(c, arg);
 		switch (type_universe(c, &arg_type)) {
 		case UNIV_FREE:
+			if (c->in_instance) {
+				/* The generic body was checked against its bounds; a type
+				 * parameter bounded by Affine also accepts a Free type. */
+				break;
+			}
 			check_error(c, arg->line, arg->column,
 			            "drop() requires an Affine value");
 		case UNIV_LINEAR:
@@ -657,12 +1476,8 @@ static struct type_ref check_call(struct checker *c, struct expression *expr)
 		return free_type();
 	}
 
-	for (int i = 0; i < expr->call_expression.argc; i++) {
-		struct expression *arg = expr->call_expression.args[i];
-		struct type_ref arg_type = check_expr(c, arg);
-		if (type_moves(c, &arg_type)) {
-			consume_if_ident(c, arg);
-		}
+	if (!args_done) {
+		check_args(c, NULL, fn, expr);
 	}
 
 	/* The prelude's `print` writes to standard output. */
@@ -684,9 +1499,89 @@ static struct type_ref struct_type_ref(const char *name)
 {
 	struct type_ref t = {0};
 	t.primitive = TYPE_STRUCT;
-	strncpy(t.struct_name, name, MAX_IDENT_LEN - 1);
-	t.struct_name[MAX_IDENT_LEN - 1] = '\0';
+	snprintf(t.struct_name, sizeof(t.struct_name), "%s", name);
 	return t;
+}
+
+static struct type_ref check_struct_literal(struct checker *c, struct expression *expr,
+                                            const struct type_ref *expected)
+{
+	struct struct_literal_expression *lit = &expr->struct_literal_expression;
+	struct type_decl *t = lookup_type(c, lit->type_name);
+
+	if (t && t->is_param) {
+		check_error(c, expr->line, expr->column,
+		            "cannot construct a value of type parameter '%s'", t->name);
+	}
+	if (!t || t->nr_type_params == 0) {
+		check_field_inits(c, NULL, t && t->kind == TYPE_KIND_STRUCT ? &t->variants[0] : NULL,
+		                  lit->fields, lit->nr_fields, lit->type_name);
+		return struct_type_ref(lit->type_name);
+	}
+	if (t->kind != TYPE_KIND_STRUCT) {
+		check_error(c, expr->line, expr->column,
+		            "'%s' is an enum; construct it with '%s.Variant'", t->name, t->name);
+	}
+
+	struct inference inf;
+	char name[MAX_TYPE_NAME];
+	infer_init(&inf, t->name, t->type_params, t->nr_type_params);
+	infer_from_expected(c, &inf, t->name, expected);
+	check_field_inits(c, &inf, &t->variants[0], lit->fields, lit->nr_fields, t->name);
+	infer_finish(c, &inf, t->name, expr, name);
+	lookup_type(c, name);
+	snprintf(lit->type_name, sizeof(lit->type_name), "%s", name);
+	return struct_type_ref(name);
+}
+
+static struct variant_decl *find_variant(struct type_decl *t, const char *name)
+{
+	for (int i = 0; t && t->kind == TYPE_KIND_ENUM && i < t->nr_variants; i++) {
+		if (strcmp(t->variants[i].name, name) == 0) {
+			return &t->variants[i];
+		}
+	}
+	return NULL;
+}
+
+/* `Enum.Variant { ... }`, or `Enum.Variant` when `nr_inits` is zero. */
+static struct type_ref check_enum_value(struct checker *c, struct expression *expr,
+                                        char *enum_name, size_t enum_name_size,
+                                        const char *variant_name, struct field_init *inits,
+                                        int nr_inits, const struct type_ref *expected)
+{
+	struct type_decl *t = lookup_type(c, enum_name);
+	struct variant_decl *v = find_variant(t, variant_name);
+
+	if (!t || t->nr_type_params == 0) {
+		check_field_inits(c, NULL, v, inits, nr_inits, enum_name);
+		return struct_type_ref(enum_name);
+	}
+	if (!v) {
+		check_error(c, expr->line, expr->column, "'%s' has no variant '%s'",
+		            t->name, variant_name);
+	}
+
+	struct inference inf;
+	char name[MAX_TYPE_NAME];
+	infer_init(&inf, t->name, t->type_params, t->nr_type_params);
+	infer_from_expected(c, &inf, t->name, expected);
+	check_field_inits(c, &inf, v, inits, nr_inits, variant_name);
+	infer_finish(c, &inf, t->name, expr, name);
+	lookup_type(c, name);
+	snprintf(enum_name, enum_name_size, "%s", name);
+	return struct_type_ref(name);
+}
+
+/* Nothing is known of a type parameter but its universe: it has no operators. */
+static void check_operand_not_param(struct checker *c, const struct type_ref *ty,
+                                    struct expression *operand, const char *op)
+{
+	if (type_is_param(c, ty)) {
+		check_error(c, operand->line, operand->column,
+		            "operator '%s' cannot be applied to a value of type parameter '%s'",
+		            op, ty->struct_name);
+	}
 }
 
 /*
@@ -706,6 +1601,12 @@ static struct type_ref check_expr(struct checker *c, struct expression *expr)
 
 static struct type_ref check_expr_any(struct checker *c, struct expression *expr)
 {
+	/* The expected type is for this expression alone, not its operands. */
+	const struct type_ref *expected = c->expected;
+	c->expected = NULL;
+	c->line = expr->line;
+	c->column = expr->column;
+
 	switch (expr->type) {
 	case EXPR_IDENT: {
 		struct binding *b = lookup_binding(c, expr->ident_expression.name);
@@ -724,6 +1625,9 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			            "use of moved value '%s'",
 			            expr->ident_expression.name);
 		}
+		if (type_moves(c, &b->type)) {
+			log_event(c, b, false, expr->line, expr->column);
+		}
 		return b->type;
 	}
 	case EXPR_STRING:
@@ -734,6 +1638,8 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return primitive_type_ref(TYPE_BOOL);
 	case EXPR_UNARY: {
 		struct type_ref operand = check_expr(c, expr->unary_expression.operand);
+		check_operand_not_param(c, &operand, expr->unary_expression.operand,
+		                        expr->unary_expression.op);
 		if (strcmp(expr->unary_expression.op, "!") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
 		}
@@ -758,9 +1664,23 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return *target;
 	}
 	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		struct expression *lhs = expr->binary_expression.left;
+		if (strcmp(op, "<") == 0 && lhs->type == EXPR_IDENT &&
+		    !lookup_binding(c, lhs->ident_expression.name)) {
+			/* `Pair<i32, bool> { ... }` parses as a comparison. */
+			struct type_decl *gt = lookup_type(c, lhs->ident_expression.name);
+			struct function_decl *gf = lookup_function(c, lhs->ident_expression.name);
+			if ((gt && gt->nr_type_params > 0) || (gf && gf->nr_type_params > 0)) {
+				check_error(c, lhs->line, lhs->column,
+				            "type arguments are not written in an expression; '%s' takes them from its operands and from the type expected of it",
+				            lhs->ident_expression.name);
+			}
+		}
 		struct type_ref left = check_expr(c, expr->binary_expression.left);
 		struct type_ref right = check_expr(c, expr->binary_expression.right);
-		const char *op = expr->binary_expression.op;
+		check_operand_not_param(c, &left, expr->binary_expression.left, op);
+		check_operand_not_param(c, &right, expr->binary_expression.right, op);
 		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
 		    strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
 		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
@@ -783,12 +1703,19 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		if (obj->type == EXPR_IDENT && !lookup_binding(c, obj->ident_expression.name)) {
 			/* `Enum.Variant` constructs a unit variant of the enum. */
 			struct type_decl *e = lookup_type(c, obj->ident_expression.name);
-			if (e && e->kind == TYPE_KIND_ENUM) {
-				return struct_type_ref(e->name);
+			if (e && !e->is_param && e->kind == TYPE_KIND_ENUM) {
+				return check_enum_value(c, expr, obj->ident_expression.name,
+				                        sizeof(obj->ident_expression.name),
+				                        expr->field_access_expression.field_name,
+				                        NULL, 0, expected);
 			}
 		}
 		struct type_ref obj_type = check_expr(c, expr->field_access_expression.object);
 		check_linear_temporary(c, expr->field_access_expression.object, &obj_type);
+		if (type_is_param(c, &obj_type)) {
+			check_error(c, expr->line, expr->column,
+			            "a value of type parameter '%s' has no fields", obj_type.struct_name);
+		}
 		struct field_decl *fd = lookup_struct_field(c, &obj_type,
 		                                            expr->field_access_expression.field_name);
 		if (fd && type_moves(c, &fd->type)) {
@@ -803,26 +1730,13 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return free_type();
 	}
 	case EXPR_CALL:
-		return check_call(c, expr);
-	case EXPR_STRUCT_LITERAL: {
-		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
-			struct expression *v = expr->struct_literal_expression.fields[i].value;
-			struct type_ref vt = check_expr(c, v);
-			if (type_moves(c, &vt)) {
-				consume_if_ident(c, v);
-			}
-		}
-		return struct_type_ref(expr->struct_literal_expression.type_name);
-	}
+		return check_call(c, expr, expected);
+	case EXPR_STRUCT_LITERAL:
+		return check_struct_literal(c, expr, expected);
 	case EXPR_ENUM_CONSTRUCTOR: {
-		for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
-			struct expression *v = expr->enum_constructor_expression.fields[i].value;
-			struct type_ref vt = check_expr(c, v);
-			if (type_moves(c, &vt)) {
-				consume_if_ident(c, v);
-			}
-		}
-		return struct_type_ref(expr->enum_constructor_expression.enum_name);
+		struct enum_constructor_expression *ctor = &expr->enum_constructor_expression;
+		return check_enum_value(c, expr, ctor->enum_name, sizeof(ctor->enum_name),
+		                        ctor->variant_name, ctor->fields, ctor->nr_fields, expected);
 	}
 	}
 	return free_type();
@@ -910,7 +1824,12 @@ static struct variant_decl *find_pattern_shape(struct type_decl *subject_decl, c
 		return NULL;
 	}
 	if (subject_decl->kind == TYPE_KIND_STRUCT) {
-		return strcmp(subject_decl->name, name) == 0 ? &subject_decl->variants[0] : NULL;
+		/* The pattern for an instantiation names the generic struct. */
+		if (strcmp(subject_decl->name, name) == 0 ||
+		    (subject_decl->generic && strcmp(subject_decl->generic->name, name) == 0)) {
+			return &subject_decl->variants[0];
+		}
+		return NULL;
 	}
 	for (int i = 0; i < subject_decl->nr_variants; i++) {
 		if (strcmp(subject_decl->variants[i].name, name) == 0) {
@@ -941,6 +1860,10 @@ static void check_match(struct checker *c, struct match_statement *m)
 	if (st.primitive == TYPE_STRUCT) {
 		subject_decl = lookup_type(c, st.struct_name);
 	}
+	if (subject_decl && subject_decl->is_param) {
+		check_error(c, m->subject->line, m->subject->column,
+		            "cannot match on a value of type parameter '%s'", subject_decl->name);
+	}
 
 	struct snap pre;
 	snap_take(c, &pre);
@@ -960,6 +1883,10 @@ static void check_match(struct checker *c, struct match_statement *m)
 		}
 
 		struct variant_decl *v = find_pattern_shape(subject_decl, arm->variant_name);
+		if (v && subject_decl->kind == TYPE_KIND_STRUCT) {
+			/* From here on the pattern names the instantiation itself. */
+			snprintf(arm->variant_name, sizeof(arm->variant_name), "%s", subject_decl->name);
+		}
 		if (v) {
 			/* A field the pattern leaves unbound is discarded, which a
 			 * Linear field does not allow. */
@@ -1193,6 +2120,7 @@ static void check_with(struct checker *c, struct with_statement *w)
 
 static void check_not_effect_type(struct checker *c, const char *path,
                                   const struct type_ref *ty, int line, int column);
+static void check_type_ref(struct checker *c, const struct type_ref *ty, int line, int column);
 
 /*
  * `let name: T = init`: T must be a type, and the initializer must have it.
@@ -1259,19 +2187,33 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 
 static void check_statement(struct checker *c, struct statement *stmt)
 {
+	c->line = stmt->line;
+	c->column = stmt->column;
+	/* No expression is being checked here, so nothing refers to the log. */
+	c->nr_events = 0;
 	switch (stmt->type) {
 	case STMT_LET:
 	case STMT_VAR: {
-		struct type_ref rt = check_expr(c, stmt->binding_statement.initializer);
+		bool annotated = stmt->binding_statement.has_type;
+		if (annotated) {
+			check_type_ref(c, &stmt->binding_statement.type, stmt->line, stmt->column);
+		}
+		struct type_ref rt = check_expr_expecting(c, stmt->binding_statement.initializer,
+		                                          annotated ? &stmt->binding_statement.type : NULL);
 		if (type_moves(c, &rt)) {
 			consume_if_ident(c, stmt->binding_statement.initializer);
 		}
-		if (stmt->binding_statement.has_type) {
+		if (annotated) {
 			check_annotation(c, stmt, &rt);
 			rt = stmt->binding_statement.type;
 		} else if (rt.primitive == TYPE_INT_LITERAL) {
 			/* An integer literal with no annotation is an i32. */
 			rt = primitive_type_ref(TYPE_I32);
+		} else if (rt.primitive == TYPE_STRUCT && strchr(rt.struct_name, '<')) {
+			/* Record the inferred instantiation, so the emitter need
+			 * not work it out again. */
+			stmt->binding_statement.has_type = true;
+			stmt->binding_statement.type = rt;
 		}
 		add_binding(c, stmt->binding_statement.name, rt, stmt->type == STMT_VAR,
 		            stmt->line, stmt->column);
@@ -1287,8 +2229,10 @@ static void check_statement(struct checker *c, struct statement *stmt)
 				            universe_name(type_universe(c, &b->type)));
 			}
 		}
-		check_expr(c, lhs);
-		struct type_ref rt = check_expr(c, stmt->assign_statement.rhs);
+		struct type_ref lt = check_expr(c, lhs);
+		struct type_ref rt = check_expr_expecting(c, stmt->assign_statement.rhs,
+		                                          lt.primitive == TYPE_STRUCT ? &lt : NULL);
+		check_param_slot(c, &lt, &rt, stmt->assign_statement.rhs);
 		if (type_moves(c, &rt)) {
 			consume_if_ident(c, stmt->assign_statement.rhs);
 		}
@@ -1297,10 +2241,14 @@ static void check_statement(struct checker *c, struct statement *stmt)
 	case STMT_RETURN: {
 		/* A function without a return type has a bare `return`. */
 		if (stmt->return_statement.expr) {
-			struct type_ref rt = check_expr(c, stmt->return_statement.expr);
+			const struct type_ref *declared = &c->func->return_type;
+			struct type_ref rt = check_expr_expecting(
+				c, stmt->return_statement.expr,
+				declared->primitive == TYPE_VOID ? NULL : declared);
 			if (type_moves(c, &rt)) {
 				consume_if_ident(c, stmt->return_statement.expr);
 			}
+			check_param_slot(c, declared, &rt, stmt->return_statement.expr);
 		}
 		check_return(c, stmt);
 		break;
@@ -1341,10 +2289,37 @@ static void check_block(struct checker *c, struct statement *stmt)
 	}
 }
 
+/*
+ * A type reference must name a type. Naming an instantiation creates it; a
+ * generic type without type arguments is not a type.
+ */
+static void check_type_ref(struct checker *c, const struct type_ref *ty, int line, int column)
+{
+	if (ty->primitive != TYPE_STRUCT) {
+		return;
+	}
+	c->line = line;
+	c->column = column;
+	struct type_decl *t = lookup_type(c, ty->struct_name);
+	if (!t && strchr(ty->struct_name, '<')) {
+		char base[MAX_TYPE_NAME];
+		snprintf(base, sizeof(base), "%.*s", (int)strcspn(ty->struct_name, "<"), ty->struct_name);
+		check_error(c, line, column, "unknown type '%s' in '%s'", base, ty->struct_name);
+	}
+	if (t && t->nr_type_params > 0) {
+		check_error(c, line, column, "generic type '%s' needs type arguments, as in '%s<...>'",
+		            t->name, t->name);
+	}
+}
+
 static void check_function(struct checker *c, struct function_decl *func,
                            const char *self_type_name)
 {
 	c->path = func->path[0] ? func->path : c->mod->path;
+	for (int i = 0; i < func->nr_params; i++) {
+		check_type_ref(c, &func->params[i].type, func->params[i].line, func->params[i].column);
+	}
+	check_type_ref(c, &func->return_type, func->line, func->column);
 	c->func = func;
 	c->is_main = !self_type_name && strcmp(func->name, "main") == 0;
 	c->loop = NULL;
@@ -1463,20 +2438,22 @@ static void finalize_universes(struct checker *c)
 		changed = false;
 		for (int i = 0; i < c->mod->nr_types; i++) {
 			struct type_decl *t = c->mod->types[i];
-			enum universe strictest = UNIV_FREE;
-			for (int v = 0; v < t->nr_variants; v++) {
-				struct variant_decl *var = &t->variants[v];
-				for (int f = 0; f < var->nr_fields; f++) {
-					enum universe u = type_universe(c, &var->fields[f].type);
-					if (u > strictest) {
-						strictest = u;
-					}
-				}
+			/* A generic type has no universe of its own: each
+			 * instantiation has one. Naming one in a field creates it,
+			 * so the list may grow as this loop runs. */
+			if (t->nr_type_params > 0 || t->scope) {
+				continue;
 			}
+			c->path = t->path[0] ? t->path : c->mod->path;
+			c->line = t->line;
+			c->column = t->column;
+			enum universe strictest = strictest_field_universe(c, t);
 			if (strictest <= t->universe) {
 				continue;
 			}
-			if (t->universe_explicit) {
+			/* An annotation on a generic type is checked once, against
+			 * the bounds of its type parameters; see check_generic_type. */
+			if (t->universe_explicit && !t->generic) {
 				error("%s: error: type '%s' has %s field; cannot annotate as %s",
 				      t->path[0] ? t->path : c->mod->path, t->name,
 				      universe_noun(strictest), universe_name(t->universe));
@@ -1487,18 +2464,233 @@ static void finalize_universes(struct checker *c)
 	}
 }
 
+/*
+ * A type parameter is a type name, so it may not hide a declared type or
+ * effect. All modules share one namespace.
+ */
+static void check_type_params(struct checker *c, const struct type_param *params, int n)
+{
+	for (int i = 0; i < n; i++) {
+		const struct type_param *p = &params[i];
+		if (effect_is_builtin(p->name) || module__lookup_effect(c->mod, p->name)) {
+			check_error(c, p->line, p->column, "type parameter '%s' has the name of an effect",
+			            p->name);
+		}
+		for (int j = 0; j < c->mod->nr_types; j++) {
+			struct type_decl *t = c->mod->types[j];
+			if (!t->scope && strcmp(t->name, p->name) == 0) {
+				check_error(c, p->line, p->column, "type parameter '%s' has the name of a type",
+				            p->name);
+			}
+		}
+	}
+}
+
+/*
+ * A generic declaration is checked once, with each type parameter standing
+ * for an unknown type of the universe of its bound. While it is checked,
+ * its type parameters are types.
+ */
+static void enter_generic(struct checker *c, const void *decl, const char *path,
+                          const struct type_param *params, int n)
+{
+	c->tscope = decl;
+	for (int i = 0; i < n; i++) {
+		struct type_decl *t = type_decl__new();
+		snprintf(t->name, sizeof(t->name), "%s", params[i].name);
+		snprintf(t->path, sizeof(t->path), "%s", path);
+		t->kind = TYPE_KIND_STRUCT;
+		t->is_param = true;
+		t->universe = params[i].bound;
+		t->universe_explicit = true;
+		t->scope = decl;
+		module__add_type(c->mod, t);
+	}
+}
+
+static void check_generic_type(struct checker *c, struct type_decl *t)
+{
+	c->path = t->path[0] ? t->path : c->mod->path;
+	enter_generic(c, t, t->path, t->type_params, t->nr_type_params);
+
+	for (int v = 0; v < t->nr_variants; v++) {
+		for (int f = 0; f < t->variants[v].nr_fields; f++) {
+			struct field_decl *fd = &t->variants[v].fields[f];
+			check_type_ref(c, &fd->type, fd->line, fd->column);
+		}
+	}
+	/* The annotation has to hold for every instantiation, so a field
+	 * whose type is a type parameter counts at the universe of its bound. */
+	enum universe strictest = strictest_field_universe(c, t);
+	if (t->universe_explicit && strictest > t->universe) {
+		check_error(c, t->line, t->column,
+		            "type '%s' has %s field; cannot annotate as %s; bound its type parameters, as in '<T: %s>'",
+		            t->name, universe_noun(strictest), universe_name(t->universe),
+		            universe_name(t->universe));
+	}
+
+	/* Inside the declaration, `self` has the type applied to its own
+	 * type parameters. */
+	char self_name[MAX_TYPE_NAME];
+	generic_identity(self_name, sizeof(self_name), t->name, t->type_params, t->nr_type_params);
+	c->line = t->line;
+	c->column = t->column;
+	lookup_type(c, self_name);
+	for (int j = 0; j < t->nr_methods; j++) {
+		check_function(c, t->methods[j], self_name);
+	}
+	c->tscope = NULL;
+}
+
+static void check_generic_function(struct checker *c, struct function_decl *f)
+{
+	c->path = f->path[0] ? f->path : c->mod->path;
+	for (int i = 0; i < f->nr_type_params; i++) {
+		const struct type_param *p = &f->type_params[i];
+		bool used = f->return_type.primitive == TYPE_STRUCT &&
+		            type_name__mentions(f->return_type.struct_name, p->name);
+		for (int j = 0; j < f->nr_params && !used; j++) {
+			used = f->params[j].type.primitive == TYPE_STRUCT &&
+			       type_name__mentions(f->params[j].type.struct_name, p->name);
+		}
+		if (!used) {
+			check_error(c, p->line, p->column,
+			            "type parameter '%s' of '%s' appears in neither a parameter type nor the return type, so no call can determine it",
+			            p->name, f->name);
+		}
+	}
+	enter_generic(c, f, f->path, f->type_params, f->nr_type_params);
+	check_function(c, f, NULL);
+	c->tscope = NULL;
+}
+
+/*
+ * Checks the bounds of the instantiation `name`, and of those among its
+ * type arguments, again. A field that names an instantiation creates it
+ * while the universes of the declared types are still being worked out, so
+ * a type argument may have turned out stricter than it was then.
+ */
+static void check_final_bounds(struct checker *c, const char *name)
+{
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(name, base, arg_names, &nr_args)) {
+		return;
+	}
+	struct type_decl *t = lookup_type(c, name);
+	if (!t || !t->generic) {
+		return;
+	}
+	for (int i = 0; i < nr_args && i < t->generic->nr_type_params; i++) {
+		struct type_ref arg = type_ref__from_name(arg_names[i]);
+		check_final_bounds(c, arg_names[i]);
+		check_bound(c, arg_names[i], type_universe(c, &arg), &t->generic->type_params[i],
+		            base);
+	}
+}
+
+/* Naming an instantiation in a declared type creates it. */
+static void check_declared_types(struct checker *c)
+{
+	for (int i = 0; i < c->mod->nr_types; i++) {
+		struct type_decl *t = c->mod->types[i];
+		if (t->nr_type_params > 0 || t->scope) {
+			continue;
+		}
+		c->path = t->path[0] ? t->path : c->mod->path;
+		for (int v = 0; v < t->nr_variants; v++) {
+			for (int f = 0; f < t->variants[v].nr_fields; f++) {
+				struct field_decl *fd = &t->variants[v].fields[f];
+				check_type_ref(c, &fd->type, fd->line, fd->column);
+				if (fd->type.primitive == TYPE_STRUCT) {
+					check_final_bounds(c, fd->type.struct_name);
+				}
+			}
+		}
+	}
+	for (int i = 0; i < c->mod->nr_effects; i++) {
+		struct effect_decl *e = c->mod->effects[i];
+		c->path = e->path[0] ? e->path : c->mod->path;
+		for (int j = 0; j < e->nr_operations; j++) {
+			struct function_decl *op = e->operations[j];
+			for (int k = 0; k < op->nr_params; k++) {
+				check_type_ref(c, &op->params[k].type, op->params[k].line,
+				               op->params[k].column);
+			}
+			check_type_ref(c, &op->return_type, op->line, op->column);
+		}
+	}
+}
+
 void check_module(struct module *mod)
 {
 	struct checker c = { .mod = mod, .scope = NULL, .path = mod->path };
-	finalize_universes(&c);
-	check_effect_decls(&c);
-	for (int i = 0; i < mod->nr_functions; i++) {
-		check_function(&c, mod->functions[i], NULL);
-	}
+	/* Before anything reads a type name, which a type parameter may be. */
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
-		for (int j = 0; j < t->nr_methods; j++) {
-			check_function(&c, t->methods[j], t->name);
+		c.path = t->path[0] ? t->path : mod->path;
+		check_type_params(&c, t->type_params, t->nr_type_params);
+	}
+	for (int i = 0; i < mod->nr_functions; i++) {
+		struct function_decl *f = mod->functions[i];
+		c.path = f->path[0] ? f->path : mod->path;
+		check_type_params(&c, f->type_params, f->nr_type_params);
+	}
+	c.path = mod->path;
+	finalize_universes(&c);
+	check_effect_decls(&c);
+	check_declared_types(&c);
+
+	/* Generic declarations first, each once and whether or not it is used. */
+	int nr_types = mod->nr_types;
+	for (int i = 0; i < nr_types; i++) {
+		if (mod->types[i]->nr_type_params > 0) {
+			check_generic_type(&c, mod->types[i]);
 		}
 	}
+	int nr_functions = mod->nr_functions;
+	for (int i = 0; i < nr_functions; i++) {
+		if (mod->functions[i]->nr_type_params > 0) {
+			check_generic_function(&c, mod->functions[i]);
+		}
+	}
+
+	/*
+	 * Then everything a program can run. Checking a body may instantiate
+	 * a generic declaration, which adds a function or a type with methods
+	 * to check in turn, so go round until nothing is left.
+	 */
+	bool progress = true;
+	while (progress) {
+		progress = false;
+		for (int i = 0; i < mod->nr_functions; i++) {
+			struct function_decl *f = mod->functions[i];
+			if (f->nr_type_params > 0 || f->scope || f->checked) {
+				continue;
+			}
+			f->checked = true;
+			c.in_instance = f->is_instance;
+			check_function(&c, f, NULL);
+			progress = true;
+		}
+		for (int i = 0; i < mod->nr_types; i++) {
+			struct type_decl *t = mod->types[i];
+			if (t->nr_type_params > 0 || t->scope) {
+				continue;
+			}
+			for (int j = 0; j < t->nr_methods; j++) {
+				if (t->methods[j]->checked) {
+					continue;
+				}
+				t->methods[j]->checked = true;
+				c.in_instance = t->generic != NULL;
+				check_function(&c, t->methods[j], t->name);
+				progress = true;
+			}
+		}
+	}
+
+	free(c.events);
+	lower_generics(mod);
 }

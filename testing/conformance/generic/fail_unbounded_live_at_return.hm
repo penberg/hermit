@@ -1,0 +1,19 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'fallback' is still live at return
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+// ERROR: without ': Affine', 'fallback' is still live at the second return.
+fn unwrap_or<T>(o: Option<T>, fallback: T) -> T {
+  match o {
+    None           => { return fallback }
+    Some { value } => { return value }
+  }
+}
+
+fn main() {
+}

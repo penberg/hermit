@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: an integer cannot have type 'T', which is type parameter 'T' of 'Option' here
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+fn some_zero<T: Free>(like: T) -> Option<T> {
+  return Option.Some { value: 0 }
+}
+
+fn main() {
+}

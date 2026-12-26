@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: an integer cannot have type 'bool', which is type parameter 'T' of 'Option' here
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+fn main() {
+  // ERROR: T is bool, so the field cannot hold an integer literal.
+  let b: Option<bool> = Option.Some { value: 1 }
+}

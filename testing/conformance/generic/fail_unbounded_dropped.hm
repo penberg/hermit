@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'x' is never consumed
+// CHECK: exit=1
+
+// ERROR: an unbounded T may be Linear, so 'x' cannot be dropped.
+fn lose<T>(x: T) {
+}
+
+fn main() {
+  lose(1)
+}

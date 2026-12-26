@@ -1,0 +1,32 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 31:41: error: use of moved value 'h'
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn take(o: Option<Handle>, n: i32) -> i32 {
+  match o {
+    None           => { return n }
+    Some { value } => { return close(value) + n }
+  }
+}
+
+fn main() {
+  let h = Handle { fd: 3 }
+  // ERROR: the first argument moves h before the second reads it, though
+  // the second is checked first, to infer the type of the first.
+  assert(take(Option.Some { value: h }, h.fd) == 6)
+}

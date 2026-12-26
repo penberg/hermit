@@ -1,0 +1,17 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: imported generics pass
+//
+// Generic declarations are imported like any other, and a generic function
+// in one module instantiates one from another.
+
+import pairs
+import option
+
+fn main() {
+  let p = Pair { first: Option.Some { value: 5 }, second: true }
+  assert(first_or(p, 0) == 5)
+  let q: Pair<Option<u8>, bool> = Pair { first: Option.None, second: false }
+  assert(first_or(q, 9) == 9)
+  assert(or_else(Option.None, 2) == 2)
+  print("imported generics pass\n")
+}

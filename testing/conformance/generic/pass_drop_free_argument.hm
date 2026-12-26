@@ -1,0 +1,46 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: drop free argument pass
+//
+// A type parameter bounded by Affine may be dropped, and it accepts a Free
+// type as well as an Affine one.
+
+struct Token : Affine {
+  id: i32,
+}
+
+struct Point {
+  x: i32,
+  y: i32,
+}
+
+fn discard<T: Affine>(x: T) {
+  drop(x)
+}
+
+fn keep_first<T: Affine>(a: T, b: T) -> T {
+  drop(b)
+  return a
+}
+
+struct Slot<T: Affine> {
+  n: i32,
+
+  fn put(&self, x: T) -> i32 {
+    drop(x)
+    return self.n
+  }
+}
+
+fn main() {
+  discard(Token { id: 1 })
+  discard(1)
+  discard(true)
+  discard(Point { x: 2, y: 3 })
+  assert(keep_first(4, 5) == 4)
+
+  let s: Slot<u8> = Slot { n: 6 }
+  assert(s.put(7) == 6)
+  let t: Slot<Token> = Slot { n: 8 }
+  assert(t.put(Token { id: 9 }) == 8)
+  print("drop free argument pass\n")
+}

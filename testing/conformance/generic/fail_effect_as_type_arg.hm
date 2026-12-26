@@ -1,0 +1,19 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: effect 'Clock' is not a type
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+effect Clock {
+  fn now() -> u64
+}
+
+fn is_none(o: Option<Clock>) -> bool {
+  return false
+}
+
+fn main() {
+}

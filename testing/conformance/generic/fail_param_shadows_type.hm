@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type parameter 'Point' has the name of a type
+// CHECK: exit=1
+
+struct Point {
+  x: i32,
+}
+
+fn id<Point>(p: Point) -> Point {
+  return p
+}
+
+fn main() {
+}

@@ -1,0 +1,19 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type parameter 'T', found an integer
+// CHECK: exit=1
+
+struct Cell<T: Free> {
+  value: T,
+
+  fn set(&!self, value: T) {
+    self.value = value
+  }
+
+  fn reset(&!self) {
+    // ERROR: 'set' takes a T.
+    self.set(0)
+  }
+}
+
+fn main() {
+}

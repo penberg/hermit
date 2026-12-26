@@ -1,0 +1,13 @@
+// RUN: %hc -E %s >/dev/null
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+fn or_else<T: Affine>(o: Option<T>, fallback: T) -> T {
+  match o {
+    None           => { return fallback }
+    Some { value } => { return value }
+  }
+}

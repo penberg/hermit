@@ -523,7 +523,146 @@ static bool token_to_c_abi_type(struct token *token, enum primitive_type *out_ty
 	return false;
 }
 
-static struct type_ref parse_type_annotation(struct parser *parser)
+static bool parser_peek(struct parser *parser, struct token *out);
+static void parser_unget(struct parser *parser, struct token *token);
+static struct type_ref parse_type_annotation(struct parser *parser);
+
+/*
+ * `<A, B<C>>` after the name of a generic type. The name of the
+ * instantiation is the base name with the arguments, without spaces.
+ */
+static void parse_type_args(struct parser *parser, struct token *base, struct type_ref *out)
+{
+	char name[MAX_TYPE_NAME];
+	size_t len = (size_t)snprintf(name, sizeof(name), "%s<", base->value);
+
+	while (1) {
+		struct type_ref arg = parse_type_annotation(parser);
+		const char *arg_name = type_ref__name(&arg);
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',' or '>' in type arguments");
+		}
+		bool more = token_is_op(&sep, ",");
+		bool close = token_is_op(&sep, ">") || token_is_op(&sep, ">=");
+		if (!more && !close) {
+			parse_error(parser, &sep, "expected ',' or '>' in type arguments");
+		}
+		if (len + strlen(arg_name) + 2 > sizeof(name)) {
+			parse_error(parser, base, "type arguments nest too deeply");
+		}
+		len += (size_t)snprintf(name + len, sizeof(name) - len, "%s%s", arg_name,
+		                        more ? "," : ">");
+		if (!close) {
+			continue;
+		}
+		if (token_is_op(&sep, ">=")) {
+			/* In `let x: Option<i32>= e` the `>` closes the type
+			 * arguments and the `=` belongs to the declaration. */
+			struct token eq = sep;
+			strcpy(eq.value, "=");
+			eq.column++;
+			parser_unget(parser, &eq);
+		}
+		break;
+	}
+	out->primitive = TYPE_STRUCT;
+	snprintf(out->struct_name, sizeof(out->struct_name), "%s", name);
+}
+
+/*
+ * `<T, U: Affine>` after the name of a struct, an enum, or a function.
+ * A parameter without a bound accepts a type of any universe.
+ */
+static int parse_type_params(struct parser *parser, struct type_param *out)
+{
+	struct token peek;
+	int n = 0;
+	if (!parser_peek(parser, &peek) || !token_is_op(&peek, "<")) {
+		return 0;
+	}
+	parser_next(parser, &peek);
+
+	while (1) {
+		struct token name;
+		enum primitive_type prim;
+		if (!parser_next(parser, &name)) {
+			parse_error(parser, NULL, "expected type parameter name");
+		}
+		if (n > 0 && token_is_op(&name, ">")) {
+			break;
+		}
+		if (name.type != TOKEN_IDENT || is_reserved_ident(name.value)) {
+			parse_error(parser, &name, "expected type parameter name");
+		}
+		if (token_to_primitive_type(&name, &prim) || strcmp(name.value, "C") == 0) {
+			parse_error(parser, &name, "a type parameter cannot have the name of a built-in type");
+		}
+		if (n >= MAX_TYPE_PARAMS) {
+			parse_error(parser, &name, "too many type parameters");
+		}
+		for (int i = 0; i < n; i++) {
+			if (strcmp(out[i].name, name.value) == 0) {
+				parse_error(parser, &name, "duplicate type parameter name");
+			}
+		}
+		struct type_param *p = &out[n++];
+		memset(p, 0, sizeof(*p));
+		strcpy(p->name, name.value);
+		p->bound = UNIV_LINEAR;
+		p->line = name.line;
+		p->column = name.column;
+
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',' or '>' in type parameters");
+		}
+		if (token_is_op(&sep, ":")) {
+			struct token kind;
+			if (!parser_next(parser, &kind) || kind.type != TOKEN_IDENT) {
+				parse_error(parser, &kind, "expected 'Free' or 'Affine' after ':'");
+			}
+			if (strcmp(kind.value, "Free") == 0) {
+				p->bound = UNIV_FREE;
+			} else if (strcmp(kind.value, "Affine") == 0) {
+				p->bound = UNIV_AFFINE;
+			} else if (strcmp(kind.value, "Linear") == 0) {
+				parse_error(parser, &kind,
+				            "a type parameter without a bound already accepts a Linear type; remove ': Linear'");
+			} else {
+				parse_error(parser, &kind, "expected 'Free' or 'Affine' after ':'");
+			}
+			if (!parser_next(parser, &sep)) {
+				parse_error(parser, NULL, "expected ',' or '>' in type parameters");
+			}
+		}
+		if (token_is_op(&sep, ">")) {
+			break;
+		}
+		if (!token_is_op(&sep, ",")) {
+			parse_error(parser, &sep, "expected ',' or '>' in type parameters");
+		}
+	}
+	return n;
+}
+
+/*
+ * The name of a generic type applied to its own parameters, `Pair<A,B>`,
+ * which is the type of `self` inside it.
+ */
+static void identity_name(struct parser *parser, struct token *at, char *out, size_t size,
+                          const char *base, const struct type_param *params, int n)
+{
+	if (!type_name__identity(out, size, base, params, n)) {
+		char msg[256];
+		snprintf(msg, sizeof(msg),
+		         "the type parameter names of '%s' are too long: with its name they may take %d characters",
+		         base, (int)size - 1);
+		parse_error(parser, at, msg);
+	}
+}
+
+static struct type_ref parse_type(struct parser *parser, bool allow_args)
 {
 	struct token token;
 	struct type_ref out = {0};
@@ -558,6 +697,12 @@ static struct type_ref parse_type_annotation(struct parser *parser)
 		return out;
 	}
 	if (token.type == TOKEN_IDENT && !is_reserved_ident(token.value)) {
+		struct token open;
+		if (allow_args && parser_peek(parser, &open) && token_is_op(&open, "<")) {
+			parser_next(parser, &open);
+			parse_type_args(parser, &token, &out);
+			return out;
+		}
 		out.primitive = TYPE_STRUCT;
 		strncpy(out.struct_name, token.value, MAX_IDENT_LEN - 1);
 		out.struct_name[MAX_IDENT_LEN - 1] = '\0';
@@ -565,6 +710,11 @@ static struct type_ref parse_type_annotation(struct parser *parser)
 	}
 	parse_error(parser, &token, "expected type annotation");
 	return out;
+}
+
+static struct type_ref parse_type_annotation(struct parser *parser)
+{
+	return parse_type(parser, true);
 }
 
 static bool parser_next(struct parser *parser, struct token *out)
@@ -995,7 +1145,9 @@ static struct expression *parse_cast(struct parser *parser)
 		cast->line = token.line;
 		cast->column = token.column;
 		cast->cast_expression.operand = operand;
-		cast->cast_expression.type = parse_type_annotation(parser);
+		/* A cast converts only to integer types, so a `<` after the
+		 * type is a comparison and never opens type arguments. */
+		cast->cast_expression.type = parse_type(parser, false);
 		operand = cast;
 	}
 
@@ -1082,6 +1234,18 @@ static struct expression *parse_comparison(struct parser *parser)
 		    !token_is_op(&token, ">=")) {
 			parser_unget(parser, &token);
 			break;
+		}
+
+		if (token_is_op(&token, "<") && left->type == EXPR_IDENT) {
+			/* A built-in type is never an operand, so `Pair<i32` can
+			 * only be an attempt to write type arguments. */
+			struct token arg;
+			enum primitive_type prim;
+			if (parser_peek(parser, &arg) &&
+			    (token_to_primitive_type(&arg, &prim) || token_is_ident(&arg, "C"))) {
+				parse_error(parser, &token,
+				            "type arguments are not written in an expression; they are inferred from the operands and from the type expected of the expression");
+			}
 		}
 
 		struct expression *right = parse_additive(parser);
@@ -1755,6 +1919,11 @@ static struct function_decl *parse_function(struct parser *parser)
 	func->line = name.line;
 	func->column = name.column;
 
+	func->nr_type_params = parse_type_params(parser, func->type_params);
+	if (func->nr_type_params > 0 && strcmp(func->name, "main") == 0) {
+		parse_error(parser, &name, "main function cannot have type parameters");
+	}
+
 	struct token open_paren;
 	if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
 		parse_error(parser, &open_paren, "expected '('");
@@ -1892,8 +2061,7 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	struct function_decl *func = function_decl__new();
 	func->return_type.primitive = TYPE_VOID;
 	func->has_self = false;
-	strncpy(func->self_type, type_name, MAX_IDENT_LEN - 1);
-	func->self_type[MAX_IDENT_LEN - 1] = '\0';
+	snprintf(func->self_type, sizeof(func->self_type), "%s", type_name);
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -1908,7 +2076,14 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	func->column = name.column;
 
 	struct token open_paren;
-	if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
+	if (!parser_next(parser, &open_paren)) {
+		parse_error(parser, NULL, "expected '('");
+	}
+	if (token_is_op(&open_paren, "<")) {
+		parse_error(parser, &open_paren,
+		            "a method declares no type parameters; it uses those of its type");
+	}
+	if (!token_is_op(&open_paren, "(")) {
 		parse_error(parser, &open_paren, "expected '('");
 	}
 
@@ -2130,6 +2305,14 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	}
 	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
 	t->name[MAX_IDENT_LEN - 1] = '\0';
+	t->line = name.line;
+	t->column = name.column;
+
+	t->nr_type_params = parse_type_params(parser, t->type_params);
+	/* Inside a generic type, `self` has the type applied to its parameters. */
+	char self_name[MAX_TYPE_NAME];
+	identity_name(parser, &name, self_name, sizeof(self_name), t->name,
+	              t->type_params, t->nr_type_params);
 
 	parse_universe_annotation(parser, t);
 
@@ -2151,7 +2334,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 		}
 
 		if (token_is_ident(&tok, "fn")) {
-			struct function_decl *method = parse_method(parser, t->name);
+			struct function_decl *method = parse_method(parser, self_name);
 			for (int i = 0; i < t->nr_methods; i++) {
 				if (strcmp(t->methods[i]->name, method->name) == 0) {
 					parse_error(parser, &tok, "duplicate method name in struct");
@@ -2196,6 +2379,8 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 				parse_error(parser, &tok, "duplicate field name in struct");
 			}
 		}
+		field->line = tok.line;
+		field->column = tok.column;
 		field->type = parse_type_annotation(parser);
 		body->nr_fields++;
 
@@ -2239,6 +2424,13 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	}
 	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
 	t->name[MAX_IDENT_LEN - 1] = '\0';
+	t->line = name.line;
+	t->column = name.column;
+
+	t->nr_type_params = parse_type_params(parser, t->type_params);
+	char self_name[MAX_TYPE_NAME];
+	identity_name(parser, &name, self_name, sizeof(self_name), t->name,
+	              t->type_params, t->nr_type_params);
 
 	parse_universe_annotation(parser, t);
 
@@ -2260,7 +2452,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 		}
 		if (token_is_ident(&tok, "fn")) {
 			parser_next(parser, &tok);
-			struct function_decl *method = parse_method(parser, t->name);
+			struct function_decl *method = parse_method(parser, self_name);
 			for (int i = 0; i < t->nr_variants; i++) {
 				if (strcmp(t->variants[i].name, method->name) == 0) {
 					parse_error(parser, &tok, "method name collides with variant name");
@@ -2342,6 +2534,8 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 					struct field_decl *fd = &v->fields[v->nr_fields];
 					strncpy(fd->name, fname.value, MAX_IDENT_LEN - 1);
 					fd->name[MAX_IDENT_LEN - 1] = '\0';
+					fd->line = fname.line;
+					fd->column = fname.column;
 					fd->type = parse_type_annotation(parser);
 					v->nr_fields++;
 

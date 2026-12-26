@@ -1,0 +1,48 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: bound declared later pass
+//
+// The universe of a type argument does not depend on where its type is
+// declared: Inner is Affine here, though the field that makes it so comes
+// after the field that names `Maybe<Inner>`.
+
+enum Maybe<T: Affine> {
+  Nothing,
+  Just { value: T },
+}
+
+struct Wrapper {
+  m: Maybe<Inner>,
+}
+
+struct Inner {
+  t: Token,
+}
+
+struct Token : Affine {
+  id: i32,
+}
+
+fn id_of(w: Wrapper) -> i32 {
+  match w {
+    Wrapper { m } => {
+      match m {
+        Nothing => { return 0 }
+        Just { value } => {
+          match value {
+            Inner { t } => {
+              match t {
+                Token { id } => { return id }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn main() {
+  let w = Wrapper { m: Maybe.Just { value: Inner { t: Token { id: 7 } } } }
+  assert(id_of(w) == 7)
+  print("bound declared later pass\n")
+}

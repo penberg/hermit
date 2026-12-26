@@ -1,0 +1,25 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'Inner' is Linear, but type parameter 'T' of 'Maybe' is bounded by Free
+// CHECK: exit=1
+
+enum Maybe<T: Free> {
+  Nothing,
+  Just { value: T },
+}
+
+// ERROR: Inner is Linear, because of a field declared after this one names
+// it. A bound holds whatever the order of the declarations.
+struct Wrapper {
+  m: Maybe<Inner>,
+}
+
+struct Inner {
+  h: Handle,
+}
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+}

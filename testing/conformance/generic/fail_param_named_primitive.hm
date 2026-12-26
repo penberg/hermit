@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a type parameter cannot have the name of a built-in type
+// CHECK: exit=1
+
+fn id<i32>(x: i32) -> i32 {
+  return x
+}
+
+fn main() {
+}

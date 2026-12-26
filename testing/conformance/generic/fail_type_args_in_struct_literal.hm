@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type arguments are not written in an expression
+// CHECK: exit=1
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn main() {
+  // ERROR: write 'let p: Pair<i32, bool> = Pair { ... }'.
+  let p = Pair<i32, bool> { first: 1, second: true }
+}

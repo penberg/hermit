@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type parameter 'T', found an integer
+// CHECK: exit=1
+
+fn zero<T: Free>(like: T) -> T {
+  // ERROR: no literal has a parameter type.
+  return 0
+}
+
+fn main() {
+}

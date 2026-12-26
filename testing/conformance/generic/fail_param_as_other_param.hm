@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type parameter 'B', found 'A'
+// CHECK: exit=1
+
+// ERROR: one type parameter is not another.
+fn cross<A: Free, B: Free>(a: A, b: B) -> B {
+  return a
+}
+
+fn main() {
+}

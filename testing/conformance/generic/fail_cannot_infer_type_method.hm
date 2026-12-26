@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot infer type parameter 'T' of 'Stack'
+// CHECK: exit=1
+
+struct Stack<T: Free> {
+  size: u32,
+
+  fn empty() -> Stack<T> {
+    return Stack { size: 0 }
+  }
+}
+
+fn main() {
+  // ERROR: the call has no argument and no expected type to give T.
+  let s = Stack.empty()
+}

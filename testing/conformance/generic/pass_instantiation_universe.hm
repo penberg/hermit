@@ -1,0 +1,40 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: instantiation universe pass
+//
+// The universe of an instantiation follows from its type arguments.
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Token : Affine {
+  id: i32,
+}
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  // Option<i32> is Free: it is copied.
+  let a = Option.Some { value: 1 }
+  let b = a
+  let c = a
+
+  // Option<Token> is Affine: it moves, and is dropped at the end.
+  let t = Option.Some { value: Token { id: 2 } }
+  let moved = t
+
+  // Option<Handle> is Linear: it must be consumed.
+  let h = Option.Some { value: Handle { fd: 3 } }
+  match h {
+    None           => { }
+    Some { value } => {
+      match value {
+        Handle { fd } => { assert(fd == 3) }
+      }
+    }
+  }
+  print("instantiation universe pass\n")
+}

@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type parameter 'T' of 'Option' is 'Option<i32>' here, but 'u8' elsewhere in the same expression
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+fn main() {
+  let a = Option.Some { value: 3 }
+  // ERROR: the annotation gives T as u8, the operand as Option<i32>.
+  let d: Option<u8> = Option.Some { value: a }
+}

@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot cast to 'T'
+// CHECK: exit=1
+
+fn narrow<T: Free>(x: u64, like: T) -> T {
+  return x as T
+}
+
+fn main() {
+}

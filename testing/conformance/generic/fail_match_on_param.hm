@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot match on a value of type parameter 'T'
+// CHECK: exit=1
+
+fn open<T>(x: T) -> i32 {
+  match x {
+    Thing { .. } => { return 1 }
+  }
+}
+
+fn main() {
+}
