@@ -1,0 +1,70 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: vec struct and enum pass
+
+import std.alloc
+import std.vec
+
+struct Point {
+  x: i32,
+  y: i64,
+}
+
+struct Empty {}
+
+enum Shape {
+  Empty,
+  Circle { radius: i32 },
+  Rect { w: i32, h: i32 },
+}
+
+fn area(s: Shape) -> i32 {
+  match s {
+    Empty => { return 0 }
+    Circle { radius } => { return 3 * radius * radius }
+    Rect { w, h } => { return w * h }
+  }
+}
+
+fn main() {
+  var pts: Vec<Point, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(pts.push(Point { x: 1, y: 10 }))
+  assert(pts.push(Point { x: 2, y: 20 }))
+  pts.set(0, Point { x: 7, y: 70 })
+  let p0 = pts.get(0)
+  let p1 = pts.pop()
+  assert(p0.x == 7 && p0.y == 70)
+  assert(p1.x == 2 && p1.y == 20)
+  Vec.free(pts)
+
+  var shapes: Vec<Shape, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(shapes.push(Shape.Empty))
+  assert(shapes.push(Shape.Circle { radius: 2 }))
+  assert(shapes.push(Shape.Rect { w: 3, h: 4 }))
+  assert(area(shapes.get(0)) == 0)
+  assert(area(shapes.get(1)) == 12)
+  assert(area(shapes.get(2)) == 12)
+  Vec.free(shapes)
+
+  var empties: Vec<Empty, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(empties.push(Empty {}))
+  assert(empties.push(Empty {}))
+  assert(empties.len() == 2)
+  match empties.pop() {
+    Empty {} => {}
+  }
+  Vec.free(empties)
+
+  var bytes: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(bytes.push('h'))
+  assert(bytes.push('i'))
+  assert(bytes.get(0) == 'h' && bytes.get(1) == 'i')
+  Vec.free(bytes)
+
+  var flags: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(flags.push(true))
+  assert(flags.push(false))
+  assert(flags.get(0) && !flags.get(1))
+  Vec.free(flags)
+
+  print("vec struct and enum pass\n")
+}

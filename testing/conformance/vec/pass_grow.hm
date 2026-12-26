@@ -1,0 +1,32 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: vec grow pass
+
+import std.alloc
+import std.vec
+
+fn main() {
+  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var i: i32 = 0
+  while i < 100 {
+    assert(xs.push(i * 3))
+    i = i + 1
+  }
+  assert(xs.len() == 100)
+  assert(xs.capacity() >= 100)
+
+  var j: usize = 0
+  while j < xs.len() {
+    assert(xs.get(j) == (j as i32) * 3)
+    j = j + 1
+  }
+
+  var k: i32 = 99
+  while k >= 0 {
+    assert(xs.pop() == k * 3)
+    k = k - 1
+  }
+  assert(xs.is_empty())
+  Vec.free(xs)
+
+  print("vec grow pass\n")
+}

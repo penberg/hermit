@@ -21,3 +21,19 @@ struct RawPtr = intrinsic("rawptr") {
   fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
   fn write_u8(&self, offset: usize, value: u8) uses Unsafe = intrinsic("rawptr_write_u8")
 }
+
+// Opaque Free typed pointer (`T *` in C, represented as `void *`).
+// Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `elem_size`,
+// `elem_align`) requires no effects; indexed `read` and `write` require
+// `Unsafe`.
+struct Ptr<T> = intrinsic("ptr") {
+  fn null() -> Ptr<T> = intrinsic("ptr_null")
+  fn from_raw(raw: RawPtr) -> Ptr<T> = intrinsic("ptr_from_raw")
+
+  fn to_raw(&self) -> RawPtr = intrinsic("ptr_to_raw")
+  fn is_null(&self) -> bool = intrinsic("ptr_is_null")
+  fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
+  fn elem_align(&self) -> usize = intrinsic("ptr_elem_align")
+  fn read(&self, index: usize) uses Unsafe -> T = intrinsic("ptr_read")
+  fn write(&self, index: usize, value: T) uses Unsafe = intrinsic("ptr_write")
+}

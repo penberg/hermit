@@ -428,6 +428,11 @@ static struct type_decl *instantiate_type(struct checker *c, const char *name)
 	t->column = g->column;
 	t->kind = g->kind;
 	t->generic = g;
+	snprintf(t->intrinsic, sizeof(t->intrinsic), "%s", g->intrinsic);
+	t->nr_type_args = g->nr_type_params;
+	for (int i = 0; i < g->nr_type_params; i++) {
+		t->type_args[i] = args[i];
+	}
 	t->universe_explicit = g->universe_explicit;
 	t->universe = g->universe_explicit ? g->universe : UNIV_FREE;
 	t->scope = abstract ? c->tscope : NULL;

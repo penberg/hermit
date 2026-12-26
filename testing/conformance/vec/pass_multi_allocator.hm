@@ -1,0 +1,107 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: vec multi allocator pass
+//
+// Vectors owning distinct allocators (including a Linear allocator) coexist
+// simultaneously; each grows and frees exclusively through its own allocator.
+
+import std.alloc
+import std.vec
+
+struct QuotaAllocator : Linear {
+  inner: SystemAllocator,
+  max_bytes: usize,
+  live_allocs: usize,
+  live_bytes: usize,
+
+  fn new(max_bytes: usize) -> QuotaAllocator {
+    return QuotaAllocator {
+      inner: SystemAllocator.new(),
+      max_bytes: max_bytes,
+      live_allocs: 0,
+      live_bytes: 0,
+    }
+  }
+
+  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult {
+    if self.live_bytes + size > self.max_bytes {
+      return AllocResult.OutOfMemory
+    }
+    match self.inner.alloc(size, align) {
+      Ok { ptr } => {
+        self.live_allocs = self.live_allocs + 1
+        self.live_bytes = self.live_bytes + size
+        return AllocResult.Ok { ptr: ptr }
+      }
+      OutOfMemory => {
+        return AllocResult.OutOfMemory
+      }
+    }
+  }
+
+  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult {
+    if self.live_bytes - old_size + new_size > self.max_bytes {
+      return AllocResult.OutOfMemory
+    }
+    match self.inner.realloc(ptr, old_size, new_size, align) {
+      Ok { ptr as next } => {
+        self.live_bytes = self.live_bytes - old_size + new_size
+        return AllocResult.Ok { ptr: next }
+      }
+      OutOfMemory => {
+        return AllocResult.OutOfMemory
+      }
+    }
+  }
+
+  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe {
+    self.inner.free(ptr, size, align)
+    self.live_allocs = self.live_allocs - 1
+    self.live_bytes = self.live_bytes - size
+  }
+
+  fn destroy(a: QuotaAllocator) {
+    match a {
+      QuotaAllocator { live_allocs, live_bytes, .. } => {
+        assert(live_allocs == 0)
+        assert(live_bytes == 0)
+      }
+    }
+  }
+}
+
+fn main() {
+  // Tenant A has a 16-byte quota (4 x i32); Tenant B has a 64-byte quota;
+  // sys_vec uses SystemAllocator. All three coexist simultaneously.
+  var tenant_a: Vec<i32, QuotaAllocator> = Vec.new(QuotaAllocator.new(16))
+  var tenant_b: Vec<i32, QuotaAllocator> = Vec.new(QuotaAllocator.new(64))
+  var sys_vec: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+
+  var i: i32 = 0
+  while i < 4 {
+    assert(tenant_a.push(i + 1))
+    assert(tenant_b.push((i + 1) * 10))
+    assert(sys_vec.push((i + 1) * 100))
+    i = i + 1
+  }
+
+  // Tenant A hits its quota; Tenant B and sys_vec keep growing unaffected.
+  assert(!tenant_a.push(5))
+  assert(tenant_b.push(50))
+  assert(sys_vec.push(500))
+
+  assert(tenant_a.len() == 4)
+  assert(tenant_b.len() == 5)
+  assert(sys_vec.len() == 5)
+  assert(tenant_a.get(3) == 4)
+  assert(tenant_b.get(4) == 50)
+  assert(sys_vec.get(4) == 500)
+
+  let qa = Vec.free(tenant_a)
+  let qb = Vec.free(tenant_b)
+  Vec.free(sys_vec)
+
+  QuotaAllocator.destroy(qa)
+  QuotaAllocator.destroy(qb)
+
+  print("vec multi allocator pass\n")
+}

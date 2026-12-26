@@ -1,0 +1,8 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot construct opaque intrinsic type 'Ptr'
+// CHECK: exit=1
+
+fn main() {
+  let p: Ptr<i32> = Ptr {}
+  assert(p.is_null())
+}

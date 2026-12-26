@@ -251,7 +251,27 @@ fn main() {
 
 A program can span files: `import geometry` brings in `geometry.hm`, and
 `import compiler.parser` brings in `compiler/parser.hm`, both found from the
-directory of the file being compiled.
+directory of the file being compiled. Standard library modules live under
+`std.*`, such as `std.alloc` and `std.vec`:
+
+```
+import std.alloc
+import std.vec
+
+fn main() {
+    var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(xs.push(1))
+    assert(xs.push(2))
+    xs.set(0, 40)
+    assert(xs.get(0) + xs.get(1) == 42)
+    Vec.free(xs)
+}
+```
+
+`Vec<T, A>` is `Linear` and owns its `Allocator` instance, so forgetting
+`Vec.free(xs)` is a compile error, `push` returns `bool` on allocation
+failure, and `Vec.free(xs)` releases the buffer through the owned allocator
+and returns it.
 
 That's the whole language. See [the language specification](SPEC.md) for the details.
 

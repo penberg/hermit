@@ -406,6 +406,9 @@ struct type_decl {
 	/* A generic type has type parameters and is never emitted itself. */
 	int nr_type_params;
 	struct type_param type_params[MAX_TYPE_PARAMS];
+	/* The concrete type arguments of an instantiation, in declaration order. */
+	int nr_type_args;
+	struct type_ref type_args[MAX_TYPE_PARAMS];
 	/* The generic declaration this type instantiates, if it is an instantiation. */
 	struct type_decl *generic;
 	/* Stands for a type parameter while its generic declaration is checked. */

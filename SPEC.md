@@ -1328,9 +1328,9 @@ Every module is compiled with an implicit prelude in scope. The prelude provides
 
 `print` and `assert` are ordinary functions, not language keywords, and use no effects.
 
-### Unsafe and RawPtr (`prelude/unsafe.hm`)
+### Unsafe, RawPtr, and Ptr (`prelude/unsafe.hm`)
 
-The prelude loads `prelude/unsafe.hm`, which declares the intrinsic `Unsafe` capability effect and the opaque `RawPtr` type using compiler-private `= intrinsic("...")` declarations (forbidden in user code):
+The prelude loads `prelude/unsafe.hm`, which declares the intrinsic `Unsafe` capability effect and the opaque `RawPtr` and `Ptr<T>` types using compiler-private `= intrinsic("...")` declarations (forbidden in user code):
 
 ```hermit
 effect Unsafe = intrinsic("unsafe") {
@@ -1349,6 +1349,18 @@ struct RawPtr = intrinsic("rawptr") {
   fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
   fn write_u8(&self, offset: usize, value: u8) uses Unsafe = intrinsic("rawptr_write_u8")
 }
+
+struct Ptr<T> = intrinsic("ptr") {
+  fn null() -> Ptr<T> = intrinsic("ptr_null")
+  fn from_raw(raw: RawPtr) -> Ptr<T> = intrinsic("ptr_from_raw")
+
+  fn to_raw(&self) -> RawPtr = intrinsic("ptr_to_raw")
+  fn is_null(&self) -> bool = intrinsic("ptr_is_null")
+  fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
+  fn elem_align(&self) -> usize = intrinsic("ptr_elem_align")
+  fn read(&self, index: usize) uses Unsafe -> T = intrinsic("ptr_read")
+  fn write(&self, index: usize, value: T) uses Unsafe = intrinsic("ptr_write")
+}
 ```
 
 `Unsafe` is a zero-cost, non-ambient capability effect for operations that step outside Hermit's safety checks. Effect operations may also declare `uses Unsafe` (and handler methods implementing them may declare `uses Unsafe` or omit it). A function that propagates unsafe preconditions declares `uses Unsafe`; a function that upholds those invariants internally discharges `Unsafe` with `with Unsafe { ... }`.
@@ -1356,6 +1368,7 @@ struct RawPtr = intrinsic("rawptr") {
 - `Unsafe.bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
 - `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
 - `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `addr`) requires no effects; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` require `Unsafe`.
+- `Ptr<T>` is an opaque `Free` typed pointer for any element type `T` (`Free`, `Affine`, or `Linear`). Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `elem_size`, `elem_align`) requires no effects; indexed `read` and `write` require `Unsafe`. `write` moves a value of moving type `T` into raw memory, and `read` produces an owned value of type `T`.
 
 ### Allocator interface (`prelude/allocator.hm`)
 
@@ -1383,6 +1396,16 @@ interface Allocator {
 ### Standard library modules
 
 - `std.alloc` — provides `SystemAllocator`, a stateless implementation of `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
+- `std.vec` — provides `struct Vec<T: Free, A: Allocator> : Linear`, a growable contiguous array that owns its `A` allocator instance so every growth and free goes back to the exact allocator that created its buffer. Operations:
+  - `Vec.new(alloc: A) -> Vec<T, A>` — creates an empty vector owning `alloc` without allocating.
+  - `v.len(&self) -> usize`, `v.capacity(&self) -> usize`, `v.is_empty(&self) -> bool` — inspect length and capacity.
+  - `v.reserve(&!self, additional: usize) -> bool` — ensures space for at least `additional` more elements; returns `false` on `AllocResult.OutOfMemory` or capacity overflow without modifying `v`.
+  - `v.push(&!self, value: T) -> bool` — appends `value`, growing through the owned allocator if needed; returns `false` on allocation failure without modifying `v`.
+  - `v.pop(&!self) -> T` — removes and returns the last element; aborts if empty.
+  - `v.get(&self, index: usize) -> T` — returns a copy of the element at `index`; aborts if `index >= v.len()`.
+  - `v.set(&!self, index: usize, value: T)` — overwrites the element at `index`; aborts if `index >= v.len()`.
+  - `v.clear(&!self)` — resets the length to zero while keeping the allocated buffer.
+  - `Vec.free(v: Vec<T, A>) -> A` — consumes the `Linear` vector, releases its backing buffer through the owned allocator if allocated, and returns `A` to the caller.
 
 ## Appendix: Grammar
 

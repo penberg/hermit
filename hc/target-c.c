@@ -1399,7 +1399,16 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 	}
 }
 
-static void emit_intrinsic_body(struct function_decl *func, FILE *out)
+static const char *ptr_elem_c_name(struct function_decl *func, struct module *mod)
+{
+	struct type_decl *owner = module__lookup_type(mod, func->self_type);
+	if (!owner || owner->nr_type_args < 1) {
+		error("internal error: missing element type for '%s'", func->self_type);
+	}
+	return type_ref_c_name(&owner->type_args[0]);
+}
+
+static void emit_intrinsic_body(struct function_decl *func, struct module *mod, FILE *out)
 {
 	const char *intr = func->intrinsic;
 	if (strcmp(intr, "rawptr_null") == 0) {
@@ -1418,6 +1427,32 @@ static void emit_intrinsic_body(struct function_decl *func, FILE *out)
 		fprintf(out, "\treturn ((const uint8_t *)(*self))[offset];\n");
 	} else if (strcmp(intr, "rawptr_write_u8") == 0) {
 		fprintf(out, "\t((uint8_t *)(*self))[offset] = value;\n");
+	} else if (strcmp(intr, "ptr_null") == 0) {
+		fprintf(out, "\treturn NULL;\n");
+	} else if (strcmp(intr, "ptr_from_raw") == 0) {
+		fprintf(out, "\treturn raw;\n");
+	} else if (strcmp(intr, "ptr_to_raw") == 0) {
+		fprintf(out, "\treturn *self;\n");
+	} else if (strcmp(intr, "ptr_is_null") == 0) {
+		fprintf(out, "\treturn *self == NULL;\n");
+	} else if (strcmp(intr, "ptr_elem_size") == 0) {
+		const char *elem = ptr_elem_c_name(func, mod);
+		fprintf(out, "\t(void)self;\n");
+		fprintf(out, "\treturn sizeof(%s);\n", elem);
+	} else if (strcmp(intr, "ptr_elem_align") == 0) {
+		const char *elem = ptr_elem_c_name(func, mod);
+		fprintf(out, "\t(void)self;\n");
+		fprintf(out, "\treturn _Alignof(%s);\n", elem);
+	} else if (strcmp(intr, "ptr_read") == 0) {
+		const char *elem = ptr_elem_c_name(func, mod);
+		fprintf(out, "\t%s value;\n", elem);
+		fprintf(out, "\tmemcpy(&value, (const uint8_t *)(*self) + index * sizeof(%s), sizeof(%s));\n",
+		        elem, elem);
+		fprintf(out, "\treturn value;\n");
+	} else if (strcmp(intr, "ptr_write") == 0) {
+		const char *elem = ptr_elem_c_name(func, mod);
+		fprintf(out, "\tmemcpy((uint8_t *)(*self) + index * sizeof(%s), &value, sizeof(%s));\n",
+		        elem, elem);
 	} else {
 		error("unknown compiler intrinsic '%s'", intr);
 	}
@@ -1430,7 +1465,7 @@ static void emit_function(struct function_decl *func, struct module *mod,
 	fprintf(out, "\n");
 	fprintf(out, "{\n");
 	if (func->intrinsic[0]) {
-		emit_intrinsic_body(func, out);
+		emit_intrinsic_body(func, mod, out);
 		fprintf(out, "}\n\n");
 		return;
 	}
@@ -1585,7 +1620,7 @@ void emit_module(struct module *mod, FILE *out)
 
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
-		if (strcmp(t->intrinsic, "rawptr") == 0) {
+		if (strcmp(t->intrinsic, "rawptr") == 0 || strcmp(t->intrinsic, "ptr") == 0) {
 			fprintf(out, "typedef void *%s;\n", t->name);
 		} else {
 			fprintf(out, "typedef struct %s %s;\n", t->name, t->name);

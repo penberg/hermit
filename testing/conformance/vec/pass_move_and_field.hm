@@ -1,0 +1,36 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: vec move and field pass
+
+import std.alloc
+import std.vec
+
+// Implicitly Linear because `items` is a Linear Vec<i32, SystemAllocator>.
+struct Bag {
+  items: Vec<i32, SystemAllocator>,
+}
+
+fn append_and_return(xs: Vec<i32, SystemAllocator>, x: i32) -> Vec<i32, SystemAllocator> {
+  var v = xs
+  assert(v.push(x))
+  return v
+}
+
+fn main() {
+  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(xs.push(1))
+  let xs2 = append_and_return(xs, 2)
+  var bag = Bag { items: xs2 }
+  // Borrow moving field in place to call &!self method.
+  assert(bag.items.push(3))
+  assert(bag.items.len() == 3)
+  match bag {
+    Bag { items } => {
+      assert(items.get(0) == 1)
+      assert(items.get(1) == 2)
+      assert(items.get(2) == 3)
+      Vec.free(items)
+    }
+  }
+
+  print("vec move and field pass\n")
+}

@@ -1,0 +1,44 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: vec pass
+
+import std.alloc
+import std.vec
+
+fn main() {
+  // Freeing an empty Vec never allocates.
+  let empty: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(empty.is_empty())
+  assert(empty.len() == 0)
+  assert(empty.capacity() == 0)
+  Vec.free(empty)
+
+  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(xs.is_empty())
+  assert(xs.push(1))
+  assert(xs.push(2))
+  assert(xs.push(3))
+  assert(!xs.is_empty())
+  assert(xs.len() == 3)
+  assert(xs.capacity() >= 3)
+  assert(xs.get(0) == 1)
+  assert(xs.get(1) == 2)
+  assert(xs.get(2) == 3)
+
+  xs.set(0, 40)
+  assert(xs.get(0) == 40)
+  assert(xs.pop() == 3)
+  assert(xs.len() == 2)
+  assert(xs.get(0) + xs.get(1) == 42)
+
+  let cap_before_clear = xs.capacity()
+  xs.clear()
+  assert(xs.is_empty())
+  assert(xs.len() == 0)
+  assert(xs.capacity() == cap_before_clear)
+  assert(xs.push(99))
+  assert(xs.len() == 1)
+  assert(xs.get(0) == 99)
+
+  Vec.free(xs)
+  print("vec pass\n")
+}
