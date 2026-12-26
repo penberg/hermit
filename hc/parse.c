@@ -2283,7 +2283,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		}
 
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
-			parse_error(parser, &peek, "an operation cannot have an effect clause");
+			parse_effect_clause(parser, op);
 		}
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "-")) {
 			struct token dash;
@@ -2296,7 +2296,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		}
 
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
-			parse_error(parser, &peek, "an operation cannot have an effect clause");
+			parse_error(parser, &peek, "an operation effect clause must appear before the return type");
 		}
 		if (e->intrinsic[0]) {
 			parse_optional_intrinsic(parser, op->intrinsic, sizeof(op->intrinsic));

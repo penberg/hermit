@@ -148,9 +148,14 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 		if (strcmp(m->name, op->name) != 0) {
 			continue;
 		}
-		if (!m->has_self || m->nr_effects != 0 || m->nr_params != op->nr_params ||
+		if (!m->has_self || m->nr_params != op->nr_params ||
 		    !type_ref__equal(&m->return_type, &op->return_type)) {
 			return NULL;
+		}
+		for (int j = 0; j < m->nr_effects; j++) {
+			if (!function_decl__has_effect(op, m->effects[j].name)) {
+				return NULL;
+			}
 		}
 		for (int j = 0; j < m->nr_params; j++) {
 			if (!type_ref__equal(&m->params[j].type, &op->params[j].type)) {

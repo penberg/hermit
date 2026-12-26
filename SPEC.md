@@ -1248,7 +1248,7 @@ effect Unsafe = intrinsic("unsafe") {
 }
 ```
 
-`Unsafe` is a zero-cost, non-ambient capability effect for operations that step outside Hermit's safety checks. A function that propagates unsafe preconditions declares `uses Unsafe`; a function that upholds those invariants internally discharges `Unsafe` with `with Unsafe { ... }`.
+`Unsafe` is a zero-cost, non-ambient capability effect for operations that step outside Hermit's safety checks. Effect operations may also declare `uses Unsafe` (and handler methods implementing them may declare `uses Unsafe` or omit it). A function that propagates unsafe preconditions declares `uses Unsafe`; a function that upholds those invariants internally discharges `Unsafe` with `with Unsafe { ... }`.
 
 - `Unsafe.bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
 - `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.

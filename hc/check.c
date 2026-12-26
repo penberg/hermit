@@ -1394,6 +1394,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			snprintf(call_name, sizeof(call_name), "%s.%s", effect->name, member);
 			require_effect(c, effect->name, expr->line, expr->column,
 			               "operation", call_name);
+			for (int i = 0; i < op->nr_effects; i++) {
+				require_effect(c, op->effects[i].name, expr->line, expr->column,
+				               "operation", call_name);
+			}
 			if (strcmp(op->intrinsic, "unsafe_forget") == 0) {
 				struct expression *arg = expr->call_expression.args[0];
 				struct type_ref arg_type = check_expr(c, arg);
@@ -2487,7 +2491,16 @@ static void check_effect_decls(struct checker *c)
 			continue;
 		}
 		for (int j = 0; j < e->nr_operations; j++) {
-			check_signature_types(c, e->path, e->operations[j]);
+			struct function_decl *op = e->operations[j];
+			check_signature_types(c, e->path, op);
+			for (int k = 0; k < op->nr_effects; k++) {
+				struct effect_ref *ref = &op->effects[k];
+				struct effect_decl *dep = module__lookup_effect(c->mod, ref->name);
+				if (!dep || !dep->intrinsic[0]) {
+					error("%s:%d:%d: error: an operation cannot have an effect clause (except intrinsic capability effects)",
+					      path, ref->line, ref->column);
+				}
+			}
 		}
 	}
 	for (int i = 0; i < c->mod->nr_functions; i++) {
