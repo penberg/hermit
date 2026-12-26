@@ -16,11 +16,11 @@ struct FixedClock {
   }
 }
 
-fn read() -> u64 / Clock {
+fn read() uses Clock -> u64 {
   return Clock.now()
 }
 
-fn read_overridden(inner: FixedClock) -> u64 / Clock {
+fn read_overridden(inner: FixedClock) uses Clock -> u64 {
   let before = Clock.now()
   var during = 0
   with Clock = inner {

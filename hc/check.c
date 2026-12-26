@@ -553,7 +553,7 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 			return;
 		}
 		check_error(c, line, column,
-		            "%s '%s' uses effect '%s', which is not available in '%s'; add '/ %s' to its signature",
+		            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature",
 		            what, name, effect, c->func->name, effect);
 	}
 	if (c->is_main) {
@@ -562,7 +562,7 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 		            what, name, effect, effect);
 	}
 	check_error(c, line, column,
-	            "%s '%s' uses effect '%s', which is not available in '%s'; add '/ %s' to its signature or handle it with 'with %s = ...'",
+	            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or handle it with 'with %s = ...'",
 	            what, name, effect, c->func->name, effect, effect);
 }
 

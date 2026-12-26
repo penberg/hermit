@@ -12,6 +12,6 @@ struct FixedClock {
   }
 }
 
-fn tick() -> u64 / Clock {
+fn tick() uses Clock -> u64 {
   return Clock.now() + 1
 }

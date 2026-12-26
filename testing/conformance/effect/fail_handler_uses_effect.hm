@@ -10,7 +10,7 @@ struct Chatty {
   t: u64,
 
   // A handler method may not have an effect clause.
-  fn now(&self) -> u64 / Stdio {
+  fn now(&self) uses Stdio -> u64 {
     print("now\n")
     return self.t
   }

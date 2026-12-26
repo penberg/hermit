@@ -178,7 +178,7 @@ or leaving a `Linear` value unconsumed at the end of its scope is a compile
 error.
 
 An effect is a set of operations whose implementation the caller chooses.
-A function lists the effects it uses after `/`, and `with` supplies a
+A function lists the effects it uses with `uses`, and `with` supplies a
 handler — any struct or enum with matching methods — for a block:
 
 ```
@@ -186,7 +186,7 @@ effect Clock {
     fn now() -> u64
 }
 
-fn elapsed(since: u64) -> u64 / Clock {
+fn elapsed(since: u64) uses Clock -> u64 {
     return Clock.now() - since
 }
 
@@ -207,7 +207,7 @@ fn main() {
 ```
 
 `print` uses the built-in effect `Stdio`, so a function that prints says
-`/ Stdio`. Only `main` has the built-in effects without naming them.
+`uses Stdio`. Only `main` has the built-in effects without naming them.
 
 A program can span files: `import geometry` brings in `geometry.hm`, and
 `import compiler.parser` brings in `compiler/parser.hm`, both found from the

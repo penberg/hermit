@@ -16,26 +16,26 @@ struct FixedClock {
   }
 }
 
-fn leaf() -> u64 / Clock {
+fn leaf() uses Clock -> u64 {
   return Clock.now()
 }
 
-fn middle(n: u64) -> u64 / Clock {
+fn middle(n: u64) uses Clock -> u64 {
   return leaf() + n
 }
 
 struct Timer {
   start: u64,
 
-  fn fresh() -> Timer / Clock {
+  fn fresh() uses Clock -> Timer {
     return Timer { start: Clock.now() }
   }
 
-  fn elapsed(&self) -> u64 / Clock {
+  fn elapsed(&self) uses Clock -> u64 {
     return middle(0) - self.start
   }
 
-  fn restart(&!self, bias: u64) -> u64 / Clock {
+  fn restart(&!self, bias: u64) uses Clock -> u64 {
     self.start = Clock.now() + bias
     return self.start
   }

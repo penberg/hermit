@@ -2,6 +2,6 @@
 // CHECK: main function cannot have an effect clause
 // CHECK: exit=1
 
-fn main() / Stdio {
+fn main() uses Stdio {
   print("never reached\n")
 }

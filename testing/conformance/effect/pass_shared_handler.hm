@@ -26,7 +26,7 @@ struct FakeHost {
   }
 }
 
-fn sync(block: u64) -> u64 / Fs, Net {
+fn sync(block: u64) uses Fs, Net -> u64 {
   return Net.send(Fs.read(block))
 }
 

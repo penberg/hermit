@@ -5,7 +5,7 @@ effect Clock {
   fn now() -> u64
 }
 
-fn elapsed(since: u64) -> u64 / Clock {
+fn elapsed(since: u64) uses Clock -> u64 {
   return Clock.now() - since
 }
 

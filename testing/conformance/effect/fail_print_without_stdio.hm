@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: call to 'print' uses effect 'Stdio', which is not available in 'greet'; add '/ Stdio' to its signature
+// CHECK: call to 'print' uses effect 'Stdio', which is not available in 'greet'; add 'uses Stdio' to its signature
 // CHECK: exit=1
 
 // ERROR: print uses the built-in effect Stdio.
