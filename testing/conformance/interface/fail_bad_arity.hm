@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: method 'A.add' takes 1 argument(s), but 2 given
+// CHECK: exit=1
+
+interface Adder {
+  fn add(&self, x: i32) -> i32
+}
+
+fn bad<A: Free + Adder>(a: A) -> i32 {
+  return a.add(1, 2)
+}
+
+fn main() {
+}

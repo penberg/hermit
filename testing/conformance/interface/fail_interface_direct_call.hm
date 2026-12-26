@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: interface 'Counter' is not a type or effect
+// CHECK: exit=1
+
+interface Counter {
+  fn get(&self) -> i32
+}
+
+fn main() {
+  let x = Counter.get()
+  assert(x == 0)
+}

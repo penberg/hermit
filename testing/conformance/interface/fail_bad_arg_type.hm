@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type 'i32', found 'bool'
+// CHECK: exit=1
+
+interface Adder {
+  fn add(&self, x: i32) -> i32
+}
+
+fn bad<A: Free + Adder>(a: A) -> i32 {
+  return a.add(true)
+}
+
+fn main() {
+}

@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: interface 'Foo' has the same name as a type
+// CHECK: exit=1
+
+struct Foo {
+  x: i32,
+}
+
+interface Foo {
+  fn a(&self) -> i32
+}
+
+fn main() {
+}

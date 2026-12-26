@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type parameter 'Foo' has the name of an interface
+// CHECK: exit=1
+
+interface Foo {
+  fn a(&self) -> i32
+}
+
+fn bad<Foo>(x: Foo) -> Foo {
+  return x
+}
+
+fn main() {
+}

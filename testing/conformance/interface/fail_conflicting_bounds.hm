@@ -1,0 +1,18 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: method 'get' on type parameter 'T' has conflicting signatures in interfaces 'A' and 'B'
+// CHECK: exit=1
+
+interface A {
+  fn get(&self) -> i32
+}
+
+interface B {
+  fn get(&self) -> u64
+}
+
+fn bad<T: Free + A + B>(x: T) -> i32 {
+  return x.get()
+}
+
+fn main() {
+}

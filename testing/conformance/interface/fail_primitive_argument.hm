@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'i32' does not implement interface 'Counter'
+// CHECK: exit=1
+
+interface Counter {
+  fn get(&self) -> i32
+}
+
+fn read<T: Free + Counter>(c: T) -> i32 {
+  return c.get()
+}
+
+fn main() {
+  let x: i32 = 5
+  assert(read(x) == 5)
+}

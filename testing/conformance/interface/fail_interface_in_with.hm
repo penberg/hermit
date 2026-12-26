@@ -1,0 +1,19 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'Counter' is an interface, not an effect
+// CHECK: exit=1
+
+interface Counter {
+  fn get(&self) -> i32
+}
+
+struct S {
+  fn get(&self) -> i32 {
+    return 0
+  }
+}
+
+fn main() {
+  let s = S {}
+  with Counter = s {
+  }
+}

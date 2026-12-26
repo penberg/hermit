@@ -1,0 +1,67 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: interface generic struct pass
+//
+// A generic struct can own an interface-bounded type parameter (even a
+// Linear one) and invoke its methods via `self.field.method(...)`.
+// A generic struct instantiation can also satisfy an interface.
+
+interface Stepper {
+  fn step(&!self) -> i32
+}
+
+interface IntGetter {
+  fn get(&self) -> i32
+}
+
+struct LinearStepper : Linear {
+  n: i32,
+
+  fn step(&!self) -> i32 {
+    self.n = self.n + 1
+    return self.n
+  }
+}
+
+struct Runner<S: Stepper> {
+  stepper: S,
+  total: i32,
+
+  fn advance(&!self) {
+    self.total = self.total + self.stepper.step()
+  }
+
+  fn finish(r: Runner<S>) -> S {
+    match r {
+      Runner { stepper, .. } => { return stepper }
+    }
+  }
+}
+
+struct Box<T: Free> {
+  v: T,
+
+  fn get(&self) -> T {
+    return self.v
+  }
+}
+
+fn read_int<G: Free + IntGetter>(g: G) -> i32 {
+  return g.get()
+}
+
+fn main() {
+  var r = Runner { stepper: LinearStepper { n: 10 }, total: 0 }
+  r.advance()
+  r.advance()
+  r.advance()
+  // 11 + 12 + 13 = 36
+  assert(r.total == 36)
+  let s = Runner.finish(r)
+  match s {
+    LinearStepper { n } => { assert(n == 13) }
+  }
+
+  let b = Box { v: 99 }
+  assert(read_int(b) == 99)
+  print("interface generic struct pass\n")
+}
