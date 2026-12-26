@@ -2403,10 +2403,6 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 		parse_error(parser, &sep, "expected ',' or '}'");
 	}
 
-	if (body->nr_fields == 0 && t->nr_methods == 0) {
-		parse_error(parser, &name, "struct must declare at least one field");
-	}
-
 	return t;
 }
 
