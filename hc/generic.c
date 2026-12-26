@@ -175,6 +175,31 @@ bool type_name__subst(char *dst, size_t size, const char *src,
 	return true;
 }
 
+bool type_name__identity(char *out, size_t size, const char *base,
+                         const struct type_param *params, int n)
+{
+	size_t len = strlen(base);
+	if (len >= size) {
+		return false;
+	}
+	memcpy(out, base, len + 1);
+	for (int i = 0; i < n; i++) {
+		/* A separator, the name, and room for the closing `>`. */
+		size_t name_len = strlen(params[i].name);
+		if (len + 1 + name_len + 1 >= size) {
+			return false;
+		}
+		out[len++] = i ? ',' : '<';
+		memcpy(out + len, params[i].name, name_len);
+		len += name_len;
+	}
+	if (n > 0) {
+		out[len++] = '>';
+	}
+	out[len] = '\0';
+	return true;
+}
+
 /* Names in a copied body were checked to fit when the copy was named. */
 static void subst_name(char *name, size_t size, const struct type_param *params,
                        const struct type_ref *args, int n)

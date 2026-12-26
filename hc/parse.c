@@ -646,16 +646,19 @@ static int parse_type_params(struct parser *parser, struct type_param *out)
 	return n;
 }
 
-/* The name of a generic type applied to its own parameters: `Pair<A,B>`. */
-static void identity_name(char *out, size_t size, const char *base,
-                          const struct type_param *params, int n)
+/*
+ * The name of a generic type applied to its own parameters, `Pair<A,B>`,
+ * which is the type of `self` inside it.
+ */
+static void identity_name(struct parser *parser, struct token *at, char *out, size_t size,
+                          const char *base, const struct type_param *params, int n)
 {
-	size_t len = (size_t)snprintf(out, size, "%s", base);
-	for (int i = 0; i < n; i++) {
-		len += (size_t)snprintf(out + len, size - len, "%s%s", i ? "," : "<", params[i].name);
-	}
-	if (n > 0) {
-		snprintf(out + len, size - len, ">");
+	if (!type_name__identity(out, size, base, params, n)) {
+		char msg[256];
+		snprintf(msg, sizeof(msg),
+		         "the type parameter names of '%s' are too long: with its name they may take %d characters",
+		         base, (int)size - 1);
+		parse_error(parser, at, msg);
 	}
 }
 
@@ -2308,7 +2311,8 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	t->nr_type_params = parse_type_params(parser, t->type_params);
 	/* Inside a generic type, `self` has the type applied to its parameters. */
 	char self_name[MAX_TYPE_NAME];
-	identity_name(self_name, sizeof(self_name), t->name, t->type_params, t->nr_type_params);
+	identity_name(parser, &name, self_name, sizeof(self_name), t->name,
+	              t->type_params, t->nr_type_params);
 
 	parse_universe_annotation(parser, t);
 
@@ -2425,7 +2429,8 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 
 	t->nr_type_params = parse_type_params(parser, t->type_params);
 	char self_name[MAX_TYPE_NAME];
-	identity_name(self_name, sizeof(self_name), t->name, t->type_params, t->nr_type_params);
+	identity_name(parser, &name, self_name, sizeof(self_name), t->name,
+	              t->type_params, t->nr_type_params);
 
 	parse_universe_annotation(parser, t);
 

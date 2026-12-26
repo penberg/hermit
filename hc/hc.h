@@ -479,6 +479,13 @@ int type_name__depth(const char *name);
 /* Whether the identifier `ident` occurs in the type name `name`. */
 bool type_name__mentions(const char *name, const char *ident);
 /*
+ * Writes `Base<P1,P2>`, a generic declaration applied to its own type
+ * parameters, or `Base` alone if it has none. Returns false if the name
+ * does not fit.
+ */
+bool type_name__identity(char *out, size_t size, const char *base,
+                         const struct type_param *params, int n);
+/*
  * Replaces each type parameter in `src` with the name of its type argument.
  * Returns false if the result does not fit.
  */

@@ -889,15 +889,16 @@ static bool infer_expected(struct inference *inf, const struct type_ref *pattern
 	return true;
 }
 
-/* `Base<P1,P2>`: a generic declaration applied to its own type parameters. */
+/*
+ * `Base<P1,P2>`: a generic declaration applied to its own type parameters.
+ * The parser has checked that the name of a generic type fits.
+ */
 static void generic_identity(char *out, size_t size, const char *base,
                              const struct type_param *params, int n)
 {
-	size_t len = (size_t)snprintf(out, size, "%s<", base);
-	for (int i = 0; i < n; i++) {
-		len += (size_t)snprintf(out + len, size - len, "%s%s", i ? "," : "", params[i].name);
+	if (!type_name__identity(out, size, base, params, n)) {
+		error("the type parameter names of '%s' are too long", base);
 	}
-	snprintf(out + len, size - len, ">");
 }
 
 /* An expected type that instantiates `base` gives its type arguments. */
