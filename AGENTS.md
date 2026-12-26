@@ -16,7 +16,10 @@
   72 characters (URLs, code blocks, tables, and trailers may exceed
   72 characters).
 - The body says why, and what was and was not verified.
-- A pull request's title is a subject too, written the same way.
+- A pull request's title is a capitalized, imperative summary: no
+  trailing period, all within 72 characters, and no forbidden prefix
+  (WIP, fixup!, squash!, amend!, Merge). It does not need a subject
+  area prefix; the `area:` prefix applies to commit subjects only.
 - Always validate and submit pull requests with `./tools/make-pull`
   (do not run `gh pr create` directly).
 
