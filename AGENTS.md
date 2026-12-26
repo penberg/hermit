@@ -1,0 +1,33 @@
+## Commits and Pull Requests
+
+- A subject is `area: What changes`, as in `tools: Read only regular
+  files`: the area is the directory or module (`sys`, `gpu/vulkan`, `ci`),
+  the rest imperative, all within 72 characters.
+- It names the things that change, not the intent: `sys: Move libc, mmap
+  and dirs callers behind sys/unix`, not `Move what dwim asks of the
+  operating system into sys/`.
+- The body says why, and what was and was not verified.
+- A commit whose change `dwim` made ends with `Generated-by: dwim`.
+- A pull request's title is a subject too, written the same way.
+
+A pull request's description is mandatory and is written for a reader
+who has not seen the code or the commits, and does not know how the
+part being changed works. It stands on its own, in four parts:
+
+1. **Background**: how the part being changed works today, as far as
+   the problem needs it. A few sentences.
+2. **Problem**: what is wrong or missing, and why it matters, with the
+   case that showed it.
+3. **Solution**: what the change does about it, as a whole. When most
+   of the files changed are plumbing, say which have the logic.
+4. **Results**: numbers for the claims, such as a benchmark, timings,
+   sizes, or tokens, measured before and after where there is a before.
+   Then what was verified and what was not. Say so when a claim cannot
+   be measured.
+
+Write it as it would be explained aloud: short sentences, plain words,
+a number or an example for a claim, a table for before and after.
+
+Leave the details of each change to the commits. A description does not
+list the commits, retell their messages, or list every flag and fix. When
+a pull request changes, rewrite its description to match.
