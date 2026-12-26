@@ -1296,6 +1296,10 @@ effect Allocator {
 - `Allocator.realloc(ptr, old_size, new_size, align)` resizes a live allocation, preserving `min(old_size, new_size)` bytes. On `AllocResult.OutOfMemory`, `ptr` remains valid and untouched.
 - `Allocator.free(ptr, size, align)` releases a live allocation and is infallible.
 
+### Standard library modules
+
+- `std.alloc` — provides `SystemAllocator`, a stateless struct handler for `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
+
 ## Appendix: Grammar
 
 The full grammar of Hermit, consolidated from the preceding sections.
