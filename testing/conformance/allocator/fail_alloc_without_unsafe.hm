@@ -1,0 +1,29 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: uses effect 'Unsafe'
+// CHECK: exit=1
+//
+// Calling raw Allocator operations directly requires Unsafe in addition to Allocator.
+
+struct FailingAllocator {
+  fn alloc(&self, size: usize, align: usize) -> AllocResult {
+    return AllocResult.OutOfMemory
+  }
+
+  fn realloc(&self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
+    return AllocResult.OutOfMemory
+  }
+
+  fn free(&self, ptr: RawPtr, size: usize, align: usize) {
+  }
+}
+
+fn main() {
+  let alloc = FailingAllocator {}
+  with Allocator = alloc {
+    let res = Allocator.alloc(16, 8)
+    match res {
+      Ok { ptr } => { Allocator.free(ptr, 16, 8) }
+      OutOfMemory => {}
+    }
+  }
+}

@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: duplicate effect 'Unsafe'
+// CHECK: exit=1
+
+effect Unsafe {
+  fn do_it() -> i32
+}
+
+fn main() {
+  print("never reached\n")
+}

@@ -13,6 +13,8 @@ static const char *program;
 
 /* The directory of the entry module. Imports are resolved against it. */
 static char root_dir[PATH_MAX];
+/* The directory containing the `hc` binary, used to locate bundled libraries. */
+static char exe_dir[PATH_MAX];
 
 _Noreturn void error(const char *fmt, ...)
 {
@@ -80,14 +82,14 @@ static void string_list_delete(struct string_list *list)
 	free(list->items);
 }
 
-static struct module *parse_module_file(const char *path)
+static struct module *parse_module_file(const char *path, bool is_prelude)
 {
 	struct stream *stream = stream__open(path);
 	if (!stream) {
 		error("failed to open input file: %s", path);
 	}
 
-	struct module *mod = parse(stream);
+	struct module *mod = is_prelude ? parse_prelude(stream) : parse(stream);
 	if (!mod) {
 		error("failed to parse input file: %s", path);
 	}
@@ -142,9 +144,35 @@ static bool try_import_candidate(const char *dir,
 	return true;
 }
 
+static bool resolve_bundled_dir(const char *env_var,
+                                const char *dir_name,
+                                const char *sub,
+                                char *out_path,
+                                size_t out_size)
+{
+	const char *env_dir = getenv(env_var);
+	if (env_dir && env_dir[0] &&
+	    try_import_candidate(env_dir, sub, ".hm", out_path, out_size)) {
+		return true;
+	}
+	if (exe_dir[0]) {
+		char bundled[PATH_MAX];
+		if (snprintf(bundled, sizeof(bundled), "%s/../%s", exe_dir, dir_name) < (int)sizeof(bundled) &&
+		    try_import_candidate(bundled, sub, ".hm", out_path, out_size)) {
+			return true;
+		}
+		if (snprintf(bundled, sizeof(bundled), "%s/../share/hermit/%s", exe_dir, dir_name) < (int)sizeof(bundled) &&
+		    try_import_candidate(bundled, sub, ".hm", out_path, out_size)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
  * `import a.b.c` names the file a/b/c.hm under the directory of the entry
- * module, whichever module the import appears in.
+ * module, whichever module the import appears in. `import std.*` resolves
+ * against `HERMIT_STD`, `<exe_dir>/../std`, or `<exe_dir>/../share/hermit/std`.
  */
 static bool resolve_import_path(const char *import_name,
                                 char *out_path,
@@ -157,6 +185,10 @@ static bool resolve_import_path(const char *import_name,
 		if (*p == '.') {
 			*p = '/';
 		}
+	}
+	if (strncmp(import_name, "std.", 4) == 0 &&
+	    resolve_bundled_dir("HERMIT_STD", "std", relative + 4, out_path, out_size)) {
+		return true;
 	}
 	return try_import_candidate(root_dir, relative, ".hm", out_path, out_size);
 }
@@ -212,6 +244,7 @@ static void move_module_decls(struct module *dst, struct module *src)
 }
 
 static void load_module_recursive(const char *path,
+                                  bool is_prelude,
                                   struct module *amalgamated,
                                   struct string_list *loaded,
                                   struct string_list *loading)
@@ -230,7 +263,7 @@ static void load_module_recursive(const char *path,
 
 	string_list_push(loading, resolved_path);
 
-	struct module *mod = parse_module_file(resolved_path);
+	struct module *mod = parse_module_file(resolved_path, is_prelude);
 	amalgamated->import_c = amalgamated->import_c || mod->import_c;
 
 	for (int i = 0; i < mod->nr_imports; i++) {
@@ -238,7 +271,7 @@ static void load_module_recursive(const char *path,
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
 		}
-		load_module_recursive(import_path, amalgamated, loaded, loading);
+		load_module_recursive(import_path, false, amalgamated, loaded, loading);
 	}
 
 	move_module_decls(amalgamated, mod);
@@ -341,6 +374,17 @@ int main(int argc, char *argv[])
 	struct string_list loaded = {0};
 	struct string_list loading = {0};
 
+	char resolved_exe[PATH_MAX];
+	ssize_t exe_len = readlink("/proc/self/exe", resolved_exe, sizeof(resolved_exe) - 1);
+	if (exe_len > 0) {
+		resolved_exe[exe_len] = '\0';
+		strncpy(exe_dir, dirname(resolved_exe), sizeof(exe_dir) - 1);
+		exe_dir[sizeof(exe_dir) - 1] = '\0';
+	} else if (realpath(argv[0], resolved_exe)) {
+		strncpy(exe_dir, dirname(resolved_exe), sizeof(exe_dir) - 1);
+		exe_dir[sizeof(exe_dir) - 1] = '\0';
+	}
+
 	char resolved_input[PATH_MAX];
 	if (!realpath(input_file, resolved_input)) {
 		error("failed to open input file: %s", input_file);
@@ -348,7 +392,18 @@ int main(int argc, char *argv[])
 	strncpy(root_dir, dirname(resolved_input), sizeof(root_dir) - 1);
 	root_dir[sizeof(root_dir) - 1] = '\0';
 
-	load_module_recursive(input_file, mod, &loaded, &loading);
+	const char *prelude_modules[] = { "unsafe", "allocator" };
+	for (size_t i = 0; i < sizeof(prelude_modules) / sizeof(prelude_modules[0]); i++) {
+		char prelude_path[PATH_MAX];
+		if (!resolve_bundled_dir("HERMIT_PRELUDE", "prelude", prelude_modules[i],
+		                         prelude_path, sizeof(prelude_path))) {
+			error("failed to locate prelude/%s.hm (set HERMIT_PRELUDE if needed)",
+			      prelude_modules[i]);
+		}
+		load_module_recursive(prelude_path, true, mod, &loaded, &loading);
+	}
+
+	load_module_recursive(input_file, false, mod, &loaded, &loading);
 	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 	check_module(mod);

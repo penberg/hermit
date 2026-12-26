@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: uses effect 'Allocator'
+// CHECK: exit=1
+
+fn helper() uses Unsafe -> AllocResult {
+  return Allocator.alloc(32, 8)
+}
+
+fn main() {
+  print("never reached\n")
+}

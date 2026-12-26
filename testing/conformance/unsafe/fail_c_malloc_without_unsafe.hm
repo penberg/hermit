@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: uses effect 'Unsafe'
+// CHECK: exit=1
+
+import C
+
+fn main() {
+  let p = C.malloc(16 as C.SizeT)
+  C.free(p)
+}

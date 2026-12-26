@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Unsafe.bitcast requires types of equal size
+// CHECK: exit=1
+
+fn main() {
+  let x: i32 = 42
+  with Unsafe {
+    let y: u64 = Unsafe.bitcast(x)
+    assert(y == 42)
+  }
+}

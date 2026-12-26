@@ -272,6 +272,10 @@ static struct expression *expression__clone(const struct expression *expr, const
 		for (int i = 0; i < c->call_expression.argc; i++) {
 			c->call_expression.args[i] = expression__clone(expr->call_expression.args[i], s);
 		}
+		if (c->call_expression.is_bitcast) {
+			subst_type(&c->call_expression.bitcast_from, s);
+			subst_type(&c->call_expression.bitcast_to, s);
+		}
 		break;
 	case EXPR_STRUCT_LITERAL:
 		subst_name(c->struct_literal_expression.type_name,
@@ -464,6 +468,10 @@ static void rename_expression(struct lowering *l, struct expression *expr)
 		rename_expression(l, expr->call_expression.callee);
 		for (int i = 0; i < expr->call_expression.argc; i++) {
 			rename_expression(l, expr->call_expression.args[i]);
+		}
+		if (expr->call_expression.is_bitcast) {
+			rename_type(l, &expr->call_expression.bitcast_from);
+			rename_type(l, &expr->call_expression.bitcast_to);
 		}
 		break;
 	case EXPR_STRUCT_LITERAL:
@@ -668,6 +676,9 @@ void lower_generics(struct module *mod)
 		rename_function(&l, mod->functions[i]);
 	}
 	for (int i = 0; i < mod->nr_effects; i++) {
+		if (mod->effects[i]->intrinsic[0]) {
+			continue;
+		}
 		for (int j = 0; j < mod->effects[i]->nr_operations; j++) {
 			rename_function(&l, mod->effects[i]->operations[j]);
 		}

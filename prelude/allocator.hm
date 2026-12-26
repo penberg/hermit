@@ -1,0 +1,20 @@
+// Fallible, non-ambient memory allocation effect.
+//
+// Allocator is a regular user-handleable effect — not a built-in ambient
+// effect. Callers (including main) must supply a handler explicitly via
+// `with Allocator = ... { ... }`.
+//
+// Its operations manipulate raw pointers (`RawPtr`) and therefore require
+// `Unsafe`: calling them requires both `Allocator` and `Unsafe`, while safe
+// data structures (such as `std.Vec`) encapsulate `with Unsafe { ... }` internally.
+
+enum AllocResult {
+  Ok { ptr: RawPtr },
+  OutOfMemory,
+}
+
+effect Allocator {
+  fn alloc(size: usize, align: usize) uses Unsafe -> AllocResult
+  fn realloc(ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
+  fn free(ptr: RawPtr, size: usize, align: usize) uses Unsafe
+}

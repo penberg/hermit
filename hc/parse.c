@@ -25,6 +25,7 @@ struct parser {
 	bool has_lookahead;
 	struct token lookahead;
 	bool import_c;
+	bool is_prelude;
 	bool no_struct_literal;
 	/* Number of `while` bodies enclosing the current point in a function. */
 	int loop_depth;
@@ -1705,14 +1706,20 @@ static struct statement *parse_with_statement(struct parser *parser)
 		    is_reserved_ident(effect.value)) {
 			parse_error(parser, &effect, "expected effect name after 'with'");
 		}
-		struct token eq;
-		if (!parser_next(parser, &eq) || !token_is_op(&eq, "=")) {
-			parse_error(parser, &eq, "expected '=' after effect name");
-		}
-		struct token binding;
-		if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
-		    is_reserved_ident(binding.value)) {
-			parse_error(parser, &binding, "expected handler binding name after '='");
+		char binding_name[MAX_IDENT_LEN] = "";
+		struct token peek;
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "=")) {
+			parser_next(parser, &peek);
+			struct token binding;
+			if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
+			    is_reserved_ident(binding.value)) {
+				parse_error(parser, &binding, "expected handler binding name after '='");
+			}
+			strncpy(binding_name, binding.value, MAX_IDENT_LEN - 1);
+			binding_name[MAX_IDENT_LEN - 1] = '\0';
+		} else if (!parser_peek(parser, &peek) ||
+		           (!token_is_op(&peek, ",") && !token_is_op(&peek, "{"))) {
+			parse_error(parser, &peek, "expected '=' after effect name");
 		}
 		if (w->nr_handlers >= MAX_EFFECTS) {
 			parse_error(parser, &effect, "too many effects in 'with' statement");
@@ -1725,7 +1732,7 @@ static struct statement *parse_with_statement(struct parser *parser)
 		struct handler_binding *h = &w->handlers[w->nr_handlers++];
 		strncpy(h->effect, effect.value, MAX_IDENT_LEN - 1);
 		h->effect[MAX_IDENT_LEN - 1] = '\0';
-		strncpy(h->binding, binding.value, MAX_IDENT_LEN - 1);
+		strncpy(h->binding, binding_name, MAX_IDENT_LEN - 1);
 		h->binding[MAX_IDENT_LEN - 1] = '\0';
 		h->line = effect.line;
 		h->column = effect.column;
@@ -1902,10 +1909,41 @@ static void parse_effect_clause(struct parser *parser, struct function_decl *fun
 	}
 }
 
+static bool parse_optional_intrinsic(struct parser *parser, char *out, size_t size)
+{
+	struct token peek;
+	if (!parser_peek(parser, &peek) || !token_is_op(&peek, "=")) {
+		return false;
+	}
+	parser_next(parser, &peek);
+	if (!parser->is_prelude) {
+		parse_error(parser, &peek, "intrinsic declarations are only allowed in the prelude");
+	}
+	struct token kw;
+	if (!parser_next(parser, &kw) || !token_is_ident(&kw, "intrinsic")) {
+		parse_error(parser, &kw, "expected 'intrinsic' after '='");
+	}
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "(")) {
+		parse_error(parser, &open, "expected '(' after 'intrinsic'");
+	}
+	struct token name;
+	if (!parser_next(parser, &name) || name.type != TOKEN_STRING || name.value[0] == '\0') {
+		parse_error(parser, &name, "expected intrinsic name string");
+	}
+	struct token close;
+	if (!parser_next(parser, &close) || !token_is_op(&close, ")")) {
+		parse_error(parser, &close, "expected ')' after intrinsic name");
+	}
+	snprintf(out, size, "%s", name.value);
+	return true;
+}
+
 static struct function_decl *parse_function(struct parser *parser)
 {
 	struct function_decl *func = function_decl__new();
 	func->return_type.primitive = TYPE_VOID;
+	func->import_c = parser->import_c;
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -2009,6 +2047,10 @@ static struct function_decl *parse_function(struct parser *parser)
 		}
 	}
 
+	if (parse_optional_intrinsic(parser, func->intrinsic, sizeof(func->intrinsic))) {
+		return func;
+	}
+
 	parser->fn_returns_value = func->return_type.primitive != TYPE_VOID;
 	func->body = parse_block(parser);
 	return func;
@@ -2060,6 +2102,7 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	struct function_decl *func = function_decl__new();
 	func->return_type.primitive = TYPE_VOID;
 	func->has_self = false;
+	func->import_c = parser->import_c;
 	snprintf(func->self_type, sizeof(func->self_type), "%s", type_name);
 
 	struct token name;
@@ -2160,6 +2203,10 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 		}
 	}
 
+	if (parse_optional_intrinsic(parser, func->intrinsic, sizeof(func->intrinsic))) {
+		return func;
+	}
+
 	parser->fn_returns_value = func->return_type.primitive != TYPE_VOID;
 	func->body = parse_block(parser);
 	return func;
@@ -2181,6 +2228,8 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 	e->name[MAX_IDENT_LEN - 1] = '\0';
 	e->line = name.line;
 	e->column = name.column;
+
+	parse_optional_intrinsic(parser, e->intrinsic, sizeof(e->intrinsic));
 
 	struct token open;
 	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
@@ -2214,6 +2263,9 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		if (effect_decl__lookup_operation(e, op->name)) {
 			parse_error(parser, &op_name, "duplicate operation name in effect");
 		}
+		if (e->intrinsic[0]) {
+			op->nr_type_params = parse_type_params(parser, op->type_params);
+		}
 
 		struct token open_paren;
 		if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
@@ -2233,7 +2285,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		}
 
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
-			parse_error(parser, &peek, "an operation cannot have an effect clause");
+			parse_effect_clause(parser, op);
 		}
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "-")) {
 			struct token dash;
@@ -2246,7 +2298,10 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		}
 
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
-			parse_error(parser, &peek, "an operation cannot have an effect clause");
+			parse_error(parser, &peek, "an operation effect clause must appear before the return type");
+		}
+		if (e->intrinsic[0]) {
+			parse_optional_intrinsic(parser, op->intrinsic, sizeof(op->intrinsic));
 		}
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {
 			parse_error(parser, &peek, "an operation has no body");
@@ -2314,6 +2369,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	              t->type_params, t->nr_type_params);
 
 	parse_universe_annotation(parser, t);
+	parse_optional_intrinsic(parser, t->intrinsic, sizeof(t->intrinsic));
 
 	struct token open;
 	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
@@ -2428,6 +2484,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	              t->type_params, t->nr_type_params);
 
 	parse_universe_annotation(parser, t);
+	parse_optional_intrinsic(parser, t->intrinsic, sizeof(t->intrinsic));
 
 	struct token open;
 	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
@@ -2585,12 +2642,13 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	return t;
 }
 
-struct module *parse(struct stream *stream)
+static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 {
 	struct parser parser = {
 		.stream = stream,
 		.has_lookahead = false,
 		.import_c = false,
+		.is_prelude = is_prelude,
 		.no_struct_literal = false,
 		.loop_depth = 0,
 		.fn_returns_value = false,
@@ -2685,4 +2743,14 @@ struct module *parse(struct stream *stream)
 	}
 
 	return mod;
+}
+
+struct module *parse(struct stream *stream)
+{
+	return parse_with_mode(stream, false);
+}
+
+struct module *parse_prelude(struct stream *stream)
+{
+	return parse_with_mode(stream, true);
 }

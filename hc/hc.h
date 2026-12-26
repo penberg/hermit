@@ -159,6 +159,10 @@ struct call_expression {
 	struct expression *callee;
 	int argc;
 	struct expression *args[MAX_ARGS];
+	/* Set by the checker on `Unsafe.bitcast(x)` calls. */
+	bool is_bitcast;
+	struct type_ref bitcast_from;
+	struct type_ref bitcast_to;
 };
 
 struct field_init {
@@ -339,6 +343,10 @@ struct function_decl {
 	bool has_self;
 	bool self_mut;
 	char self_type[MAX_TYPE_NAME];
+	/* Whether the module declaring this function imported `C`. */
+	bool import_c;
+	/* Non-empty for compiler-intrinsic functions/methods declared in prelude/. */
+	char intrinsic[MAX_IDENT_LEN];
 	/* A generic function has type parameters and is never emitted itself. */
 	int nr_type_params;
 	struct type_param type_params[MAX_TYPE_PARAMS];
@@ -388,6 +396,8 @@ struct type_decl {
 	enum type_kind kind;
 	enum universe universe;
 	bool universe_explicit;
+	/* Non-empty for opaque compiler-backed types declared in prelude/. */
+	char intrinsic[MAX_IDENT_LEN];
 	/* A generic type has type parameters and is never emitted itself. */
 	int nr_type_params;
 	struct type_param type_params[MAX_TYPE_PARAMS];
@@ -420,6 +430,8 @@ struct effect_decl {
 	char path[256];
 	int line;
 	int column;
+	/* Non-empty for compiler-backed capability effects declared in prelude/. */
+	char intrinsic[MAX_IDENT_LEN];
 	int nr_operations;
 	struct function_decl *operations[MAX_OPERATIONS];
 };
@@ -520,6 +532,7 @@ bool type_decl__handles(struct type_decl *t, struct effect_decl *e);
 /* ======================================================================== */
 
 struct module *parse(struct stream *stream);
+struct module *parse_prelude(struct stream *stream);
 
 /* ======================================================================== */
 /* Checker                                                                  */

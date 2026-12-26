@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: C operations require 'import C'
+// CHECK: exit=1
+
+fn main() {
+  with Unsafe {
+    let p = C.malloc(16)
+    C.free(p)
+  }
+}

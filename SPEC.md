@@ -147,6 +147,13 @@ c-abi-name ::= (one of)
 
 C ABI types are intended for interoperability boundaries. Regular Hermit code should prefer the primitive types (`i*`, `u*`, `bool`).
 
+Importing `C` also exposes standard C17 `<stdlib.h>` memory functions directly. Calling any C function requires the `Unsafe` effect:
+
+- `C.malloc(size: C.SizeT) uses Unsafe -> RawPtr` — calls `malloc(size)`.
+- `C.aligned_alloc(align: C.SizeT, size: C.SizeT) uses Unsafe -> RawPtr` — calls `aligned_alloc(align, size)` (`size` must be a multiple of `align`).
+- `C.realloc(ptr: RawPtr, size: C.SizeT) uses Unsafe -> RawPtr` — calls `realloc(ptr, size)`.
+- `C.free(ptr: RawPtr) uses Unsafe` — calls `free(ptr)`.
+
 ## Modules
 
 An Hermit program organizes code into _modules_. A module is a collection of declarations defined in a single source file. A source file has the form:
@@ -193,7 +200,9 @@ Compilation uses an amalgamation strategy: all imported modules are merged into 
 
 **Not yet specified.** Namespaces, visibility of declarations, and importing from outside the root directory are not yet specified.
 
-The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types listed under [C ABI types](#c-abi-types) into scope.
+The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types and memory operations listed under [C ABI types](#c-abi-types) into scope.
+
+Imports whose path begins with `std.` resolve against the bundled standard library (`HERMIT_STD` if set, otherwise `std/` relative to the compiler).
 
 ## Function declarations
 
@@ -996,9 +1005,12 @@ handler-list ::=
 
 handler-binding ::=
   identifier '=' identifier
+  identifier
 ```
 
-In each `handler-binding`, the first identifier names a declared effect `E`. The second identifier names the _handler binding_: a `let` or `var` binding, a function parameter, or a `match` payload binding that is in scope. The name `self` is not permitted. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+In each `handler-binding` of the form `E = b`, the first identifier names a declared effect `E`, and the second names the _handler binding_: a `let` or `var` binding, a function parameter, or a `match` payload binding that is in scope. The name `self` is not permitted. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+
+The bare form `E` (with no `= binding`) is used for prelude intrinsic capability effects (such as `Unsafe`), making the capability available for the duration of the block with zero runtime cost. Using the bare form for a regular effect, or supplying `= b` for an intrinsic effect, is a compile error. A bare intrinsic capability in `with` is exact: it is a compile error if the capability is already available (via `uses` or an enclosing `with`), or if the block performs no operation that requires it.
 
 If any method that implements an operation of `E` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
 
@@ -1232,6 +1244,62 @@ Every module is compiled with an implicit prelude in scope. The prelude provides
 
 `print` and `assert` are ordinary functions, not language keywords, and use no effects.
 
+### Unsafe and RawPtr (`prelude/unsafe.hm`)
+
+The prelude loads `prelude/unsafe.hm`, which declares the intrinsic `Unsafe` capability effect and the opaque `RawPtr` type using compiler-private `= intrinsic("...")` declarations (forbidden in user code):
+
+```hermit
+effect Unsafe = intrinsic("unsafe") {
+  fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
+  fn forget<T>(value: T) = intrinsic("unsafe_forget")
+}
+
+struct RawPtr = intrinsic("rawptr") {
+  fn null() -> RawPtr = intrinsic("rawptr_null")
+  fn from_addr(addr: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_from_addr")
+  fn copy(dst: RawPtr, src: RawPtr, len: usize) uses Unsafe = intrinsic("rawptr_copy")
+
+  fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
+  fn addr(&self) -> usize = intrinsic("rawptr_addr")
+  fn add(&self, offset: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_add")
+  fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
+  fn write_u8(&self, offset: usize, value: u8) uses Unsafe = intrinsic("rawptr_write_u8")
+}
+```
+
+`Unsafe` is a zero-cost, non-ambient capability effect for operations that step outside Hermit's safety checks. Effect operations may also declare `uses Unsafe` (and handler methods implementing them may declare `uses Unsafe` or omit it). A function that propagates unsafe preconditions declares `uses Unsafe`; a function that upholds those invariants internally discharges `Unsafe` with `with Unsafe { ... }`.
+
+- `Unsafe.bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
+- `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
+- `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `addr`) requires no effects; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` require `Unsafe`.
+
+### Allocator effect (`prelude/allocator.hm`)
+
+The prelude also brings the fallible memory allocation effect and its result type into scope from `prelude/allocator.hm`:
+
+```hermit
+enum AllocResult {
+  Ok { ptr: RawPtr },
+  OutOfMemory,
+}
+
+effect Allocator {
+  fn alloc(size: usize, align: usize) uses Unsafe -> AllocResult
+  fn realloc(ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
+  fn free(ptr: RawPtr, size: usize, align: usize) uses Unsafe
+}
+```
+
+`Allocator` is a regular user-handleable effect: neither `main` nor any other function has `Allocator` available without an explicit `with Allocator = ...` handler or a `uses Allocator` clause. Because its operations work on untyped `RawPtr` values, calling them also requires `Unsafe`.
+
+- `Allocator.alloc(size, align)` returns `AllocResult.Ok { ptr }` on success or `AllocResult.OutOfMemory` on failure.
+- `Allocator.realloc(ptr, old_size, new_size, align)` resizes a live allocation, preserving `min(old_size, new_size)` bytes. On `AllocResult.OutOfMemory`, `ptr` remains valid and untouched.
+- `Allocator.free(ptr, size, align)` releases a live allocation and is infallible.
+
+### Standard library modules
+
+- `std.alloc` — provides `SystemAllocator`, a stateless struct handler for `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
+
 ## Appendix: Grammar
 
 The full grammar of Hermit, consolidated from the preceding sections.
@@ -1453,6 +1521,7 @@ handler-list ::=
 
 handler-binding ::=
   identifier '=' identifier
+  identifier
 
 return-stmt ::=
   'return' expression?

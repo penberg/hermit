@@ -1,0 +1,23 @@
+// Intrinsic capability effect for unchecked low-level operations.
+// Zero runtime overhead: discharged lexically with `with Unsafe { ... }`.
+
+effect Unsafe = intrinsic("unsafe") {
+  fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
+  fn forget<T>(value: T) = intrinsic("unsafe_forget")
+}
+
+// Opaque Free untyped memory address (`void *` in C).
+// Safe inspection (`null`, `is_null`, `addr`) requires no effects;
+// dereferencing, pointer arithmetic, copying, and minting from an address
+// require `Unsafe`.
+struct RawPtr = intrinsic("rawptr") {
+  fn null() -> RawPtr = intrinsic("rawptr_null")
+  fn from_addr(addr: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_from_addr")
+  fn copy(dst: RawPtr, src: RawPtr, len: usize) uses Unsafe = intrinsic("rawptr_copy")
+
+  fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
+  fn addr(&self) -> usize = intrinsic("rawptr_addr")
+  fn add(&self, offset: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_add")
+  fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
+  fn write_u8(&self, offset: usize, value: u8) uses Unsafe = intrinsic("rawptr_write_u8")
+}

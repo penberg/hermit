@@ -1,0 +1,114 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: allocator counting and oom pass
+//
+// Custom pure-Hermit allocator handler that counts live allocations and bytes,
+// and injects OutOfMemory once a configured allocation budget is reached.
+// Also demonstrates encapsulating `with Unsafe { ... }` inside a safe `uses Allocator` fn.
+
+import std.alloc
+
+struct CountingAllocator {
+  inner: SystemAllocator,
+  limit: usize,
+  total_allocs: usize,
+  live_allocs: usize,
+  live_bytes: usize,
+
+  fn new(limit: usize) -> CountingAllocator {
+    return CountingAllocator {
+      inner: SystemAllocator.new(),
+      limit: limit,
+      total_allocs: 0,
+      live_allocs: 0,
+      live_bytes: 0,
+    }
+  }
+
+  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult {
+    if self.total_allocs >= self.limit {
+      return AllocResult.OutOfMemory
+    }
+    match self.inner.alloc(size, align) {
+      Ok { ptr } => {
+        self.total_allocs = self.total_allocs + 1
+        self.live_allocs = self.live_allocs + 1
+        self.live_bytes = self.live_bytes + size
+        return AllocResult.Ok { ptr: ptr }
+      }
+      OutOfMemory => {
+        return AllocResult.OutOfMemory
+      }
+    }
+  }
+
+  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult {
+    if self.total_allocs >= self.limit {
+      return AllocResult.OutOfMemory
+    }
+    match self.inner.realloc(ptr, old_size, new_size, align) {
+      Ok { ptr as next } => {
+        self.total_allocs = self.total_allocs + 1
+        self.live_bytes = self.live_bytes - old_size + new_size
+        return AllocResult.Ok { ptr: next }
+      }
+      OutOfMemory => {
+        return AllocResult.OutOfMemory
+      }
+    }
+  }
+
+  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe {
+    self.inner.free(ptr, size, align)
+    self.live_allocs = self.live_allocs - 1
+    self.live_bytes = self.live_bytes - size
+  }
+}
+
+// Safe public signature: encapsulates `with Unsafe { ... }` internally.
+fn allocate_pair() uses Allocator -> bool {
+  with Unsafe {
+    var p1 = RawPtr.null()
+    match Allocator.alloc(16, 8) {
+      Ok { ptr } => { p1 = ptr }
+      OutOfMemory => { return false }
+    }
+    p1.write_u8(0, 123)
+
+    var p2 = RawPtr.null()
+    match Allocator.alloc(32, 8) {
+      Ok { ptr } => { p2 = ptr }
+      OutOfMemory => {
+        // Clean up p1 on OOM so nothing leaks!
+        Allocator.free(p1, 16, 8)
+        return false
+      }
+    }
+
+    assert(p1.read_u8(0) == 123)
+    Allocator.free(p2, 32, 8)
+    Allocator.free(p1, 16, 8)
+  }
+  return true
+}
+
+fn main() {
+  // Budget = 1: first alloc succeeds, second fails with OOM, p1 is cleaned up.
+  var tight = CountingAllocator.new(1)
+  with Allocator = tight {
+    assert(!allocate_pair())
+  }
+  assert(tight.total_allocs == 1)
+  assert(tight.live_allocs == 0)
+  assert(tight.live_bytes == 0)
+
+  // Budget = 2: both allocations succeed and are freed cleanly.
+  var ok = CountingAllocator.new(2)
+  with Allocator = ok {
+    assert(allocate_pair())
+  }
+  assert(ok.total_allocs == 2)
+  assert(ok.live_allocs == 0)
+  assert(ok.live_bytes == 0)
+
+  print("allocator counting and oom pass\n")
+}

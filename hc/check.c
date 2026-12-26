@@ -86,6 +86,7 @@ struct checker {
 	bool effect_used[MAX_EFFECTS];
 	/* Effects handled by the `with` statements enclosing the current point. */
 	const char *handled[MAX_HANDLED];
+	bool handled_used[MAX_HANDLED];
 	int nr_handled;
 	/* The generic declaration being checked, if any. Its type parameters,
 	 * and the types that mention them, are visible only meanwhile. */
@@ -757,6 +758,7 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 {
 	for (int i = c->nr_handled - 1; i >= 0; i--) {
 		if (strcmp(c->handled[i], effect) == 0) {
+			c->handled_used[i] = true;
 			return;
 		}
 	}
@@ -765,6 +767,17 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 			c->effect_used[i] = true;
 			return;
 		}
+	}
+	struct effect_decl *decl = module__lookup_effect(c->mod, effect);
+	if (decl && decl->intrinsic[0]) {
+		if (c->is_main) {
+			check_error(c, line, column,
+			            "%s '%s' uses effect '%s', which is not available in 'main'; wrap it in 'with %s { ... }'",
+			            what, name, effect, effect);
+		}
+		check_error(c, line, column,
+		            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or wrap it in 'with %s { ... }'",
+		            what, name, effect, c->func->name, effect, effect);
 	}
 	if (c->is_main) {
 		check_error(c, line, column,
@@ -1340,6 +1353,60 @@ static void check_generic_call(struct checker *c, struct expression *call, const
 	infer_finish(c, &inf, base, call, name);
 }
 
+static struct type_ref check_builtin_call(struct checker *c, struct expression *call,
+                                          const char *name, const struct type_ref *params,
+                                          int nr_params, struct type_ref ret)
+{
+	if (call->call_expression.argc != nr_params) {
+		check_error(c, call->line, call->column,
+		            "'%s' takes %d argument(s), but %d given",
+		            name, nr_params, call->call_expression.argc);
+	}
+	struct function_decl sig = {0};
+	snprintf(sig.name, sizeof(sig.name), "%s", name);
+	sig.nr_params = nr_params;
+	for (int i = 0; i < nr_params; i++) {
+		sig.params[i].type = params[i];
+	}
+	sig.return_type = ret;
+	check_args(c, NULL, &sig, call);
+	return sig.return_type;
+}
+
+static struct type_ref check_c_call(struct checker *c, struct expression *expr, const char *member)
+{
+	if (!c->func || !c->func->import_c) {
+		check_error(c, expr->line, expr->column, "C operations require 'import C'");
+	}
+	struct type_ref rawptr = struct_type_ref("RawPtr");
+	struct type_ref sizet = primitive_type_ref(TYPE_C_SIZET);
+	if (strcmp(member, "malloc") == 0) {
+		require_effect(c, "Unsafe", expr->line, expr->column,
+		               "call to", "C.malloc");
+		const struct type_ref p[] = { sizet };
+		return check_builtin_call(c, expr, "C.malloc", p, 1, rawptr);
+	}
+	if (strcmp(member, "aligned_alloc") == 0) {
+		require_effect(c, "Unsafe", expr->line, expr->column,
+		               "call to", "C.aligned_alloc");
+		const struct type_ref p[] = { sizet, sizet };
+		return check_builtin_call(c, expr, "C.aligned_alloc", p, 2, rawptr);
+	}
+	if (strcmp(member, "realloc") == 0) {
+		require_effect(c, "Unsafe", expr->line, expr->column,
+		               "call to", "C.realloc");
+		const struct type_ref p[] = { rawptr, sizet };
+		return check_builtin_call(c, expr, "C.realloc", p, 2, rawptr);
+	}
+	if (strcmp(member, "free") == 0) {
+		require_effect(c, "Unsafe", expr->line, expr->column,
+		               "call to", "C.free");
+		const struct type_ref p[] = { rawptr };
+		return check_builtin_call(c, expr, "C.free", p, 1, primitive_type_ref(TYPE_VOID));
+	}
+	check_error(c, expr->line, expr->column, "unknown C operation '%s'", member);
+}
+
 static struct type_ref check_call(struct checker *c, struct expression *expr,
                                   const struct type_ref *expected)
 {
@@ -1363,6 +1430,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		struct type_decl *recv_type = NULL;
 		struct effect_decl *effect = NULL;
 		if (recv->type == EXPR_IDENT && !lookup_binding(c, recv->ident_expression.name)) {
+			if (strcmp(recv->ident_expression.name, "C") == 0) {
+				return check_c_call(c, expr, member);
+			}
 			effect = module__lookup_effect(c->mod, recv->ident_expression.name);
 		}
 		if (effect) {
@@ -1381,6 +1451,45 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			snprintf(call_name, sizeof(call_name), "%s.%s", effect->name, member);
 			require_effect(c, effect->name, expr->line, expr->column,
 			               "operation", call_name);
+			for (int i = 0; i < op->nr_effects; i++) {
+				require_effect(c, op->effects[i].name, expr->line, expr->column,
+				               "operation", call_name);
+			}
+			if (strcmp(op->intrinsic, "unsafe_forget") == 0) {
+				struct expression *arg = expr->call_expression.args[0];
+				struct type_ref arg_type = check_expr(c, arg);
+				if (type_universe(c, &arg_type) == UNIV_FREE && !c->in_instance) {
+					check_error(c, arg->line, arg->column,
+					            "Unsafe.forget() requires an Affine or Linear value");
+				}
+				if (type_moves(c, &arg_type)) {
+					consume_if_ident(c, arg);
+				}
+				return primitive_type_ref(TYPE_VOID);
+			}
+			if (strcmp(op->intrinsic, "unsafe_bitcast") == 0) {
+				if (!expected || expected->primitive == TYPE_UNKNOWN || expected->primitive == TYPE_VOID) {
+					check_error(c, expr->line, expr->column,
+					            "cannot infer target type of Unsafe.bitcast(); annotate the binding or return type");
+				}
+				struct expression *arg = expr->call_expression.args[0];
+				struct type_ref arg_type = check_expr(c, arg);
+				if (arg_type.primitive == TYPE_INT_LITERAL) {
+					check_error(c, arg->line, arg->column,
+					            "cannot bitcast an untyped integer literal; bind it with a type annotation first");
+				}
+				if (arg_type.primitive == TYPE_UNKNOWN || arg_type.primitive == TYPE_VOID) {
+					check_error(c, arg->line, arg->column,
+					            "cannot determine source type of Unsafe.bitcast()");
+				}
+				if (type_moves(c, &arg_type)) {
+					consume_if_ident(c, arg);
+				}
+				expr->call_expression.is_bitcast = true;
+				expr->call_expression.bitcast_from = arg_type;
+				expr->call_expression.bitcast_to = *expected;
+				return *expected;
+			}
 			check_args(c, NULL, op, expr);
 			return op->return_type;
 		}
@@ -1496,6 +1605,10 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 	if (t && t->is_param) {
 		check_error(c, expr->line, expr->column,
 		            "cannot construct a value of type parameter '%s'", t->name);
+	}
+	if (t && t->intrinsic[0]) {
+		check_error(c, expr->line, expr->column,
+		            "cannot construct opaque intrinsic type '%s' with a struct literal", t->name);
 	}
 	if (!t || t->nr_type_params == 0) {
 		check_field_inits(c, NULL, t && t->kind == TYPE_KIND_STRUCT ? &t->variants[0] : NULL,
@@ -1848,6 +1961,10 @@ static void check_match(struct checker *c, struct match_statement *m)
 		check_error(c, m->subject->line, m->subject->column,
 		            "cannot match on a value of type parameter '%s'", subject_decl->name);
 	}
+	if (subject_decl && subject_decl->intrinsic[0]) {
+		check_error(c, m->subject->line, m->subject->column,
+		            "cannot match on opaque intrinsic type '%s'", subject_decl->name);
+	}
 
 	struct snap pre;
 	snap_take(c, &pre);
@@ -2015,6 +2132,7 @@ static void check_while(struct checker *c, struct statement *stmt)
 static void check_with(struct checker *c, struct with_statement *w)
 {
 	struct binding *bindings[MAX_EFFECTS];
+	bool is_intrinsic[MAX_EFFECTS] = {0};
 
 	for (int i = 0; i < w->nr_handlers; i++) {
 		struct handler_binding *h = &w->handlers[i];
@@ -2022,6 +2140,35 @@ static void check_with(struct checker *c, struct with_statement *w)
 		struct effect_decl *effect = module__lookup_effect(c->mod, h->effect);
 		if (!effect) {
 			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
+		}
+		if (effect->intrinsic[0]) {
+			if (h->binding[0] != '\0') {
+				check_error(c, h->line, h->column,
+				            "intrinsic effect '%s' takes no handler; write 'with %s { ... }'",
+				            effect->name, effect->name);
+			}
+			for (int j = c->nr_handled - 1; j >= 0; j--) {
+				if (strcmp(c->handled[j], effect->name) == 0) {
+					check_error(c, h->line, h->column,
+					            "redundant '%s' in 'with' statement: '%s' is already available here",
+					            effect->name, effect->name);
+				}
+			}
+			for (int j = 0; j < c->func->nr_effects; j++) {
+				if (strcmp(c->func->effects[j].name, effect->name) == 0) {
+					check_error(c, h->line, h->column,
+					            "redundant '%s' in 'with' statement: '%s' already has 'uses %s'",
+					            effect->name, c->func->name, effect->name);
+				}
+			}
+			bindings[i] = NULL;
+			is_intrinsic[i] = true;
+			continue;
+		}
+		if (h->binding[0] == '\0') {
+			check_error(c, h->line, h->column,
+			            "effect '%s' requires a handler; write 'with %s = ...'",
+			            effect->name, effect->name);
 		}
 
 		struct binding *b = lookup_binding(c, h->binding);
@@ -2079,9 +2226,14 @@ static void check_with(struct checker *c, struct with_statement *w)
 	if (c->nr_handled + w->nr_handlers > MAX_HANDLED) {
 		error("'with' statements nested too deeply");
 	}
+	int base = c->nr_handled;
 	for (int i = 0; i < w->nr_handlers; i++) {
-		bindings[i]->handling++;
-		c->handled[c->nr_handled++] = w->handlers[i].effect;
+		if (bindings[i]) {
+			bindings[i]->handling++;
+		}
+		int slot = c->nr_handled++;
+		c->handled_used[slot] = false;
+		c->handled[slot] = w->handlers[i].effect;
 	}
 
 	push_scope(c);
@@ -2091,10 +2243,23 @@ static void check_with(struct checker *c, struct with_statement *w)
 	}
 	pop_scope(c);
 
+	bool used[MAX_EFFECTS] = {0};
 	for (int i = 0; i < w->nr_handlers; i++) {
-		bindings[i]->handling--;
+		used[i] = c->handled_used[base + i];
+		if (bindings[i]) {
+			bindings[i]->handling--;
+		}
 	}
 	c->nr_handled -= w->nr_handlers;
+
+	for (int i = 0; i < w->nr_handlers; i++) {
+		if (is_intrinsic[i] && !used[i]) {
+			struct handler_binding *h = &w->handlers[i];
+			check_error(c, h->line, h->column,
+			            "unnecessary '%s' in 'with' statement: body performs no '%s' operations",
+			            h->effect, h->effect);
+		}
+	}
 }
 
 static void check_not_effect_type(struct checker *c, const char *path,
@@ -2209,8 +2374,9 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			}
 		}
 		struct type_ref lt = check_expr(c, lhs);
-		struct type_ref rt = check_expr_expecting(c, stmt->assign_statement.rhs,
-		                                          lt.primitive == TYPE_STRUCT ? &lt : NULL);
+		const struct type_ref *lhs_expected =
+			(lt.primitive != TYPE_UNKNOWN && lt.primitive != TYPE_VOID) ? &lt : NULL;
+		struct type_ref rt = check_expr_expecting(c, stmt->assign_statement.rhs, lhs_expected);
 		check_param_slot(c, &lt, &rt, stmt->assign_statement.rhs);
 		if (type_moves(c, &rt)) {
 			consume_if_ident(c, stmt->assign_statement.rhs);
@@ -2310,6 +2476,9 @@ static void check_function(struct checker *c, struct function_decl *func,
 			check_error(c, ref->line, ref->column, "unknown effect '%s'", ref->name);
 		}
 	}
+	if (func->intrinsic[0]) {
+		return;
+	}
 	push_scope(c);
 	if (func->has_self && self_type_name) {
 		struct binding *b = add_binding(c, "self",
@@ -2375,8 +2544,20 @@ static void check_effect_decls(struct checker *c)
 			error("%s:%d:%d: error: effect '%s' has the same name as a type",
 			      path, e->line, e->column, e->name);
 		}
+		if (e->intrinsic[0]) {
+			continue;
+		}
 		for (int j = 0; j < e->nr_operations; j++) {
-			check_signature_types(c, e->path, e->operations[j]);
+			struct function_decl *op = e->operations[j];
+			check_signature_types(c, e->path, op);
+			for (int k = 0; k < op->nr_effects; k++) {
+				struct effect_ref *ref = &op->effects[k];
+				struct effect_decl *dep = module__lookup_effect(c->mod, ref->name);
+				if (!dep || !dep->intrinsic[0]) {
+					error("%s:%d:%d: error: an operation cannot have an effect clause (except intrinsic capability effects)",
+					      path, ref->line, ref->column);
+				}
+			}
 		}
 	}
 	for (int i = 0; i < c->mod->nr_functions; i++) {
