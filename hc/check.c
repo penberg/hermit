@@ -72,6 +72,8 @@ struct checker {
 	/* The function being checked, and whether it is the entry point. */
 	struct function_decl *func;
 	bool is_main;
+	/* Whether func is an instantiation, or a method of one. */
+	bool in_instance;
 	/* Which effects of func's effect clause a call has required so far. */
 	bool effect_used[MAX_EFFECTS];
 	/* Effects handled by the `with` statements enclosing the current point. */
@@ -1304,6 +1306,11 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		struct type_ref arg_type = check_expr(c, arg);
 		switch (type_universe(c, &arg_type)) {
 		case UNIV_FREE:
+			if (c->in_instance) {
+				/* The generic body was checked against its bounds; a type
+				 * parameter bounded by Affine also accepts a Free type. */
+				break;
+			}
 			check_error(c, arg->line, arg->column,
 			            "drop() requires an Affine value");
 		case UNIV_LINEAR:
@@ -2476,6 +2483,7 @@ void check_module(struct module *mod)
 				continue;
 			}
 			f->checked = true;
+			c.in_instance = f->is_instance;
 			check_function(&c, f, NULL);
 			progress = true;
 		}
@@ -2489,6 +2497,7 @@ void check_module(struct module *mod)
 					continue;
 				}
 				t->methods[j]->checked = true;
+				c.in_instance = t->generic != NULL;
 				check_function(&c, t->methods[j], t->name);
 				progress = true;
 			}
