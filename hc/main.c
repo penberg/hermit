@@ -13,6 +13,8 @@ static const char *program;
 
 /* The directory of the entry module. Imports are resolved against it. */
 static char root_dir[PATH_MAX];
+/* The directory containing the `hc` binary, used to locate bundled libraries. */
+static char exe_dir[PATH_MAX];
 
 _Noreturn void error(const char *fmt, ...)
 {
@@ -142,9 +144,35 @@ static bool try_import_candidate(const char *dir,
 	return true;
 }
 
+static bool resolve_bundled_dir(const char *env_var,
+                                const char *dir_name,
+                                const char *sub,
+                                char *out_path,
+                                size_t out_size)
+{
+	const char *env_dir = getenv(env_var);
+	if (env_dir && env_dir[0] &&
+	    try_import_candidate(env_dir, sub, ".hm", out_path, out_size)) {
+		return true;
+	}
+	if (exe_dir[0]) {
+		char bundled[PATH_MAX];
+		if (snprintf(bundled, sizeof(bundled), "%s/../%s", exe_dir, dir_name) < (int)sizeof(bundled) &&
+		    try_import_candidate(bundled, sub, ".hm", out_path, out_size)) {
+			return true;
+		}
+		if (snprintf(bundled, sizeof(bundled), "%s/../share/hermit/%s", exe_dir, dir_name) < (int)sizeof(bundled) &&
+		    try_import_candidate(bundled, sub, ".hm", out_path, out_size)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
  * `import a.b.c` names the file a/b/c.hm under the directory of the entry
- * module, whichever module the import appears in.
+ * module, whichever module the import appears in. `import std.*` resolves
+ * against `HERMIT_STD`, `<exe_dir>/../std`, or `<exe_dir>/../share/hermit/std`.
  */
 static bool resolve_import_path(const char *import_name,
                                 char *out_path,
@@ -157,6 +185,10 @@ static bool resolve_import_path(const char *import_name,
 		if (*p == '.') {
 			*p = '/';
 		}
+	}
+	if (strncmp(import_name, "std.", 4) == 0 &&
+	    resolve_bundled_dir("HERMIT_STD", "std", relative + 4, out_path, out_size)) {
+		return true;
 	}
 	return try_import_candidate(root_dir, relative, ".hm", out_path, out_size);
 }
@@ -340,6 +372,17 @@ int main(int argc, char *argv[])
 	struct module *mod = module__new();
 	struct string_list loaded = {0};
 	struct string_list loading = {0};
+
+	char resolved_exe[PATH_MAX];
+	ssize_t exe_len = readlink("/proc/self/exe", resolved_exe, sizeof(resolved_exe) - 1);
+	if (exe_len > 0) {
+		resolved_exe[exe_len] = '\0';
+		strncpy(exe_dir, dirname(resolved_exe), sizeof(exe_dir) - 1);
+		exe_dir[sizeof(exe_dir) - 1] = '\0';
+	} else if (realpath(argv[0], resolved_exe)) {
+		strncpy(exe_dir, dirname(resolved_exe), sizeof(exe_dir) - 1);
+		exe_dir[sizeof(exe_dir) - 1] = '\0';
+	}
 
 	char resolved_input[PATH_MAX];
 	if (!realpath(input_file, resolved_input)) {

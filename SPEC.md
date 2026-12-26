@@ -195,6 +195,8 @@ Compilation uses an amalgamation strategy: all imported modules are merged into 
 
 The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types listed under [C ABI types](#c-abi-types) into scope.
 
+Imports whose path begins with `std.` resolve against the bundled standard library (`HERMIT_STD` if set, otherwise `std/` relative to the compiler).
+
 ## Function declarations
 
 A function declaration introduces a named function at module scope. It has the form:
