@@ -30,10 +30,16 @@ void module__delete(struct module *mod)
 			effect_decl__delete(mod->effects[i]);
 		}
 	}
+	for (int i = 0; i < mod->nr_interfaces; i++) {
+		if (mod->interfaces[i]) {
+			interface_decl__delete(mod->interfaces[i]);
+		}
+	}
 	free(mod->imports);
 	free(mod->functions);
 	free(mod->types);
 	free(mod->effects);
+	free(mod->interfaces);
 	free(mod);
 }
 
@@ -123,6 +129,54 @@ struct function_decl *effect_decl__lookup_operation(struct effect_decl *e, const
 	return NULL;
 }
 
+void module__add_interface(struct module *mod, struct interface_decl *iface)
+{
+	mod->interfaces = realloc(mod->interfaces,
+	                          sizeof(struct interface_decl *) * (mod->nr_interfaces + 1));
+	if (!mod->interfaces) {
+		error("out of memory");
+	}
+	mod->interfaces[mod->nr_interfaces++] = iface;
+}
+
+struct interface_decl *module__lookup_interface(struct module *mod, const char *name)
+{
+	for (int i = 0; i < mod->nr_interfaces; i++) {
+		if (strcmp(mod->interfaces[i]->name, name) == 0) {
+			return mod->interfaces[i];
+		}
+	}
+	return NULL;
+}
+
+struct interface_decl *interface_decl__new(void)
+{
+	struct interface_decl *iface = malloc(sizeof(*iface));
+	if (!iface) {
+		error("out of memory");
+	}
+	memset(iface, 0, sizeof(*iface));
+	return iface;
+}
+
+void interface_decl__delete(struct interface_decl *iface)
+{
+	for (int i = 0; i < iface->nr_methods; i++) {
+		function_decl__delete(iface->methods[i]);
+	}
+	free(iface);
+}
+
+struct function_decl *interface_decl__lookup_method(struct interface_decl *iface, const char *name)
+{
+	for (int i = 0; i < iface->nr_methods; i++) {
+		if (strcmp(iface->methods[i]->name, name) == 0) {
+			return iface->methods[i];
+		}
+	}
+	return NULL;
+}
+
 bool type_ref__equal(const struct type_ref *a, const struct type_ref *b)
 {
 	if (a->primitive != b->primitive) {
@@ -171,6 +225,56 @@ bool type_decl__handles(struct type_decl *t, struct effect_decl *e)
 {
 	for (int i = 0; i < e->nr_operations; i++) {
 		if (!type_decl__handler_method(t, e->operations[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+struct function_decl *type_decl__interface_method(struct type_decl *t, struct function_decl *im)
+{
+	for (int i = 0; i < t->nr_methods; i++) {
+		struct function_decl *m = t->methods[i];
+		if (strcmp(m->name, im->name) != 0) {
+			continue;
+		}
+		if (m->has_self != im->has_self) {
+			return NULL;
+		}
+		if (im->has_self && !im->self_mut && m->self_mut) {
+			return NULL;
+		}
+		if (m->nr_params != im->nr_params ||
+		    !type_ref__equal(&m->return_type, &im->return_type)) {
+			return NULL;
+		}
+		for (int j = 0; j < m->nr_effects; j++) {
+			if (!function_decl__has_effect(im, m->effects[j].name)) {
+				return NULL;
+			}
+		}
+		for (int j = 0; j < m->nr_params; j++) {
+			if (!type_ref__equal(&m->params[j].type, &im->params[j].type)) {
+				return NULL;
+			}
+		}
+		return m;
+	}
+	return NULL;
+}
+
+bool type_decl__implements(struct type_decl *t, struct interface_decl *iface)
+{
+	if (t->is_param) {
+		for (int i = 0; i < t->nr_interfaces; i++) {
+			if (strcmp(t->interfaces[i], iface->name) == 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+	for (int i = 0; i < iface->nr_methods; i++) {
+		if (!type_decl__interface_method(t, iface->methods[i])) {
 			return false;
 		}
 	}
