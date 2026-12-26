@@ -63,6 +63,14 @@ struct loop {
 	struct loop *parent;
 };
 
+/* A read or a move of a moving binding by an expression. */
+struct event {
+	struct binding *b;
+	bool is_move;
+	int line;
+	int column;
+};
+
 struct checker {
 	struct module *mod;
 	struct scope *scope;
@@ -88,6 +96,11 @@ struct checker {
 	/* The type the context expects of the next expression checked, if it
 	 * is known. Type arguments are inferred from it. */
 	const struct type_ref *expected;
+	/* What the expressions of the current statement did to moving
+	 * bindings so far, in the order the checker met it. */
+	struct event *events;
+	int nr_events;
+	int max_events;
 };
 
 struct snap_entry {
@@ -705,6 +718,18 @@ static void check_linear_temporary(struct checker *c, struct expression *expr,
 	}
 }
 
+static void log_event(struct checker *c, struct binding *b, bool is_move, int line, int column)
+{
+	if (c->nr_events == c->max_events) {
+		c->max_events = c->max_events ? c->max_events * 2 : 64;
+		c->events = realloc(c->events, (size_t)c->max_events * sizeof(*c->events));
+		if (!c->events) {
+			error("out of memory");
+		}
+	}
+	c->events[c->nr_events++] = (struct event){ b, is_move, line, column };
+}
+
 /* If expr is an identifier referring to an Affine or Linear binding, mark consumed. */
 static void consume_if_ident(struct checker *c, struct expression *expr)
 {
@@ -720,6 +745,7 @@ static void consume_if_ident(struct checker *c, struct expression *expr)
 		            "cannot move out of borrowed '%s'", b->name);
 	}
 	b->is_consumed = true;
+	log_event(c, b, true, expr->line, expr->column);
 }
 
 /*
@@ -1119,6 +1145,94 @@ static void check_param_slot(struct checker *c, const struct type_ref *slot,
 	}
 }
 
+/*
+ * The operands of one expression: field initializers or arguments. They
+ * are evaluated in source order, but checked in another: an operand that
+ * names a generic declaration waits for the others, which may determine
+ * its type parameters. Moves follow the source order all the same. Each
+ * operand is checked with the bindings as the operands before it in the
+ * source leave them, as far as those have been checked, and operands_end
+ * accounts for the ones that had not.
+ */
+struct operands {
+	/* The bindings before the first operand is evaluated. */
+	struct snap before;
+	int n;
+	/* The events of each operand: [first, end) in the checker's log. */
+	int first[MAX_OPERANDS];
+	int end[MAX_OPERANDS];
+	/* The position of each operand in the order of checking, from 1. */
+	int order[MAX_OPERANDS];
+	int nr_checked;
+};
+
+static void operands_begin(struct checker *c, struct operands *ops, int n)
+{
+	if (n > MAX_OPERANDS) {
+		error("too many operands in one expression");
+	}
+	snap_take(c, &ops->before);
+	ops->n = n;
+	ops->nr_checked = 0;
+	memset(ops->order, 0, sizeof(ops->order));
+}
+
+static void operand_apply_moves(struct checker *c, const struct operands *ops, int i)
+{
+	for (int e = ops->first[i]; e < ops->end[i]; e++) {
+		if (c->events[e].is_move) {
+			c->events[e].b->is_consumed = true;
+		}
+	}
+}
+
+/* Before operand `i` is checked. */
+static void operand_begin(struct checker *c, struct operands *ops, int i)
+{
+	snap_restore(&ops->before);
+	for (int j = 0; j < i; j++) {
+		if (ops->order[j]) {
+			operand_apply_moves(c, ops, j);
+		}
+	}
+	ops->first[i] = c->nr_events;
+}
+
+/* After operand `i` is checked. */
+static void operand_end(struct checker *c, struct operands *ops, int i)
+{
+	ops->end[i] = c->nr_events;
+	ops->order[i] = ++ops->nr_checked;
+}
+
+/*
+ * After every operand is checked. An operand checked before one that
+ * precedes it in the source did not see what that one moved, so its reads
+ * are checked against those moves here.
+ */
+static void operands_end(struct checker *c, struct operands *ops)
+{
+	for (int i = 0; i < ops->n; i++) {
+		for (int j = 0; j < i; j++) {
+			if (ops->order[j] < ops->order[i]) {
+				continue;
+			}
+			for (int r = ops->first[i]; r < ops->end[i]; r++) {
+				for (int m = ops->first[j]; m < ops->end[j]; m++) {
+					if (c->events[m].is_move && c->events[m].b == c->events[r].b) {
+						check_error(c, c->events[r].line, c->events[r].column,
+						            "use of moved value '%s'", c->events[r].b->name);
+					}
+				}
+			}
+		}
+	}
+	snap_restore(&ops->before);
+	for (int i = 0; i < ops->n; i++) {
+		operand_apply_moves(c, ops, i);
+	}
+}
+
 static struct field_decl *find_field(struct variant_decl *shape, const char *name)
 {
 	for (int i = 0; shape && i < shape->nr_fields; i++) {
@@ -1138,6 +1252,8 @@ static struct field_decl *find_field(struct variant_decl *shape, const char *nam
 static void check_field_inits(struct checker *c, struct inference *inf, struct variant_decl *shape,
                               struct field_init *inits, int nr_inits, const char *owner)
 {
+	struct operands ops;
+	operands_begin(c, &ops, nr_inits);
 	for (int pass = 0; pass < 2; pass++) {
 		for (int i = 0; i < nr_inits; i++) {
 			struct expression *v = inits[i].value;
@@ -1156,10 +1272,12 @@ static void check_field_inits(struct checker *c, struct inference *inf, struct v
 				expected = fd->type;
 				has_expected = true;
 			}
+			operand_begin(c, &ops, i);
 			struct type_ref vt = check_expr_expecting(c, v, has_expected ? &expected : NULL);
 			if (type_moves(c, &vt)) {
 				consume_if_ident(c, v);
 			}
+			operand_end(c, &ops, i);
 			if (inf) {
 				infer_operand(c, inf, &fd->type, &vt, v);
 			} else if (fd) {
@@ -1167,12 +1285,15 @@ static void check_field_inits(struct checker *c, struct inference *inf, struct v
 			}
 		}
 	}
+	operands_end(c, &ops);
 }
 
 /* The same for the arguments of a call to `fn`, which may be unknown. */
 static void check_args(struct checker *c, struct inference *inf, struct function_decl *fn,
                        struct expression *call)
 {
+	struct operands ops;
+	operands_begin(c, &ops, call->call_expression.argc);
 	for (int pass = 0; pass < 2; pass++) {
 		for (int i = 0; i < call->call_expression.argc; i++) {
 			struct expression *arg = call->call_expression.args[i];
@@ -1189,10 +1310,12 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 				expected = *pattern;
 				has_expected = true;
 			}
+			operand_begin(c, &ops, i);
 			struct type_ref arg_type = check_expr_expecting(c, arg, has_expected ? &expected : NULL);
 			if (type_moves(c, &arg_type)) {
 				consume_if_ident(c, arg);
 			}
+			operand_end(c, &ops, i);
 			if (inf) {
 				infer_operand(c, inf, pattern, &arg_type, arg);
 			} else if (pattern) {
@@ -1200,6 +1323,7 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 			}
 		}
 	}
+	operands_end(c, &ops);
 }
 
 /*
@@ -1500,6 +1624,9 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			check_error(c, expr->line, expr->column,
 			            "use of moved value '%s'",
 			            expr->ident_expression.name);
+		}
+		if (type_moves(c, &b->type)) {
+			log_event(c, b, false, expr->line, expr->column);
 		}
 		return b->type;
 	}
@@ -2062,6 +2189,8 @@ static void check_statement(struct checker *c, struct statement *stmt)
 {
 	c->line = stmt->line;
 	c->column = stmt->column;
+	/* No expression is being checked here, so nothing refers to the log. */
+	c->nr_events = 0;
 	switch (stmt->type) {
 	case STMT_LET:
 	case STMT_VAR: {
@@ -2562,5 +2691,6 @@ void check_module(struct module *mod)
 		}
 	}
 
+	free(c.events);
 	lower_generics(mod);
 }
