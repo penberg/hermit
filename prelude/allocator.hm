@@ -1,20 +1,21 @@
-// Fallible, non-ambient memory allocation effect.
+// Fallible memory allocation interface.
 //
-// Allocator is a regular user-handleable effect — not a built-in ambient
-// effect. Callers (including main) must supply a handler explicitly via
-// `with Allocator = ... { ... }`.
+// Allocator is a structural interface rather than an effect so that
+// heap-owning data structures (such as `Vec<T, A: Allocator>`) own and pair
+// each allocation with the exact allocator that created it, preventing
+// accidental cross-allocator frees.
 //
-// Its operations manipulate raw pointers (`RawPtr`) and therefore require
-// `Unsafe`: calling them requires both `Allocator` and `Unsafe`, while safe
-// data structures (such as `std.Vec`) encapsulate `with Unsafe { ... }` internally.
+// Its methods manipulate raw pointers (`RawPtr`) and therefore require
+// `Unsafe`: calling them directly requires `Unsafe`, while safe data
+// structures encapsulate `with Unsafe { ... }` internally.
 
 enum AllocResult {
   Ok { ptr: RawPtr },
   OutOfMemory,
 }
 
-effect Allocator {
-  fn alloc(size: usize, align: usize) uses Unsafe -> AllocResult
-  fn realloc(ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
-  fn free(ptr: RawPtr, size: usize, align: usize) uses Unsafe
+interface Allocator {
+  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult
+  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
+  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe
 }

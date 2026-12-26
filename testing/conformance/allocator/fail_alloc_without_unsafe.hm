@@ -2,7 +2,8 @@
 // CHECK: uses effect 'Unsafe'
 // CHECK: exit=1
 //
-// Calling raw Allocator operations directly requires Unsafe in addition to Allocator.
+// Calling raw Allocator methods directly requires Unsafe, even when
+// instantiated with an allocator whose methods do not use Unsafe.
 
 struct FailingAllocator {
   fn alloc(&self, size: usize, align: usize) -> AllocResult {
@@ -17,13 +18,15 @@ struct FailingAllocator {
   }
 }
 
-fn main() {
-  let alloc = FailingAllocator {}
-  with Allocator = alloc {
-    let res = Allocator.alloc(16, 8)
-    match res {
-      Ok { ptr } => { Allocator.free(ptr, 16, 8) }
-      OutOfMemory => {}
-    }
+fn try_alloc<A: Free + Allocator>(alloc: A) {
+  var a = alloc
+  let res = a.alloc(16, 8)
+  match res {
+    Ok { ptr } => { a.free(ptr, 16, 8) }
+    OutOfMemory => {}
   }
+}
+
+fn main() {
+  try_alloc(FailingAllocator {})
 }

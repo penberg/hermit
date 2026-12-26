@@ -1,8 +1,9 @@
 import C
 
 // Host C allocator backed by libc malloc / aligned_alloc / realloc / free.
-// Non-ambient: instantiate with SystemAllocator.new() and install with
-// `with Allocator = alloc { ... }`.
+// Stateless implementation of `interface Allocator`: instantiate with
+// `SystemAllocator.new()` and pass or store it wherever `A: Allocator` is
+// required.
 struct SystemAllocator {
   fn is_power_of_two(n: usize) -> bool {
     if n == 0 {

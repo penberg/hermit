@@ -1,9 +1,11 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: allocator counting and oom pass
 //
-// Custom pure-Hermit allocator handler that counts live allocations and bytes,
-// and injects OutOfMemory once a configured allocation budget is reached.
-// Also demonstrates encapsulating `with Unsafe { ... }` inside a safe `uses Allocator` fn.
+// Custom pure-Hermit stateful allocator implementing `interface Allocator`
+// with `&!self` methods, counting live allocations and bytes, and injecting
+// OutOfMemory once a configured allocation budget is reached.
+// Also demonstrates encapsulating `with Unsafe { ... }` inside a safe generic
+// struct owning `alloc: A` where `A: Allocator`.
 
 import std.alloc
 
@@ -64,48 +66,56 @@ struct CountingAllocator {
   }
 }
 
-// Safe public signature: encapsulates `with Unsafe { ... }` internally.
-fn allocate_pair() uses Allocator -> bool {
-  with Unsafe {
-    var p1 = RawPtr.null()
-    match Allocator.alloc(16, 8) {
-      Ok { ptr } => { p1 = ptr }
-      OutOfMemory => { return false }
-    }
-    p1.write_u8(0, 123)
+struct PairRunner<A: Allocator> {
+  alloc: A,
 
-    var p2 = RawPtr.null()
-    match Allocator.alloc(32, 8) {
-      Ok { ptr } => { p2 = ptr }
-      OutOfMemory => {
-        // Clean up p1 on OOM so nothing leaks!
-        Allocator.free(p1, 16, 8)
-        return false
+  // Safe public method: encapsulates `with Unsafe { ... }` internally.
+  fn allocate_pair(&!self) -> bool {
+    with Unsafe {
+      var p1 = RawPtr.null()
+      match self.alloc.alloc(16, 8) {
+        Ok { ptr } => { p1 = ptr }
+        OutOfMemory => { return false }
       }
-    }
+      p1.write_u8(0, 123)
 
-    assert(p1.read_u8(0) == 123)
-    Allocator.free(p2, 32, 8)
-    Allocator.free(p1, 16, 8)
+      var p2 = RawPtr.null()
+      match self.alloc.alloc(32, 8) {
+        Ok { ptr } => { p2 = ptr }
+        OutOfMemory => {
+          // Clean up p1 on OOM so nothing leaks!
+          self.alloc.free(p1, 16, 8)
+          return false
+        }
+      }
+
+      assert(p1.read_u8(0) == 123)
+      self.alloc.free(p2, 32, 8)
+      self.alloc.free(p1, 16, 8)
+    }
+    return true
   }
-  return true
+
+  fn into_allocator(r: PairRunner<A>) -> A {
+    match r {
+      PairRunner { alloc } => { return alloc }
+    }
+  }
 }
 
 fn main() {
   // Budget = 1: first alloc succeeds, second fails with OOM, p1 is cleaned up.
-  var tight = CountingAllocator.new(1)
-  with Allocator = tight {
-    assert(!allocate_pair())
-  }
+  var r1 = PairRunner { alloc: CountingAllocator.new(1) }
+  assert(!r1.allocate_pair())
+  let tight = PairRunner.into_allocator(r1)
   assert(tight.total_allocs == 1)
   assert(tight.live_allocs == 0)
   assert(tight.live_bytes == 0)
 
   // Budget = 2: both allocations succeed and are freed cleanly.
-  var ok = CountingAllocator.new(2)
-  with Allocator = ok {
-    assert(allocate_pair())
-  }
+  var r2 = PairRunner { alloc: CountingAllocator.new(2) }
+  assert(r2.allocate_pair())
+  let ok = PairRunner.into_allocator(r2)
   assert(ok.total_allocs == 2)
   assert(ok.live_allocs == 0)
   assert(ok.live_bytes == 0)
