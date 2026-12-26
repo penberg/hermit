@@ -232,6 +232,43 @@ restart:
 		return true;
 	}
 
+	if (ch == '\'') {
+		/* A byte literal is an integer literal with the byte's value. */
+		int value = stream__getc(parser->stream);
+		if (value == '\\') {
+			int next = stream__getc(parser->stream);
+			switch (next) {
+			case 'n':
+				value = '\n';
+				break;
+			case 't':
+				value = '\t';
+				break;
+			case 'r':
+				value = '\r';
+				break;
+			case '0':
+				value = 0;
+				break;
+			case '\\':
+			case '\'':
+			case '"':
+				value = next;
+				break;
+			default:
+				parse_error(parser, token, "unknown escape in byte literal");
+			}
+		} else if (value == '\'' || value == '\n' || value == EOF) {
+			parse_error(parser, token, "empty byte literal");
+		}
+		if (stream__getc(parser->stream) != '\'') {
+			parse_error(parser, token, "unterminated byte literal");
+		}
+		snprintf(token->value, sizeof(token->value), "%d", value & 0xff);
+		token->type = TOKEN_INTEGER;
+		return true;
+	}
+
 	if (ch == '!' || ch == '=' || ch == '<' || ch == '>') {
 		int next = stream__getc(parser->stream);
 		token->type = TOKEN_OP;

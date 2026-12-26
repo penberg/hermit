@@ -893,6 +893,7 @@ primary-expr ::=
   string-literal
   bool-literal
   integer-literal
+  byte-literal
   '(' expression ')'
 ```
 
@@ -903,6 +904,14 @@ All binary operators are left-associative.
 An integer literal is a non-negative integer, written in decimal or with a lowercase base prefix `0x` (hexadecimal), `0o` (octal), or `0b` (binary). Uppercase prefixes are not supported. An underscore `_` may appear between digits as a visual separator.
 
 A boolean literal is `true` or `false`.
+
+A byte literal is a single character between single quotes, such as `'a'`. It is an integer literal whose value is the byte that encodes the character: `'a'` is the same as `97`. Like any integer literal, it takes its type from its context. The character may be written as one of the escape sequences `\n` (newline), `\t` (tab), `\r` (carriage return), `\0` (the zero byte), `\\` (backslash), `\'` (single quote), and `\"` (double quote); any other escape sequence is a compile error. A character that takes more than one byte to encode is a compile error.
+
+```hermit
+fn is_digit(b: u8) -> bool {
+  return b >= '0' && b <= '9'
+}
+```
 
 A string literal is double-quoted text. The escape sequence `\n` denotes a newline.
 
@@ -1277,6 +1286,7 @@ primary-expr ::=
   string-literal
   bool-literal
   integer-literal
+  byte-literal
   '(' expression ')'
 
 enum-constructor ::=
@@ -1320,6 +1330,12 @@ string-literal ::=
 escape ::=
   '\n'
 
+byte-literal ::=
+  "'" (byte-char | byte-escape) "'"
+
+byte-escape ::= (one of)
+  \n \t \r \0 \\ \' \"
+
 identifier ::=
   ident-start ident-continue*
 
@@ -1347,4 +1363,4 @@ binary-digit ::= (one of)
   0 1
 ```
 
-The nonterminals `letter` and `string-char` are not expanded above: `letter` denotes an ASCII letter, and `string-char` denotes any character other than `"` or `\`.
+The nonterminals `letter`, `string-char`, and `byte-char` are not expanded above: `letter` denotes an ASCII letter, `string-char` denotes any character other than `"` or `\`, and `byte-char` denotes any single-byte character other than `'`, `\`, or a newline.

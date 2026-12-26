@@ -70,6 +70,9 @@ let wide: u64 = count as u64
 let low: u8 = limit as u8
 ```
 
+A byte literal such as `'a'` is an integer literal with the byte's value, so
+`'a' == 97` and `let b: u8 = '\n'` both work.
+
 Control flow:
 
 ```
