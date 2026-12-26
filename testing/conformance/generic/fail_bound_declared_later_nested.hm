@@ -1,0 +1,28 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'Inner' is Affine, but type parameter 'T' of 'Maybe' is bounded by Free
+// CHECK: exit=1
+
+enum Maybe<T: Free> {
+  Nothing,
+  Just { value: T },
+}
+
+struct Box<T> {
+  n: i32,
+}
+
+// ERROR: the bound of Maybe holds for a type argument of a type argument.
+struct Wrapper {
+  b: Box<Maybe<Inner>>,
+}
+
+struct Inner {
+  t: Token,
+}
+
+struct Token : Affine {
+  id: i32,
+}
+
+fn main() {
+}

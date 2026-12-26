@@ -266,6 +266,17 @@ static enum universe strictest_field_universe(struct checker *c, struct type_dec
 
 static const char *universe_name(enum universe u);
 
+/* A type argument may be no stricter than the bound of its type parameter. */
+static void check_bound(struct checker *c, const char *arg_name, enum universe u,
+                        const struct type_param *param, const char *base)
+{
+	if (u > param->bound) {
+		check_error(c, c->line, c->column,
+		            "type argument '%s' is %s, but type parameter '%s' of '%s' is bounded by %s",
+		            arg_name, universe_name(u), param->name, base, universe_name(param->bound));
+	}
+}
+
 /*
  * Resolves the type arguments of the instantiation `name` of the generic
  * declaration `base`. Each must be a type, and no stricter than the bound
@@ -310,12 +321,7 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 				*abstract = true;
 			}
 		}
-		if (u > params[i].bound) {
-			check_error(c, c->line, c->column,
-			            "type argument '%s' is %s, but type parameter '%s' of '%s' is bounded by %s",
-			            arg_names[i], universe_name(u), params[i].name, base,
-			            universe_name(params[i].bound));
-		}
+		check_bound(c, arg_names[i], u, &params[i], base);
 	}
 }
 
@@ -2429,6 +2435,32 @@ static void check_generic_function(struct checker *c, struct function_decl *f)
 	c->tscope = NULL;
 }
 
+/*
+ * Checks the bounds of the instantiation `name`, and of those among its
+ * type arguments, again. A field that names an instantiation creates it
+ * while the universes of the declared types are still being worked out, so
+ * a type argument may have turned out stricter than it was then.
+ */
+static void check_final_bounds(struct checker *c, const char *name)
+{
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(name, base, arg_names, &nr_args)) {
+		return;
+	}
+	struct type_decl *t = lookup_type(c, name);
+	if (!t || !t->generic) {
+		return;
+	}
+	for (int i = 0; i < nr_args && i < t->generic->nr_type_params; i++) {
+		struct type_ref arg = type_ref__from_name(arg_names[i]);
+		check_final_bounds(c, arg_names[i]);
+		check_bound(c, arg_names[i], type_universe(c, &arg), &t->generic->type_params[i],
+		            base);
+	}
+}
+
 /* Naming an instantiation in a declared type creates it. */
 static void check_declared_types(struct checker *c)
 {
@@ -2442,6 +2474,9 @@ static void check_declared_types(struct checker *c)
 			for (int f = 0; f < t->variants[v].nr_fields; f++) {
 				struct field_decl *fd = &t->variants[v].fields[f];
 				check_type_ref(c, &fd->type, fd->line, fd->column);
+				if (fd->type.primitive == TYPE_STRUCT) {
+					check_final_bounds(c, fd->type.struct_name);
+				}
 			}
 		}
 	}
