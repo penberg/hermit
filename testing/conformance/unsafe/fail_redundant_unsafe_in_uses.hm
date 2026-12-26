@@ -1,0 +1,20 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: redundant 'Unsafe' in 'with' statement
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn bad(h: Handle) uses Unsafe {
+  with Unsafe {
+    Unsafe.forget(h)
+  }
+}
+
+fn main() {
+  let h = Handle { fd: 1 }
+  with Unsafe {
+    bad(h)
+  }
+}

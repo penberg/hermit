@@ -1394,6 +1394,18 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			snprintf(call_name, sizeof(call_name), "%s.%s", effect->name, member);
 			require_effect(c, effect->name, expr->line, expr->column,
 			               "operation", call_name);
+			if (strcmp(op->intrinsic, "unsafe_forget") == 0) {
+				struct expression *arg = expr->call_expression.args[0];
+				struct type_ref arg_type = check_expr(c, arg);
+				if (type_universe(c, &arg_type) == UNIV_FREE && !c->in_instance) {
+					check_error(c, arg->line, arg->column,
+					            "Unsafe.forget() requires an Affine or Linear value");
+				}
+				if (type_moves(c, &arg_type)) {
+					consume_if_ident(c, arg);
+				}
+				return primitive_type_ref(TYPE_VOID);
+			}
 			check_args(c, NULL, op, expr);
 			return op->return_type;
 		}

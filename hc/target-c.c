@@ -469,6 +469,13 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
 		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
 		if (e) {
+			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
+			if (op && strcmp(op->intrinsic, "unsafe_forget") == 0) {
+				fprintf(out, "((void)(");
+				emit_expression(expr->call_expression.args[0], ctx, out);
+				fprintf(out, "))");
+				return;
+			}
 			/* Operation call: dispatch through the handler in effect. */
 			fprintf(out, "%s__h->%s(%s__h->__hc_self", e->name, method_name, e->name);
 			for (int i = 0; i < expr->call_expression.argc; i++) {

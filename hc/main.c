@@ -82,14 +82,14 @@ static void string_list_delete(struct string_list *list)
 	free(list->items);
 }
 
-static struct module *parse_module_file(const char *path)
+static struct module *parse_module_file(const char *path, bool is_prelude)
 {
 	struct stream *stream = stream__open(path);
 	if (!stream) {
 		error("failed to open input file: %s", path);
 	}
 
-	struct module *mod = parse(stream);
+	struct module *mod = is_prelude ? parse_prelude(stream) : parse(stream);
 	if (!mod) {
 		error("failed to parse input file: %s", path);
 	}
@@ -244,6 +244,7 @@ static void move_module_decls(struct module *dst, struct module *src)
 }
 
 static void load_module_recursive(const char *path,
+                                  bool is_prelude,
                                   struct module *amalgamated,
                                   struct string_list *loaded,
                                   struct string_list *loading)
@@ -262,7 +263,7 @@ static void load_module_recursive(const char *path,
 
 	string_list_push(loading, resolved_path);
 
-	struct module *mod = parse_module_file(resolved_path);
+	struct module *mod = parse_module_file(resolved_path, is_prelude);
 	amalgamated->import_c = amalgamated->import_c || mod->import_c;
 
 	for (int i = 0; i < mod->nr_imports; i++) {
@@ -270,7 +271,7 @@ static void load_module_recursive(const char *path,
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
 		}
-		load_module_recursive(import_path, amalgamated, loaded, loading);
+		load_module_recursive(import_path, false, amalgamated, loaded, loading);
 	}
 
 	move_module_decls(amalgamated, mod);
@@ -391,7 +392,18 @@ int main(int argc, char *argv[])
 	strncpy(root_dir, dirname(resolved_input), sizeof(root_dir) - 1);
 	root_dir[sizeof(root_dir) - 1] = '\0';
 
-	load_module_recursive(input_file, mod, &loaded, &loading);
+	const char *prelude_modules[] = { "unsafe" };
+	for (size_t i = 0; i < sizeof(prelude_modules) / sizeof(prelude_modules[0]); i++) {
+		char prelude_path[PATH_MAX];
+		if (!resolve_bundled_dir("HERMIT_PRELUDE", "prelude", prelude_modules[i],
+		                         prelude_path, sizeof(prelude_path))) {
+			error("failed to locate prelude/%s.hm (set HERMIT_PRELUDE if needed)",
+			      prelude_modules[i]);
+		}
+		load_module_recursive(prelude_path, true, mod, &loaded, &loading);
+	}
+
+	load_module_recursive(input_file, false, mod, &loaded, &loading);
 	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 	check_module(mod);

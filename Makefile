@@ -4,8 +4,9 @@ BINDIR ?= $(HOME)/bin
 
 install:
 	@$(MAKE) -s -C hc
-	@mkdir -p $(BINDIR)
+	@mkdir -p $(BINDIR) $(BINDIR)/../share/hermit/prelude
 	@install -m 755 hc/hc $(BINDIR)/hc
+	@install -m 644 prelude/*.hm $(BINDIR)/../share/hermit/prelude/
 	@echo "Installed hc to $(BINDIR)/hc"
 
 conformance:

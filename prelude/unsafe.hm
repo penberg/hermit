@@ -1,0 +1,6 @@
+// Intrinsic capability effect for unchecked low-level operations.
+// Zero runtime overhead: discharged lexically with `with Unsafe { ... }`.
+
+effect Unsafe = intrinsic("unsafe") {
+  fn forget<T>(value: T) = intrinsic("unsafe_forget")
+}

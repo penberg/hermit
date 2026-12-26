@@ -1237,6 +1237,20 @@ Every module is compiled with an implicit prelude in scope. The prelude provides
 
 `print` and `assert` are ordinary functions, not language keywords, and use no effects.
 
+### Unsafe (`prelude/unsafe.hm`)
+
+The prelude loads `prelude/unsafe.hm`, which declares the intrinsic `Unsafe` capability effect using compiler-private `= intrinsic("...")` declarations (forbidden in user code):
+
+```hermit
+effect Unsafe = intrinsic("unsafe") {
+  fn forget<T>(value: T) = intrinsic("unsafe_forget")
+}
+```
+
+`Unsafe` is a zero-cost, non-ambient capability effect for operations that step outside Hermit's safety checks. A function that propagates unsafe preconditions declares `uses Unsafe`; a function that upholds those invariants internally discharges `Unsafe` with `with Unsafe { ... }`.
+
+- `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
+
 ## Appendix: Grammar
 
 The full grammar of Hermit, consolidated from the preceding sections.
