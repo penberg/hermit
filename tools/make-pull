@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""Validate a branch's commits and PR description, then open or update a PR.
+
+Deterministic gatekeeper for Hermit's commit and pull request rules in
+AGENTS.md. Run with --check to validate without pushing or calling gh,
+or with --title and --body-file to validate and submit a pull request.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Sequence
+
+SUBJECT_MAX_LEN = 72
+BODY_MAX_LEN = 72
+
+SUBJECT_RE = re.compile(r"^([a-z0-9][a-z0-9/_-]*): ([A-Z].*)$")
+BAD_SUBJECT_PREFIX_RE = re.compile(
+    r"^(?:WIP\b|fixup!|squash!|amend!|Merge\b)", re.IGNORECASE
+)
+FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+URL_RE = re.compile(r"https?://\S+")
+UNBREAKABLE_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?\S+$")
+TRAILER_RE = re.compile(
+    r"^(?:Signed-off-by|Co-authored-by|Acked-by|Reviewed-by|Reported-by|"
+    r"Tested-by|Suggested-by|Helped-by|Fixes|Closes|Refs|Link|Change-Id|"
+    r"Generated-by):\s+\S",
+    re.IGNORECASE,
+)
+VERIFIED_RE = re.compile(r"\b(?:verified|not verified)\b", re.IGNORECASE)
+NFC_BODY_RE = re.compile(
+    r"\bno\s+(?:functional|behavior(?:al)?)\s+changes?\b", re.IGNORECASE
+)
+NFC_SUBJECT_RE = re.compile(
+    r"^[a-z0-9][a-z0-9/_-]*:\s+(?:Refactor|Clean\s*up|Cleanup)\b"
+)
+WARNING_RE = re.compile(r"(?:^|[:\s])warning:", re.IGNORECASE)
+
+REQUIRED_PR_SECTIONS = ("Background", "Problem", "Solution", "Results")
+PR_HEADING_RE = re.compile(
+    r"^\s*#{1,6}\s+(?:\d+\.\s+)?(?:\*\*)?"
+    r"(Background|Problem|Solution|Results)"
+    r"(?:\*\*)?:?\s*$",
+    re.IGNORECASE,
+)
+PR_BOLD_SECTION_RE = re.compile(
+    r"^\s*(?:\d+\.\s+)?\*\*(Background|Problem|Solution|Results)\*\*:?"
+    r"(?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+PR_COMMIT_HEADING_RE = re.compile(
+    r"^\s*#{1,6}\s+(?:commits?|commit\s+(?:list|log|history))\s*$",
+    re.IGNORECASE,
+)
+PR_COMMIT_BULLET_RE = re.compile(r"^\s*[-*]\s+`?[0-9a-f]{7,40}`?\b")
+PLACEHOLDER_RE = re.compile(r"^(?:todo|tbd|n/a|\.\.\.|none)\.?$", re.IGNORECASE)
+
+BUILD_TRIGGER_PREFIXES = ("hc/", "testing/", "hermit/")
+BUILD_TRIGGER_FILES = {"Makefile"}
+
+
+def run(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    check: bool = False,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        cwd=str(cwd) if cwd is not None else None,
+        text=True,
+        capture_output=True,
+        check=check,
+        env=env,
+    )
+
+
+def repo_root() -> Path:
+    proc = run(["git", "rev-parse", "--show-toplevel"])
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "not inside a git repository")
+    return Path(proc.stdout.strip())
+
+
+def current_branch(root: Path) -> str:
+    proc = run(["git", "symbolic-ref", "--short", "HEAD"], cwd=root)
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def resolve_default_base(root: Path) -> str:
+    for candidate in ("origin/main", "main"):
+        proc = run(
+            ["git", "rev-parse", "--verify", "--quiet", candidate], cwd=root
+        )
+        if proc.returncode == 0:
+            return candidate
+    raise RuntimeError(
+        "could not find base ref (tried origin/main and main); pass --base"
+    )
+
+
+def validate_subject(subject: str, *, label: str = "Subject") -> list[str]:
+    errors: list[str] = []
+    if not subject or not subject.strip():
+        return [f"{label} is empty."]
+    if subject != subject.strip():
+        errors.append(f"{label} has leading or trailing whitespace: {subject!r}")
+        subject = subject.strip()
+    if BAD_SUBJECT_PREFIX_RE.match(subject):
+        errors.append(
+            f"{label} has a forbidden prefix (WIP/fixup/squash/Merge): "
+            f"{subject!r}"
+        )
+    if len(subject) > SUBJECT_MAX_LEN:
+        errors.append(
+            f"{label} is {len(subject)} chars (max {SUBJECT_MAX_LEN}): "
+            f"{subject!r}"
+        )
+    if not SUBJECT_RE.match(subject):
+        errors.append(
+            f"{label} must match 'area: Imperative summary' "
+            f"(lowercase area, colon + space, capitalized summary): "
+            f"{subject!r}"
+        )
+    if subject.endswith("."):
+        errors.append(f"{label} must not end with a period: {subject!r}")
+    return errors
+
+
+def validate_commit_message(raw_msg: str) -> list[str]:
+    lines = raw_msg.splitlines()
+    while lines and lines[-1] == "":
+        lines.pop()
+
+    if not lines:
+        return ["Commit message is empty."]
+
+    errors = validate_subject(lines[0], label="Commit subject")
+
+    if len(lines) == 1:
+        errors.append(
+            "Commit body is required (explain why, and what was and was not "
+            "verified)."
+        )
+        return errors
+
+    if lines[1] != "":
+        errors.append("Line 2 must be blank between commit subject and body.")
+
+    body_lines = lines[2:] if lines[1] == "" else lines[1:]
+    in_fence = False
+    prose_lines: list[str] = []
+
+    for idx, line in enumerate(body_lines, start=3 if lines[1] == "" else 2):
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if not line.strip():
+            continue
+
+        is_trailer = bool(TRAILER_RE.match(line))
+        if not is_trailer:
+            prose_lines.append(line)
+
+        if in_fence:
+            continue
+        if line.startswith("    ") or line.startswith("\t"):
+            continue
+        if line.lstrip().startswith("|"):
+            continue
+        if URL_RE.search(line):
+            continue
+        if is_trailer:
+            continue
+        if UNBREAKABLE_LINE_RE.match(line):
+            continue
+        if len(line) > BODY_MAX_LEN:
+            errors.append(
+                f"Line {idx} is {len(line)} chars (max {BODY_MAX_LEN}): "
+                f"{line}"
+            )
+
+    if not prose_lines:
+        errors.append(
+            "Commit body must contain prose explaining why (not only trailers)."
+        )
+    else:
+        body_text = "\n".join(body_lines)
+        if not VERIFIED_RE.search(body_text):
+            errors.append(
+                "Commit body must state what was and was not verified "
+                "(mention 'Verified:' or 'Not verified:')."
+            )
+
+    return errors
+
+
+def validate_commit_diff(
+    subject: str,
+    body: str,
+    files: Sequence[str],
+    *,
+    allow_refactor_tests: bool = False,
+) -> list[str]:
+    if allow_refactor_tests:
+        return []
+
+    is_nfc = bool(NFC_BODY_RE.search(body) or NFC_SUBJECT_RE.match(subject))
+    if not is_nfc:
+        return []
+
+    touches_hc = any(f.startswith("hc/") for f in files)
+    touches_behavior_spec = any(
+        f.startswith("testing/conformance/") or f == "SPEC.md" for f in files
+    )
+    if touches_hc and touches_behavior_spec:
+        return [
+            "Commit claims refactor/cleanup with no functional change, but "
+            "mixes hc/ with testing/conformance/ or SPEC.md. Split cleanups "
+            "and behavioral/spec changes into separate commits."
+        ]
+    return []
+
+
+def validate_pr_body(body: str) -> list[str]:
+    errors: list[str] = []
+    if not body or not body.strip():
+        return ["PR description is empty."]
+
+    found_order: list[str] = []
+    section_content: dict[str, list[str]] = {}
+    current_section: str | None = None
+    commit_bullet_count = 0
+
+    for lineno, line in enumerate(body.splitlines(), start=1):
+        if PR_COMMIT_HEADING_RE.match(line):
+            errors.append(
+                f"PR description line {lineno} has a Commits section "
+                "(AGENTS.md: a description does not list the commits)."
+            )
+        if PR_COMMIT_BULLET_RE.match(line):
+            commit_bullet_count += 1
+
+        m_head = PR_HEADING_RE.match(line)
+        m_bold = PR_BOLD_SECTION_RE.match(line) if not m_head else None
+        if m_head:
+            name = m_head.group(1).capitalize()
+            if name not in section_content:
+                found_order.append(name)
+                section_content[name] = []
+            current_section = name
+            continue
+        if m_bold:
+            name = m_bold.group(1).capitalize()
+            if name not in section_content:
+                found_order.append(name)
+                section_content[name] = []
+            current_section = name
+            rest = (m_bold.group(2) or "").strip()
+            if rest:
+                section_content[name].append(rest)
+            continue
+
+        if current_section is not None and line.strip():
+            section_content[current_section].append(line.strip())
+
+    if commit_bullet_count >= 2:
+        errors.append(
+            "PR description appears to list commit SHAs "
+            "(AGENTS.md: leave commit details to the commits)."
+        )
+
+    missing = [s for s in REQUIRED_PR_SECTIONS if s not in section_content]
+    if missing:
+        errors.append(
+            "PR description is missing required section(s): "
+            + ", ".join(missing)
+            + " (expected Background, Problem, Solution, Results)."
+        )
+    else:
+        if tuple(found_order) != REQUIRED_PR_SECTIONS:
+            errors.append(
+                "PR description sections must be in order "
+                f"{' -> '.join(REQUIRED_PR_SECTIONS)} "
+                f"(found: {' -> '.join(found_order)})."
+            )
+        for name in REQUIRED_PR_SECTIONS:
+            content = section_content[name]
+            non_placeholder = [
+                c for c in content if not PLACEHOLDER_RE.match(c)
+            ]
+            if not non_placeholder:
+                errors.append(
+                    f"PR description section '{name}' is empty or placeholder."
+                )
+
+    return errors
+
+
+def commit_range_list(root: Path, rev_range: str) -> list[str]:
+    proc = run(["git", "rev-list", "--reverse", rev_range], cwd=root)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to list commits in {rev_range!r}: {proc.stderr.strip()}"
+        )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def commit_merges(root: Path, rev_range: str) -> list[str]:
+    proc = run(["git", "rev-list", "--merges", rev_range], cwd=root)
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def commit_message(root: Path, sha: str) -> str:
+    proc = run(["git", "show", "-s", "--format=%B", sha], cwd=root, check=True)
+    return proc.stdout
+
+
+def commit_files(root: Path, sha: str) -> list[str]:
+    proc = run(
+        [
+            "git",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            sha,
+        ],
+        cwd=root,
+        check=True,
+    )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def needs_compiler_check(files: Sequence[str]) -> bool:
+    return any(
+        f in BUILD_TRIGGER_FILES
+        or any(f.startswith(p) for p in BUILD_TRIGGER_PREFIXES)
+        for f in files
+    )
+
+
+def needs_tools_check(files: Sequence[str]) -> bool:
+    return any(f.startswith("tools/") for f in files)
+
+
+def extract_commit_tree(root: Path, sha: str, dest: Path) -> str | None:
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = subprocess.Popen(
+        ["git", "archive", sha],
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    untar = subprocess.Popen(
+        ["tar", "-xf", "-", "-C", str(dest)],
+        stdin=archive.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert archive.stdout is not None
+    archive.stdout.close()
+    _, tar_err = untar.communicate()
+    _, arch_err = archive.communicate()
+    if archive.returncode != 0:
+        return arch_err.decode("utf-8", errors="replace").strip()
+    if untar.returncode != 0:
+        return tar_err.decode("utf-8", errors="replace").strip()
+    return None
+
+
+def verify_commits_build_and_test(
+    root: Path,
+    commits: Sequence[str],
+    files_by_commit: dict[str, list[str]],
+    *,
+    full: bool = False,
+) -> list[str]:
+    errors: list[str] = []
+    any_compiler_change = any(
+        needs_compiler_check(files_by_commit[sha]) for sha in commits
+    )
+    any_tools_change = any(
+        needs_tools_check(files_by_commit[sha]) for sha in commits
+    )
+
+    if not any_compiler_change and not any_tools_change and not full:
+        print(
+            "  [skip] No hc/, testing/, hermit/, tools/, or Makefile changes "
+            "in commit range."
+        )
+        return errors
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="hermit-make-pull-"))
+    c_env = dict(os.environ)
+    c_env["LC_ALL"] = "C"
+
+    try:
+        for idx, sha in enumerate(commits):
+            short = sha[:8]
+            is_head = idx == len(commits) - 1
+            files = files_by_commit[sha]
+            check_compiler = needs_compiler_check(files) or (
+                full and is_head
+            ) or (any_compiler_change and is_head)
+            check_tools = needs_tools_check(files)
+
+            if not check_compiler and not check_tools:
+                print(f"  [skip] {short} (no buildable/testable files changed)")
+                continue
+
+            commit_dir = tmpdir / f"{idx:03d}-{short}"
+            err = extract_commit_tree(root, sha, commit_dir)
+            if err is not None:
+                errors.append(f"{short}: failed to extract commit tree: {err}")
+                continue
+
+            if check_compiler:
+                print(f"  [build] {short}: make -C hc clean && make -C hc")
+                clean_p = run(["make", "-C", "hc", "clean"], cwd=commit_dir, env=c_env)
+                if clean_p.returncode != 0:
+                    errors.append(
+                        f"{short}: 'make -C hc clean' failed:\n"
+                        f"{clean_p.stdout}{clean_p.stderr}"
+                    )
+                    continue
+                build_p = run(["make", "-C", "hc"], cwd=commit_dir, env=c_env)
+                combined = build_p.stdout + build_p.stderr
+                if build_p.returncode != 0:
+                    errors.append(
+                        f"{short}: 'make -C hc' failed:\n{combined.strip()}"
+                    )
+                    continue
+                if WARNING_RE.search(combined):
+                    errors.append(
+                        f"{short}: 'make -C hc' emitted compiler warnings:\n"
+                        f"{combined.strip()}"
+                    )
+                    continue
+
+                target = "check" if (full or is_head) else "test"
+                print(f"  [test]  {short}: make {target}")
+                test_p = run(["make", target], cwd=commit_dir, env=c_env)
+                if test_p.returncode != 0:
+                    tail = "\n".join(
+                        (test_p.stdout + test_p.stderr).splitlines()[-40:]
+                    )
+                    errors.append(
+                        f"{short}: 'make {target}' failed:\n{tail}"
+                    )
+                    continue
+
+            if check_tools and (commit_dir / "tools").is_dir():
+                test_files = list((commit_dir / "tools").glob("test_*.py"))
+                if test_files:
+                    print(f"  [test]  {short}: tools unit tests")
+                    t_proc = run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "unittest",
+                            "discover",
+                            "-s",
+                            "tools",
+                            "-p",
+                            "test_*.py",
+                        ],
+                        cwd=commit_dir,
+                        env=c_env,
+                    )
+                    if t_proc.returncode != 0:
+                        errors.append(
+                            f"{short}: tools unit tests failed:\n"
+                            f"{(t_proc.stdout + t_proc.stderr).strip()}"
+                        )
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    return errors
+
+
+def infer_gh_base_branch(base_ref: str) -> str:
+    if base_ref.startswith("origin/"):
+        return base_ref[len("origin/") :]
+    return base_ref
+
+
+def submit_pr(
+    root: Path,
+    *,
+    branch: str,
+    base_ref: str,
+    title: str,
+    body_file: Path,
+    draft: bool,
+    force_with_lease: bool,
+) -> int:
+    if shutil.which("gh") is None:
+        print("error: 'gh' CLI is required to submit a PR.", file=sys.stderr)
+        return 1
+
+    push_cmd = ["git", "push", "-u", "origin", branch]
+    if force_with_lease:
+        push_cmd.insert(2, "--force-with-lease")
+
+    print(f"Pushing branch '{branch}'...")
+    push_p = run(push_cmd, cwd=root)
+    if push_p.returncode != 0:
+        print(push_p.stdout, end="")
+        print(push_p.stderr, end="", file=sys.stderr)
+        return push_p.returncode
+
+    view_p = run(["gh", "pr", "view", branch, "--json", "number,url"], cwd=root)
+    if view_p.returncode == 0:
+        print(f"Updating existing PR for branch '{branch}'...")
+        edit_p = run(
+            [
+                "gh",
+                "pr",
+                "edit",
+                branch,
+                "--title",
+                title,
+                "--body-file",
+                str(body_file),
+            ],
+            cwd=root,
+        )
+        print(edit_p.stdout, end="")
+        print(edit_p.stderr, end="", file=sys.stderr)
+        return edit_p.returncode
+
+    base_branch = infer_gh_base_branch(base_ref)
+    create_cmd = [
+        "gh",
+        "pr",
+        "create",
+        "--base",
+        base_branch,
+        "--head",
+        branch,
+        "--title",
+        title,
+        "--body-file",
+        str(body_file),
+    ]
+    if draft:
+        create_cmd.append("--draft")
+
+    print(f"Creating PR against '{base_branch}'...")
+    create_p = run(create_cmd, cwd=root)
+    print(create_p.stdout, end="")
+    print(create_p.stderr, end="", file=sys.stderr)
+    return create_p.returncode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="make-pull",
+        description=(
+            "Validate commit series, commit messages, per-commit builds/tests, "
+            "and PR description against AGENTS.md, then open or update a PR."
+        ),
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate without pushing or creating/updating a PR.",
+    )
+    parser.add_argument(
+        "--base",
+        help="Base ref to compare against (default: origin/main, fallback main).",
+    )
+    parser.add_argument(
+        "--range",
+        dest="rev_range",
+        help="Explicit git commit range (e.g. BASE..HEAD), useful in CI.",
+    )
+    parser.add_argument("--title", help="PR title (validated against subject rules).")
+    parser.add_argument(
+        "--body-file",
+        type=Path,
+        help="Path to a Markdown file containing the 4-part PR description.",
+    )
+    parser.add_argument(
+        "--draft",
+        action="store_true",
+        help="Create the pull request as a draft.",
+    )
+    parser.add_argument(
+        "--force-with-lease",
+        action="store_true",
+        help="Push with --force-with-lease when updating a rebased branch.",
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Run 'make check' (conformance + fuzz) on every commit.",
+    )
+    parser.add_argument(
+        "--no-build",
+        action="store_true",
+        help="With --check only, skip per-commit build and test execution.",
+    )
+    parser.add_argument(
+        "--allow-refactor-tests",
+        action="store_true",
+        help="Allow a no-functional-change commit to touch conformance tests.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        root = repo_root()
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.no_build and not args.check:
+        print(
+            "error: --no-build is only allowed with --check; PR submission "
+            "requires passing builds and tests.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not args.check and (not args.title or not args.body_file):
+        print(
+            "error: --title and --body-file are required when submitting a PR "
+            "(or pass --check to validate only).",
+            file=sys.stderr,
+        )
+        return 1
+
+    all_errors: list[str] = []
+
+    branch = current_branch(root)
+    if not args.rev_range:
+        if not args.check:
+            if not branch:
+                all_errors.append("HEAD is detached; checkout a feature branch.")
+            elif branch in ("main", "master"):
+                all_errors.append(
+                    f"Cannot submit a PR from branch '{branch}'. Create a "
+                    "feature branch first."
+                )
+
+        status_p = run(["git", "status", "--porcelain"], cwd=root)
+        if status_p.stdout.strip():
+            all_errors.append(
+                "Working tree is dirty. Commit or stash changes before "
+                "running make-pull."
+            )
+
+    try:
+        base_ref = args.base or resolve_default_base(root)
+        rev_range = args.rev_range or f"{base_ref}..HEAD"
+        commits = commit_range_list(root, rev_range)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if not commits:
+        all_errors.append(f"No commits found in range '{rev_range}'.")
+    else:
+        merges = commit_merges(root, rev_range)
+        if merges:
+            short_merges = ", ".join(m[:8] for m in merges)
+            all_errors.append(
+                f"Merge commits found in PR range ({short_merges}). "
+                "Rebase onto base so history is linear."
+            )
+
+        print(f"Checking {len(commits)} commit(s) in {rev_range}...")
+        files_by_commit: dict[str, list[str]] = {}
+        for sha in commits:
+            short = sha[:8]
+            msg = commit_message(root, sha)
+            subject = msg.splitlines()[0] if msg.splitlines() else ""
+            body = "\n".join(msg.splitlines()[2:]) if len(msg.splitlines()) > 2 else ""
+            files = commit_files(root, sha)
+            files_by_commit[sha] = files
+
+            msg_errs = validate_commit_message(msg)
+            diff_errs = validate_commit_diff(
+                subject,
+                body,
+                files,
+                allow_refactor_tests=args.allow_refactor_tests,
+            )
+            commit_errs = msg_errs + diff_errs
+            if commit_errs:
+                print(f"  [FAIL] {short} {subject}")
+                for err in commit_errs:
+                    all_errors.append(f"{short}: {err}")
+            else:
+                print(f"  [OK]   {short} {subject}")
+
+        if not args.no_build and not all_errors:
+            print("Verifying per-commit build and tests...")
+            build_errs = verify_commits_build_and_test(
+                root, commits, files_by_commit, full=args.full
+            )
+            all_errors.extend(build_errs)
+
+    if args.title is not None:
+        title_errs = validate_subject(args.title, label="PR title")
+        if title_errs:
+            print("  [FAIL] PR title")
+            all_errors.extend(title_errs)
+        else:
+            print("  [OK]   PR title")
+
+    if args.body_file is not None:
+        if not args.body_file.is_file():
+            all_errors.append(f"PR body file not found: {args.body_file}")
+        else:
+            body_text = args.body_file.read_text(encoding="utf-8", errors="replace")
+            body_errs = validate_pr_body(body_text)
+            if body_errs:
+                print("  [FAIL] PR description")
+                all_errors.extend(body_errs)
+            else:
+                print("  [OK]   PR description")
+
+    if all_errors:
+        print("\nFAILED:", file=sys.stderr)
+        for err in all_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print("\nAll checks passed.")
+    if args.check:
+        return 0
+
+    assert args.title is not None and args.body_file is not None
+    return submit_pr(
+        root,
+        branch=branch,
+        base_ref=base_ref,
+        title=args.title,
+        body_file=args.body_file,
+        draft=args.draft,
+        force_with_lease=args.force_with_lease,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

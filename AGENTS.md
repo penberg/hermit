@@ -1,14 +1,24 @@
 ## Commits and Pull Requests
 
-- A subject is `area: What changes`, as in `tools: Read only regular
-  files`: the area is the directory or module (`sys`, `gpu/vulkan`, `ci`),
-  the rest imperative, all within 72 characters.
-- It names the things that change, not the intent: `sys: Move libc, mmap
-  and dirs callers behind sys/unix`, not `Move what dwim asks of the
-  operating system into sys/`.
+- Split work into independent logical commits. Each commit does one
+  thing, builds cleanly with zero warnings, and passes tests on its
+  own.
+- Put cleanups and refactorings in their own commits with no
+  functional changes, separate from behavioral changes. Note
+  `No functional change.` in the body.
+- A subject is `area: What changes`, as in `hc: Remove built-in Stdio
+  effect`: the area is the directory or module (`hc`, `spec`,
+  `testing`, `tools`, `ci`, `agents`), the rest imperative, no
+  trailing period, all within 72 characters.
+- It names the things that change, not the intent: `hc: Track moves
+  across operands in source order`, not `Fix move tracking behavior`.
+- Separate the subject and body with a blank line. Wrap body prose at
+  72 characters (URLs, code blocks, tables, and trailers may exceed
+  72 characters).
 - The body says why, and what was and was not verified.
-- A commit whose change `dwim` made ends with `Generated-by: dwim`.
 - A pull request's title is a subject too, written the same way.
+- Always validate and submit pull requests with `./tools/make-pull`
+  (do not run `gh pr create` directly).
 
 A pull request's description is mandatory and is written for a reader
 who has not seen the code or the commits, and does not know how the
