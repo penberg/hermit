@@ -36,6 +36,7 @@ struct binding {
 	char name[MAX_IDENT_LEN];
 	struct type_ref type;
 	bool is_var;
+	bool is_param;
 	bool is_consumed;
 	bool is_borrow;
 	/* Number of enclosing `with` statements using this binding as a handler. */
@@ -537,6 +538,7 @@ static struct binding *add_binding(struct checker *c, const char *name,
 	b->name[MAX_IDENT_LEN - 1] = '\0';
 	b->type = type;
 	b->is_var = is_var;
+	b->is_param = false;
 	b->is_consumed = false;
 	b->is_borrow = false;
 	b->handling = 0;
@@ -1407,6 +1409,69 @@ static struct type_ref check_c_call(struct checker *c, struct expression *expr, 
 	check_error(c, expr->line, expr->column, "unknown C operation '%s'", member);
 }
 
+/*
+ * Checks the receiver of an instance method call. A field access chain
+ * rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)`)
+ * is borrowed in place without moving or copying any field along the chain,
+ * so intermediate and target fields of moving type are permitted here.
+ */
+static struct type_ref check_method_receiver(struct checker *c, struct expression *recv)
+{
+	if (recv->type == EXPR_FIELD_ACCESS) {
+		struct expression *root = recv;
+		while (root->type == EXPR_FIELD_ACCESS) {
+			root = root->field_access_expression.object;
+		}
+		if (root->type == EXPR_IDENT && lookup_binding(c, root->ident_expression.name)) {
+			struct type_ref obj_type = check_method_receiver(
+				c, recv->field_access_expression.object);
+			if (type_is_param(c, &obj_type)) {
+				check_error(c, recv->line, recv->column,
+				            "a value of type parameter '%s' has no fields",
+				            obj_type.struct_name);
+			}
+			struct field_decl *fd = lookup_struct_field(
+				c, &obj_type, recv->field_access_expression.field_name);
+			return fd ? fd->type : free_type();
+		}
+	}
+	struct type_ref rt = check_expr(c, recv);
+	check_linear_temporary(c, recv, &rt);
+	return rt;
+}
+
+static void check_mut_receiver(struct checker *c, struct expression *recv,
+                               const char *type_name, const char *method_name,
+                               int line, int column)
+{
+	struct expression *root_expr = recv;
+	while (root_expr->type == EXPR_FIELD_ACCESS) {
+		root_expr = root_expr->field_access_expression.object;
+	}
+	struct binding *root = root_expr->type == EXPR_IDENT
+		? lookup_binding(c, root_expr->ident_expression.name) : NULL;
+	if (!root) {
+		check_error(c, line, column,
+		            "cannot call mutating method '%s.%s' on a non-lvalue receiver",
+		            type_name, method_name);
+	}
+	if (!root->is_var) {
+		if (root->is_borrow) {
+			check_error(c, line, column,
+			            "cannot call mutating method '%s.%s' through immutable '&self' receiver",
+			            type_name, method_name);
+		}
+		if (root->is_param) {
+			check_error(c, line, column,
+			            "cannot call mutating method '%s.%s' on value parameter '%s'",
+			            type_name, method_name, root->name);
+		}
+		check_error(c, line, column,
+		            "cannot call mutating method '%s.%s' on let binding '%s'",
+		            type_name, method_name, root->name);
+	}
+}
+
 static struct type_ref check_call(struct checker *c, struct expression *expr,
                                   const struct type_ref *expected)
 {
@@ -1518,8 +1583,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				args_done = true;
 			}
 		} else {
-			struct type_ref rt = check_expr(c, recv);
-			check_linear_temporary(c, recv, &rt);
+			struct type_ref rt = check_method_receiver(c, recv);
 			if (rt.primitive == TYPE_STRUCT) {
 				recv_type = lookup_type(c, rt.struct_name);
 			}
@@ -1530,6 +1594,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		}
 		fn = lookup_method(recv_type, member);
 		if (fn) {
+			if (fn->has_self && fn->self_mut) {
+				check_mut_receiver(c, recv, recv_type->name, member,
+				                   expr->line, expr->column);
+			}
 			snprintf(call_name, sizeof(call_name), "%s.%s", recv_type->name, member);
 		}
 	} else if (callee->type == EXPR_IDENT && !is_drop) {
@@ -2487,8 +2555,9 @@ static void check_function(struct checker *c, struct function_decl *func,
 		b->is_borrow = true;
 	}
 	for (int i = 0; i < func->nr_params; i++) {
-		add_binding(c, func->params[i].name, func->params[i].type, false,
-		            func->params[i].line, func->params[i].column);
+		struct binding *b = add_binding(c, func->params[i].name, func->params[i].type, false,
+		                                func->params[i].line, func->params[i].column);
+		b->is_param = true;
 	}
 	check_block(c, func->body);
 	if (!body_terminates(func->body)) {
