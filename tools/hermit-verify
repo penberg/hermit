@@ -1102,7 +1102,9 @@ class FunctionVerifier:
                 tdecl = self.index.lookup_type(tname)
                 if tdecl:
                     if tdecl.get("intrinsic") in ("rawptr", "ptr"):
-                        return self._encode_ptr_type_method(tname, member, args, env, pc, check_obligations)
+                        return self._encode_ptr_type_method(
+                            tname, member, args, env, pc, check_obligations, mutate_env
+                        )
                     m, mapping = self.index.lookup_method(tname, member)
                     if m:
                         return self._apply_function_call(
@@ -1113,7 +1115,9 @@ class FunctionVerifier:
             # Instance method: `recv.method(...)`
             recv_s, recv_ty, pc = self.encode_expr(recv, env, pc, check_obligations, mutate_env=mutate_env)
             if self.is_ptr_type(recv_ty):
-                return self._encode_ptr_instance_method(recv_s, recv_ty, member, args, env, pc, check_obligations)
+                return self._encode_ptr_instance_method(
+                    recv_s, recv_ty, member, args, env, pc, check_obligations, mutate_env
+                )
             if member == "eq" and (is_int_type(recv_ty) or recv_ty == "bool") and len(args) == 1:
                 other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, expected_ty=recv_ty, mutate_env=mutate_env)
                 return f"(= {recv_s} {other_s})", "bool", pc
@@ -1165,14 +1169,15 @@ class FunctionVerifier:
         env: dict[str, tuple[str, str]],
         pc: str,
         check_obligations: bool,
+        mutate_env: bool = False,
     ) -> tuple[str, str, str]:
         if member == "null":
             return "Ptr__null", tname, pc
         if member == "from_raw" and len(args) == 1:
-            a_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations)
+            a_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, mutate_env=mutate_env)
             return a_s, tname, pc
         for a in args:
-            _, _, pc = self.encode_expr(a, env, pc, check_obligations)
+            _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
         if member == "from_addr":
             return self.fresh("ptr_addr", tname), tname, pc
         return "0", "void", pc
@@ -1186,13 +1191,14 @@ class FunctionVerifier:
         env: dict[str, tuple[str, str]],
         pc: str,
         check_obligations: bool,
+        mutate_env: bool = False,
     ) -> tuple[str, str, str]:
         if member == "is_null":
             return f"(Ptr__is_null {recv_s})", "bool", pc
         if member == "to_raw":
             return recv_s, "RawPtr", pc
         if member == "eq" and len(args) == 1:
-            other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations)
+            other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, mutate_env=mutate_env)
             return f"(= {recv_s} {other_s})", "bool", pc
         if member == "addr":
             return f"(Ptr__addr {recv_s})", "usize", pc
@@ -1201,7 +1207,7 @@ class FunctionVerifier:
         if member == "elem_align":
             return f"(Ptr__elem_align {recv_s})", "usize", pc
         for a in args:
-            _, _, pc = self.encode_expr(a, env, pc, check_obligations)
+            _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
         if member == "read":
             _, targs = split_generic_type(recv_ty)
             elem_ty = targs[0] if targs else "Int"

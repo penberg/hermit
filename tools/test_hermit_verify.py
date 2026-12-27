@@ -579,6 +579,31 @@ fn f() -> r: i32
         self.assertEqual(self._statuses(src % 0)["f"], "failed")
         self.assertEqual(self._statuses(src % 3)["f"], "proved")
 
+    def test_mut_call_in_pointer_method_argument(self):
+        src = """
+import unsafe
+
+struct Cnt { n: i32 }
+
+fn bump(c: &!Cnt) -> r: i32
+  ensures c.n == 7
+  ensures r == 1
+{
+  c.n = 7
+  return 1
+}
+
+fn f(p: Ptr<i32>) -> r: i32
+  ensures r == %d
+{
+  var c = Cnt { n: 0 }
+  unsafe p.write(0, bump(c))
+  return c.n
+}
+"""
+        self.assertEqual(self._statuses(src % 0)["f"], "failed")
+        self.assertEqual(self._statuses(src % 7)["f"], "proved")
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"
