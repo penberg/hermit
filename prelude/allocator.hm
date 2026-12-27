@@ -83,6 +83,9 @@ struct Memory : Linear {
     ensures self.size == size
   {
     assert(size == 0 || !ptr.is_null())
+    // Keep the invariant after each write: a null `ptr` must never be
+    // paired with the old non-zero `size`.
+    self.size = 0
     self.ptr = ptr
     self.size = size
   }
