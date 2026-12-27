@@ -164,7 +164,7 @@ type-ref ::=
   identifier type-args
 ```
 
-The third alternative, `Self`, is permitted only inside a struct, enum, or interface declaration: inside a struct or enum it denotes the enclosing type (applied to its own type parameters if generic), and inside an interface it stands for the implementing type. `Self` is reserved and takes no type arguments. The fourth alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The fifth alternative names a generic struct or enum together with its [type arguments](#type-arguments). The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
+The third alternative, `Self`, is permitted only inside a struct, enum, or interface declaration: inside a struct or enum it denotes the enclosing type (applied to its own type parameters if generic), and inside an interface it stands for the implementing type. `Self` is reserved and takes no type arguments. The fourth alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The fifth alternative names a generic struct or enum together with its [type arguments](#type-arguments).
 
 ### Primitive types
 
@@ -478,7 +478,7 @@ The optional `conformance-clause` lists at most one universe (`Free` or `Linear`
 
 The optional `type-params` makes the struct generic; see [Generics](#generics).
 
-A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if` or a `while`; parenthesize the expression when one is required there.
+A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field must be initialized exactly once: a literal that leaves a field out, names a field twice, or names a field the struct does not declare is a compile error. The same holds for the payload fields of an [enum constructor](#enum-constructor). Struct literals are not permitted as the condition expression of an `if` or a `while`; parenthesize the expression when one is required there.
 
 Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value. A struct value is destructured into its fields by a [`match` statement](#match-statement). Outside the struct's defining module, field access, struct literal construction, and `match` destructuring are permitted only when the struct is exported and declares no methods; see [Export declarations](#export-declarations).
 

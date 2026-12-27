@@ -1,0 +1,24 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: missing field 'h' in 'Wrapper'
+// CHECK: exit=1
+//
+// Leaving out a Linear field would make a Linear value from nothing.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+struct Wrapper {
+  h: Handle,
+}
+
+fn main() {
+  let w = Wrapper { }
+  match w {
+    Wrapper { h } => {
+      match h {
+        Handle { fd } => { assert(fd == 0) }
+      }
+    }
+  }
+}

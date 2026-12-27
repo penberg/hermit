@@ -2037,6 +2037,19 @@ static struct field_decl *find_field(struct variant_decl *shape, const char *nam
 static void check_field_inits(struct checker *c, struct inference *inf, struct variant_decl *shape,
                               struct field_init *inits, int nr_inits, const char *owner)
 {
+	/* Every field is initialized: C would zero a field the literal leaves
+	 * out, which makes a value of the field's type from nothing. */
+	for (int k = 0; shape && k < shape->nr_fields; k++) {
+		bool found = false;
+		for (int i = 0; i < nr_inits; i++) {
+			found = found || strcmp(inits[i].name, shape->fields[k].name) == 0;
+		}
+		if (!found) {
+			check_error(c, c->line, c->column,
+			            "missing field '%s' in '%s'",
+			            shape->fields[k].name, owner);
+		}
+	}
 	struct operands ops;
 	operands_begin(c, &ops, nr_inits);
 	for (int pass = 0; pass < 2; pass++) {
@@ -2046,7 +2059,7 @@ static void check_field_inits(struct checker *c, struct inference *inf, struct v
 				continue;
 			}
 			struct field_decl *fd = find_field(shape, inits[i].name);
-			if (inf && !fd) {
+			if (!fd) {
 				check_error(c, v->line, v->column, "'%s' has no field '%s'", owner, inits[i].name);
 			}
 			struct type_ref expected;
@@ -3198,14 +3211,18 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 		            "cannot construct struct '%s' outside its defining module because it has methods and its fields are private",
 		            t->name);
 	}
-	if (!t || t->nr_type_params == 0) {
-		check_field_inits(c, NULL, t && t->kind == TYPE_KIND_STRUCT ? &t->variants[0] : NULL,
-		                  lit->fields, lit->nr_fields, lit->type_name);
-		return struct_type_ref(lit->type_name);
+	if (!t) {
+		check_error(c, expr->line, expr->column,
+		            "unknown struct '%s' in struct literal", lit->type_name);
 	}
 	if (t->kind != TYPE_KIND_STRUCT) {
 		check_error(c, expr->line, expr->column,
 		            "'%s' is an enum; construct it with '%s.Variant'", t->name, t->name);
+	}
+	if (t->nr_type_params == 0) {
+		check_field_inits(c, NULL, &t->variants[0],
+		                  lit->fields, lit->nr_fields, lit->type_name);
+		return struct_type_ref(lit->type_name);
 	}
 
 	struct inference inf;
@@ -3239,7 +3256,20 @@ static struct type_ref check_enum_value(struct checker *c, struct expression *ex
 	struct variant_decl *v = find_variant(t, variant_name);
 	check_type_visible(c, t, expr->line, expr->column);
 
-	if (!t || t->nr_type_params == 0) {
+	if (!t || t->kind != TYPE_KIND_ENUM) {
+		check_error(c, expr->line, expr->column,
+		            "unknown enum '%s' in constructor", enum_name);
+	}
+	if (!v) {
+		check_error(c, expr->line, expr->column,
+		            "'%s' has no variant '%s'", enum_name, variant_name);
+	}
+	if (nr_inits == 0 && v->nr_fields > 0) {
+		check_error(c, expr->line, expr->column,
+		            "variant '%s' of enum '%s' requires payload fields",
+		            variant_name, enum_name);
+	}
+	if (t->nr_type_params == 0) {
 		check_field_inits(c, NULL, v, inits, nr_inits, enum_name);
 		return struct_type_ref(enum_name);
 	}
