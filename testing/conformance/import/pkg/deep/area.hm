@@ -4,6 +4,10 @@
 
 import pkg.shapes
 
+export {
+  rect_area,
+}
+
 fn rect_area(r: Rect) -> i32 {
   return r.w * r.h
 }

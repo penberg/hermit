@@ -1,5 +1,13 @@
 import C
 
+export {
+  SystemAllocator,
+  SystemAllocator.new,
+  SystemAllocator.alloc,
+  SystemAllocator.realloc,
+  SystemAllocator.free,
+}
+
 // Host C allocator backed by libc malloc / aligned_alloc / realloc / free.
 // Stateless implementation of `interface Allocator`: instantiate with
 // `SystemAllocator.new()` and pass or store it wherever `A: Allocator` is

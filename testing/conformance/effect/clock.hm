@@ -1,11 +1,23 @@
 // RUN: %hc -E %s >/dev/null
 
+export {
+  Clock,
+  FixedClock,
+  FixedClock.new,
+  FixedClock.now,
+  tick,
+}
+
 effect Clock {
   fn now() -> u64
 }
 
 struct FixedClock {
   t: u64,
+
+  fn new(t: u64) -> FixedClock {
+    return FixedClock { t: t }
+  }
 
   fn now(&self) -> u64 {
     return self.t

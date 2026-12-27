@@ -1,5 +1,10 @@
 // RUN: %hc -E %s >/dev/null
 
+export {
+  Rect,
+  rect_perimeter,
+}
+
 struct Rect {
   w: i32,
   h: i32,

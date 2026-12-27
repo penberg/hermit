@@ -1,6 +1,28 @@
 // Intrinsic capability effect for unchecked low-level operations.
 // Zero runtime overhead: discharged lexically with `with Unsafe { ... }`.
 
+export {
+  Unsafe,
+  RawPtr,
+  RawPtr.null,
+  RawPtr.from_addr,
+  RawPtr.copy,
+  RawPtr.is_null,
+  RawPtr.addr,
+  RawPtr.add,
+  RawPtr.read_u8,
+  RawPtr.write_u8,
+  Ptr,
+  Ptr.null,
+  Ptr.from_raw,
+  Ptr.to_raw,
+  Ptr.is_null,
+  Ptr.elem_size,
+  Ptr.elem_align,
+  Ptr.read,
+  Ptr.write,
+}
+
 effect Unsafe = intrinsic("unsafe") {
   fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
   fn forget<T>(value: T) = intrinsic("unsafe_forget")
