@@ -430,6 +430,127 @@ fn f() -> r: i32
 """)
         self.assertEqual(res["f"], "failed")
 
+    def test_shadowed_binding_restored_on_exit(self):
+        # The postcondition names the parameter, not the local that shadows it.
+        res = self._statuses("""
+struct P { x: i32 }
+
+fn same(x: i32) -> r: i32
+  ensures r == x
+{
+  let x = 5
+  return 5
+}
+
+fn bump(p: P) -> r: i32
+  ensures r == p.x
+{
+  var p = p
+  p.x = 7
+  return p.x
+}
+
+fn bump_ok(p: P) -> r: i32
+  ensures r == 7
+{
+  var p = p
+  p.x = 7
+  return p.x
+}
+
+fn brk() -> r: i32
+  ensures r == 5
+{
+  var x = 0
+  while true {
+    let x = 5
+    break
+  }
+  return x
+}
+
+fn brk_ok() -> r: i32
+  ensures r == 0
+{
+  var x = 0
+  while true {
+    let x = 5
+    break
+  }
+  return x
+}
+
+fn cont(n: i32) {
+  var x = 0
+  var i = 0
+  while i < n
+    invariant x == 5
+  {
+    i = i + 1
+    let x = 5
+    continue
+  }
+}
+""")
+        self.assertEqual(res["same"], "failed")
+        self.assertEqual(res["bump"], "failed")
+        self.assertEqual(res["bump_ok"], "proved")
+        self.assertEqual(res["brk"], "failed")
+        self.assertEqual(res["brk_ok"], "proved")
+        self.assertEqual(res["cont"], "failed")
+
+    def test_match_binding_does_not_leak(self):
+        res = self._statuses("""
+struct P { x: i32, y: i32 }
+enum E { A { x: i32 }, B }
+
+fn f(p: P) -> r: i32
+  requires p.x == 7
+  ensures r == 7
+{
+  let x = 1
+  match p {
+    P { x, y } => { }
+  }
+  return x
+}
+
+fn f_ok(p: P) -> r: i32
+  requires p.x == 7
+  ensures r == 1
+{
+  let x = 1
+  match p {
+    P { x, y } => { }
+  }
+  return x
+}
+
+fn g(e: E) -> r: i32
+  ensures r == 1
+{
+  let x = 1
+  match e {
+    A { x } => { }
+    B => { }
+  }
+  return x
+}
+
+fn h(e: E, x: i32) -> r: i32
+  ensures r == x
+{
+  match e {
+    A { x } => { return x }
+    B => { return x }
+  }
+}
+""")
+        self.assertEqual(res["f"], "failed")
+        self.assertEqual(res["f_ok"], "proved")
+        self.assertEqual(res["g"], "proved")
+        self.assertEqual(res["h"], "failed")
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"

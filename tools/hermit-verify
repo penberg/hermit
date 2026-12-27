@@ -1454,6 +1454,16 @@ class FunctionVerifier:
 
     def _exit_frame(self, frame: dict[str, Any], env: dict[str, tuple[str, str]], pc: str) -> str:
         """Apply to `env` what leaving the scope `frame` does. Returns the new pc."""
+        if frame["kind"] in ("block", "match"):
+            # Bindings declared in the scope end; the bindings they shadowed
+            # become visible again.
+            for name in frame["locals"]:
+                saved = frame["saved"].get(name)
+                if saved is None:
+                    env.pop(name, None)
+                else:
+                    env[name] = saved
+            return pc
         if frame["kind"] == "with":
             alias_vals = {
                 bname: env[bname][0] for bname, _, _ in frame["mut_targets"] if bname in env
@@ -1535,6 +1545,9 @@ class FunctionVerifier:
         outer_keys = set(env.keys())
         saved_shadowed: dict[str, tuple[str, str]] = {}
         local_defined: set[str] = set()
+        # The frame shares these two, so it always describes the bindings
+        # declared so far.
+        self.frames.append({"kind": "block", "saved": saved_shadowed, "locals": local_defined})
 
         for s in stmts:
             if pc == "false":
@@ -1645,6 +1658,7 @@ class FunctionVerifier:
                 self.frames.pop()
                 pc = self._exit_frame(frame, env, pc)
 
+        self.frames.pop()
         # Restore outer scope: drop locals created in this block and restore shadowed outer bindings.
         out_env: dict[str, tuple[str, str]] = {}
         for k in outer_keys:
@@ -1712,6 +1726,26 @@ class FunctionVerifier:
             )
         return exit_env, exit_pc
 
+    def _walk_arm(
+        self,
+        arm: dict[str, Any],
+        env: dict[str, tuple[str, str]],
+        arm_env: dict[str, tuple[str, str]],
+        pc: str,
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        """Walk a match arm whose bindings are in `arm_env` but not in `env`."""
+        names = {b["binding"] or b["field"] for b in arm["bindings"]}
+        frame = {
+            "kind": "match",
+            "saved": {n: env[n] for n in names if n in env},
+            "locals": names,
+        }
+        self.frames.append(frame)
+        out_env, out_pc = self.walk_block(arm["body"], arm_env, pc)
+        self.frames.pop()
+        self._exit_frame(frame, out_env, out_pc)
+        return out_env, out_pc
+
     def _walk_match(
         self,
         s: dict[str, Any],
@@ -1736,7 +1770,7 @@ class FunctionVerifier:
                 ft = fields.get(fn, "Int")
                 acc = f"({sname}__{smt_ident(fn)} {subj_s})"
                 arm_env[bn] = (acc, ft)
-            out_env, out_pc = self.walk_block(arm["body"], arm_env, pc)
+            out_env, out_pc = self._walk_arm(arm, env, arm_env, pc)
             return {k: out_env[k] for k in outer_keys if k in out_env}, out_pc
 
         # Enum match.
@@ -1764,7 +1798,7 @@ class FunctionVerifier:
                     ft = vfields.get(fn, "Int")
                     acc = f"({vc}__{smt_ident(fn)} {subj_s})"
                     arm_env[bn] = (acc, ft)
-            res_env, res_pc = self.walk_block(arm["body"], arm_env, arm_guard)
+            res_env, res_pc = self._walk_arm(arm, env, arm_env, arm_guard)
             arm_results.append((arm_guard, res_env, res_pc))
 
         if not arm_results:
