@@ -1000,6 +1000,122 @@ fn nested_call_ok(o: &!Outer) {
         self.assertEqual(len(failed), 1)
         self.assertIn("after writing to `c`", failed[0])
 
+    def test_interface_implementation_checked_against_interface_contract(self):
+        res = self._statuses("""
+interface Bounded {
+  fn limit(&self, floor: i32) -> n: i32
+    requires floor >= 0
+    ensures n >= floor
+}
+
+struct Good {
+  n: i32,
+
+  fn limit(&self, lo: i32) -> r: i32
+    ensures r >= lo
+  {
+    if self.n < lo {
+      return lo
+    }
+    return self.n
+  }
+}
+
+struct WeakEnsures {
+  fn limit(&self, lo: i32) -> r: i32 {
+    return -1
+  }
+}
+
+struct StrongRequires {
+  fn limit(&self, lo: i32) -> r: i32
+    requires lo > 0
+    ensures r >= lo
+  {
+    assert(lo > 0)
+    return lo
+  }
+}
+
+struct Unrelated {
+  fn limit(&self) -> r: i32 {
+    return -1
+  }
+}
+
+fn read_bound<T: Bounded>(b: &T) -> r: i32
+  ensures r >= 0
+{
+  return b.limit(0)
+}
+""")
+        self.assertEqual(res, {
+            "read_bound": "proved",
+            "Good.limit": "proved",
+            "Good.limit as Bounded.limit": "proved",
+            "WeakEnsures.limit": "proved",
+            "WeakEnsures.limit as Bounded.limit": "failed",
+            "StrongRequires.limit": "proved",
+            "StrongRequires.limit as Bounded.limit": "failed",
+            "Unrelated.limit": "proved",
+        })
+
+    def test_effect_handler_checked_against_operation_contract(self):
+        res = self._statuses("""
+effect Store {
+  fn get(idx: i32) -> v: i32
+    requires idx >= 0
+    ensures v >= 0
+}
+
+struct Good {
+  n: i32,
+  invariant self.n >= 0
+
+  fn get(&self, i: i32) -> r: i32 {
+    return self.n
+  }
+}
+
+struct Bad {
+  fn get(&self, idx: i32) -> v: i32 {
+    return -1
+  }
+}
+
+fn query() uses Store -> r: i32
+  ensures r >= 0
+{
+  return Store.get(0)
+}
+""")
+        self.assertEqual(res, {
+            "query": "proved",
+            "Good.get": "proved",
+            "Good.get as Store.get": "proved",
+            "Bad.get": "proved",
+            "Bad.get as Store.get": "failed",
+        })
+
+    def test_allocator_implementations_checked_against_interface(self):
+        res = self._statuses("""
+import std.alloc
+
+struct BadAlloc {
+  inner: SystemAllocator,
+
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    return true
+  }
+
+  fn free(&!self, mem: Memory) {
+    self.inner.free(mem)
+  }
+}
+""")
+        self.assertEqual(res["BadAlloc.resize as Allocator.resize"], "failed")
+        self.assertEqual(res["SystemAllocator.resize as Allocator.resize"], "proved")
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"

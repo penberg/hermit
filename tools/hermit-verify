@@ -2039,6 +2039,110 @@ class FunctionVerifier:
         return FunctionResult(display, self.path, self.func["line"], status, self.obligations), smt_dump
 
 
+def rename_idents(node: Any, mapping: dict[str, str]) -> Any:
+    """A copy of the IR expression `node` with identifiers renamed by `mapping`."""
+    if isinstance(node, list):
+        return [rename_idents(n, mapping) for n in node]
+    if isinstance(node, dict):
+        out = {k: rename_idents(v, mapping) for k, v in node.items()}
+        if node.get("kind") == "ident" and node.get("name") in mapping:
+            out["name"] = mapping[node["name"]]
+        return out
+    return node
+
+
+def self_type_name(t: dict[str, Any]) -> str:
+    tparams = t.get("type_params", [])
+    if tparams:
+        return f"{t['name']}<{','.join(tp['name'] for tp in tparams)}>"
+    return t["name"]
+
+
+def implements(m: dict[str, Any], decl: dict[str, Any], self_ty: str, as_handler: bool) -> bool:
+    """Whether the method `m` has the signature that `decl` asks for.
+
+    `decl` is an interface method, or an effect operation when `as_handler`
+    is set; an operation has no receiver and is handled by an instance method.
+    """
+    if m.get("intrinsic") or m.get("body") is None:
+        return False
+    if bool(m.get("has_self")) != (True if as_handler else bool(decl.get("has_self"))):
+        return False
+
+    def norm(ty: str) -> str:
+        return subst_type_name(ty.replace(" ", ""), {"Self": self_ty})
+
+    mp, dp = m.get("params", []), decl.get("params", [])
+    if len(mp) != len(dp) or any(norm(a["type"]) != norm(b["type"]) for a, b in zip(mp, dp)):
+        return False
+    return norm(m.get("return_type", "void")) == norm(decl.get("return_type", "void"))
+
+
+RESULT_NAME = "$result"
+
+
+def conformance_target(
+    m: dict[str, Any], decl: dict[str, Any], contract_name: str
+) -> dict[str, Any] | None:
+    """The method `m` with the contract of `decl` in place of its own.
+
+    Callers that reach `m` through an interface or an effect check the
+    preconditions of `decl` and assume its postconditions, so the body of
+    `m` has to satisfy that contract and not only the one written on `m`.
+    Returns None when `decl` promises nothing and `m` demands nothing.
+    """
+    if not decl.get("requires") and not decl.get("ensures") and not m.get("requires"):
+        return None
+    mapping = {
+        dp["name"]: mp["name"]
+        for dp, mp in zip(decl.get("params", []), m.get("params", []))
+    }
+    if decl.get("return_name"):
+        mapping[decl["return_name"]] = RESULT_NAME
+    target = dict(m)
+    target["name"] = f"{m['name']} as {contract_name}"
+    target["requires"] = rename_idents(decl.get("requires", []), mapping)
+    target["ensures"] = rename_idents(decl.get("ensures", []), mapping)
+    target["return_name"] = RESULT_NAME if decl.get("return_name") else ""
+    return target
+
+
+def conformance_targets(index: ProgramIndex) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Every method that implements an interface method or handles an effect
+    operation, paired with its type, carrying the contract it must meet.
+
+    Conformance is structural, so a type is matched against every interface
+    and effect of the program by the names and signatures of its methods.
+    """
+    contracts: list[tuple[str, list[dict[str, Any]], bool]] = []
+    for iface in index.ir["interfaces"]:
+        contracts.append((iface["name"], iface["methods"], False))
+    for eff in index.ir["effects"]:
+        contracts.append((eff["name"], eff["operations"], True))
+
+    out: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    matched: set[tuple[str, str]] = set()
+    # Generic declarations come before their instances in the IR; an
+    # instance is checked only when its generic declaration did not match.
+    for t in sorted(index.ir["types"], key=lambda t: bool(t.get("generic"))):
+        if t.get("intrinsic"):
+            continue
+        self_ty = self_type_name(t)
+        methods = {m["name"]: m for m in t["methods"]}
+        for cname, decls, as_handler in contracts:
+            if not decls or (t.get("generic"), cname) in matched:
+                continue
+            pairs = [(methods.get(d["name"]), d) for d in decls]
+            if not all(m and implements(m, d, self_ty, as_handler) for m, d in pairs):
+                continue
+            matched.add((t["name"], cname))
+            for m, d in pairs:
+                target = conformance_target(m, d, f"{cname}.{d['name']}")
+                if target:
+                    out.append((target, t))
+    return out
+
+
 def find_hc(explicit: str | None) -> str:
     if explicit:
         return explicit
@@ -2111,6 +2215,12 @@ def verify_file(
             if fn_filter and fn_filter not in (qname, m["name"]):
                 continue
             targets.append((m, t))
+
+    for m, t in conformance_targets(index):
+        base = m["name"].split(" as ")[0]
+        if fn_filter and fn_filter not in (f"{t['name']}.{base}", base):
+            continue
+        targets.append((m, t))
 
     if dump_smt_dir:
         os.makedirs(dump_smt_dir, exist_ok=True)
