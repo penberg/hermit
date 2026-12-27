@@ -215,6 +215,12 @@ static bool type_is_integer(const struct type_ref *ty)
 	}
 }
 
+static bool type_is_numeric(const struct type_ref *ty)
+{
+	return type_is_integer(ty) || ty->primitive == TYPE_C_FLOAT ||
+	       ty->primitive == TYPE_C_DOUBLE;
+}
+
 /*
  * The largest value of a fixed-width integer type, and whether it is
  * unsigned. False for types whose range the checker does not know: `bool`,
@@ -3305,6 +3311,31 @@ static void check_operand_not_param(struct checker *c, const struct type_ref *ty
  * return type has no value, so it is rejected here; only an expression
  * statement may hold one, and it goes through check_expr_any.
  */
+/*
+ * The operands of an arithmetic or ordering operator are numbers of one
+ * type; an integer literal takes the type of the other operand. Nothing
+ * converts between two types, so the C backend never sees operands that
+ * it would promote or convert on its own.
+ */
+static void check_numeric_operands(struct checker *c, struct expression *expr,
+                                   const char *op, const struct type_ref *left,
+                                   const struct type_ref *right)
+{
+	bool left_lit = left->primitive == TYPE_INT_LITERAL;
+	bool right_lit = right->primitive == TYPE_INT_LITERAL;
+	if ((!left_lit && !type_is_numeric(left)) ||
+	    (!right_lit && !type_is_numeric(right))) {
+		check_error(c, expr->line, expr->column,
+		            "operator '%s' cannot be applied to values of type '%s' and '%s'",
+		            op, type_ref_name(left), type_ref_name(right));
+	}
+	if (!left_lit && !right_lit && !type_ref__equal(left, right)) {
+		check_error(c, expr->line, expr->column,
+		            "cannot apply operator '%s' to values of different types '%s' and '%s'; convert one with 'as'",
+		            op, type_ref_name(left), type_ref_name(right));
+	}
+}
+
 static struct type_ref check_expr(struct checker *c, struct expression *expr)
 {
 	struct type_ref t = check_expr_any(c, expr);
@@ -3404,6 +3435,11 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		check_operand_not_param(c, &operand, expr->unary_expression.operand, op);
 		if (strcmp(op, "!") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
+		}
+		if (operand.primitive != TYPE_INT_LITERAL && !type_is_numeric(&operand)) {
+			check_error(c, expr->line, expr->column,
+			            "operator '%s' cannot be applied to a value of type '%s'",
+			            op, type_ref_name(&operand));
 		}
 		if (strcmp(op, "~") == 0) {
 			if (operand.primitive != TYPE_UNKNOWN && operand.primitive != TYPE_INT_LITERAL &&
@@ -3564,6 +3600,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		}
 		if (strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
 		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+			check_numeric_operands(c, expr, op, &left, &right);
 			if (left.primitive == TYPE_INT_LITERAL && type_is_integer(&right)) {
 				resolve_int_literal_expr(lhs, right);
 			} else if (right.primitive == TYPE_INT_LITERAL && type_is_integer(&left)) {
@@ -3574,6 +3611,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
 		}
+		check_numeric_operands(c, expr, op, &left, &right);
 		/* Arithmetic has the type of its operands; an integer literal
 		 * takes the type of the other operand. Operands of two different
 		 * types are left to the C backend. */
@@ -3589,7 +3627,8 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			}
 			return left;
 		}
-		return free_type();
+		/* check_numeric_operands() rejected operands of two types. */
+		return left;
 	}
 	case EXPR_FIELD_ACCESS: {
 		struct expression *obj = expr->field_access_expression.object;

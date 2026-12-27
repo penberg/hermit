@@ -22,7 +22,7 @@ fn read() uses Clock -> u64 {
 
 fn read_overridden(inner: FixedClock) uses Clock -> u64 {
   let before = Clock.now()
-  var during = 0
+  var during: u64 = 0
   with inner: Clock {
     during = read() + Clock.now()
   }

@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot apply operator '<' to values of different types 'i32' and 'u32'
+// CHECK: exit=1
+//
+// An ordering comparison takes two operands of one type: comparing a
+// negative 'i32' with a 'u32' would convert it to a large unsigned value.
+
+fn main() {
+  let a: i32 = -1
+  let b: u32 = 1
+  if a < b {
+    print("less\n")
+  }
+}

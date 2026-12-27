@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operator '+' cannot be applied to values of type 'bool' and 'bool'
+// CHECK: exit=1
+//
+// Arithmetic applies to numeric types.
+
+fn main() {
+  let a = true
+  let b = a + a
+}

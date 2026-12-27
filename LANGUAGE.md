@@ -1176,7 +1176,7 @@ let b: u8 = 256     // ERROR: 256 does not fit 'u8'
 let c: u8 = -1      // ERROR: 'u8' is unsigned
 ```
 
-An arithmetic expression has the type of its operands, where an integer literal operand takes the type of the other operand. Comparisons and the logical operators have type `bool`. So `let next: u8 = count + 1` is accepted when `count` is a `u8`. The compiler does not yet check every expression; where it cannot determine the initializer's type, as for arithmetic on operands of two different types, the annotation is taken as given and the C backend remains the final check.
+An arithmetic expression has the type of its operands, where an integer literal operand takes the type of the other operand. Comparisons and the logical operators have type `bool`. So `let next: u8 = count + 1` is accepted when `count` is a `u8`. Arithmetic or an ordering comparison on operands of two different types is a compile error; convert one operand with a [cast](#cast-expression).
 
 Without an annotation, the binding takes the type of its initializer. An integer literal initializer gives the binding type `i32`, so a binding that must hold another integer type needs an annotation:
 
@@ -1267,8 +1267,8 @@ For example:
 
 ```hermit
 fn sum_to(n: u64) -> u64 {
-  var total = 0
-  var i = 1
+  var total: u64 = 0
+  var i: u64 = 1
   while i <= n {
     total = total + i
     i = i + 1
@@ -1617,7 +1617,7 @@ The equality operators `==` and `!=` desugar through the prelude [`Eq`](#equalit
 - `a != b` is always the exact negation `!(a == b)` and cannot be overridden independently.
 - If one operand is a generic constructor or call needing an expected type and the other has a known type, that known type serves as the expected type for inference (for example, `o == Option.None` and `Option.None == o`).
 
-The ordering operators (`<`, `<=`, `>`, `>=`) and arithmetic operators apply to numeric types and are compile errors on structs and enums.
+The ordering operators (`<`, `<=`, `>`, `>=`) and arithmetic operators apply to numeric types and are compile errors on `bool`, structs, and enums. Both operands must have the same numeric type, where an integer literal takes the type of the other operand; operands of two different types are a compile error, and nothing converts implicitly.
 
 ```hermit
 enum Color : Eq { Red, Green, Blue }
