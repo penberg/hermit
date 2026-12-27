@@ -201,6 +201,39 @@ bool type_ref__equal(const struct type_ref *a, const struct type_ref *b)
 	return a->primitive != TYPE_STRUCT || strcmp(a->struct_name, b->struct_name) == 0;
 }
 
+bool type_ref__is_primitive_eq(const struct type_ref *ty)
+{
+	switch (ty->primitive) {
+	case TYPE_BOOL:
+	case TYPE_I8:
+	case TYPE_I16:
+	case TYPE_I32:
+	case TYPE_I64:
+	case TYPE_ISIZE:
+	case TYPE_U8:
+	case TYPE_U16:
+	case TYPE_U32:
+	case TYPE_U64:
+	case TYPE_USIZE:
+	case TYPE_C_CHAR:
+	case TYPE_C_SCHAR:
+	case TYPE_C_UCHAR:
+	case TYPE_C_SHORT:
+	case TYPE_C_USHORT:
+	case TYPE_C_INT:
+	case TYPE_C_UINT:
+	case TYPE_C_LONG:
+	case TYPE_C_ULONG:
+	case TYPE_C_LONGLONG:
+	case TYPE_C_ULONGLONG:
+	case TYPE_C_SIZET:
+	case TYPE_C_PTRDIFFT:
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool function_decl__has_effect(const struct function_decl *f, const char *name)
 {
 	for (int i = 0; i < f->nr_effects; i++) {

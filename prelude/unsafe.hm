@@ -8,6 +8,7 @@ export {
   RawPtr.from_addr,
   RawPtr.copy,
   RawPtr.is_null,
+  RawPtr.eq,
   RawPtr.addr,
   RawPtr.add,
   RawPtr.read_u8,
@@ -17,6 +18,7 @@ export {
   Ptr.from_raw,
   Ptr.to_raw,
   Ptr.is_null,
+  Ptr.eq,
   Ptr.elem_size,
   Ptr.elem_align,
   Ptr.read,
@@ -38,6 +40,7 @@ struct RawPtr = intrinsic("rawptr") {
   fn copy(dst: RawPtr, src: RawPtr, len: usize) uses Unsafe = intrinsic("rawptr_copy")
 
   fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
+  fn eq(&self, other: &Self) -> bool = intrinsic("rawptr_eq")
   fn addr(&self) -> usize = intrinsic("rawptr_addr")
   fn add(&self, offset: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_add")
   fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
@@ -54,6 +57,7 @@ struct Ptr<T> = intrinsic("ptr") {
 
   fn to_raw(&self) -> RawPtr = intrinsic("ptr_to_raw")
   fn is_null(&self) -> bool = intrinsic("ptr_is_null")
+  fn eq(&self, other: &Self) -> bool = intrinsic("ptr_eq")
   fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
   fn elem_align(&self) -> usize = intrinsic("ptr_elem_align")
   fn read(&self, index: usize) uses Unsafe -> T = intrinsic("ptr_read")

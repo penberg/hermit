@@ -523,6 +523,8 @@ void module__add_interface(struct module *mod, struct interface_decl *iface);
 struct interface_decl *module__lookup_interface(struct module *mod, const char *name);
 
 bool type_ref__equal(const struct type_ref *a, const struct type_ref *b);
+/* Whether a primitive or C ABI type conforms to the prelude `Eq` interface. */
+bool type_ref__is_primitive_eq(const struct type_ref *ty);
 /* The name of a type as written in source, without spaces. */
 const char *type_ref__name(const struct type_ref *ty);
 /* The inverse of type_ref__name. */

@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'C.Double' does not implement interface 'Eq'
+// CHECK: exit=1
+
+import C
+
+fn same<T: Eq>(a: &T, b: &T) -> bool {
+  return a == b
+}
+
+fn check(a: C.Double, b: C.Double) -> bool {
+  return same(a, b)
+}
+
+fn main() {
+}

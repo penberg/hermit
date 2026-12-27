@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot compare 'Point' with an integer
+// CHECK: exit=1
+
+struct Point {
+  x: i32,
+
+  fn eq(&self, other: &Self) -> bool {
+    return self.x == other.x
+  }
+}
+
+fn main() {
+  let p = Point { x: 0 }
+  assert(p == 0)
+}

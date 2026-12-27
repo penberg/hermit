@@ -363,6 +363,12 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 	}
 
 	struct type_ref recv_type = infer_type(recv, ctx);
+	if (recv_type.primitive != TYPE_STRUCT &&
+	    strcmp(method_name, "eq") == 0 && type_ref__is_primitive_eq(&recv_type)) {
+		struct type_ref out = {0};
+		out.primitive = TYPE_BOOL;
+		return out;
+	}
 	if (recv_type.primitive == TYPE_STRUCT) {
 		struct type_decl *t = module__lookup_type(ctx->mod, recv_type.struct_name);
 		if (t) {
@@ -446,9 +452,22 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		}
 		return out;
 	}
-	case EXPR_BINARY:
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+		    strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
+		    strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+			out.primitive = TYPE_BOOL;
+			return out;
+		}
 		return infer_type(expr->binary_expression.left, ctx);
+	}
 	case EXPR_UNARY:
+		if (strcmp(expr->unary_expression.op, "!") == 0) {
+			out.primitive = TYPE_BOOL;
+			return out;
+		}
 		return infer_type(expr->unary_expression.operand, ctx);
 	case EXPR_CAST:
 		return expr->cast_expression.type;
@@ -740,6 +759,15 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	}
 
 	struct type_ref recv_type = infer_type(recv, ctx);
+	if (recv_type.primitive != TYPE_STRUCT &&
+	    strcmp(method_name, "eq") == 0 && type_ref__is_primitive_eq(&recv_type)) {
+		fprintf(out, "((");
+		emit_expression(recv, ctx, out);
+		fprintf(out, ") == (");
+		emit_expression(expr->call_expression.args[0], ctx, out);
+		fprintf(out, "))");
+		return;
+	}
 	if (recv_type.primitive != TYPE_STRUCT) {
 		error("method call receiver has no resolved type: .%s", method_name);
 	}
@@ -860,13 +888,38 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		emit_expression(expr->cast_expression.operand, ctx, out);
 		fprintf(out, ")");
 		break;
-	case EXPR_BINARY:
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		struct expression *left = expr->binary_expression.left;
+		struct expression *right = expr->binary_expression.right;
+		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+			struct type_ref lt = infer_type(left, ctx);
+			if (lt.primitive == TYPE_STRUCT) {
+				struct type_decl *td = module__lookup_type(ctx->mod, lt.struct_name);
+				if (td) {
+					bool is_ne = strcmp(op, "!=") == 0;
+					if (is_ne) {
+						fprintf(out, "(!");
+					}
+					fprintf(out, "%s__eq(", td->name);
+					emit_borrow_arg(left, &lt, ctx, out);
+					fprintf(out, ", ");
+					emit_borrow_arg(right, &lt, ctx, out);
+					fprintf(out, ")");
+					if (is_ne) {
+						fprintf(out, ")");
+					}
+					break;
+				}
+			}
+		}
 		fprintf(out, "(");
-		emit_expression(expr->binary_expression.left, ctx, out);
-		fprintf(out, " %s ", expr->binary_expression.op);
-		emit_expression(expr->binary_expression.right, ctx, out);
+		emit_expression(left, ctx, out);
+		fprintf(out, " %s ", op);
+		emit_expression(right, ctx, out);
 		fprintf(out, ")");
 		break;
+	}
 	case EXPR_CALL:
 		if (expr->call_expression.callee->type == EXPR_FIELD_ACCESS) {
 			emit_method_call(expr, ctx, out);
@@ -1468,6 +1521,8 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\tif (len > 0) {\n\t\tmemmove(dst, src, (size_t)len);\n\t}\n");
 	} else if (strcmp(intr, "rawptr_is_null") == 0) {
 		fprintf(out, "\treturn *self == NULL;\n");
+	} else if (strcmp(intr, "rawptr_eq") == 0) {
+		fprintf(out, "\treturn (*self) == (*other);\n");
 	} else if (strcmp(intr, "rawptr_addr") == 0) {
 		fprintf(out, "\treturn (uintptr_t)(*self);\n");
 	} else if (strcmp(intr, "rawptr_add") == 0) {
@@ -1484,6 +1539,8 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\treturn *self;\n");
 	} else if (strcmp(intr, "ptr_is_null") == 0) {
 		fprintf(out, "\treturn *self == NULL;\n");
+	} else if (strcmp(intr, "ptr_eq") == 0) {
+		fprintf(out, "\treturn (*self) == (*other);\n");
 	} else if (strcmp(intr, "ptr_elem_size") == 0) {
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\t(void)self;\n");

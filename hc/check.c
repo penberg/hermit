@@ -389,6 +389,7 @@ static void check_bound(struct checker *c, const char *arg_name, enum universe u
 
 /* A type argument must implement every interface bound on its type parameter. */
 static void check_interface_bounds(struct checker *c, const char *arg_name,
+                                   const struct type_ref *arg_type,
                                    struct type_decl *arg_decl,
                                    const struct type_param *param, const char *base)
 {
@@ -398,6 +399,14 @@ static void check_interface_bounds(struct checker *c, const char *arg_name,
 			continue;
 		}
 		if (!arg_decl) {
+			if (strcmp(iface->name, "Eq") == 0) {
+				if (type_ref__is_primitive_eq(arg_type)) {
+					continue;
+				}
+				check_error(c, c->line, c->column,
+				            "type argument '%s' does not implement interface 'Eq' (required by type parameter '%s' of '%s')",
+				            arg_name, param->name, base);
+			}
 			check_error(c, c->line, c->column,
 			            "type argument '%s' does not implement interface '%s' (required by type parameter '%s' of '%s'): primitive and C ABI types have no methods",
 			            arg_name, iface->name, param->name, base);
@@ -483,7 +492,7 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 			}
 		}
 		check_bound(c, arg_names[i], u, &params[i], base);
-		check_interface_bounds(c, arg_names[i], d, &params[i], base);
+		check_interface_bounds(c, arg_names[i], &args[i], d, &params[i], base);
 	}
 }
 
@@ -2047,6 +2056,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				            iface->name, member, iface->name);
 			}
 		}
+		const char *recv_name = NULL;
 		if (recv->type == EXPR_IDENT && !recv_is_binding &&
 		    (recv_type = lookup_type(c, recv->ident_expression.name))) {
 			/* Type method: nothing to check on the receiver side. */
@@ -2078,6 +2088,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				fn = lookup_method(recv_type, member);
 				check_method_visible(c, recv_type, fn, expr->line, expr->column);
 			}
+			if (recv_type) {
+				recv_name = recv_type->name;
+			}
 		} else {
 			struct type_ref rt = check_method_receiver(c, recv);
 			method_recv = recv;
@@ -2089,23 +2102,41 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				                         expr->line, expr->column,
 				                         &param_method_sig);
 				strict_args = true;
-			} else {
+				recv_name = recv_type->name;
+			} else if (recv_type) {
 				fn = lookup_method(recv_type, member);
 				check_method_visible(c, recv_type, fn, expr->line, expr->column);
+				recv_name = recv_type->name;
+			} else if (strcmp(member, "eq") == 0 && type_ref__is_primitive_eq(&rt)) {
+				/* Built-in `Eq` conformance for primitive/C integer types and `bool`. */
+				memset(&param_method_sig, 0, sizeof(param_method_sig));
+				snprintf(param_method_sig.name, sizeof(param_method_sig.name), "eq");
+				param_method_sig.has_self = true;
+				param_method_sig.self_mut = false;
+				param_method_sig.nr_params = 1;
+				snprintf(param_method_sig.params[0].name,
+				         sizeof(param_method_sig.params[0].name), "other");
+				param_method_sig.params[0].type = rt;
+				param_method_sig.params[0].is_borrow = true;
+				param_method_sig.params[0].is_mut = false;
+				param_method_sig.return_type = primitive_type_ref(TYPE_BOOL);
+				fn = &param_method_sig;
+				strict_args = true;
+				recv_name = type_ref_name(&rt);
 			}
 		}
 		if (fn) {
 			if (strict_args && expr->call_expression.argc != fn->nr_params) {
 				check_error(c, expr->line, expr->column,
 				            "method '%s.%s' takes %d argument(s), but %d given",
-				            recv_type->name, member, fn->nr_params,
+				            recv_name, member, fn->nr_params,
 				            expr->call_expression.argc);
 			}
 			if (fn->has_self && fn->self_mut) {
-				check_mut_receiver(c, recv, recv_type->name, member,
+				check_mut_receiver(c, recv, recv_name, member,
 				                   expr->line, expr->column);
 			}
-			snprintf(call_name, sizeof(call_name), "%s.%s", recv_type->name, member);
+			snprintf(call_name, sizeof(call_name), "%s.%s", recv_name, member);
 		}
 	} else if (callee->type == EXPR_IDENT && !is_drop) {
 		fn = lookup_function(c, callee->ident_expression.name);
@@ -2260,6 +2291,105 @@ static struct type_ref check_enum_value(struct checker *c, struct expression *ex
 	return struct_type_ref(name);
 }
 
+/* Whether a type satisfies the prelude `Eq` interface. */
+static bool type_implements_eq(struct checker *c, const struct type_ref *ty)
+{
+	if (ty->primitive != TYPE_STRUCT) {
+		return type_ref__is_primitive_eq(ty);
+	}
+	struct type_decl *td = lookup_type(c, ty->struct_name);
+	struct interface_decl *eq = module__lookup_interface(c->mod, "Eq");
+	return td && eq && type_decl__implements(td, eq);
+}
+
+/*
+ * Equality (`==` and `!=`) desugars through the prelude `Eq` interface.
+ * Both operands are borrowed without consuming moving bindings; one operand's
+ * concrete type provides the expected type for the other so expressions such
+ * as `o == Option.None` and `Option.None == o` infer type arguments.
+ */
+static struct type_ref check_eq_expr(struct checker *c, struct expression *expr)
+{
+	const char *op = expr->binary_expression.op;
+	struct expression *lhs = expr->binary_expression.left;
+	struct expression *rhs = expr->binary_expression.right;
+	struct type_ref left;
+	struct type_ref right;
+
+	struct operands ops;
+	operands_begin(c, &ops, 2);
+	if (expr_wants_expected(c, lhs) && !expr_wants_expected(c, rhs)) {
+		operand_begin(c, &ops, 1);
+		right = check_borrow_expr_expecting(c, rhs, NULL);
+		operand_end(c, &ops, 1);
+
+		const struct type_ref *exp =
+			(right.primitive != TYPE_UNKNOWN && right.primitive != TYPE_INT_LITERAL)
+				? &right : NULL;
+		operand_begin(c, &ops, 0);
+		left = check_borrow_expr_expecting(c, lhs, exp);
+		operand_end(c, &ops, 0);
+	} else {
+		operand_begin(c, &ops, 0);
+		left = check_borrow_expr_expecting(c, lhs, NULL);
+		operand_end(c, &ops, 0);
+
+		const struct type_ref *exp =
+			(left.primitive != TYPE_UNKNOWN && left.primitive != TYPE_INT_LITERAL)
+				? &left : NULL;
+		operand_begin(c, &ops, 1);
+		right = check_borrow_expr_expecting(c, rhs, exp);
+		operand_end(c, &ops, 1);
+	}
+	operands_end(c, &ops);
+
+	if (left.primitive == TYPE_UNKNOWN || right.primitive == TYPE_UNKNOWN) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if (left.primitive == TYPE_INT_LITERAL || right.primitive == TYPE_INT_LITERAL) {
+		struct expression *lit = left.primitive == TYPE_INT_LITERAL ? lhs : rhs;
+		struct type_ref lit_type = primitive_type_ref(TYPE_INT_LITERAL);
+		const struct type_ref *other = left.primitive == TYPE_INT_LITERAL ? &right : &left;
+		if (type_is_integer(other)) {
+			check_interface_arg(c, other, &lit_type, lit);
+			return primitive_type_ref(TYPE_BOOL);
+		}
+		if (type_is_param(c, other)) {
+			check_error(c, expr->line, expr->column,
+			            "cannot compare type parameter '%s' with an integer",
+			            other->struct_name);
+		}
+		check_error(c, expr->line, expr->column,
+		            "cannot compare '%s' with an integer", type_ref_name(other));
+	}
+	if (!type_ref__equal(&left, &right)) {
+		check_error(c, expr->line, expr->column,
+		            "cannot compare values of different types '%s' and '%s'",
+		            type_ref_name(&left), type_ref_name(&right));
+	}
+	if (!type_implements_eq(c, &left)) {
+		if (type_is_param(c, &left)) {
+			check_error(c, lhs->line, lhs->column,
+			            "operator '%s' cannot be applied to a value of type parameter '%s': '%s' is not bounded by 'Eq'",
+			            op, left.struct_name, left.struct_name);
+		}
+		check_error(c, expr->line, expr->column,
+		            "type '%s' does not implement interface 'Eq' and cannot be compared with '%s'",
+		            type_ref_name(&left), op);
+	}
+	if (left.primitive == TYPE_STRUCT) {
+		struct type_decl *td = lookup_type(c, left.struct_name);
+		if (td && !td->is_param) {
+			struct function_decl *eq_m = lookup_method(td, "eq");
+			check_method_visible(c, td, eq_m, expr->line, expr->column);
+		}
+	}
+	return primitive_type_ref(TYPE_BOOL);
+}
+
 /* Nothing is known of a type parameter but its universe: it has no operators. */
 static void check_operand_not_param(struct checker *c, const struct type_ref *ty,
                                     struct expression *operand, const char *op)
@@ -2353,6 +2483,9 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 	case EXPR_BINARY: {
 		const char *op = expr->binary_expression.op;
 		struct expression *lhs = expr->binary_expression.left;
+		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+			return check_eq_expr(c, expr);
+		}
 		if (strcmp(op, "<") == 0 && lhs->type == EXPR_IDENT &&
 		    !lookup_binding(c, lhs->ident_expression.name)) {
 			/* `Pair<i32, bool> { ... }` parses as a comparison. */
@@ -2368,8 +2501,17 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		struct type_ref right = check_expr(c, expr->binary_expression.right);
 		check_operand_not_param(c, &left, expr->binary_expression.left, op);
 		check_operand_not_param(c, &right, expr->binary_expression.right, op);
-		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
-		    strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+		if (left.primitive == TYPE_STRUCT) {
+			check_error(c, expr->line, expr->column,
+			            "operator '%s' is not defined for type '%s'",
+			            op, type_ref_name(&left));
+		}
+		if (right.primitive == TYPE_STRUCT) {
+			check_error(c, expr->line, expr->column,
+			            "operator '%s' is not defined for type '%s'",
+			            op, type_ref_name(&right));
+		}
+		if (strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
 		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
 		    strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
@@ -3086,8 +3228,8 @@ static void check_type_ref(struct checker *c, const struct type_ref *ty, int lin
 		for (int i = 0; i < t->nr_type_args && i < t->generic->nr_type_params; i++) {
 			struct type_decl *arg_decl = t->type_args[i].primitive == TYPE_STRUCT
 			                                 ? lookup_type(c, t->type_args[i].struct_name) : NULL;
-			check_interface_bounds(c, type_ref_name(&t->type_args[i]), arg_decl,
-			                       &t->generic->type_params[i], t->generic->name);
+			check_interface_bounds(c, type_ref_name(&t->type_args[i]), &t->type_args[i],
+			                       arg_decl, &t->generic->type_params[i], t->generic->name);
 		}
 	}
 }

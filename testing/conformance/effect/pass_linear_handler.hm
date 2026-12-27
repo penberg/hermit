@@ -22,7 +22,7 @@ fn read() uses Clock -> u64 {
 
 fn main() {
   let owned = OwnedClock { t: 11 }
-  var seen = 0
+  var seen: u64 = 0
   with Clock = owned {
     seen = read()
   }

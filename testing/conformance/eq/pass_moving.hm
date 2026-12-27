@@ -1,0 +1,49 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: eq moving pass
+
+struct Token : Affine {
+  id: i32,
+
+  fn eq(&self, other: &Self) -> bool {
+    return self.id == other.id
+  }
+}
+
+struct Handle : Linear {
+  fd: i32,
+
+  fn eq(&self, other: &Self) -> bool {
+    return self.fd == other.fd
+  }
+}
+
+struct Pair {
+  h: Handle,
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn main() {
+  let t = Token { id: 7 }
+  assert(t == Token { id: 7 })
+  assert(t != Token { id: 8 })
+  assert(t == t)
+  drop(t)
+
+  let p1 = Pair { h: Handle { fd: 5 } }
+  let p2 = Pair { h: Handle { fd: 5 } }
+  assert(p1.h == p2.h)
+  assert(!(p1.h != p2.h))
+  match p1 {
+    Pair { h } => { assert(close(h) == 5) }
+  }
+  match p2 {
+    Pair { h } => { assert(close(h) == 5) }
+  }
+
+  print("eq moving pass\n")
+}

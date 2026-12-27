@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'C.Double' does not implement interface 'Eq' and cannot be compared with '=='
+// CHECK: exit=1
+
+import C
+
+fn check(a: C.Double, b: C.Double) -> bool {
+  return a == b
+}
+
+fn main() {
+}
