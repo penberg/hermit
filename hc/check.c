@@ -5655,7 +5655,7 @@ static void elide_function_regions(struct checker *c, struct function_decl *f)
 	}
 }
 
-void check_module(struct module *mod)
+void check_module_no_lower(struct module *mod)
 {
 	struct checker c = { .mod = mod, .scope = NULL, .path = mod->path };
 	for (int i = 0; i < mod->nr_functions; i++) {
@@ -5767,5 +5767,10 @@ void check_module(struct module *mod)
 	}
 
 	free(c.events);
+}
+
+void check_module(struct module *mod)
+{
+	check_module_no_lower(mod);
 	lower_generics(mod);
 }

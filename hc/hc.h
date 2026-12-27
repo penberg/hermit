@@ -722,11 +722,13 @@ struct module *parse_prelude(struct stream *stream);
 /* ======================================================================== */
 
 void check_module(struct module *mod);
+void check_module_no_lower(struct module *mod);
 
 /* ======================================================================== */
 /* Emitter                                                                  */
 /* ======================================================================== */
 
 void emit_module(struct module *mod, FILE *out);
+void dump_ir_module(struct module *mod, FILE *out);
 
 #endif
