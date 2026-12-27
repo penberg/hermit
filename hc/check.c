@@ -1500,6 +1500,12 @@ static void check_interface_arg(struct checker *c, const struct type_ref *slot,
 	}
 }
 
+static struct type_ref check_borrow_expr_expecting(struct checker *c, struct expression *recv,
+                                                   const struct type_ref *expected);
+static void check_mut_borrow_arg(struct checker *c, struct expression *arg,
+                                 const char *callee_name, const char *param_name,
+                                 int line, int column);
+
 /* The same for the arguments of a call to `fn`, which may be unknown. */
 static void check_args(struct checker *c, struct inference *inf, struct function_decl *fn,
                        struct expression *call, bool strict_types)
@@ -1512,8 +1518,10 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 			if (expr_wants_expected(c, arg) != (pass == 1)) {
 				continue;
 			}
-			const struct type_ref *pattern =
-				fn && i < fn->nr_params ? &fn->params[i].type : NULL;
+			const struct function_param *param =
+				fn && i < fn->nr_params ? &fn->params[i] : NULL;
+			const struct type_ref *pattern = param ? &param->type : NULL;
+			bool param_is_borrow = param && param->is_borrow;
 			struct type_ref expected;
 			bool has_expected = false;
 			if (pattern && inf) {
@@ -1523,9 +1531,20 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 				has_expected = true;
 			}
 			operand_begin(c, &ops, i);
-			struct type_ref arg_type = check_expr_expecting(c, arg, has_expected ? &expected : NULL);
-			if (type_moves(c, &arg_type)) {
-				consume_if_ident(c, arg);
+			struct type_ref arg_type;
+			if (param_is_borrow) {
+				arg_type = check_borrow_expr_expecting(
+					c, arg, has_expected ? &expected : NULL);
+				if (param->is_mut) {
+					check_mut_borrow_arg(c, arg, fn->name, param->name,
+					                     arg->line, arg->column);
+				}
+			} else {
+				arg_type = check_expr_expecting(
+					c, arg, has_expected ? &expected : NULL);
+				if (type_moves(c, &arg_type)) {
+					consume_if_ident(c, arg);
+				}
 			}
 			operand_end(c, &ops, i);
 			if (inf) {
@@ -1619,12 +1638,14 @@ static struct type_ref check_c_call(struct checker *c, struct expression *expr, 
 }
 
 /*
- * Checks the receiver of an instance method call. A field access chain
- * rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)`)
- * is borrowed in place without moving or copying any field along the chain,
- * so intermediate and target fields of moving type are permitted here.
+ * Checks a borrowed expression (the receiver of an instance method call, or an
+ * argument passed to a `&T`/`&!T` parameter). A field access chain rooted at a
+ * live binding (such as `self.alloc` in `self.alloc.alloc(...)`) is borrowed in
+ * place without moving or copying any field along the chain, so intermediate
+ * and target fields of moving type are permitted here.
  */
-static struct type_ref check_method_receiver(struct checker *c, struct expression *recv)
+static struct type_ref check_borrow_expr_expecting(struct checker *c, struct expression *recv,
+                                                   const struct type_ref *expected)
 {
 	if (recv->type == EXPR_FIELD_ACCESS) {
 		struct expression *root = recv;
@@ -1632,8 +1653,8 @@ static struct type_ref check_method_receiver(struct checker *c, struct expressio
 			root = root->field_access_expression.object;
 		}
 		if (root->type == EXPR_IDENT && lookup_binding(c, root->ident_expression.name)) {
-			struct type_ref obj_type = check_method_receiver(
-				c, recv->field_access_expression.object);
+			struct type_ref obj_type = check_borrow_expr_expecting(
+				c, recv->field_access_expression.object, NULL);
 			if (type_is_param(c, &obj_type)) {
 				check_error(c, recv->line, recv->column,
 				            "a value of type parameter '%s' has no fields",
@@ -1649,9 +1670,14 @@ static struct type_ref check_method_receiver(struct checker *c, struct expressio
 			return fd ? fd->type : free_type();
 		}
 	}
-	struct type_ref rt = check_expr(c, recv);
+	struct type_ref rt = check_expr_expecting(c, recv, expected);
 	check_linear_temporary(c, recv, &rt);
 	return rt;
+}
+
+static struct type_ref check_method_receiver(struct checker *c, struct expression *recv)
+{
+	return check_borrow_expr_expecting(c, recv, NULL);
 }
 
 static void check_mut_receiver(struct checker *c, struct expression *recv,
@@ -1671,6 +1697,11 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
 	}
 	if (!root->is_var) {
 		if (root->is_borrow) {
+			if (root->is_param) {
+				check_error(c, line, column,
+				            "cannot call mutating method '%s.%s' through immutable borrow '%s'",
+				            type_name, method_name, root->name);
+			}
 			check_error(c, line, column,
 			            "cannot call mutating method '%s.%s' through immutable '&self' receiver",
 			            type_name, method_name);
@@ -1683,6 +1714,139 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
 		check_error(c, line, column,
 		            "cannot call mutating method '%s.%s' on let binding '%s'",
 		            type_name, method_name, root->name);
+	}
+}
+
+static void check_mut_borrow_arg(struct checker *c, struct expression *arg,
+                                 const char *callee_name, const char *param_name,
+                                 int line, int column)
+{
+	struct expression *root_expr = arg;
+	while (root_expr->type == EXPR_FIELD_ACCESS) {
+		root_expr = root_expr->field_access_expression.object;
+	}
+	struct binding *root = root_expr->type == EXPR_IDENT
+		? lookup_binding(c, root_expr->ident_expression.name) : NULL;
+	if (!root) {
+		check_error(c, line, column,
+		            "cannot pass non-lvalue as mutable borrow parameter '%s' of '%s'",
+		            param_name, callee_name);
+	}
+	if (!root->is_var) {
+		if (root->is_borrow) {
+			if (root->is_param) {
+				check_error(c, line, column,
+				            "cannot pass immutable borrow '%s' as mutable borrow parameter '%s' of '%s'",
+				            root->name, param_name, callee_name);
+			}
+			check_error(c, line, column,
+			            "cannot pass immutable '&self' as mutable borrow parameter '%s' of '%s'",
+			            param_name, callee_name);
+		}
+		if (root->is_param) {
+			check_error(c, line, column,
+			            "cannot pass value parameter '%s' as mutable borrow parameter '%s' of '%s'",
+			            root->name, param_name, callee_name);
+		}
+		check_error(c, line, column,
+		            "cannot pass let binding '%s' as mutable borrow parameter '%s' of '%s'",
+		            root->name, param_name, callee_name);
+	}
+}
+
+struct borrow_place {
+	struct binding *root;
+	const char *fields[MAX_FIELDS];
+	int nr_fields;
+	bool is_mut;
+	int line;
+	int column;
+};
+
+static bool extract_borrow_place(struct checker *c, struct expression *expr,
+                                 struct borrow_place *out)
+{
+	const char *rev[MAX_FIELDS];
+	int n = 0;
+	struct expression *cur = expr;
+	while (cur->type == EXPR_FIELD_ACCESS) {
+		if (n >= MAX_FIELDS) {
+			return false;
+		}
+		rev[n++] = cur->field_access_expression.field_name;
+		cur = cur->field_access_expression.object;
+	}
+	if (cur->type != EXPR_IDENT) {
+		return false;
+	}
+	struct binding *root = lookup_binding(c, cur->ident_expression.name);
+	if (!root) {
+		return false;
+	}
+	out->root = root;
+	out->nr_fields = n;
+	for (int i = 0; i < n; i++) {
+		out->fields[i] = rev[n - 1 - i];
+	}
+	out->line = expr->line;
+	out->column = expr->column;
+	return true;
+}
+
+static bool borrow_places_overlap(const struct borrow_place *a, const struct borrow_place *b)
+{
+	if (!a->root || a->root != b->root) {
+		return false;
+	}
+	int min = a->nr_fields < b->nr_fields ? a->nr_fields : b->nr_fields;
+	for (int i = 0; i < min; i++) {
+		if (strcmp(a->fields[i], b->fields[i]) != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Rejects aliasing mutable borrows in a single call (such as `swap(x, x)` or
+ * `v.append(v)`). Multiple immutable borrows of the same place are allowed, as
+ * are mutable borrows of disjoint struct fields (`swap(p.x, p.y)`).
+ */
+static void check_call_borrow_aliasing(struct checker *c, struct expression *recv,
+                                       bool recv_is_borrow, bool recv_is_mut,
+                                       struct function_decl *fn, struct expression *call)
+{
+	struct borrow_place places[MAX_ARGS + 1];
+	int nr_places = 0;
+
+	if (recv && recv_is_borrow) {
+		struct borrow_place p = {0};
+		if (extract_borrow_place(c, recv, &p)) {
+			p.is_mut = recv_is_mut;
+			places[nr_places++] = p;
+		}
+	}
+	if (fn) {
+		for (int i = 0; i < call->call_expression.argc && i < fn->nr_params; i++) {
+			if (!fn->params[i].is_borrow) {
+				continue;
+			}
+			struct borrow_place p = {0};
+			if (extract_borrow_place(c, call->call_expression.args[i], &p)) {
+				p.is_mut = fn->params[i].is_mut;
+				places[nr_places++] = p;
+			}
+		}
+	}
+	for (int i = 0; i < nr_places; i++) {
+		for (int j = i + 1; j < nr_places; j++) {
+			if ((places[i].is_mut || places[j].is_mut) &&
+			    borrow_places_overlap(&places[i], &places[j])) {
+				check_error(c, places[j].line, places[j].column,
+				            "cannot borrow '%s' mutably while it is also borrowed in the same call",
+				            places[j].root->name);
+			}
+		}
 	}
 }
 
@@ -1722,7 +1886,9 @@ static struct function_decl *lookup_param_method(struct checker *c, struct type_
 		            type_ref__equal(&m->return_type, &found->return_type) &&
 		            m->nr_effects == found->nr_effects;
 		for (int j = 0; same && j < m->nr_params; j++) {
-			same = type_ref__equal(&m->params[j].type, &found->params[j].type);
+			same = m->params[j].is_borrow == found->params[j].is_borrow &&
+			       m->params[j].is_mut == found->params[j].is_mut &&
+			       type_ref__equal(&m->params[j].type, &found->params[j].type);
 		}
 		for (int j = 0; same && j < m->nr_effects; j++) {
 			same = function_decl__has_effect(found, m->effects[j].name);
@@ -1768,6 +1934,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
                                   const struct type_ref *expected)
 {
 	struct expression *callee = expr->call_expression.callee;
+	struct expression *method_recv = NULL;
 	struct function_decl *fn = NULL;
 	/* Set once the arguments of a generic call have been checked. */
 	bool args_done = false;
@@ -1852,6 +2019,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				return *expected;
 			}
 			check_args(c, NULL, op, expr, false);
+			check_call_borrow_aliasing(c, NULL, false, false, op, expr);
 			return op->return_type;
 		}
 		if (recv->type == EXPR_IDENT && !recv_is_binding) {
@@ -1895,6 +2063,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 		} else {
 			struct type_ref rt = check_method_receiver(c, recv);
+			method_recv = recv;
 			if (rt.primitive == TYPE_STRUCT) {
 				recv_type = lookup_type(c, rt.struct_name);
 			}
@@ -1965,6 +2134,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 
 	if (!args_done) {
 		check_args(c, NULL, fn, expr, strict_args);
+	}
+	if (fn) {
+		check_call_borrow_aliasing(c, method_recv, fn->has_self, fn->self_mut, fn, expr);
 	}
 
 	if (fn) {
@@ -2588,8 +2760,12 @@ static void check_with(struct checker *c, struct with_statement *w)
 		}
 
 		struct binding *b = lookup_binding(c, h->binding);
-		if (strcmp(h->binding, "self") == 0 || (b && b->is_borrow)) {
+		if (strcmp(h->binding, "self") == 0) {
 			check_error(c, h->line, h->column, "'self' cannot be used as a handler");
+		}
+		if (b && b->is_borrow) {
+			check_error(c, h->line, h->column,
+			            "borrowed binding '%s' cannot be used as a handler", h->binding);
 		}
 		if (!b) {
 			check_error(c, h->line, h->column,
@@ -2786,6 +2962,17 @@ static void check_statement(struct checker *c, struct statement *stmt)
 	}
 	case STMT_ASSIGN: {
 		struct expression *lhs = stmt->assign_statement.lhs;
+		struct expression *root_expr = lhs;
+		while (root_expr->type == EXPR_FIELD_ACCESS) {
+			root_expr = root_expr->field_access_expression.object;
+		}
+		if (root_expr->type == EXPR_IDENT) {
+			struct binding *root = lookup_binding(c, root_expr->ident_expression.name);
+			if (root && !root->is_var && root->is_borrow && root->is_param) {
+				check_error(c, lhs->line, lhs->column,
+				            "cannot assign through immutable borrow '%s'", root->name);
+			}
+		}
 		if (lhs->type == EXPR_IDENT) {
 			struct binding *b = lookup_binding(c, lhs->ident_expression.name);
 			if (b && type_moves(c, &b->type)) {
@@ -2923,9 +3110,12 @@ static void check_function(struct checker *c, struct function_decl *func,
 		b->is_borrow = true;
 	}
 	for (int i = 0; i < func->nr_params; i++) {
-		struct binding *b = add_binding(c, func->params[i].name, func->params[i].type, false,
+		bool is_mut_borrow = func->params[i].is_borrow && func->params[i].is_mut;
+		struct binding *b = add_binding(c, func->params[i].name, func->params[i].type,
+		                                is_mut_borrow,
 		                                func->params[i].line, func->params[i].column);
 		b->is_param = true;
+		b->is_borrow = func->params[i].is_borrow;
 	}
 	check_block(c, func->body);
 	if (!body_terminates(func->body)) {

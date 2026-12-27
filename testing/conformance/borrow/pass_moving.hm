@@ -1,0 +1,70 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: borrow moving pass
+
+struct Handle : Linear {
+  fd: i32,
+
+  fn get(&self) -> i32 {
+    return self.fd
+  }
+
+  fn set(&!self, fd: i32) {
+    self.fd = fd
+  }
+}
+
+struct Wrapper {
+  h: Handle,
+}
+
+fn inspect_handle(h: &Handle) -> i32 {
+  return h.get()
+}
+
+fn reset_handle(h: &!Handle, fd: i32) {
+  h.set(fd)
+}
+
+fn same_fd(a: &Handle, b: &Handle) -> bool {
+  return a.get() == b.get()
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+enum Mode : Affine {
+  Idle,
+  Busy,
+}
+
+fn is_busy(m: &Mode) -> bool {
+  return true
+}
+
+fn main() {
+  var h = Handle { fd: 3 }
+  assert(inspect_handle(h) == 3)
+  assert(same_fd(h, h))
+  reset_handle(h, 9)
+  assert(inspect_handle(h) == 9)
+
+  var w = Wrapper { h: h }
+  assert(inspect_handle(w.h) == 9)
+  reset_handle(w.h, 12)
+  assert(inspect_handle(w.h) == 12)
+  match w {
+    Wrapper { h } => {
+      assert(close(h) == 12)
+    }
+  }
+
+  let m = Mode.Busy
+  assert(is_busy(m))
+  assert(is_busy(Mode.Idle))
+  drop(m)
+
+  print("borrow moving pass\n")
+}

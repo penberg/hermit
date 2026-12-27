@@ -1,0 +1,23 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'MutReader' does not implement interface 'Reader'
+// CHECK: exit=1
+
+interface Reader {
+  fn read(&self, x: &i32) -> i32
+}
+
+struct MutReader {
+  fn read(&self, x: &!i32) -> i32 {
+    x = x + 1
+    return x
+  }
+}
+
+fn run<R: Free + Reader>(r: R, v: &i32) -> i32 {
+  return r.read(v)
+}
+
+fn main() {
+  let a = 1
+  assert(run(MutReader {}, a) == 2)
+}

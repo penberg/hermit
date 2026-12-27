@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot pass let binding 'x' as mutable borrow parameter 'n' of 'inc'
+// CHECK: exit=1
+
+fn inc(n: &!i32) {
+  n = n + 1
+}
+
+fn main() {
+  let x = 1
+  inc(x)
+}

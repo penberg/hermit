@@ -228,7 +228,9 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 			}
 		}
 		for (int j = 0; j < m->nr_params; j++) {
-			if (!type_ref__equal(&m->params[j].type, &op->params[j].type)) {
+			if (m->params[j].is_borrow != op->params[j].is_borrow ||
+			    (op->params[j].is_borrow && !op->params[j].is_mut && m->params[j].is_mut) ||
+			    !type_ref__equal(&m->params[j].type, &op->params[j].type)) {
 				return NULL;
 			}
 		}
@@ -270,7 +272,9 @@ struct function_decl *type_decl__interface_method(struct type_decl *t, struct fu
 			}
 		}
 		for (int j = 0; j < m->nr_params; j++) {
-			if (!type_ref__equal(&m->params[j].type, &im->params[j].type)) {
+			if (m->params[j].is_borrow != im->params[j].is_borrow ||
+			    (im->params[j].is_borrow && !im->params[j].is_mut && m->params[j].is_mut) ||
+			    !type_ref__equal(&m->params[j].type, &im->params[j].type)) {
 				return NULL;
 			}
 		}

@@ -303,6 +303,8 @@ struct with_statement {
 struct function_param {
 	char name[MAX_IDENT_LEN];
 	struct type_ref type;
+	bool is_borrow;
+	bool is_mut;
 	int line;
 	int column;
 };

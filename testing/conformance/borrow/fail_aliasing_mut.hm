@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot borrow 'x' mutably while it is also borrowed in the same call
+// CHECK: exit=1
+
+fn swap(a: &!i32, b: &!i32) {
+  let tmp = a
+  a = b
+  b = tmp
+}
+
+fn main() {
+  var x = 1
+  swap(x, x)
+}

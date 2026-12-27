@@ -2004,6 +2004,20 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 		if (!token_is_op(&colon, ":")) {
 			parse_error(parser, &colon, "expected ':' after parameter name");
 		}
+		bool is_borrow = false;
+		bool is_mut = false;
+		struct token peek;
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "&")) {
+			parser_next(parser, &peek);
+			is_borrow = true;
+			struct token maybe_bang;
+			if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
+				parser_next(parser, &maybe_bang);
+				is_mut = true;
+			}
+		}
+		func->params[func->nr_params].is_borrow = is_borrow;
+		func->params[func->nr_params].is_mut = is_mut;
 		func->params[func->nr_params].type = parse_type_annotation(parser);
 		func->nr_params++;
 

@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot move out of borrowed 'h'
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn bad(h: &Handle) -> Handle {
+  return h
+}
+
+fn main() {
+}
