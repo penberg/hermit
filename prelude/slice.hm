@@ -3,12 +3,14 @@ import unsafe
 export {
   Slice,
   Slice.from_raw_parts,
+  Slice.as_ptr,
   Slice.len,
   Slice.is_empty,
   Slice.get,
   Slice.slice,
   MutSlice,
   MutSlice.from_raw_parts,
+  MutSlice.as_ptr,
   MutSlice.len,
   MutSlice.is_empty,
   MutSlice.get,
@@ -33,6 +35,12 @@ struct Slice<T: Free, R: Region> : Free {
     ensures s.ptr == ptr
   {
     return Slice { ptr: ptr, len: len }
+  }
+
+  unsafe fn as_ptr(&self) -> p: Ptr<T>
+    ensures p == self.ptr
+  {
+    return self.ptr
   }
 
   fn len(&self) -> n: usize
@@ -81,6 +89,12 @@ struct MutSlice<T: Free, R: Region> : Linear {
     ensures s.ptr == ptr
   {
     return MutSlice { ptr: ptr, len: len }
+  }
+
+  unsafe fn as_ptr(&self) -> p: Ptr<T>
+    ensures p == self.ptr
+  {
+    return self.ptr
   }
 
   fn len(&self) -> n: usize

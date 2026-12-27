@@ -11,6 +11,8 @@ export {
   Vec.pop,
   Vec.get,
   Vec.set,
+  Vec.resize,
+  Vec.truncate,
   Vec.clear,
   Vec.as_slice,
   Vec.as_mut_slice,
@@ -150,6 +152,40 @@ struct Vec<T: Free, A: Allocator> : Linear {
     assert(index < self.len)
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     unsafe p.write(index, value)
+  }
+
+  fn resize(&!self, new_len: usize, value: T) -> ok: bool
+    ensures !ok || self.len == new_len
+    ensures ok || self.len == old(self.len)
+  {
+    if new_len <= self.len {
+      self.len = new_len
+      return true
+    }
+    if !self.reserve(new_len - self.len) {
+      return false
+    }
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
+    var i = self.len
+    while i < new_len
+      invariant i <= new_len
+    {
+      unsafe p.write(i, value)
+      i = i + 1
+    }
+    self.len = new_len
+    return true
+  }
+
+  fn truncate(&!self, new_len: usize)
+    ensures self.len <= old(self.len)
+    ensures new_len >= old(self.len) || self.len == new_len
+    ensures new_len < old(self.len) || self.len == old(self.len)
+    ensures self.cap == old(self.cap)
+  {
+    if new_len < self.len {
+      self.len = new_len
+    }
   }
 
   fn clear(&!self)

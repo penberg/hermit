@@ -1,0 +1,47 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+import std.alloc
+import std.vec
+
+struct FailAllocator : Allocator {
+  fn resize(&self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    return false
+  }
+
+  fn free(&self, mem: Memory) {
+    let sys = SystemAllocator.new()
+    sys.free(mem)
+  }
+}
+
+fn main() {
+  var v: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(v.resize(4, 7))
+  assert(v.len() == 4)
+  assert(v.get(0) == 7 && v.get(3) == 7)
+
+  v.set(1, 99)
+  assert(v.resize(6, 3))
+  assert(v.len() == 6)
+  assert(v.get(1) == 99 && v.get(4) == 3 && v.get(5) == 3)
+
+  // Shrinking via resize and truncate preserves earlier elements.
+  assert(v.resize(3, 0))
+  assert(v.len() == 3)
+  assert(v.get(1) == 99)
+
+  v.truncate(10)
+  assert(v.len() == 3)
+  v.truncate(2)
+  assert(v.len() == 2)
+  assert(v.get(0) == 7 && v.get(1) == 99)
+  Vec.free(v)
+
+  // Allocation failure leaves vector untouched.
+  var oom: Vec<u8, FailAllocator> = Vec.new(FailAllocator {})
+  assert(!oom.resize(8, 1))
+  assert(oom.len() == 0)
+  Vec.free(oom)
+  print("ok\n")
+}
