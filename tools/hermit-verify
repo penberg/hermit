@@ -1,0 +1,1962 @@
+#!/usr/bin/env python3
+"""Offline SMT-backed contract verifier for Hermit.
+
+Invokes `hc --dump-ir` to obtain the checked AST/IR of a Hermit program,
+generates modular verification conditions for `invariant`, `requires`,
+`ensures`, `assert`, and division-by-zero checks, and discharges them via Z3
+using SMT-LIB2 over stdin/stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+INT_RANGES: dict[str, tuple[int, int]] = {
+    "i8": (-(1 << 7), (1 << 7) - 1),
+    "i16": (-(1 << 15), (1 << 15) - 1),
+    "i32": (-(1 << 31), (1 << 31) - 1),
+    "i64": (-(1 << 63), (1 << 63) - 1),
+    "isize": (-(1 << 63), (1 << 63) - 1),
+    "u8": (0, (1 << 8) - 1),
+    "u16": (0, (1 << 16) - 1),
+    "u32": (0, (1 << 32) - 1),
+    "u64": (0, (1 << 64) - 1),
+    "usize": (0, (1 << 64) - 1),
+    "C.Char": (-(1 << 7), (1 << 7) - 1),
+    "C.SChar": (-(1 << 7), (1 << 7) - 1),
+    "C.UChar": (0, (1 << 8) - 1),
+    "C.Short": (-(1 << 15), (1 << 15) - 1),
+    "C.UShort": (0, (1 << 16) - 1),
+    "C.Int": (-(1 << 31), (1 << 31) - 1),
+    "C.UInt": (0, (1 << 32) - 1),
+    "C.Long": (-(1 << 63), (1 << 63) - 1),
+    "C.ULong": (0, (1 << 64) - 1),
+    "C.LongLong": (-(1 << 63), (1 << 63) - 1),
+    "C.ULongLong": (0, (1 << 64) - 1),
+    "C.SizeT": (0, (1 << 64) - 1),
+    "C.PtrDiffT": (-(1 << 63), (1 << 63) - 1),
+}
+
+UNSIGNED_TYPES = {
+    "u8", "u16", "u32", "u64", "usize",
+    "C.UChar", "C.UShort", "C.UInt", "C.ULong", "C.ULongLong", "C.SizeT",
+}
+
+INT_BITS: dict[str, int] = {
+    "i8": 8, "u8": 8, "C.Char": 8, "C.SChar": 8, "C.UChar": 8,
+    "i16": 16, "u16": 16, "C.Short": 16, "C.UShort": 16,
+    "i32": 32, "u32": 32, "C.Int": 32, "C.UInt": 32,
+    "i64": 64, "u64": 64, "isize": 64, "usize": 64,
+    "C.Long": 64, "C.ULong": 64, "C.LongLong": 64, "C.ULongLong": 64,
+    "C.SizeT": 64, "C.PtrDiffT": 64,
+}
+
+
+def is_int_type(ty: str) -> bool:
+    return ty in INT_RANGES
+
+
+def is_unsigned_type(ty: str) -> bool:
+    return ty in UNSIGNED_TYPES
+
+
+def smt_ident(name: str) -> str:
+    """Sanitize a Hermit type or symbol name into a valid SMT-LIB2 identifier."""
+    out = []
+    for ch in name:
+        if ch.isalnum() or ch == "_":
+            out.append(ch)
+        elif ch == "<":
+            out.append("_LT_")
+        elif ch == ">":
+            out.append("_GT_")
+        elif ch == ",":
+            out.append("_C_")
+        elif ch == ".":
+            out.append("_D_")
+        else:
+            out.append("_")
+    res = "".join(out)
+    if not res or res[0].isdigit():
+        res = "s_" + res
+    return res
+
+
+def smt_int(n: int) -> str:
+    if n < 0:
+        return f"(- {-n})"
+    return str(n)
+
+
+def format_expr(e: dict[str, Any] | None) -> str:
+    """Pretty-print an IR expression back to Hermit syntax for diagnostics."""
+    if not e:
+        return ""
+    k = e["kind"]
+    if k == "ident":
+        return e["name"]
+    if k == "integer":
+        return str(e["value"])
+    if k == "bool":
+        return "true" if e["value"] else "false"
+    if k == "string":
+        return json.dumps(e["value"])
+    if k == "unary":
+        return f"{e['op']}{format_expr(e['operand'])}"
+    if k == "cast":
+        return f"({format_expr(e['operand'])} as {e['type']})"
+    if k == "binary":
+        return f"({format_expr(e['left'])} {e['op']} {format_expr(e['right'])})"
+    if k == "field_access":
+        return f"{format_expr(e['object'])}.{e['field']}"
+    if k == "call":
+        args = ", ".join(format_expr(a) for a in e["args"])
+        prefix = "unsafe " if e.get("is_unsafe") else ""
+        return f"{prefix}{format_expr(e['callee'])}({args})"
+    if k == "old":
+        return f"old({format_expr(e['operand'])})"
+    if k == "struct_literal":
+        fields = ", ".join(f"{f['name']}: {format_expr(f['value'])}" for f in e["fields"])
+        return f"{e['type']} {{ {fields} }}"
+    if k == "enum_constructor":
+        if e["fields"]:
+            fields = ", ".join(f"{f['name']}: {format_expr(f['value'])}" for f in e["fields"])
+            return f"{e['enum']}.{e['variant']} {{ {fields} }}"
+        return f"{e['enum']}.{e['variant']}"
+    return "<expr>"
+
+
+def parse_sexpr(text: str) -> list[Any]:
+    """Minimal S-expression parser for Z3 `(get-value ...)` output."""
+    tokens: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+        elif ch in "()":
+            tokens.append(ch)
+            i += 1
+        elif ch == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                else:
+                    j += 1
+            tokens.append(text[i : j + 1])
+            i = j + 1
+        elif ch == "|":
+            j = i + 1
+            while j < n and text[j] != "|":
+                j += 1
+            tokens.append(text[i : j + 1])
+            i = j + 1
+        else:
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in "()":
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+
+    pos = 0
+
+    def read_one() -> Any:
+        nonlocal pos
+        tok = tokens[pos]
+        pos += 1
+        if tok == "(":
+            lst = []
+            while pos < len(tokens) and tokens[pos] != ")":
+                lst.append(read_one())
+            if pos < len(tokens):
+                pos += 1
+            return lst
+        return tok
+
+    out = []
+    while pos < len(tokens):
+        out.append(read_one())
+    return out
+
+
+def format_smt_val(v: Any) -> str:
+    if isinstance(v, list):
+        if len(v) == 2 and v[0] == "-":
+            return f"-{format_smt_val(v[1])}"
+        return "(" + " ".join(format_smt_val(x) for x in v) + ")"
+    return str(v)
+
+
+def split_generic_type(name: str) -> tuple[str, list[str]]:
+    if "<" not in name or not name.endswith(">"):
+        return name, []
+    idx = name.index("<")
+    base = name[:idx]
+    inner = name[idx + 1 : -1]
+    args: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(inner):
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append(inner[start:i].strip())
+            start = i + 1
+    if start < len(inner):
+        args.append(inner[start:].strip())
+    return base, args
+
+
+def subst_type_name(ty: str, mapping: dict[str, str]) -> str:
+    if not mapping:
+        return ty
+    base, args = split_generic_type(ty)
+    if not args:
+        return mapping.get(ty, ty)
+    new_args = [subst_type_name(a, mapping) for a in args]
+    return f"{base}<{','.join(new_args)}>"
+
+
+@dataclass
+class ObligationResult:
+    status: str  # "proved", "failed", "unknown"
+    message: str
+    path: str
+    line: int
+    column: int
+    counterexample: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class FunctionResult:
+    name: str
+    path: str
+    line: int
+    status: str  # "proved", "failed", "unknown"
+    obligations: list[ObligationResult] = field(default_factory=list)
+
+
+class Z3Session:
+    """Incremental SMT-LIB2 session communicating with a `z3 -in` subprocess."""
+
+    def __init__(self, z3_path: str, timeout_ms: int) -> None:
+        self.proc = subprocess.Popen(
+            [z3_path, "-in", "-smt2"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        self.log: list[str] = []
+        self.send(f"(set-option :timeout {timeout_ms})")
+        self.send("(set-option :produce-models true)")
+
+    def send(self, cmd: str) -> None:
+        self.log.append(cmd)
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(cmd + "\n")
+        self.proc.stdin.flush()
+
+    def _read_sexpr_response(self) -> str:
+        assert self.proc.stdout is not None
+        lines: list[str] = []
+        depth = 0
+        started = False
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                break
+            stripped = line.strip()
+            if not stripped:
+                continue
+            lines.append(stripped)
+            for ch in stripped:
+                if ch == "(":
+                    depth += 1
+                    started = True
+                elif ch == ")":
+                    depth -= 1
+            if not started or depth <= 0:
+                break
+        return "\n".join(lines)
+
+    def check_sat(self) -> str:
+        self.send("(check-sat)")
+        resp = self._read_sexpr_response().strip()
+        if resp in ("sat", "unsat", "unknown"):
+            return resp
+        return "unknown"
+
+    def get_values(self, syms: list[str]) -> dict[str, str]:
+        if not syms:
+            return {}
+        unique = list(dict.fromkeys(syms))
+        self.send("(get-value (" + " ".join(unique) + "))")
+        resp = self._read_sexpr_response()
+        try:
+            parsed = parse_sexpr(resp)
+        except Exception:
+            return {}
+        if not parsed or not isinstance(parsed[0], list):
+            return {}
+        out: dict[str, str] = {}
+        for key, pair in zip(unique, parsed[0]):
+            if isinstance(pair, list) and len(pair) == 2:
+                out[key] = format_smt_val(pair[1])
+        return out
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.write("(exit)\n")
+                self.proc.stdin.flush()
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.kill()
+            self.proc.wait()
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+
+class ProgramIndex:
+    """Lookup tables over the JSON IR emitted by `hc --dump-ir`."""
+
+    def __init__(self, ir: dict[str, Any]) -> None:
+        self.ir = ir
+        self.entry: str = ir["entry"]
+        self.types_by_name: dict[str, dict[str, Any]] = {}
+        self.functions_by_name: dict[str, dict[str, Any]] = {}
+        self.effects_by_name: dict[str, dict[str, Any]] = {}
+        self.interfaces_by_name: dict[str, dict[str, Any]] = {}
+        self.consts_by_name: dict[str, dict[str, Any]] = {}
+        self.methods_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for t in ir["types"]:
+            self.types_by_name[t["name"]] = t
+            for m in t["methods"]:
+                self.methods_by_key[(t["name"], m["name"])] = m
+        for f in ir["functions"]:
+            self.functions_by_name[f["name"]] = f
+        for e in ir["effects"]:
+            self.effects_by_name[e["name"]] = e
+        for iface in ir["interfaces"]:
+            self.interfaces_by_name[iface["name"]] = iface
+        for cd in ir.get("consts", []):
+            self.consts_by_name[cd["name"]] = cd
+
+    def normalize_type(self, ty: str) -> str:
+        """Erase distinct region parameter names to 'Static' for SMT sort uniformity."""
+        base, args = split_generic_type(ty)
+        if not args:
+            return ty
+        decl = self.types_by_name.get(base)
+        tparams = decl.get("type_params", []) if decl else []
+        norm_args = []
+        for i, a in enumerate(args):
+            if i < len(tparams) and tparams[i].get("is_region"):
+                norm_args.append("Static")
+            else:
+                norm_args.append(self.normalize_type(a))
+        return f"{base}<{','.join(norm_args)}>"
+
+    def lookup_type(self, name: str) -> dict[str, Any] | None:
+        if name in self.types_by_name:
+            return self.types_by_name[name]
+        base, args = split_generic_type(name)
+        if args and base in self.types_by_name:
+            return self.types_by_name[base]
+        return None
+
+    def type_param_map(self, concrete_name: str, decl: dict[str, Any]) -> dict[str, str]:
+        _, args = split_generic_type(concrete_name)
+        tparams = decl.get("type_params", [])
+        if len(args) == len(tparams) and args:
+            return {tp["name"]: a for tp, a in zip(tparams, args)}
+        return {}
+
+    def struct_fields(self, type_name: str) -> list[tuple[str, str]]:
+        decl = self.lookup_type(type_name)
+        if not decl or decl["kind"] != "struct" or decl["intrinsic"]:
+            return []
+        if decl["name"] == type_name and decl["variants"]:
+            return [(f["name"], f["type"]) for f in decl["variants"][0]["fields"]]
+        mapping = self.type_param_map(type_name, decl)
+        return [
+            (f["name"], subst_type_name(f["type"], mapping))
+            for f in decl["variants"][0]["fields"]
+        ]
+
+    def enum_variants(self, type_name: str) -> list[tuple[str, list[tuple[str, str]]]]:
+        decl = self.lookup_type(type_name)
+        if not decl or decl["kind"] != "enum":
+            return []
+        mapping = {} if decl["name"] == type_name else self.type_param_map(type_name, decl)
+        out = []
+        for v in decl["variants"]:
+            fields = [(f["name"], subst_type_name(f["type"], mapping)) for f in v["fields"]]
+            out.append((v["name"], fields))
+        return out
+
+    def lookup_method(self, type_name: str, method_name: str) -> tuple[dict[str, Any] | None, dict[str, str]]:
+        if (type_name, method_name) in self.methods_by_key:
+            return self.methods_by_key[(type_name, method_name)], {}
+        base, _ = split_generic_type(type_name)
+        if (base, method_name) in self.methods_by_key:
+            decl = self.types_by_name[base]
+            return self.methods_by_key[(base, method_name)], self.type_param_map(type_name, decl)
+        return None, {}
+
+    def lookup_function(self, name: str) -> tuple[dict[str, Any] | None, dict[str, str]]:
+        if name in self.functions_by_name:
+            return self.functions_by_name[name], {}
+        base, args = split_generic_type(name)
+        if args and base in self.functions_by_name:
+            fn = self.functions_by_name[base]
+            tparams = fn.get("type_params", [])
+            mapping = {tp["name"]: a for tp, a in zip(tparams, args)} if len(args) == len(tparams) else {}
+            return fn, mapping
+        return None, {}
+
+
+class FunctionVerifier:
+    """Modular verifier for a single Hermit function or method."""
+
+    def __init__(
+        self,
+        index: ProgramIndex,
+        func: dict[str, Any],
+        owner_type: dict[str, Any] | None,
+        z3_path: str,
+        timeout_ms: int,
+        check_overflow: bool = False,
+    ) -> None:
+        self.index = index
+        self.func = func
+        self.owner_type = owner_type
+        self.check_overflow = check_overflow
+        self.path = func.get("path") or (owner_type["path"] if owner_type else index.entry)
+        self.z3 = Z3Session(z3_path, timeout_ms)
+
+        self.counter = 0
+        self.declared_sorts: set[str] = set()
+        self.declared_datatypes: set[str] = set()
+        self.declared_funs: set[str] = set()
+        self.pure_inlining_stack: set[str] = set()
+
+        # Type parameters in scope of this function/method.
+        self.type_params: set[str] = set()
+        if owner_type:
+            for tp in owner_type.get("type_params", []):
+                self.type_params.add(tp["name"])
+        for tp in func.get("type_params", []):
+            self.type_params.add(tp["name"])
+
+        self.self_type_name: str = func.get("self_type", "")
+        if not self.self_type_name and owner_type:
+            tparams = owner_type.get("type_params", [])
+            if tparams:
+                self.self_type_name = f"{owner_type['name']}<{','.join(tp['name'] for tp in tparams)}>"
+            else:
+                self.self_type_name = owner_type["name"]
+
+        self.obligations: list[ObligationResult] = []
+        self.old_env: dict[str, tuple[str, str]] = {}
+        self.loop_stack: list[dict[str, Any]] = []
+
+        # Base uninterpreted sorts & pointer axioms.
+        self._init_preamble()
+
+    def _init_preamble(self) -> None:
+        self.z3.send("(declare-sort Opaque 0)")
+        self.z3.send("(declare-sort Ptr 0)")
+        self.z3.send("(declare-const Ptr__null Ptr)")
+        self.z3.send("(declare-fun Ptr__is_null (Ptr) Bool)")
+        self.z3.send("(declare-fun Ptr__addr (Ptr) Int)")
+        self.z3.send("(declare-fun Ptr__elem_size (Ptr) Int)")
+        self.z3.send("(declare-fun Ptr__elem_align (Ptr) Int)")
+        self.z3.send("(assert (Ptr__is_null Ptr__null))")
+        self.z3.send("(assert (= (Ptr__addr Ptr__null) 0))")
+        self.z3.send("(assert (forall ((p Ptr)) (>= (Ptr__addr p) 0)))")
+        self.z3.send("(assert (forall ((p Ptr)) (<= (Ptr__addr p) 18446744073709551615)))")
+        self.z3.send("(assert (forall ((p Ptr)) (>= (Ptr__elem_size p) 0)))")
+        self.z3.send("(assert (forall ((p Ptr)) (>= (Ptr__elem_align p) 1)))")
+        self.z3.send("(assert (forall ((p Ptr)) (<= (Ptr__elem_size p) 18446744073709551615)))")
+        self.z3.send("(assert (forall ((p Ptr)) (<= (Ptr__elem_align p) 18446744073709551615)))")
+        self.declared_sorts.update({"Opaque", "Ptr"})
+        for tp in sorted(self.type_params):
+            s = smt_ident(f"TP_{tp}")
+            self.z3.send(f"(declare-sort {s} 0)")
+            self.declared_sorts.add(s)
+
+    def fresh(self, prefix: str, ty: str) -> str:
+        self.counter += 1
+        sym = f"{smt_ident(prefix)}__{self.counter}"
+        sort = self.ensure_sort(ty)
+        self.z3.send(f"(declare-const {sym} {sort})")
+        return sym
+
+    def is_ptr_type(self, ty: str) -> bool:
+        if ty == "RawPtr":
+            return True
+        base, _ = split_generic_type(ty)
+        if base == "Ptr":
+            return True
+        decl = self.index.lookup_type(ty)
+        return bool(decl and decl.get("intrinsic") in ("rawptr", "ptr"))
+
+    def ensure_sort(self, ty: str) -> str:
+        if not ty or ty in ("void", "unknown", "integer literal"):
+            return "Int"
+        ty = self.index.normalize_type(ty)
+        if ty == "bool":
+            return "Bool"
+        if is_int_type(ty):
+            return "Int"
+        if self.is_ptr_type(ty):
+            return "Ptr"
+        if ty in self.type_params:
+            return smt_ident(f"TP_{ty}")
+
+        decl = self.index.lookup_type(ty)
+        if not decl or decl.get("intrinsic"):
+            return "Opaque"
+
+        sname = smt_ident(f"Ty_{ty}")
+        if sname in self.declared_datatypes:
+            return sname
+
+        if decl["kind"] == "struct":
+            fields = self.index.struct_fields(ty)
+            # Ensure field sorts first (non-cyclic by Hermit's rules).
+            field_sorts = [(fname, self.ensure_sort(fty)) for fname, fty in fields]
+            ctor = f"mk_{sname}"
+            if field_sorts:
+                fspec = " ".join(f"({sname}__{smt_ident(fn)} {fs})" for fn, fs in field_sorts)
+                self.z3.send(f"(declare-datatype {sname} (({ctor} {fspec})))")
+            else:
+                self.z3.send(f"(declare-datatype {sname} (({ctor})))")
+        else:
+            variants = self.index.enum_variants(ty)
+            vspecs = []
+            for vname, vfields in variants:
+                vc = f"{sname}__{smt_ident(vname)}"
+                if vfields:
+                    fs = [(fn, self.ensure_sort(ft)) for fn, ft in vfields]
+                    fspec = " ".join(f"({vc}__{smt_ident(fn)} {fso})" for fn, fso in fs)
+                    vspecs.append(f"({vc} {fspec})")
+                else:
+                    vspecs.append(f"({vc})")
+            self.z3.send(f"(declare-datatype {sname} ({' '.join(vspecs)}))")
+
+        self.declared_datatypes.add(sname)
+        return sname
+
+    def range_constraint(self, sym: str, ty: str) -> str | None:
+        if ty in INT_RANGES:
+            lo, hi = INT_RANGES[ty]
+            return f"(and (>= {sym} {smt_int(lo)}) (<= {sym} {smt_int(hi)}))"
+        decl = self.index.lookup_type(ty)
+        if decl and decl["kind"] == "struct" and not decl.get("intrinsic"):
+            sname = self.ensure_sort(ty)
+            parts = []
+            for fn, ft in self.index.struct_fields(ty):
+                acc = f"({sname}__{smt_ident(fn)} {sym})"
+                rc = self.range_constraint(acc, ft)
+                if rc:
+                    parts.append(rc)
+            if parts:
+                return parts[0] if len(parts) == 1 else f"(and {' '.join(parts)})"
+        return None
+
+    def assume_type_constraints(self, sym: str, ty: str, pc: str, assume_inv: bool = True) -> str:
+        rc = self.range_constraint(sym, ty)
+        if rc:
+            self.z3.send(f"(assert {rc})")
+        if assume_inv:
+            decl = self.index.lookup_type(ty)
+            if decl and decl["kind"] == "struct" and decl.get("invariants"):
+                inv_env = {"self": (sym, ty)}
+                for inv in decl["invariants"]:
+                    inv_smt, _, pc = self.encode_expr(inv, inv_env, pc, check_obligations=False)
+                    pc = self.and_bool(pc, inv_smt)
+        return pc
+
+    @staticmethod
+    def and_bool(a: str, b: str) -> str:
+        if a == "true":
+            return b
+        if b == "true":
+            return a
+        if a == "false" or b == "false":
+            return "false"
+        return f"(and {a} {b})"
+
+    @staticmethod
+    def or_bool(a: str, b: str) -> str:
+        if a == "false":
+            return b
+        if b == "false":
+            return a
+        if a == "true" or b == "true":
+            return "true"
+        return f"(or {a} {b})"
+
+    def check_assert(
+        self,
+        goal: str,
+        pc: str,
+        env: dict[str, tuple[str, str]],
+        message: str,
+        line: int,
+        column: int,
+    ) -> str:
+        if pc == "false":
+            return pc
+        self.z3.send("(push 1)")
+        self.z3.send(f"(assert {self.and_bool(pc, f'(not {goal})')})")
+        res = self.z3.check_sat()
+        if res == "unsat":
+            self.obligations.append(
+                ObligationResult("proved", message, self.path, line, column)
+            )
+            self.z3.send("(pop 1)")
+        elif res == "sat":
+            ce = self._extract_counterexample(env)
+            self.obligations.append(
+                ObligationResult("failed", message, self.path, line, column, ce)
+            )
+            self.z3.send("(pop 1)")
+        else:
+            self.obligations.append(
+                ObligationResult("unknown", message, self.path, line, column)
+            )
+            self.z3.send("(pop 1)")
+        # Assume goal after checking so downstream checks don't cascade.
+        return self.and_bool(pc, goal)
+
+    def _extract_counterexample(self, env: dict[str, tuple[str, str]]) -> dict[str, str]:
+        queries: list[tuple[str, str]] = []
+        for name, (sym, ty) in env.items():
+            if is_int_type(ty) or ty == "bool":
+                queries.append((name, sym))
+            elif self.is_ptr_type(ty):
+                queries.append((f"{name}.is_null()", f"(Ptr__is_null {sym})"))
+            else:
+                decl = self.index.lookup_type(ty)
+                if decl and decl["kind"] == "struct" and not decl.get("intrinsic"):
+                    sname = self.ensure_sort(ty)
+                    for fn, ft in self.index.struct_fields(ty):
+                        acc = f"({sname}__{smt_ident(fn)} {sym})"
+                        if is_int_type(ft) or ft == "bool":
+                            queries.append((f"{name}.{fn}", acc))
+                        elif self.is_ptr_type(ft):
+                            queries.append((f"{name}.{fn}.is_null()", f"(Ptr__is_null {acc})"))
+        if not queries:
+            return {}
+        vals = self.z3.get_values([q[1] for q in queries])
+        out: dict[str, str] = {}
+        for label, expr_s in queries:
+            if expr_s in vals:
+                out[label] = vals[expr_s]
+        return out
+
+    def _single_return_expr(self, fn: dict[str, Any]) -> dict[str, Any] | None:
+        """If `fn` is a pure single-statement `return expr` function, return `expr`."""
+        if fn.get("is_unsafe") or fn.get("intrinsic") or fn.get("effects") or fn.get("self_mut"):
+            return None
+        if any(p.get("is_mut") for p in fn.get("params", [])):
+            return None
+        body = fn.get("body")
+        if not body or len(body) != 1 or body[0]["kind"] != "return" or not body[0]["expr"]:
+            return None
+        return body[0]["expr"]
+
+    def _substitute_cast(self, val_s: str, target_ty: str) -> str:
+        if target_ty not in INT_BITS:
+            return val_s
+        bits = INT_BITS[target_ty]
+        modulus = 1 << bits
+        if is_unsigned_type(target_ty):
+            return f"(mod {val_s} {modulus})"
+        half = 1 << (bits - 1)
+        return f"(- (mod (+ {val_s} {half}) {modulus}) {half})"
+
+    def _call_uninterpreted(
+        self,
+        key: str,
+        arg_exprs: list[tuple[str, str]],
+        ret_ty: str,
+    ) -> str:
+        fname = smt_ident(f"fn_{key}")
+        ret_sort = self.ensure_sort(ret_ty)
+        if fname not in self.declared_funs:
+            arg_sorts = " ".join(self.ensure_sort(t) for _, t in arg_exprs)
+            self.z3.send(f"(declare-fun {fname} ({arg_sorts}) {ret_sort})")
+            self.declared_funs.add(fname)
+        if arg_exprs:
+            return f"({fname} {' '.join(s for s, _ in arg_exprs)})"
+        return fname
+
+    def _field_access_smt(self, obj_s: str, obj_ty: str, field_name: str) -> tuple[str, str]:
+        fields = self.index.struct_fields(obj_ty)
+        sname = self.ensure_sort(obj_ty)
+        for fn, ft in fields:
+            if fn == field_name:
+                return f"({sname}__{smt_ident(fn)} {obj_s})", ft
+        return self.fresh(f"field_{field_name}", "Int"), "unknown"
+
+    def _update_field_chain(
+        self,
+        root_s: str,
+        root_ty: str,
+        chain: list[str],
+        new_val: str,
+    ) -> str:
+        if not chain:
+            return new_val
+        head = chain[0]
+        rest = chain[1:]
+        sname = self.ensure_sort(root_ty)
+        fields = self.index.struct_fields(root_ty)
+        args = []
+        for fn, ft in fields:
+            cur = f"({sname}__{smt_ident(fn)} {root_s})"
+            if fn == head:
+                args.append(self._update_field_chain(cur, ft, rest, new_val))
+            else:
+                args.append(cur)
+        ctor = f"mk_{sname}"
+        return f"({ctor} {' '.join(args)})" if args else ctor
+
+    def _extract_lvalue_chain(self, expr: dict[str, Any]) -> tuple[str, list[str]] | None:
+        chain: list[str] = []
+        cur = expr
+        while cur["kind"] == "field_access":
+            chain.append(cur["field"])
+            cur = cur["object"]
+        if cur["kind"] != "ident":
+            return None
+        chain.reverse()
+        return cur["name"], chain
+
+    def _eval_lvalue_type(self, env: dict[str, tuple[str, str]], root: str, chain: list[str]) -> tuple[str, str]:
+        sym, ty = env[root]
+        for f in chain:
+            sym, ty = self._field_access_smt(sym, ty, f)
+        return sym, ty
+
+    def encode_expr(
+        self,
+        e: dict[str, Any],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool = True,
+        expected_ty: str | None = None,
+        mutate_env: bool = False,
+    ) -> tuple[str, str, str]:
+        k = e["kind"]
+        if k == "integer":
+            return (
+                smt_int(e["value"]),
+                (expected_ty if expected_ty and is_int_type(expected_ty) else "integer literal"),
+                pc,
+            )
+        if k == "bool":
+            return ("true" if e["value"] else "false"), "bool", pc
+        if k == "string":
+            return self.fresh("str", "Opaque"), "Opaque", pc
+        if k == "ident":
+            name = e["name"]
+            if name in env:
+                sym, ty = env[name]
+                return sym, ty, pc
+            if name in self.index.consts_by_name:
+                cd = self.index.consts_by_name[name]
+                return self.encode_expr(
+                    cd["initializer"], {}, pc, check_obligations=False, expected_ty=cd["type"]
+                )
+            return self.fresh(f"unk_{name}", expected_ty or "Int"), (expected_ty or "unknown"), pc
+        if k == "old":
+            s, ty, _ = self.encode_expr(
+                e["operand"], self.old_env, pc, check_obligations=False, expected_ty=expected_ty
+            )
+            return s, ty, pc
+        if k == "unary":
+            op = e["op"]
+            sub_s, sub_ty, pc = self.encode_expr(
+                e["operand"], env, pc, check_obligations, expected_ty, mutate_env=mutate_env
+            )
+            if op == "!":
+                return f"(not {sub_s})", "bool", pc
+            if op == "~":
+                ty = e.get("op_type") or (sub_ty if is_int_type(sub_ty) else (expected_ty or "i32"))
+                bits = INT_BITS.get(ty, 64)
+                bv = f"(bvnot ((_ int2bv {bits}) {sub_s}))"
+                if is_unsigned_type(ty):
+                    return f"(bv2nat {bv})", ty, pc
+                half = 1 << (bits - 1)
+                mod = 1 << bits
+                return f"(ite (>= (bv2nat {bv}) {half}) (- (bv2nat {bv}) {mod}) (bv2nat {bv}))", ty, pc
+            if op == "+":
+                return sub_s, sub_ty, pc
+            if op == "-":
+                if e["operand"]["kind"] == "integer":
+                    return smt_int(-e["operand"]["value"]), sub_ty, pc
+                res = f"(- {sub_s})"
+                if check_obligations and self.check_overflow and sub_ty in INT_RANGES:
+                    lo, hi = INT_RANGES[sub_ty]
+                    pc = self.check_assert(
+                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
+                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"]
+                    )
+                return res, sub_ty, pc
+            return sub_s, sub_ty, pc
+        if k == "cast":
+            sub_s, _, pc = self.encode_expr(
+                e["operand"], env, pc, check_obligations, mutate_env=mutate_env
+            )
+            target = e["type"]
+            return self._substitute_cast(sub_s, target), target, pc
+        if k == "binary":
+            op = e["op"]
+            if op == "&&":
+                l_s, _, pc = self.encode_expr(
+                    e["left"], env, pc, check_obligations, "bool", mutate_env=mutate_env
+                )
+                r_env = dict(env)
+                r_s, _, r_pc = self.encode_expr(
+                    e["right"], r_env, self.and_bool(pc, l_s), check_obligations, "bool", mutate_env=mutate_env
+                )
+                if mutate_env:
+                    env_merged, _ = self._merge_envs(l_s, r_env, r_pc, env, self.and_bool(pc, f"(not {l_s})"), set(env.keys()))
+                    env.update(env_merged)
+                return f"(and {l_s} {r_s})", "bool", pc
+            if op == "||":
+                l_s, _, pc = self.encode_expr(
+                    e["left"], env, pc, check_obligations, "bool", mutate_env=mutate_env
+                )
+                r_env = dict(env)
+                r_s, _, r_pc = self.encode_expr(
+                    e["right"], r_env, self.and_bool(pc, f"(not {l_s})"), check_obligations, "bool", mutate_env=mutate_env
+                )
+                if mutate_env:
+                    env_merged, _ = self._merge_envs(f"(not {l_s})", r_env, r_pc, env, self.and_bool(pc, l_s), set(env.keys()))
+                    env.update(env_merged)
+                return f"(or {l_s} {r_s})", "bool", pc
+
+            l_s, l_ty, pc = self.encode_expr(
+                e["left"], env, pc, check_obligations, mutate_env=mutate_env
+            )
+            r_s, r_ty, pc = self.encode_expr(
+                e["right"], env, pc, check_obligations,
+                expected_ty=l_ty if is_int_type(l_ty) else None,
+                mutate_env=mutate_env,
+            )
+            if l_ty == "integer literal" and is_int_type(r_ty):
+                l_ty = r_ty
+            elif r_ty == "integer literal" and is_int_type(l_ty):
+                r_ty = l_ty
+            res_ty = l_ty if is_int_type(l_ty) else (r_ty if is_int_type(r_ty) else (expected_ty or "i32"))
+
+            if op == "==":
+                return f"(= {l_s} {r_s})", "bool", pc
+            if op == "!=":
+                return f"(not (= {l_s} {r_s}))", "bool", pc
+            if op in ("<", "<=", ">", ">="):
+                return f"({op} {l_s} {r_s})", "bool", pc
+            if op == "+":
+                res = f"(+ {l_s} {r_s})"
+                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
+                    lo, hi = INT_RANGES[res_ty]
+                    pc = self.check_assert(
+                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
+                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
+                    )
+                return res, res_ty, pc
+            if op == "-":
+                if is_unsigned_type(res_ty) and not self.check_overflow:
+                    modulus = 1 << INT_BITS[res_ty]
+                    return f"(ite (>= {l_s} {r_s}) (- {l_s} {r_s}) (+ (- {l_s} {r_s}) {modulus}))", res_ty, pc
+                res = f"(- {l_s} {r_s})"
+                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
+                    lo, hi = INT_RANGES[res_ty]
+                    pc = self.check_assert(
+                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
+                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
+                    )
+                return res, res_ty, pc
+            if op == "*":
+                res = f"(* {l_s} {r_s})"
+                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
+                    lo, hi = INT_RANGES[res_ty]
+                    pc = self.check_assert(
+                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
+                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
+                    )
+                return res, res_ty, pc
+            if op in ("/", "%"):
+                if check_obligations:
+                    pc = self.check_assert(
+                        f"(not (= {r_s} 0))",
+                        pc, env,
+                        f"possible division by zero in `{format_expr(e)}`",
+                        e["line"], e["column"],
+                    )
+                if op == "/":
+                    if is_unsigned_type(res_ty):
+                        return f"(div {l_s} {r_s})", res_ty, pc
+                    return f"(ite (>= {l_s} 0) (div {l_s} {r_s}) (- (div (- {l_s}) {r_s})))", res_ty, pc
+                if is_unsigned_type(res_ty):
+                    return f"(mod {l_s} {r_s})", res_ty, pc
+                return f"(ite (>= {l_s} 0) (mod {l_s} {r_s}) (- (mod (- {l_s}) {r_s})))", res_ty, pc
+            if op in ("&", "|", "^", "<<", ">>"):
+                ty = e.get("op_type") or res_ty
+                bits = INT_BITS.get(ty, 64)
+                lbv = f"((_ int2bv {bits}) {l_s})"
+                rbv = f"((_ int2bv {bits}) {r_s})"
+                bv_op = {
+                    "&": "bvand",
+                    "|": "bvor",
+                    "^": "bvxor",
+                    "<<": "bvshl",
+                    ">>": "bvlshr" if is_unsigned_type(ty) else "bvashr",
+                }[op]
+                bv = f"({bv_op} {lbv} {rbv})"
+                if is_unsigned_type(ty):
+                    return f"(bv2nat {bv})", ty, pc
+                half = 1 << (bits - 1)
+                mod = 1 << bits
+                return f"(ite (>= (bv2nat {bv}) {half}) (- (bv2nat {bv}) {mod}) (bv2nat {bv}))", ty, pc
+            return self.fresh("bin", res_ty), res_ty, pc
+        if k == "field_access":
+            obj = e["object"]
+            fname = e["field"]
+            if obj["kind"] == "ident" and obj["name"] not in env:
+                tdecl = self.index.lookup_type(obj["name"])
+                if tdecl and tdecl["kind"] == "enum":
+                    ty = obj["name"]
+                    sname = self.ensure_sort(ty)
+                    return f"{sname}__{smt_ident(fname)}", ty, pc
+            obj_s, obj_ty, pc = self.encode_expr(obj, env, pc, check_obligations, mutate_env=mutate_env)
+            val_s, val_ty = self._field_access_smt(obj_s, obj_ty, fname)
+            return val_s, val_ty, pc
+        if k == "struct_literal":
+            ty = e["type"]
+            sname = self.ensure_sort(ty)
+            fields = self.index.struct_fields(ty)
+            inits = {fi["name"]: fi["value"] for fi in e["fields"]}
+            args = []
+            for fn, ft in fields:
+                if fn in inits:
+                    fs, _, pc = self.encode_expr(
+                        inits[fn], env, pc, check_obligations, expected_ty=ft, mutate_env=mutate_env
+                    )
+                else:
+                    fs = self.fresh(f"undef_{fn}", ft)
+                args.append(fs)
+            ctor = f"mk_{sname}"
+            val = f"({ctor} {' '.join(args)})" if args else ctor
+            decl = self.index.lookup_type(ty)
+            if check_obligations and decl and decl.get("invariants"):
+                sym = self.fresh("lit", ty)
+                self.z3.send(f"(assert (= {sym} {val}))")
+                inv_env = {"self": (sym, ty)}
+                for inv in decl["invariants"]:
+                    inv_smt, _, pc = self.encode_expr(inv, inv_env, pc, check_obligations=False)
+                    pc = self.check_assert(
+                        inv_smt, pc, env,
+                        f"struct invariant `{format_expr(inv)}` of `{decl['name']}`",
+                        e["line"], e["column"],
+                    )
+                return sym, ty, pc
+            return val, ty, pc
+        if k == "enum_constructor":
+            ty = e["enum"]
+            vname = e["variant"]
+            sname = self.ensure_sort(ty)
+            variants = dict(self.index.enum_variants(ty))
+            vfields = variants.get(vname, [])
+            inits = {fi["name"]: fi["value"] for fi in e["fields"]}
+            args = []
+            for fn, ft in vfields:
+                if fn in inits:
+                    fs, _, pc = self.encode_expr(
+                        inits[fn], env, pc, check_obligations, expected_ty=ft, mutate_env=mutate_env
+                    )
+                else:
+                    fs = self.fresh(f"undef_{fn}", ft)
+                args.append(fs)
+            vc = f"{sname}__{smt_ident(vname)}"
+            val = f"({vc} {' '.join(args)})" if args else vc
+            return val, ty, pc
+        if k == "call":
+            return self.encode_call(e, env, pc, check_obligations, mutate_env=mutate_env)
+        return self.fresh("expr", expected_ty or "Int"), (expected_ty or "unknown"), pc
+
+    def encode_call(
+        self,
+        e: dict[str, Any],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool,
+        mutate_env: bool,
+    ) -> tuple[str, str, str]:
+        """Encode a call expression. Returns (ret_smt, ret_ty, new_pc)."""
+        callee = e["callee"]
+        args = e["args"]
+
+        # Built-in functions: assert, print, drop, forget, bitcast
+        if callee["kind"] == "ident":
+            cname = callee["name"]
+            if cname == "assert" and len(args) == 1:
+                cond_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, "bool", mutate_env=mutate_env)
+                if check_obligations:
+                    pc = self.check_assert(
+                        cond_s, pc, env,
+                        f"assertion `{format_expr(args[0])}`",
+                        e["line"], e["column"],
+                    )
+                return "0", "void", pc
+            if cname in ("print", "drop") or e.get("is_forget"):
+                for a in args:
+                    _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
+                return "0", "void", pc
+            if e.get("is_bitcast"):
+                for a in args:
+                    _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
+                return self.fresh("bitcast", "Int"), "unknown", pc
+
+            fn, mapping = self.index.lookup_function(cname)
+            if fn:
+                return self._apply_function_call(
+                    e, fn, mapping, None, None, args, env, pc, check_obligations, mutate_env, cname
+                )
+            arg_vals = []
+            for a in args:
+                a_s, a_ty, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
+                arg_vals.append((a_s, a_ty))
+            return self._call_uninterpreted(cname, arg_vals, "Int"), "unknown", pc
+
+        if callee["kind"] == "field_access":
+            recv = callee["object"]
+            member = callee["field"]
+
+            # C.* calls
+            if recv["kind"] == "ident" and recv["name"] == "C" and "C" not in env:
+                c_args: list[tuple[str, str]] = []
+                for a in args:
+                    a_s, a_ty, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
+                    c_args.append((a_s, a_ty))
+                if member in ("malloc", "realloc"):
+                    p = self.fresh("c_ptr", "RawPtr")
+                    # C17 malloc/realloc return pointers suitably aligned for fundamental alignment (>= 8).
+                    pc = self.and_bool(pc, f"(= (mod (Ptr__addr {p}) 8) 0)")
+                    return p, "RawPtr", pc
+                if member == "aligned_alloc":
+                    p = self.fresh("c_ptr", "RawPtr")
+                    if c_args:
+                        align_s = c_args[0][0]
+                        pc = self.and_bool(pc, f"(=> (> {align_s} 0) (= (mod (Ptr__addr {p}) {align_s}) 0))")
+                    return p, "RawPtr", pc
+                return "0", "void", pc
+
+            # Effect operation: `Effect.op(...)`
+            if recv["kind"] == "ident" and recv["name"] not in env and recv["name"] in self.index.effects_by_name:
+                eff = self.index.effects_by_name[recv["name"]]
+                op_decl = next((op for op in eff["operations"] if op["name"] == member), None)
+                if op_decl:
+                    return self._apply_function_call(
+                        e, op_decl, {}, None, None, args, env, pc, check_obligations, mutate_env,
+                        f"{eff['name']}.{member}",
+                    )
+
+            # Type method: `Type.method(...)`
+            if recv["kind"] == "ident" and recv["name"] not in env:
+                tname = recv["name"]
+                tdecl = self.index.lookup_type(tname)
+                if tdecl:
+                    if tdecl.get("intrinsic") in ("rawptr", "ptr"):
+                        return self._encode_ptr_type_method(tname, member, args, env, pc, check_obligations)
+                    m, mapping = self.index.lookup_method(tname, member)
+                    if m:
+                        return self._apply_function_call(
+                            e, m, mapping, None, None, args, env, pc, check_obligations, mutate_env,
+                            f"{tname}.{member}",
+                        )
+
+            # Instance method: `recv.method(...)`
+            recv_s, recv_ty, pc = self.encode_expr(recv, env, pc, check_obligations, mutate_env=mutate_env)
+            if self.is_ptr_type(recv_ty):
+                return self._encode_ptr_instance_method(recv_s, recv_ty, member, args, env, pc, check_obligations)
+            if member == "eq" and (is_int_type(recv_ty) or recv_ty == "bool") and len(args) == 1:
+                other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, expected_ty=recv_ty, mutate_env=mutate_env)
+                return f"(= {recv_s} {other_s})", "bool", pc
+            m, mapping = self.index.lookup_method(recv_ty, member)
+            if m:
+                if m.get("intrinsic") == "derive_eq" and len(args) == 1:
+                    other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, expected_ty=recv_ty, mutate_env=mutate_env)
+                    return f"(= {recv_s} {other_s})", "bool", pc
+                return self._apply_function_call(
+                    e, m, mapping, recv, (recv_s, recv_ty), args, env, pc, check_obligations, mutate_env,
+                    f"{recv_ty}.{member}",
+                )
+            # Interface method on a type parameter `T` (e.g. `self.alloc.alloc(...)`)
+            if recv_ty in self.type_params:
+                im = self._lookup_type_param_method(recv_ty, member)
+                if im:
+                    return self._apply_function_call(
+                        e, im, {"Self": recv_ty}, recv, (recv_s, recv_ty), args, env, pc, check_obligations, mutate_env,
+                        f"{recv_ty}.{member}",
+                    )
+
+            arg_vals = [(recv_s, recv_ty)]
+            for a in args:
+                a_s, a_ty, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
+                arg_vals.append((a_s, a_ty))
+            return self._call_uninterpreted(f"{recv_ty}_{member}", arg_vals, "Int"), "unknown", pc
+
+        return self.fresh("call", "Int"), "unknown", pc
+
+    def _lookup_type_param_method(self, tp_name: str, method_name: str) -> dict[str, Any] | None:
+        all_tps = list(self.func.get("type_params", []))
+        if self.owner_type:
+            all_tps += list(self.owner_type.get("type_params", []))
+        for tp in all_tps:
+            if tp["name"] == tp_name:
+                for iname in tp.get("interfaces", []):
+                    iface = self.index.interfaces_by_name.get(iname)
+                    if iface:
+                        for m in iface["methods"]:
+                            if m["name"] == method_name:
+                                return m
+        return None
+
+    def _encode_ptr_type_method(
+        self,
+        tname: str,
+        member: str,
+        args: list[dict[str, Any]],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool,
+    ) -> tuple[str, str, str]:
+        if member == "null":
+            return "Ptr__null", tname, pc
+        if member == "from_raw" and len(args) == 1:
+            a_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations)
+            return a_s, tname, pc
+        for a in args:
+            _, _, pc = self.encode_expr(a, env, pc, check_obligations)
+        if member == "from_addr":
+            return self.fresh("ptr_addr", tname), tname, pc
+        return "0", "void", pc
+
+    def _encode_ptr_instance_method(
+        self,
+        recv_s: str,
+        recv_ty: str,
+        member: str,
+        args: list[dict[str, Any]],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool,
+    ) -> tuple[str, str, str]:
+        if member == "is_null":
+            return f"(Ptr__is_null {recv_s})", "bool", pc
+        if member == "to_raw":
+            return recv_s, "RawPtr", pc
+        if member == "eq" and len(args) == 1:
+            other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations)
+            return f"(= {recv_s} {other_s})", "bool", pc
+        if member == "addr":
+            return f"(Ptr__addr {recv_s})", "usize", pc
+        if member == "elem_size":
+            return f"(Ptr__elem_size {recv_s})", "usize", pc
+        if member == "elem_align":
+            return f"(Ptr__elem_align {recv_s})", "usize", pc
+        for a in args:
+            _, _, pc = self.encode_expr(a, env, pc, check_obligations)
+        if member == "read":
+            _, targs = split_generic_type(recv_ty)
+            elem_ty = targs[0] if targs else "Int"
+            res = self.fresh("ptr_read", elem_ty)
+            pc = self.assume_type_constraints(res, elem_ty, pc, assume_inv=True)
+            return res, elem_ty, pc
+        if member == "read_u8":
+            res = self.fresh("ptr_u8", "u8")
+            pc = self.assume_type_constraints(res, "u8", pc, assume_inv=False)
+            return res, "u8", pc
+        if member == "add":
+            return self.fresh("ptr_add", recv_ty), recv_ty, pc
+        return "0", "void", pc
+
+    def _apply_function_call(
+        self,
+        call_expr: dict[str, Any],
+        callee_fn: dict[str, Any],
+        mapping: dict[str, str],
+        recv_expr: dict[str, Any] | None,
+        recv_val: tuple[str, str] | None,
+        args: list[dict[str, Any]],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool,
+        mutate_env: bool,
+        display_name: str,
+    ) -> tuple[str, str, str]:
+        params = callee_fn.get("params", [])
+        arg_vals: list[tuple[str, str]] = []
+        for i, a in enumerate(args):
+            exp = subst_type_name(params[i]["type"], mapping) if i < len(params) else None
+            a_s, a_ty, pc = self.encode_expr(a, env, pc, check_obligations, expected_ty=exp, mutate_env=mutate_env)
+            if exp and a_ty == "integer literal":
+                a_ty = exp
+            arg_vals.append((a_s, a_ty))
+
+        # Pre-call environment for checking `requires` and binding `old(...)`.
+        pre_env: dict[str, tuple[str, str]] = {}
+        if recv_val is not None:
+            pre_env["self"] = recv_val
+        for i, p in enumerate(params):
+            if i < len(arg_vals):
+                pre_env[p["name"]] = arg_vals[i]
+
+        # 1. Check callee's `requires`.
+        if check_obligations:
+            for req in callee_fn.get("requires", []):
+                req_smt, _, pc = self.encode_expr(req, pre_env, pc, check_obligations=False)
+                pc = self.check_assert(
+                    req_smt, pc, env,
+                    f"precondition `{format_expr(req)}` of `{display_name}`",
+                    call_expr["line"], call_expr["column"],
+                )
+
+        ret_ty = self.index.normalize_type(subst_type_name(callee_fn.get("return_type", "void"), mapping))
+
+        # 2. If pure single-return function, inline directly (unless recursive).
+        single_ret = self._single_return_expr(callee_fn)
+        inline_key = f"{display_name}#{callee_fn.get('line', 0)}"
+        if single_ret is not None and inline_key not in self.pure_inlining_stack:
+            self.pure_inlining_stack.add(inline_key)
+            val_s, _, pc = self.encode_expr(single_ret, pre_env, pc, check_obligations=False, expected_ty=ret_ty)
+            self.pure_inlining_stack.remove(inline_key)
+            if ret_ty != "void":
+                # Also assume any declared `ensures` on the inlined result.
+                post_env = dict(pre_env)
+                if callee_fn.get("return_name"):
+                    post_env[callee_fn["return_name"]] = (val_s, ret_ty)
+                saved_old = self.old_env
+                self.old_env = pre_env
+                for ens in callee_fn.get("ensures", []):
+                    ens_smt, _, pc = self.encode_expr(ens, post_env, pc, check_obligations=False)
+                    pc = self.and_bool(pc, ens_smt)
+                self.old_env = saved_old
+            return val_s, ret_ty, pc
+
+        # 3. Havoc mutated `&!self` and `&!T` arguments when in statement context.
+        post_env = dict(pre_env)
+        if mutate_env:
+            if callee_fn.get("self_mut") and recv_expr is not None and recv_val is not None:
+                lv = self._extract_lvalue_chain(recv_expr)
+                if lv is not None and lv[0] in env:
+                    root, chain = lv
+                    new_self = self.fresh(f"{root}_mut", recv_val[1])
+                    pc = self.assume_type_constraints(new_self, recv_val[1], pc, assume_inv=True)
+                    root_s, root_ty = env[root]
+                    updated_root = self._update_field_chain(root_s, root_ty, chain, new_self)
+                    env[root] = (updated_root, root_ty)
+                    post_env["self"] = (new_self, recv_val[1])
+            for i, p in enumerate(params):
+                if p.get("is_mut") and i < len(args):
+                    lv = self._extract_lvalue_chain(args[i])
+                    if lv is not None and lv[0] in env:
+                        root, chain = lv
+                        pty = arg_vals[i][1]
+                        new_arg = self.fresh(f"{p['name']}_mut", pty)
+                        pc = self.assume_type_constraints(new_arg, pty, pc, assume_inv=True)
+                        root_s, root_ty = env[root]
+                        updated_root = self._update_field_chain(root_s, root_ty, chain, new_arg)
+                        env[root] = (updated_root, root_ty)
+                        post_env[p["name"]] = (new_arg, pty)
+
+        # 4. Produce return value (uninterpreted if pure, fresh havoc if mutating/effectful).
+        is_pure = (
+            not callee_fn.get("self_mut")
+            and not any(p.get("is_mut") for p in params)
+            and not callee_fn.get("effects")
+            and not callee_fn.get("is_unsafe")
+        )
+        if ret_ty == "void":
+            ret_s = "0"
+        elif is_pure:
+            all_args = ([recv_val] if recv_val is not None else []) + arg_vals
+            ret_s = self._call_uninterpreted(display_name, all_args, ret_ty)
+            pc = self.assume_type_constraints(ret_s, ret_ty, pc, assume_inv=True)
+        else:
+            ret_s = self.fresh(f"ret_{callee_fn['name']}", ret_ty)
+            pc = self.assume_type_constraints(ret_s, ret_ty, pc, assume_inv=True)
+
+        # 5. Assume callee's `ensures` clauses.
+        if callee_fn.get("ensures"):
+            if ret_ty != "void" and callee_fn.get("return_name"):
+                post_env[callee_fn["return_name"]] = (ret_s, ret_ty)
+            saved_old = self.old_env
+            self.old_env = pre_env
+            for ens in callee_fn["ensures"]:
+                ens_smt, _, pc = self.encode_expr(ens, post_env, pc, check_obligations=False)
+                pc = self.and_bool(pc, ens_smt)
+            self.old_env = saved_old
+
+        return ret_s, ret_ty, pc
+
+    def _collect_mutated_roots(
+        self,
+        stmts: list[dict[str, Any]],
+        env: dict[str, tuple[str, str]],
+    ) -> set[str]:
+        mutated: set[str] = set()
+        for s in stmts:
+            k = s["kind"]
+            if k == "assign":
+                lv = self._extract_lvalue_chain(s["lhs"])
+                if lv:
+                    mutated.add(lv[0])
+            elif k == "expr":
+                self._collect_mutated_in_expr(s["expr"], env, mutated)
+            elif k in ("let", "var"):
+                self._collect_mutated_in_expr(s["initializer"], env, mutated)
+            elif k == "return" and s["expr"]:
+                self._collect_mutated_in_expr(s["expr"], env, mutated)
+            elif k == "if":
+                self._collect_mutated_in_expr(s["condition"], env, mutated)
+                mutated |= self._collect_mutated_roots(s["then"], env)
+                mutated |= self._collect_mutated_roots(s["else"], env)
+            elif k == "while":
+                self._collect_mutated_in_expr(s["condition"], env, mutated)
+                mutated |= self._collect_mutated_roots(s["body"], env)
+            elif k == "match":
+                self._collect_mutated_in_expr(s["subject"], env, mutated)
+                for arm in s["arms"]:
+                    mutated |= self._collect_mutated_roots(arm["body"], env)
+            elif k == "with":
+                for h in s["handlers"]:
+                    mutated.add(h["binding"])
+                for bb in s.get("borrows", []):
+                    if bb.get("is_mut"):
+                        lv = self._extract_lvalue_chain(bb["target"])
+                        if lv:
+                            mutated.add(lv[0])
+                mutated |= self._collect_mutated_roots(s["body"], env)
+        return mutated
+
+    def _collect_mutated_in_expr(
+        self,
+        e: dict[str, Any] | None,
+        env: dict[str, tuple[str, str]],
+        out: set[str],
+    ) -> None:
+        if not e:
+            return
+        k = e["kind"]
+        if k == "call":
+            callee = e["callee"]
+            fn_decl: dict[str, Any] | None = None
+            if callee["kind"] == "field_access":
+                recv = callee["object"]
+                member = callee["field"]
+                lv = self._extract_lvalue_chain(recv)
+                if lv and lv[0] in env:
+                    _, recv_ty = self._eval_lvalue_type(env, lv[0], lv[1])
+                    m, _ = self.index.lookup_method(recv_ty, member)
+                    if not m and recv_ty in self.type_params:
+                        m = self._lookup_type_param_method(recv_ty, member)
+                    fn_decl = m
+                    if m is None or m.get("self_mut"):
+                        out.add(lv[0])
+                elif recv["kind"] == "ident" and recv["name"] not in env:
+                    m, _ = self.index.lookup_method(recv["name"], member)
+                    fn_decl = m
+                self._collect_mutated_in_expr(recv, env, out)
+            elif callee["kind"] == "ident":
+                fn_decl, _ = self.index.lookup_function(callee["name"])
+            params = fn_decl.get("params", []) if fn_decl else []
+            for i, a in enumerate(e["args"]):
+                lv = self._extract_lvalue_chain(a)
+                if lv and (fn_decl is None or (i < len(params) and params[i].get("is_mut"))):
+                    out.add(lv[0])
+                self._collect_mutated_in_expr(a, env, out)
+        elif k == "binary":
+            self._collect_mutated_in_expr(e["left"], env, out)
+            self._collect_mutated_in_expr(e["right"], env, out)
+        elif k in ("unary", "cast", "old"):
+            self._collect_mutated_in_expr(e["operand"], env, out)
+        elif k == "field_access":
+            self._collect_mutated_in_expr(e["object"], env, out)
+        elif k in ("struct_literal", "enum_constructor"):
+            for f in e["fields"]:
+                self._collect_mutated_in_expr(f["value"], env, out)
+
+    def _merge_envs(
+        self,
+        cond: str,
+        env_t: dict[str, tuple[str, str]],
+        pc_t: str,
+        env_e: dict[str, tuple[str, str]],
+        pc_e: str,
+        outer_keys: set[str],
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        if pc_t == "false" and pc_e == "false":
+            return dict(env_t), "false"
+        if pc_t == "false":
+            return {k: env_e[k] for k in outer_keys if k in env_e}, pc_e
+        if pc_e == "false":
+            return {k: env_t[k] for k in outer_keys if k in env_t}, pc_t
+
+        merged: dict[str, tuple[str, str]] = {}
+        for k in outer_keys:
+            if k not in env_t or k not in env_e:
+                continue
+            st, ty = env_t[k]
+            se, _ = env_e[k]
+            if st == se:
+                merged[k] = (st, ty)
+            else:
+                j = self.fresh(f"{k}_phi", ty)
+                self.z3.send(f"(assert (= {j} (ite {cond} {st} {se})))")
+                merged[k] = (j, ty)
+        return merged, self.or_bool(pc_t, pc_e)
+
+    def _check_exit_contracts(
+        self,
+        ret_val: tuple[str, str] | None,
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        line: int,
+        column: int,
+    ) -> str:
+        if pc == "false":
+            return pc
+        # 1. Struct invariant on `&!self` method exit.
+        if self.func.get("self_mut") and self.owner_type and self.owner_type.get("invariants"):
+            for inv in self.owner_type["invariants"]:
+                inv_smt, _, pc = self.encode_expr(inv, env, pc, check_obligations=False)
+                pc = self.check_assert(
+                    inv_smt, pc, env,
+                    f"struct invariant `{format_expr(inv)}` of `{self.owner_type['name']}` on exit",
+                    line, column,
+                )
+        # 2. Function `ensures`.
+        ens_env = dict(env)
+        if ret_val is not None and self.func.get("return_name"):
+            ens_env[self.func["return_name"]] = ret_val
+        for ens in self.func.get("ensures", []):
+            ens_smt, _, pc = self.encode_expr(ens, ens_env, pc, check_obligations=False)
+            pc = self.check_assert(
+                ens_smt, pc, ens_env,
+                f"postcondition `{format_expr(ens)}`",
+                line, column,
+            )
+        return pc
+
+    def walk_block(
+        self,
+        stmts: list[dict[str, Any]],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        outer_keys = set(env.keys())
+        saved_shadowed: dict[str, tuple[str, str]] = {}
+        local_defined: set[str] = set()
+
+        for s in stmts:
+            if pc == "false":
+                break
+            k = s["kind"]
+            if k in ("let", "var"):
+                name = s["name"]
+                ann_ty = s.get("type")
+                init = s["initializer"]
+                val_s, val_ty, pc = self.encode_expr(
+                    init, env, pc, True, expected_ty=ann_ty, mutate_env=True
+                )
+                final_ty = ann_ty or (val_ty if val_ty != "integer literal" else "i32")
+                sym = self.fresh(name, final_ty)
+                self.z3.send(f"(assert (= {sym} {val_s}))")
+                if name in outer_keys and name not in local_defined:
+                    saved_shadowed[name] = env[name]
+                local_defined.add(name)
+                env[name] = (sym, final_ty)
+            elif k == "assign":
+                rhs = s["rhs"]
+                lv = self._extract_lvalue_chain(s["lhs"])
+                if lv is None or lv[0] not in env:
+                    _, _, pc = self.encode_expr(rhs, env, pc, True, mutate_env=True)
+                    continue
+                root, chain = lv
+                _, target_ty = self._eval_lvalue_type(env, root, chain)
+                rhs_s, _, pc = self.encode_expr(
+                    rhs, env, pc, True, expected_ty=target_ty, mutate_env=True
+                )
+                root_s, root_ty = env[root]
+                new_root = self._update_field_chain(root_s, root_ty, chain, rhs_s)
+                sym = self.fresh(root, root_ty)
+                self.z3.send(f"(assert (= {sym} {new_root}))")
+                env[root] = (sym, root_ty)
+            elif k == "expr":
+                expr = s["expr"]
+                _, _, pc = self.encode_expr(expr, env, pc, True, mutate_env=True)
+            elif k == "return":
+                ret_expr = s.get("expr")
+                ret_val: tuple[str, str] | None = None
+                if ret_expr is not None:
+                    rty = self.func.get("return_type", "void")
+                    val_s, val_ty, pc = self.encode_expr(
+                        ret_expr, env, pc, True, expected_ty=rty, mutate_env=True
+                    )
+                    final_rty = rty if rty != "void" else val_ty
+                    rsym = self.fresh("ret", final_rty)
+                    self.z3.send(f"(assert (= {rsym} {val_s}))")
+                    ret_val = (rsym, final_rty)
+                self._check_exit_contracts(ret_val, env, pc, s["line"], s["column"])
+                pc = "false"
+            elif k == "if":
+                cond_s, _, pc = self.encode_expr(s["condition"], env, pc, True, "bool", mutate_env=True)
+                pc_t_in = self.and_bool(pc, cond_s)
+                pc_e_in = self.and_bool(pc, f"(not {cond_s})")
+                env_t, pc_t = self.walk_block(s["then"], dict(env), pc_t_in)
+                env_e, pc_e = self.walk_block(s["else"], dict(env), pc_e_in)
+                env, pc = self._merge_envs(cond_s, env_t, pc_t, env_e, pc_e, set(env.keys()))
+            elif k == "while":
+                env, pc = self._walk_while(s, env, pc)
+            elif k == "continue":
+                if self.loop_stack:
+                    linfo = self.loop_stack[-1]
+                    for inv in linfo["invariants"]:
+                        inv_smt, _, pc = self.encode_expr(inv, env, pc, check_obligations=False)
+                        pc = self.check_assert(
+                            inv_smt, pc, env,
+                            f"loop invariant `{format_expr(inv)}` preserved at continue",
+                            s["line"], s["column"],
+                        )
+                pc = "false"
+            elif k == "break":
+                if self.loop_stack:
+                    self.loop_stack[-1]["breaks"].append((pc, dict(env)))
+                pc = "false"
+            elif k == "match":
+                env, pc = self._walk_match(s, env, pc)
+            elif k == "with":
+                borrows = s.get("borrows", [])
+                with_env = dict(env)
+                mut_targets: list[tuple[str, str, list[str]]] = []
+                for bb in borrows:
+                    bname = bb["name"]
+                    bty = bb.get("type") or "unknown"
+                    t_s, t_ty, pc = self.encode_expr(
+                        bb["target"], with_env, pc, True, expected_ty=bty if bty != "unknown" else None,
+                        mutate_env=True,
+                    )
+                    final_ty = bty if bty != "unknown" else t_ty
+                    with_env[bname] = (t_s, final_ty)
+                    if bb.get("is_mut"):
+                        lv = self._extract_lvalue_chain(bb["target"])
+                        if lv is not None and lv[0] in env:
+                            mut_targets.append((bname, lv[0], lv[1]))
+                post_env, pc = self.walk_block(s["body"], with_env, pc)
+                # Write back any mutated `with` borrows into their target lvalues.
+                for bname, root, chain in mut_targets:
+                    if bname in post_env and root in env:
+                        new_val, _ = post_env[bname]
+                        root_s, root_ty = env[root]
+                        updated = self._update_field_chain(root_s, root_ty, chain, new_val)
+                        sym = self.fresh(f"{root}_post_borrow", root_ty)
+                        self.z3.send(f"(assert (= {sym} {updated}))")
+                        env[root] = (sym, root_ty)
+                # Propagate outer mutations and conservatively havoc any handlers on exit.
+                for k_out in list(env.keys()):
+                    if k_out in post_env and all(k_out != b["name"] for b in borrows):
+                        env[k_out] = post_env[k_out]
+                for h in s["handlers"]:
+                    bname = h["binding"]
+                    if bname in env:
+                        _, bty = env[bname]
+                        fresh_h = self.fresh(f"{bname}_post_with", bty)
+                        pc = self.assume_type_constraints(fresh_h, bty, pc, assume_inv=True)
+                        env[bname] = (fresh_h, bty)
+
+        # Restore outer scope: drop locals created in this block and restore shadowed outer bindings.
+        out_env: dict[str, tuple[str, str]] = {}
+        for k in outer_keys:
+            if k in saved_shadowed:
+                out_env[k] = saved_shadowed[k]
+            elif k in env:
+                out_env[k] = env[k]
+        return out_env, pc
+
+    def _walk_while(
+        self,
+        s: dict[str, Any],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        invs = s.get("invariants", [])
+        # 1. Check loop invariants hold on entry.
+        for inv in invs:
+            inv_smt, _, pc = self.encode_expr(inv, env, pc, check_obligations=False)
+            pc = self.check_assert(
+                inv_smt, pc, env,
+                f"loop invariant `{format_expr(inv)}` on entry",
+                inv["line"], inv["column"],
+            )
+
+        # 2. Havoc all variables mutated in the loop (except pure locals created inside).
+        mutated = self._collect_mutated_roots(s["body"], env)
+        loop_env = dict(env)
+        for name in sorted(mutated):
+            if name in loop_env:
+                _, ty = loop_env[name]
+                sym = self.fresh(f"{name}_loop", ty)
+                pc = self.assume_type_constraints(sym, ty, pc, assume_inv=True)
+                loop_env[name] = (sym, ty)
+
+        # 3. Assume loop invariants at the loop head.
+        loop_pc = pc
+        for inv in invs:
+            inv_smt, _, loop_pc = self.encode_expr(inv, loop_env, loop_pc, check_obligations=False)
+            loop_pc = self.and_bool(loop_pc, inv_smt)
+
+        cond_s, _, loop_pc = self.encode_expr(s["condition"], loop_env, loop_pc, True, "bool")
+
+        # 4. Verify the loop body preserves invariants.
+        linfo: dict[str, Any] = {"invariants": invs, "breaks": []}
+        self.loop_stack.append(linfo)
+        body_env, body_pc = self.walk_block(s["body"], dict(loop_env), self.and_bool(loop_pc, cond_s))
+        self.loop_stack.pop()
+
+        if body_pc != "false":
+            for inv in invs:
+                inv_smt, _, body_pc = self.encode_expr(inv, body_env, body_pc, check_obligations=False)
+                body_pc = self.check_assert(
+                    inv_smt, body_pc, body_env,
+                    f"loop invariant `{format_expr(inv)}` preserved by loop",
+                    inv["line"], inv["column"],
+                )
+
+        # 5. Exit state: loop condition false, merged with any `break` states.
+        exit_pc = self.and_bool(loop_pc, f"(not {cond_s})")
+        exit_env = dict(loop_env)
+        for brk_pc, brk_env in linfo["breaks"]:
+            exit_env, exit_pc = self._merge_envs(
+                brk_pc, brk_env, brk_pc, exit_env, exit_pc, set(env.keys())
+            )
+        return exit_env, exit_pc
+
+    def _walk_match(
+        self,
+        s: dict[str, Any],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        subj_expr = s["subject"]
+        subj_s, subj_ty, pc = self.encode_expr(subj_expr, env, pc, True, mutate_env=True)
+
+        decl = self.index.lookup_type(subj_ty)
+        sname = self.ensure_sort(subj_ty)
+        outer_keys = set(env.keys())
+
+        if decl and decl["kind"] == "struct":
+            # Single-arm struct destructuring.
+            arm = s["arms"][0]
+            arm_env = dict(env)
+            fields = dict(self.index.struct_fields(subj_ty))
+            for b in arm["bindings"]:
+                fn = b["field"]
+                bn = b["binding"] or fn
+                ft = fields.get(fn, "Int")
+                acc = f"({sname}__{smt_ident(fn)} {subj_s})"
+                arm_env[bn] = (acc, ft)
+            out_env, out_pc = self.walk_block(arm["body"], arm_env, pc)
+            return {k: out_env[k] for k in outer_keys if k in out_env}, out_pc
+
+        # Enum match.
+        variants = dict(self.index.enum_variants(subj_ty)) if decl else {}
+        arm_results: list[tuple[str, dict[str, tuple[str, str]], str]] = []
+        covered: list[str] = []
+
+        for arm in s["arms"]:
+            vname = arm["variant"]
+            if vname == "_":
+                arm_guard = self.and_bool(pc, f"(not (or {' '.join(covered)}))") if covered else pc
+            else:
+                vc = f"{sname}__{smt_ident(vname)}"
+                is_var = f"((_ is {vc}) {subj_s})"
+                covered.append(is_var)
+                arm_guard = self.and_bool(pc, is_var)
+
+            arm_env = dict(env)
+            if vname != "_" and vname in variants:
+                vfields = dict(variants[vname])
+                vc = f"{sname}__{smt_ident(vname)}"
+                for b in arm["bindings"]:
+                    fn = b["field"]
+                    bn = b["binding"] or fn
+                    ft = vfields.get(fn, "Int")
+                    acc = f"({vc}__{smt_ident(fn)} {subj_s})"
+                    arm_env[bn] = (acc, ft)
+            res_env, res_pc = self.walk_block(arm["body"], arm_env, arm_guard)
+            arm_results.append((arm_guard, res_env, res_pc))
+
+        if not arm_results:
+            return env, pc
+
+        merged_env = arm_results[0][1]
+        merged_pc = arm_results[0][2]
+        for arm_guard, res_env, res_pc in arm_results[1:]:
+            merged_env, merged_pc = self._merge_envs(
+                arm_guard, res_env, res_pc, merged_env, merged_pc, outer_keys
+            )
+        return merged_env, merged_pc
+
+    def verify(self) -> tuple[FunctionResult, str]:
+        env: dict[str, tuple[str, str]] = {}
+        pc = "true"
+
+        if self.func.get("has_self") and self.self_type_name:
+            sym = self.fresh("self", self.self_type_name)
+            env["self"] = (sym, self.self_type_name)
+            pc = self.assume_type_constraints(sym, self.self_type_name, pc, assume_inv=True)
+
+        for p in self.func.get("params", []):
+            sym = self.fresh(p["name"], p["type"])
+            env[p["name"]] = (sym, p["type"])
+            pc = self.assume_type_constraints(sym, p["type"], pc, assume_inv=True)
+
+        for req in self.func.get("requires", []):
+            req_smt, _, pc = self.encode_expr(req, env, pc, check_obligations=False)
+            pc = self.and_bool(pc, req_smt)
+
+        self.old_env = dict(env)
+
+        body = self.func.get("body") or []
+        env, pc = self.walk_block(body, env, pc)
+
+        # Fallthrough exit for void functions.
+        if pc != "false" and self.func.get("return_type") == "void":
+            self._check_exit_contracts(None, env, pc, self.func["line"], self.func["column"])
+
+        smt_dump = "\n".join(self.z3.log) + "\n"
+        self.z3.close()
+
+        status = "proved"
+        for ob in self.obligations:
+            if ob.status == "failed":
+                status = "failed"
+                break
+            if ob.status == "unknown":
+                status = "unknown"
+
+        display = f"{self.owner_type['name']}.{self.func['name']}" if self.owner_type else self.func["name"]
+        return FunctionResult(display, self.path, self.func["line"], status, self.obligations), smt_dump
+
+
+def find_hc(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    script_dir = Path(__file__).resolve().parent
+    sibling = script_dir.parent / "hc" / "hc"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    found = shutil.which("hc")
+    if found:
+        return found
+    raise FileNotFoundError("could not locate 'hc' compiler; build it or pass --hc PATH")
+
+
+def find_z3(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    found = shutil.which("z3")
+    if found:
+        return found
+    raise FileNotFoundError("could not locate 'z3' SMT solver on PATH; install z3 or pass --z3 PATH")
+
+
+def verify_file(
+    input_file: str,
+    hc_path: str | None = None,
+    z3_path: str | None = None,
+    timeout_ms: int = 5000,
+    fn_filter: str | None = None,
+    verify_all: bool = False,
+    check_overflow: bool = False,
+    dump_smt_dir: str | None = None,
+) -> list[FunctionResult]:
+    hc = find_hc(hc_path)
+    z3 = find_z3(z3_path)
+
+    proc = subprocess.run(
+        [hc, "--dump-ir", input_file],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"hc --dump-ir failed with exit code {proc.returncode}")
+
+    ir = json.loads(proc.stdout)
+    index = ProgramIndex(ir)
+    entry_real = os.path.realpath(index.entry)
+
+    targets: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+
+    for f in ir["functions"]:
+        if f.get("is_instance") or f.get("intrinsic") or f.get("body") is None:
+            continue
+        fpath = os.path.realpath(f["path"]) if f.get("path") else entry_real
+        if not verify_all and fpath != entry_real:
+            continue
+        if fn_filter and f["name"] != fn_filter:
+            continue
+        targets.append((f, None))
+
+    for t in ir["types"]:
+        if t.get("generic") or t.get("intrinsic"):
+            continue
+        tpath = os.path.realpath(t["path"]) if t.get("path") else entry_real
+        if not verify_all and tpath != entry_real:
+            continue
+        for m in t["methods"]:
+            if m.get("intrinsic") or m.get("body") is None:
+                continue
+            qname = f"{t['name']}.{m['name']}"
+            if fn_filter and fn_filter not in (qname, m["name"]):
+                continue
+            targets.append((m, t))
+
+    if dump_smt_dir:
+        os.makedirs(dump_smt_dir, exist_ok=True)
+
+    results: list[FunctionResult] = []
+    for func, owner in targets:
+        verifier = FunctionVerifier(
+            index, func, owner, z3, timeout_ms, check_overflow=check_overflow
+        )
+        res, smt_dump = verifier.verify()
+        results.append(res)
+        if dump_smt_dir:
+            fname = smt_ident(res.name) + ".smt2"
+            with open(os.path.join(dump_smt_dir, fname), "w", encoding="utf-8") as fh:
+                fh.write(smt_dump)
+
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="hermit-verify",
+        description="Verify Hermit contracts (`invariant`, `requires`, `ensures`) using Z3.",
+    )
+    parser.add_argument("files", nargs="+", help="Hermit source file(s) (.hm) to verify")
+    parser.add_argument("--hc", dest="hc_path", default=None, help="Path to hc binary")
+    parser.add_argument("--z3", dest="z3_path", default=None, help="Path to z3 binary")
+    parser.add_argument("--timeout", type=int, default=5000, help="Z3 timeout per check in ms")
+    parser.add_argument("--fn", dest="fn_filter", default=None, help="Verify only this function or Type.method")
+    parser.add_argument("--all", dest="verify_all", action="store_true", help="Also verify imported modules")
+    parser.add_argument("--check-overflow", action="store_true", help="Assert no integer overflow on +, -, *")
+    parser.add_argument("--dump-smt", dest="dump_smt_dir", default=None, help="Write .smt2 queries to directory")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    args = parser.parse_args(argv)
+
+    results: list[FunctionResult] = []
+    try:
+        for fpath in args.files:
+            results.extend(
+                verify_file(
+                    fpath,
+                    hc_path=args.hc_path,
+                    z3_path=args.z3_path,
+                    timeout_ms=args.timeout,
+                    fn_filter=args.fn_filter,
+                    verify_all=args.verify_all,
+                    check_overflow=args.check_overflow,
+                    dump_smt_dir=args.dump_smt_dir,
+                )
+            )
+    except Exception as exc:
+        print(f"hermit-verify: error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        payload = [
+            {
+                "name": r.name,
+                "path": r.path,
+                "line": r.line,
+                "status": r.status,
+                "obligations": [
+                    {
+                        "status": ob.status,
+                        "message": ob.message,
+                        "path": ob.path,
+                        "line": ob.line,
+                        "column": ob.column,
+                        "counterexample": ob.counterexample,
+                    }
+                    for ob in r.obligations
+                ],
+            }
+            for r in results
+        ]
+        print(json.dumps(payload, indent=2))
+    else:
+        total_proved = 0
+        total_failed = 0
+        total_unknown = 0
+        for r in results:
+            for ob in r.obligations:
+                if ob.status == "proved":
+                    total_proved += 1
+                elif ob.status == "failed":
+                    total_failed += 1
+                    print(f"{ob.path}:{ob.line}:{ob.column}: error: cannot prove {ob.message} in `{r.name}`")
+                    if ob.counterexample:
+                        print("  counterexample:")
+                        for k, v in ob.counterexample.items():
+                            print(f"    {k} = {v}")
+                else:
+                    total_unknown += 1
+                    print(f"{ob.path}:{ob.line}:{ob.column}: warning: solver returned unknown for {ob.message} in `{r.name}`")
+        if total_failed == 0 and total_unknown == 0:
+            print(f"verified {len(results)} function(s), {total_proved} obligation(s) proved")
+        else:
+            print(
+                f"verification finished: {total_proved} proved, {total_failed} failed, {total_unknown} unknown",
+                file=sys.stderr,
+            )
+
+    return 0 if all(r.status == "proved" for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
