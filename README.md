@@ -17,18 +17,35 @@ verifiable code.
 
 ## Features
 
-- **Ownership and resource safety without GC or lifetimes.** Every type belongs
-  to one of three universes: `Free`, `Affine`, or `Linear`. Values move instead
-  of copying silently, and `Linear` resources must be explicitly consumed on
-  every execution path.
+- **Linear and affine ownership without GC.** Every type belongs to one of
+  three universes: `Free` (copyable), `Affine` (move-only, dropped once at
+  scope exit), or `Linear` (move-only, must be explicitly consumed on every
+  path). Moving values never copy silently, and `Linear` resources such as
+  heap `Memory` and `Vec<T, A>` cannot leak, double-free, or be used after
+  move.
+- **Lexical regions and zero-cost slices.** Scoped borrows (`with r = &xs`
+  for shared access, `with m = &!xs` for exclusive mutable access) introduce
+  compile-time region tags (`R: Region`, plus `Static` for program-long data
+  like string literals). Views such as `Slice<T, R>` (`Free`) and
+  `MutSlice<T, R>` (`Affine`) cannot outlive their `with` block or alias
+  mutably, giving memory-safe slices without a garbage collector or
+  lifetime-inference borrow checker. Regions are completely erased before
+  code generation.
 - **Typed effects.** Functions are pure by default and declare every effect
-  they use with `uses`. Callers supply handlers lexically with `with`, making
-  side effects visible in signatures and easy to test deterministically.
+  they use with `uses`. Callers supply handlers lexically with
+  `with Effect = handler { ... }` — unifying scoped effects and scoped
+  borrows around `with` — so side effects stay visible in signatures and are
+  easy to test deterministically.
 - **Generics with universe and interface bounds.** Structs, enums, and
-  functions can be generic, with type arguments inferred in expressions. Type
-  parameters accept any universe by default (or `: Affine` to drop and `: Free`
-  to copy), can be bounded by structural `interface` declarations, and every
-  generic declaration is checked once against its bounds.
+  functions can be generic over types and regions, with arguments inferred at
+  call sites. Type parameters accept any universe by default (or `: Affine`
+  to drop and `: Free` to copy), compose with structural `interface` bounds
+  (such as `Eq` and `Allocator`), and are checked once against their bounds.
+- **Explicit `unsafe` boundary and safe allocators.** Raw pointer arithmetic
+  and low-level intrinsics (`RawPtr`, `Ptr<T>`, `bitcast`) require
+  `import unsafe` and explicit `unsafe` call expressions. Memory allocation
+  goes through the safe `Allocator` interface and opaque `Linear` `Memory`
+  handle, so containers like `Vec<T, A>` own their allocator explicitly.
 
 ## Getting Started
 
@@ -57,8 +74,8 @@ hc -E hello.hm
 
 > [!NOTE]
 > This tour is an overview, not the whole language. For the normative,
-> complete reference — universes, effects, generics, interfaces, and every
-> rule — see the [language specification](LANGUAGE.md).
+> complete reference — universes, regions, effects, generics, interfaces,
+> and every rule — see the [language specification](LANGUAGE.md).
 
 Hello, world (a source file is `name.hm`; a function that returns nothing declares no return type):
 
@@ -295,13 +312,59 @@ fn main() {
 failure, and `Vec.free(xs)` releases the buffer through the owned allocator
 and returns it.
 
+A `with` statement also introduces _lexical regions_ for borrowed views —
+`with r = &target` for a shared borrow and `with m = &!target` for an
+exclusive mutable borrow. Views such as `Slice<T, R>` (`Free`) and
+`MutSlice<T, R>` (`Affine`) carry the region `R: Region` in their type, so
+the compiler rejects any view that tries to escape its `with` block or alias
+mutably while the owner is locked. String literals have type
+`Slice<u8, Static>`, and top-level function signatures can elide regions:
+
+```
+import std.alloc
+import std.vec
+
+fn sum(s: Slice<i32>) -> i32 {
+    var total = 0
+    var i: usize = 0
+    while i < s.len() {
+        total = total + s.get(i)
+        i = i + 1
+    }
+    return total
+}
+
+fn main() {
+    var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(xs.push(10))
+    assert(xs.push(20))
+
+    with m = &!xs {
+        var view = m.as_mut_slice()   // MutSlice<i32, m>; xs is locked until `}`
+        view.set(1, 32)
+    }
+
+    with r = &xs {
+        let view = r.as_slice()       // Slice<i32, r>; cannot escape this block
+        assert(sum(view) == 42)
+    }
+
+    Vec.free(xs)
+}
+```
+
+Methods that return views into `self` bind the receiver to a region parameter
+with `&self in R` or `&!self in R` (for example,
+`fn as_slice<R: Region>(&self in R) -> Slice<T, R>`). Regions exist only at
+compile time and are erased completely before C code generation.
+
 That's the whole language.
 
 ## Documentation
 
 - [The Language Specification](LANGUAGE.md) — the normative reference for
-  the language: types and values, move semantics, modules, declarations,
-  generics, interfaces, effects, and the standard library.
+  the language: types and values, move semantics, lexical regions, modules,
+  declarations, generics, interfaces, effects, and the standard library.
 
 ## License
 
