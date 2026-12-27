@@ -117,13 +117,22 @@ static void resolve_module_exports(struct module *mod)
 		for (int j = 0; j < mod->nr_types; j++) {
 			struct type_decl *t = mod->types[j];
 			if (strcmp(t->name, item->name) == 0) {
-				if (t->kind == TYPE_KIND_STRUCT && t->nr_methods == 0 &&
+				int user_methods = t->nr_methods - (t->derives_eq ? 1 : 0);
+				if (t->kind == TYPE_KIND_STRUCT && user_methods == 0 &&
 				    t->universe_explicit && t->universe != UNIV_FREE) {
 					error("%s:%d:%d: error: cannot export methodless struct '%s' with explicit ':%s' universe; add methods so its fields are private",
 					      mod->path, item->line, item->column, t->name,
 					      t->universe == UNIV_LINEAR ? "Linear" : "Affine");
 				}
 				t->exported = true;
+				/* Synthesized `eq` from `: Eq` is exported along with its type. */
+				if (t->derives_eq) {
+					for (int k = 0; k < t->nr_methods; k++) {
+						if (strcmp(t->methods[k]->intrinsic, "derive_eq") == 0) {
+							t->methods[k]->exported = true;
+						}
+					}
+				}
 				found = true;
 			}
 		}

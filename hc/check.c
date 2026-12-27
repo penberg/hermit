@@ -225,7 +225,7 @@ static bool same_module(const char *a, const char *b)
 
 static bool struct_has_private_fields(const struct type_decl *t)
 {
-	return t && t->kind == TYPE_KIND_STRUCT && t->nr_methods > 0;
+	return t && t->kind == TYPE_KIND_STRUCT && (t->nr_methods - (t->derives_eq ? 1 : 0)) > 0;
 }
 
 static void check_type_visible(struct checker *c, const struct type_decl *t,
@@ -549,6 +549,9 @@ static struct type_decl *instantiate_type(struct checker *c, const char *name)
 	}
 	t->universe_explicit = g->universe_explicit;
 	t->universe = g->universe_explicit ? g->universe : UNIV_FREE;
+	t->derives_eq = g->derives_eq;
+	t->derives_eq_line = g->derives_eq_line;
+	t->derives_eq_column = g->derives_eq_column;
 	t->scope = abstract ? c->tscope : NULL;
 	t->nr_variants = g->nr_variants;
 	for (int v = 0; v < g->nr_variants; v++) {
@@ -3526,6 +3529,79 @@ static void enter_generic(struct checker *c, const void *decl, const char *path,
 	}
 }
 
+static void check_synthesized_eq(struct checker *c, struct type_decl *t)
+{
+	if (!t->derives_eq) {
+		return;
+	}
+	for (int v = 0; v < t->nr_variants; v++) {
+		struct variant_decl *var = &t->variants[v];
+		for (int f = 0; f < var->nr_fields; f++) {
+			struct field_decl *fd = &var->fields[f];
+			if (!type_implements_eq(c, &fd->type)) {
+				int line = fd->line ? fd->line : t->derives_eq_line;
+				int col = fd->column ? fd->column : t->derives_eq_column;
+				if (type_is_param(c, &fd->type)) {
+					check_error(c, line, col,
+					            "cannot synthesize 'Eq' for '%s': field '%s' of type parameter '%s' does not implement 'Eq'; add an 'Eq' bound to '%s'",
+					            t->name, fd->name, fd->type.struct_name,
+					            fd->type.struct_name);
+				}
+				check_error(c, line, col,
+				            "cannot synthesize 'Eq' for '%s': field '%s' of type '%s' does not implement 'Eq'",
+				            t->name, fd->name, type_ref_name(&fd->type));
+			}
+		}
+	}
+}
+
+/*
+ * Verifies every interface declared in `t`'s `:` conformance clause against
+ * `target` (`t` itself for concrete types, or its identity instantiation
+ * `Base<T...>` for generic declarations).
+ */
+static void check_declared_interfaces(struct checker *c, struct type_decl *t,
+                                      struct type_decl *target)
+{
+	for (int i = 0; i < t->nr_interfaces; i++) {
+		const char *iname = t->interfaces[i];
+		int line = t->interface_lines[i];
+		int col = t->interface_columns[i];
+		struct interface_decl *iface = module__lookup_interface(c->mod, iname);
+		if (!iface) {
+			if (module__lookup_effect(c->mod, iname)) {
+				check_error(c, line, col,
+				            "effect '%s' is not an interface", iname);
+			}
+			for (int j = 0; j < c->mod->nr_types; j++) {
+				struct type_decl *other = c->mod->types[j];
+				if (!other->scope && strcmp(other->name, iname) == 0) {
+					check_error(c, line, col,
+					            "type '%s' is not an interface", iname);
+				}
+			}
+			check_error(c, line, col,
+			            "unknown interface '%s' in declaration of '%s'",
+			            iname, t->name);
+		}
+		check_interface_visible(c, iface, line, col);
+		char missing[512] = "";
+		for (int j = 0; j < iface->nr_methods; j++) {
+			struct function_decl *im = iface->methods[j];
+			if (!type_decl__interface_method(target, im)) {
+				size_t len = strlen(missing);
+				snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
+				         len ? ", " : "", im->name);
+			}
+		}
+		if (missing[0]) {
+			check_error(c, line, col,
+			            "type '%s' does not implement interface '%s': no matching method for %s",
+			            t->name, iface->name, missing);
+		}
+	}
+}
+
 static void check_generic_type(struct checker *c, struct type_decl *t)
 {
 	c->path = t->path[0] ? t->path : c->mod->path;
@@ -3537,6 +3613,7 @@ static void check_generic_type(struct checker *c, struct type_decl *t)
 			check_type_ref(c, &fd->type, fd->line, fd->column);
 		}
 	}
+	check_synthesized_eq(c, t);
 	/* The annotation has to hold for every instantiation, so a field
 	 * whose type is a type parameter counts at the universe of its bound. */
 	enum universe strictest = strictest_field_universe(c, t);
@@ -3553,7 +3630,10 @@ static void check_generic_type(struct checker *c, struct type_decl *t)
 	generic_identity(self_name, sizeof(self_name), t->name, t->type_params, t->nr_type_params);
 	c->line = t->line;
 	c->column = t->column;
-	lookup_type(c, self_name);
+	struct type_decl *self_inst = lookup_type(c, self_name);
+	if (self_inst) {
+		check_declared_interfaces(c, t, self_inst);
+	}
 	for (int j = 0; j < t->nr_methods; j++) {
 		check_function(c, t->methods[j], self_name);
 	}
@@ -3626,6 +3706,15 @@ static void check_declared_types(struct checker *c)
 				}
 			}
 		}
+	}
+	for (int i = 0; i < c->mod->nr_types; i++) {
+		struct type_decl *t = c->mod->types[i];
+		if (t->nr_type_params > 0 || t->scope || t->generic) {
+			continue;
+		}
+		c->path = t->path[0] ? t->path : c->mod->path;
+		check_synthesized_eq(c, t);
+		check_declared_interfaces(c, t, t);
 	}
 	for (int i = 0; i < c->mod->nr_effects; i++) {
 		struct effect_decl *e = c->mod->effects[i];

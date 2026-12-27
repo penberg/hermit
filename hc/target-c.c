@@ -1559,6 +1559,50 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\tmemcpy((uint8_t *)(*self) + index * sizeof(%s), &value, sizeof(%s));\n",
 		        elem, elem);
+	} else if (strcmp(intr, "derive_eq") == 0) {
+		struct type_decl *owner = module__lookup_type(mod, func->self_type);
+		if (!owner) {
+			error("internal error: missing owner type '%s' for derive_eq", func->self_type);
+		}
+		fprintf(out, "\t(void)self;\n\t(void)other;\n");
+		if (owner->kind == TYPE_KIND_STRUCT) {
+			struct variant_decl *body = &owner->variants[0];
+			for (int i = 0; i < body->nr_fields; i++) {
+				struct field_decl *fd = &body->fields[i];
+				if (fd->type.primitive == TYPE_STRUCT) {
+					fprintf(out, "\tif (!%s__eq(&self->%s, &other->%s)) return 0;\n",
+					        fd->type.struct_name, fd->name, fd->name);
+				} else {
+					fprintf(out, "\tif (self->%s != other->%s) return 0;\n",
+					        fd->name, fd->name);
+				}
+			}
+			fprintf(out, "\treturn 1;\n");
+		} else {
+			fprintf(out, "\tif (self->tag != other->tag) return 0;\n");
+			if (enum_decl__has_any_payload(owner)) {
+				fprintf(out, "\tswitch (self->tag) {\n");
+				for (int v = 0; v < owner->nr_variants; v++) {
+					struct variant_decl *var = &owner->variants[v];
+					fprintf(out, "\tcase %s__%s:\n", owner->name, var->name);
+					for (int i = 0; i < var->nr_fields; i++) {
+						struct field_decl *fd = &var->fields[i];
+						if (fd->type.primitive == TYPE_STRUCT) {
+							fprintf(out, "\t\tif (!%s__eq(&self->payload.%s.%s, &other->payload.%s.%s)) return 0;\n",
+							        fd->type.struct_name, var->name, fd->name, var->name, fd->name);
+						} else {
+							fprintf(out, "\t\tif (self->payload.%s.%s != other->payload.%s.%s) return 0;\n",
+							        var->name, fd->name, var->name, fd->name);
+						}
+					}
+					fprintf(out, "\t\treturn 1;\n");
+				}
+				fprintf(out, "\tdefault:\n\t\tabort();\n");
+				fprintf(out, "\t}\n");
+			} else {
+				fprintf(out, "\treturn 1;\n");
+			}
+		}
 	} else {
 		error("unknown compiler intrinsic '%s'", intr);
 	}

@@ -1,0 +1,60 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: eq synthesized generic pass
+
+enum Option<T: Eq> : Eq {
+  None,
+  Some { value: T },
+}
+
+struct Pair<A: Eq, B: Eq> : Eq {
+  first: A,
+  second: B,
+}
+
+struct Handle : Linear + Eq {
+  fd: i32,
+}
+
+fn close_handle(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn close_opt(o: Option<Handle>) -> i32 {
+  match o {
+    None => { return 0 }
+    Some { value } => { return close_handle(value) }
+  }
+}
+
+fn same<T: Eq>(a: &T, b: &T) -> bool {
+  return a == b
+}
+
+fn main() {
+  let a: Option<i32> = Option.Some { value: 42 }
+  let b: Option<i32> = Option.Some { value: 42 }
+  let c: Option<i32> = Option.None
+  assert(a == b)
+  assert(a != Option.None)
+  assert(Option.None == c)
+  assert(same(a, b))
+
+  let p1: Pair<i32, Option<bool>> = Pair { first: 1, second: Option.Some { value: true } }
+  let p2: Pair<i32, Option<bool>> = Pair { first: 1, second: Option.Some { value: true } }
+  let p3: Pair<i32, Option<bool>> = Pair { first: 1, second: Option.None }
+  assert(p1 == p2)
+  assert(p1 != p3)
+  assert(same(p1, p2))
+
+  let h1: Option<Handle> = Option.Some { value: Handle { fd: 7 } }
+  let h2: Option<Handle> = Option.Some { value: Handle { fd: 7 } }
+  let h3: Option<Handle> = Option.None
+  assert(h1 == h2)
+  assert(h1 != h3)
+  assert(same(h1, h2))
+  assert(close_opt(h1) + close_opt(h2) + close_opt(h3) == 14)
+
+  print("eq synthesized generic pass\n")
+}

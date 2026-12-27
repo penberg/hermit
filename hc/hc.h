@@ -407,6 +407,9 @@ struct type_decl {
 	bool universe_explicit;
 	/* Whether this type is exported by its defining module. */
 	bool exported;
+	bool derives_eq;
+	int derives_eq_line;
+	int derives_eq_column;
 	/* Non-empty for opaque compiler-backed types declared in prelude/. */
 	char intrinsic[MAX_IDENT_LEN];
 	/* A generic type has type parameters and is never emitted itself. */
@@ -419,9 +422,11 @@ struct type_decl {
 	struct type_decl *generic;
 	/* Stands for a type parameter while its generic declaration is checked. */
 	bool is_param;
-	/* Interface bounds of a type parameter (only set when is_param is true). */
+	/* Interface bounds of a type parameter, or interfaces declared on a struct/enum. */
 	int nr_interfaces;
 	char interfaces[MAX_INTERFACE_BOUNDS][MAX_IDENT_LEN];
+	int interface_lines[MAX_INTERFACE_BOUNDS];
+	int interface_columns[MAX_INTERFACE_BOUNDS];
 	/*
 	 * Set on a type parameter, and on an instantiation whose type arguments
 	 * mention one: the generic declaration it belongs to. Such a type exists

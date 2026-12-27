@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot synthesize 'Eq' for 'Option': field 'value' of type parameter 'T' does not implement 'Eq'; add an 'Eq' bound to 'T'
+// CHECK: exit=1
+
+enum Option<T> : Eq {
+  None,
+  Some { value: T },
+}
+
+fn main() {
+}

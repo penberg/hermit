@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot synthesize 'Eq' for 'Sample': field 'v' of type 'C.Double' does not implement 'Eq'
+// CHECK: exit=1
+
+import C
+
+struct Sample : Eq {
+  v: C.Double,
+}
+
+fn main() {
+}

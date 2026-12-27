@@ -2499,7 +2499,7 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 	return iface;
 }
 
-static void parse_universe_annotation(struct parser *parser, struct type_decl *t)
+static void parse_type_conformance(struct parser *parser, struct type_decl *t)
 {
 	struct token peek;
 	if (!parser_peek(parser, &peek) || !token_is_op(&peek, ":")) {
@@ -2507,20 +2507,106 @@ static void parse_universe_annotation(struct parser *parser, struct type_decl *t
 	}
 	parser_next(parser, &peek);
 
-	struct token kind;
-	if (!parser_next(parser, &kind) || kind.type != TOKEN_IDENT) {
-		parse_error(parser, &kind, "expected 'Free', 'Affine', or 'Linear' after ':'");
+	while (1) {
+		struct token item;
+		enum primitive_type prim;
+		if (!parser_next(parser, &item) || item.type != TOKEN_IDENT ||
+		    is_reserved_ident(item.value)) {
+			parse_error(parser, &item,
+			            "expected 'Free', 'Affine', 'Linear', or interface name after ':'");
+		}
+		if (token_to_primitive_type(&item, &prim) || strcmp(item.value, "C") == 0) {
+			parse_error(parser, &item, "a built-in type cannot be used in a ':' clause");
+		}
+		if (strcmp(item.value, "Free") == 0 ||
+		    strcmp(item.value, "Affine") == 0 ||
+		    strcmp(item.value, "Linear") == 0) {
+			if (t->universe_explicit) {
+				parse_error(parser, &item, "duplicate universe annotation on type");
+			}
+			if (strcmp(item.value, "Free") == 0) {
+				t->universe = UNIV_FREE;
+			} else if (strcmp(item.value, "Affine") == 0) {
+				t->universe = UNIV_AFFINE;
+			} else {
+				t->universe = UNIV_LINEAR;
+			}
+			t->universe_explicit = true;
+		} else {
+			for (int i = 0; i < t->nr_interfaces; i++) {
+				if (strcmp(t->interfaces[i], item.value) == 0) {
+					parse_error(parser, &item, "duplicate interface in ':' clause");
+				}
+			}
+			if (t->nr_interfaces >= MAX_INTERFACE_BOUNDS) {
+				parse_error(parser, &item, "too many interfaces in ':' clause");
+			}
+			strcpy(t->interfaces[t->nr_interfaces], item.value);
+			t->interface_lines[t->nr_interfaces] = item.line;
+			t->interface_columns[t->nr_interfaces] = item.column;
+			t->nr_interfaces++;
+		}
+		if (!parser_peek(parser, &peek) || !token_is_op(&peek, "+")) {
+			break;
+		}
+		parser_next(parser, &peek);
 	}
-	if (strcmp(kind.value, "Free") == 0) {
-		t->universe = UNIV_FREE;
-	} else if (strcmp(kind.value, "Affine") == 0) {
-		t->universe = UNIV_AFFINE;
-	} else if (strcmp(kind.value, "Linear") == 0) {
-		t->universe = UNIV_LINEAR;
-	} else {
-		parse_error(parser, &kind, "expected 'Free', 'Affine', or 'Linear' after ':'");
+}
+
+static void attach_synthesized_eq(struct parser *parser, struct token *at,
+                                  struct type_decl *t, const char *self_name)
+{
+	int eq_idx = -1;
+	for (int i = 0; i < t->nr_interfaces; i++) {
+		if (strcmp(t->interfaces[i], "Eq") == 0) {
+			eq_idx = i;
+			break;
+		}
 	}
-	t->universe_explicit = true;
+	if (eq_idx < 0) {
+		return;
+	}
+	/* If the type defines a manual `eq` method, verify it against `Eq`
+	 * rather than synthesizing a structural implementation. */
+	for (int i = 0; i < t->nr_methods; i++) {
+		if (strcmp(t->methods[i]->name, "eq") == 0) {
+			return;
+		}
+	}
+	if (t->kind == TYPE_KIND_ENUM) {
+		for (int i = 0; i < t->nr_variants; i++) {
+			if (strcmp(t->variants[i].name, "eq") == 0) {
+				parse_error(parser, at,
+				            "synthesized method 'eq' collides with variant name in enum");
+			}
+		}
+	}
+	if (t->nr_methods >= MAX_METHODS) {
+		parse_error(parser, at, "too many methods in type");
+	}
+	t->derives_eq = true;
+	t->derives_eq_line = t->interface_lines[eq_idx];
+	t->derives_eq_column = t->interface_columns[eq_idx];
+
+	struct function_decl *eq = function_decl__new();
+	snprintf(eq->name, sizeof(eq->name), "eq");
+	snprintf(eq->self_type, sizeof(eq->self_type), "%s", self_name);
+	eq->has_self = true;
+	eq->self_mut = false;
+	eq->nr_params = 1;
+	snprintf(eq->params[0].name, sizeof(eq->params[0].name), "other");
+	eq->params[0].type.primitive = TYPE_STRUCT;
+	snprintf(eq->params[0].type.struct_name, sizeof(eq->params[0].type.struct_name),
+	         "%s", self_name);
+	eq->params[0].is_borrow = true;
+	eq->params[0].is_mut = false;
+	eq->params[0].line = t->derives_eq_line;
+	eq->params[0].column = t->derives_eq_column;
+	eq->return_type.primitive = TYPE_BOOL;
+	snprintf(eq->intrinsic, sizeof(eq->intrinsic), "derive_eq");
+	eq->line = t->derives_eq_line;
+	eq->column = t->derives_eq_column;
+	t->methods[t->nr_methods++] = eq;
 }
 
 static struct type_decl *parse_struct_decl(struct parser *parser)
@@ -2548,7 +2634,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	identity_name(parser, &name, self_name, sizeof(self_name), t->name,
 	              t->type_params, t->nr_type_params);
 
-	parse_universe_annotation(parser, t);
+	parse_type_conformance(parser, t);
 	parse_optional_intrinsic(parser, t->intrinsic, sizeof(t->intrinsic));
 
 	struct token open;
@@ -2641,6 +2727,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	}
 
 	parser->self_type = saved_self;
+	attach_synthesized_eq(parser, &name, t, self_name);
 	return t;
 }
 
@@ -2666,7 +2753,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	identity_name(parser, &name, self_name, sizeof(self_name), t->name,
 	              t->type_params, t->nr_type_params);
 
-	parse_universe_annotation(parser, t);
+	parse_type_conformance(parser, t);
 	parse_optional_intrinsic(parser, t->intrinsic, sizeof(t->intrinsic));
 
 	struct token open;
@@ -2824,6 +2911,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	if (t->nr_variants == 0) {
 		parse_error(parser, &name, "enum must declare at least one variant");
 	}
+	attach_synthesized_eq(parser, &name, t, self_name);
 
 	return t;
 }
