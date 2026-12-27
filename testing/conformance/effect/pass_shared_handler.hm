@@ -3,7 +3,7 @@
 //
 // One binding may handle several effects in a single 'with' statement.
 
-effect Fs {
+effect Disk {
   fn read(block: u64) -> u64
 }
 
@@ -26,13 +26,13 @@ struct FakeHost {
   }
 }
 
-fn sync(block: u64) uses Fs, Net -> u64 {
-  return Net.send(Fs.read(block))
+fn sync(block: u64) uses Disk, Net -> u64 {
+  return Net.send(Disk.read(block))
 }
 
 fn main() {
   var host = FakeHost { reads: 0, sent: 0 }
-  with Fs = host, Net = host {
+  with Disk = host, Net = host {
     assert(sync(3) == 6)
     assert(sync(4) == 14)
   }

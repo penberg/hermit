@@ -2,7 +2,7 @@ PROGRAM = hc
 
 CFLAGS = -g -Wall -Wextra -std=c17 -D_XOPEN_SOURCE=700
 
-OBJS = ast.o check.o generic.o ir.o main.o parse.o stream.o target-c.o
+OBJS = ast.o check.o generic.o ir.o main.o parse.o runtime.o stream.o target-c.o
 
 all: $(PROGRAM)
 

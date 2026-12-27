@@ -1,0 +1,15 @@
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stdout %T/stderr; test $code -ne 0 )
+// CHECK: Process.run: empty argument list
+
+import std.alloc
+import std.vec
+
+fn main() {
+  var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var status: i32 = 0
+  with r = &argv {
+    status = Process.run(r.as_slice(), "")
+  }
+  let _alloc = Vec.free(argv)
+  assert(status == 0)
+}

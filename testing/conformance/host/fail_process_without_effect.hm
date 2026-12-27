@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operation 'Process.exit' uses effect 'Process', which is not available in 'stop'; add 'uses Process' to its signature
+// CHECK: exit=1
+
+fn stop() {
+  Process.exit(1)
+}
+
+fn main() {
+  stop()
+}

@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: call to 'load' uses effect 'Fs', which is not available in 'size'; add 'uses Fs' to its signature
+// CHECK: exit=1
+
+fn load(path: Slice<u8, Static>) uses Fs -> Slice<u8, Static> {
+  return Fs.read(path)
+}
+
+fn size(path: Slice<u8, Static>) -> usize {
+  return load(path).len()
+}
+
+fn main() {
+  assert(size("x") == 0)
+}

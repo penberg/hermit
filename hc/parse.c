@@ -2493,7 +2493,8 @@ static struct function_decl *parse_function(struct parser *parser, bool is_unsaf
 	parse_effect_clause(parser, func);
 	bool is_main = strcmp(func->name, "main") == 0;
 	if (is_main && func->nr_effects > 0) {
-		parse_error(parser, &name, "main function cannot have an effect clause");
+		parse_error(parser, &name,
+		            "main function cannot have an effect clause; every built-in effect is available in it");
 	}
 
 	parse_optional_return_type(parser, func);

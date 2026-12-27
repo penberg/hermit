@@ -340,6 +340,9 @@ static void emit_handler_params(struct function_decl *func, struct module *mod,
 	(void)mod;
 	for (int i = 0; i < func->nr_effects; i++) {
 		const char *effect = func->effects[i].name;
+		if (effect_is_builtin(effect)) {
+			continue;
+		}
 		fprintf(out, "%sconst %s__handler *%s__h", *first ? "" : ", ", effect, effect);
 		*first = false;
 	}
@@ -352,6 +355,9 @@ static void emit_handler_args(struct function_decl *callee, struct module *mod,
 	(void)mod;
 	for (int i = 0; i < callee->nr_effects; i++) {
 		const char *effect = callee->effects[i].name;
+		if (effect_is_builtin(effect)) {
+			continue;
+		}
 		fprintf(out, "%s%s__h", *first ? "" : ", ", effect);
 		*first = false;
 	}
@@ -372,7 +378,7 @@ static void emit_function_signature(struct function_decl *func, struct module *m
 	bool is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
 
 	if (is_main) {
-		fprintf(out, "int %s(void)", func->name);
+		fprintf(out, "int %s(int argc, char **argv)", func->name);
 		return;
 	}
 
@@ -386,7 +392,9 @@ static void emit_function_signature(struct function_decl *func, struct module *m
 			first = false;
 		}
 	} else {
-		fprintf(out, "%s %s(", type_ref_c_name(&func->return_type), func->name);
+		/* Functions are prefixed so that none can collide with a name the
+		 * C library declares, such as `close` or `read`. */
+		fprintf(out, "%s hm_%s(", type_ref_c_name(&func->return_type), func->name);
 	}
 	emit_handler_params(func, mod, &first, out);
 	for (int i = 0; i < func->nr_params; i++) {
@@ -418,6 +426,19 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 	if (recv->type == EXPR_IDENT) {
 		/* Value symbols shadow type and effect names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
+		if (!sym) {
+			int nr_params;
+			struct type_ref ret;
+			if (builtin_operation(recv->ident_expression.name, method_name, &nr_params, &ret)) {
+				if (ret.primitive == TYPE_STRUCT &&
+				    strcmp(ret.struct_name, "Slice<u8,Static>") == 0 &&
+				    ctx->mod->slice_u8_type[0]) {
+					snprintf(ret.struct_name, sizeof(ret.struct_name), "%s",
+					         ctx->mod->slice_u8_type);
+				}
+				return ret;
+			}
+		}
 		if (!sym && strcmp(recv->ident_expression.name, "C") == 0) {
 			struct type_ref out = {0};
 			if (strcmp(method_name, "malloc") == 0 ||
@@ -845,6 +866,27 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	if (recv->type == EXPR_IDENT) {
 		/* Value symbols shadow type and effect names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
+		if (!sym) {
+			int nr_params;
+			struct type_ref ret;
+			const char *name = recv->ident_expression.name;
+			if (builtin_operation(name, method_name, &nr_params, &ret)) {
+				if (strcmp(name, BUILTIN_EFFECT_PROCESS) == 0 &&
+				    strcmp(method_name, "run") == 0) {
+					fprintf(out, "hc_process_run_slice(");
+				} else {
+					fprintf(out, "hc_%s_%s(",
+					        strcmp(name, BUILTIN_EFFECT_FS) == 0 ? "fs" : "process",
+					        method_name);
+				}
+				for (int i = 0; i < expr->call_expression.argc; i++) {
+					fprintf(out, "%s", i ? ", " : "");
+					emit_expression(expr->call_expression.args[i], ctx, out);
+				}
+				fprintf(out, ")");
+				return;
+			}
+		}
 		if (!sym && strcmp(recv->ident_expression.name, "C") == 0) {
 			if (strcmp(method_name, "malloc") == 0) {
 				fprintf(out, "malloc(");
@@ -973,14 +1015,6 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 	switch (expr->type) {
 	case EXPR_IDENT: {
 		const char *name = expr->ident_expression.name;
-		if (strcmp(name, "print") == 0) {
-			fprintf(out, "hermit_print");
-			break;
-		}
-		if (strcmp(name, "assert") == 0) {
-			fprintf(out, "hermit_assert");
-			break;
-		}
 		struct symbol *sym = ctx__lookup(ctx, name);
 		if (sym) {
 			if (sym->is_pointer) {
@@ -993,6 +1027,22 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		struct const_decl *cd = module__lookup_const(ctx->mod, name);
 		if (cd) {
 			fprintf(out, "hc_const__%s", cd->name);
+			break;
+		}
+		if (strcmp(name, "print") == 0) {
+			fprintf(out, "hermit_print");
+			break;
+		}
+		if (strcmp(name, "eprint") == 0) {
+			fprintf(out, "hermit_eprint");
+			break;
+		}
+		if (strcmp(name, "assert") == 0) {
+			fprintf(out, "hermit_assert");
+			break;
+		}
+		if (strcmp(name, "main") != 0 && module__lookup_function(ctx->mod, name)) {
+			fprintf(out, "hm_%s", name);
 			break;
 		}
 		fprintf(out, "%s", name);
@@ -1853,6 +1903,10 @@ static void emit_function(struct function_decl *func, struct module *mod,
 		          func->params[i].type, func->params[i].is_borrow, kind);
 	}
 
+	if (ctx.is_main) {
+		fprintf(out, "\thc_argc = argc;\n\thc_argv = argv;\n");
+	}
+
 	struct statement *stmt = func->body;
 	while (stmt) {
 		emit_statement(stmt, &ctx, 1, out);
@@ -2041,18 +2095,8 @@ static void emit_const_decl(const struct const_decl *cd, FILE *out)
 
 void emit_module(struct module *mod, FILE *out)
 {
-	fprintf(out, "#include <stdio.h>\n");
-	fprintf(out, "#include <stdlib.h>\n\n");
-	fprintf(out, "#include <stdint.h>\n\n");
-	fprintf(out, "#include <stddef.h>\n\n");
-	fprintf(out, "#include <string.h>\n\n");
-	fprintf(out, "static void hermit_assert(int cond)\n");
-	fprintf(out, "{\n");
-	fprintf(out, "\tif (!cond) {\n");
-	fprintf(out, "\t\tfputs(\"assertion failed\\n\", stderr);\n");
-	fprintf(out, "\t\texit(1);\n");
-	fprintf(out, "\t}\n");
-	fprintf(out, "}\n\n");
+	emit_runtime_core(out);
+	fprintf(out, "\n");
 
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
@@ -2079,12 +2123,16 @@ void emit_module(struct module *mod, FILE *out)
 	}
 
 	if (mod->slice_u8_type[0]) {
-		fprintf(out, "static void hermit_print(%s s)\n", mod->slice_u8_type);
-		fprintf(out, "{\n");
-		fprintf(out, "\tif (s.len > 0) {\n");
-		fprintf(out, "\t\tfwrite(s.ptr, 1, s.len, stdout);\n");
-		fprintf(out, "\t}\n");
-		fprintf(out, "}\n\n");
+		fprintf(out, "typedef %s hc_bytes;\n\n", mod->slice_u8_type);
+		emit_runtime_host(out);
+		fprintf(out, "\n");
+		if (mod->slice_slice_u8_type[0]) {
+			fprintf(out, "static HC_UNUSED int32_t hc_process_run_slice(%s argv, hc_bytes input)\n",
+			        mod->slice_slice_u8_type);
+			fprintf(out, "{\n");
+			fprintf(out, "\treturn hc_process_run(argv.ptr, (size_t)argv.len, input);\n");
+			fprintf(out, "}\n\n");
+		}
 	}
 
 	for (int i = 0; i < mod->nr_effects; i++) {

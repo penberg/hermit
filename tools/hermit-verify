@@ -1039,7 +1039,7 @@ class FunctionVerifier:
                         e["line"], e["column"],
                     )
                 return "0", "void", pc
-            if cname in ("print", "drop") or e.get("is_forget"):
+            if cname in ("print", "eprint", "drop") or e.get("is_forget"):
                 for a in args:
                     _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
                 return "0", "void", pc
@@ -1080,6 +1080,22 @@ class FunctionVerifier:
                         align_s = c_args[0][0]
                         pc = self.and_bool(pc, f"(=> (> {align_s} 0) (= (mod (Ptr__addr {p}) {align_s}) 0))")
                     return p, "RawPtr", pc
+                return "0", "void", pc
+
+            # Built-in host effects: Fs.* and Process.*
+            if recv["kind"] == "ident" and recv["name"] not in env and recv["name"] in ("Fs", "Process"):
+                for a in args:
+                    _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
+                if recv["name"] == "Fs":
+                    if member == "read":
+                        return self.fresh("fs_read", "Slice<u8,Static>"), "Slice<u8,Static>", pc
+                    return self.fresh(f"fs_{member}", "Bool"), "bool", pc
+                if member == "argc":
+                    return self.fresh("proc_argc", "Int"), "usize", pc
+                if member in ("arg", "exe_path", "env"):
+                    return self.fresh(f"proc_{member}", "Slice<u8,Static>"), "Slice<u8,Static>", pc
+                if member == "run":
+                    return self.fresh("proc_run", "Int"), "i32", pc
                 return "0", "void", pc
 
             # Effect operation: `Effect.op(...)`

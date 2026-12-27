@@ -264,6 +264,11 @@ fn main() {
 }
 ```
 
+Two built-in host effects — `Fs` (`read`, `write`, `exists`) and `Process`
+(`argc`, `arg`, `exe_path`, `env`, `run`, `exit`) — are available in `main`
+and propagated via `uses Fs, Process` by other functions; `eprint` writes to
+standard error.
+
 A struct, an enum, or a function can be generic. Type arguments are written
 in types and inferred in expressions. A bound says what the code may do with
 a value of the parameter's type: nothing but move it by default, or copy and

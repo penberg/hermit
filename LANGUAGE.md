@@ -1017,6 +1017,20 @@ A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, 
 
 The method's receiver may be `&self` or `&!self`. The type `T` may have other methods, and may be a handler for more than one effect. A type does not declare the effects it handles; whether a value is a handler for `E` is checked at each `with` statement that uses it.
 
+### Built-in host effects
+
+The host provides two built-in effects: `Fs` (file I/O) and `Process` (arguments, environment, child processes, and exit). Both are available in `main` without a `with` statement, and must be listed in `uses` by any other function that requires them. They cannot be declared or handled with `with`, and no type, interface, or const may share their names.
+
+- `Fs.read(path: Slice<u8, R>) -> Slice<u8, Static>`: reads the entire file at `path`; aborts if the file cannot be opened.
+- `Fs.write(path: Slice<u8, R1>, data: Slice<u8, R2>) -> bool`: writes `data` to `path`, returning whether it succeeded.
+- `Fs.exists(path: Slice<u8, R>) -> bool`: returns whether `path` exists and is readable.
+- `Process.argc() -> usize`: returns the number of command-line arguments.
+- `Process.arg(index: usize) -> Slice<u8, Static>`: returns the `index`-th argument; aborts if `index >= Process.argc()`.
+- `Process.exe_path() -> Slice<u8, Static>`: returns the resolved path to the running executable, or `""` if unavailable.
+- `Process.env(name: Slice<u8, R>) -> Slice<u8, Static>`: returns the value of environment variable `name`, or `""` if unset.
+- `Process.run(argv: Slice<Slice<u8, R1>, R2>, input: Slice<u8, R3>) -> i32`: runs the command in `argv` with `input` on its standard input and returns its exit code (or `-1` on failure); aborts if `argv` is empty.
+- `Process.exit(code: i32)`: flushes output and exits the process with `code`.
+
 **Not yet specified.** A handler method that itself uses effects and operations that do not return to their caller are not yet specified.
 
 ## Contracts
@@ -1707,9 +1721,10 @@ For a unit variant, no field initializer list is given (`Direction.North`). For 
 Every module is compiled with an implicit prelude in scope. The prelude provides the following functions:
 
 - `print(s)`: writes a byte slice `Slice<u8, R>` (for any region `R`, including string literals of type `Slice<u8, Static>`) to standard output.
+- `eprint(s)`: flushes standard output and writes a byte slice `Slice<u8, R>` to standard error.
 - `assert(cond)`: aborts execution if `cond` evaluates to zero.
 
-`print` and `assert` are ordinary functions, not language keywords, and use no effects.
+`print`, `eprint`, and `assert` are ordinary functions, not language keywords, and use no effects.
 
 ### Unsafe primitives (`prelude/unsafe.hm`)
 

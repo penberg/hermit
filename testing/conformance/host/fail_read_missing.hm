@@ -1,0 +1,7 @@
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stdout %T/stderr; test $code -ne 0 )
+// CHECK: Fs.read: cannot open
+
+fn main() {
+  let data = Fs.read("/hermit-test/no/such/file")
+  print(data)
+}

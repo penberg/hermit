@@ -852,6 +852,10 @@ void lower_generics(struct module *mod)
 				snprintf(mod->slice_u8_type, sizeof(mod->slice_u8_type),
 				         "%s", lookup_rename(&l, erased));
 			}
+			if (strcmp(erased, "Slice<Slice<u8>>") == 0) {
+				snprintf(mod->slice_slice_u8_type, sizeof(mod->slice_slice_u8_type),
+				         "%s", lookup_rename(&l, erased));
+			}
 		}
 		t->generic = NULL;
 		mod->types[n++] = t;

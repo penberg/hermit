@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operation 'Fs.read' uses effect 'Fs', which is not available in 'load'; add 'uses Fs' to its signature
+// CHECK: exit=1
+
+fn load<R: Region>(path: Slice<u8, R>) -> Slice<u8, Static> {
+  return Fs.read(path)
+}
+
+fn main() {
+  print(load("x"))
+}

@@ -1,0 +1,24 @@
+// RUN: %hc %s -o %t && %t %T/bytes.bin
+// CHECK: ok
+
+import std.alloc
+import std.vec
+
+// File contents are bytes: a zero byte is data like any other.
+fn main() {
+  let path = Process.arg(1)
+  var bytes: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(bytes.push(97))
+  assert(bytes.push(0))
+  assert(bytes.push(255))
+  assert(bytes.push(10))
+  with r = &bytes {
+    assert(Fs.write(path, r.as_slice()))
+  }
+  let _alloc = Vec.free(bytes)
+  let back = Fs.read(path)
+  assert(back.len() == 4)
+  assert(back.get(1) == 0)
+  assert(back.get(2) == 255)
+  print("ok\n")
+}

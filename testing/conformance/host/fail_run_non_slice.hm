@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Process.run expects a 'Slice<Slice<u8, ...>, ...>', found 'Slice<u8,Static>'
+// CHECK: exit=1
+
+fn main() {
+  let _status = Process.run("echo", "")
+}

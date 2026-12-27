@@ -1,0 +1,19 @@
+// RUN: %hc %s -o %t && %t
+
+// A function may have the name of a C library function.
+fn close(n: i32) -> i32 {
+  return n + 1
+}
+
+fn read() -> i32 {
+  return 7
+}
+
+fn exit(n: i32) -> i32 {
+  return n
+}
+
+fn main() {
+  assert(close(read()) == 8)
+  assert(exit(3) == 3)
+}

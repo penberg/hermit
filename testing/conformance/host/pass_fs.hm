@@ -1,0 +1,51 @@
+// RUN: %hc %s -o %t && %t %T/data.txt && cat %T/data.txt
+// CHECK: missing
+// CHECK: written
+// CHECK: round trip
+// CHECK: line one
+// CHECK: line two
+
+import std.alloc
+import std.vec
+
+fn save<R1: Region, R2: Region>(path: Slice<u8, R1>, data: Slice<u8, R2>) uses Fs -> bool {
+  return Fs.write(path, data)
+}
+
+fn main() {
+  let path = Process.arg(1)
+  if !Fs.exists(path) {
+    print("missing\n")
+  }
+  let data = "line one\nline two\n"
+  if save(path, data) {
+    print("written\n")
+  }
+  assert(Fs.exists(path))
+  let back = Fs.read(path)
+  if slice_eq(back, data) {
+    print("round trip\n")
+  }
+  assert(back.len() == 18)
+  // Writing replaces the contents.
+  assert(Fs.write(path, "x"))
+  assert(slice_eq(Fs.read(path), "x"))
+  assert(Fs.write(path, data))
+  // A path that cannot be created reports failure.
+  var bad: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var i: usize = 0
+  while i < path.len() {
+    assert(bad.push(path.get(i)))
+    i = i + 1
+  }
+  let suffix = "/nope/file"
+  i = 0
+  while i < suffix.len() {
+    assert(bad.push(suffix.get(i)))
+    i = i + 1
+  }
+  with r = &bad {
+    assert(!Fs.write(r.as_slice(), "x"))
+  }
+  let _alloc = Vec.free(bad)
+}

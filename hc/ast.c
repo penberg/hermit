@@ -277,6 +277,83 @@ bool type_ref__equal(const struct type_ref *a, const struct type_ref *b)
 	return a->primitive != TYPE_STRUCT || strcmp(a->struct_name, b->struct_name) == 0;
 }
 
+static struct type_ref primitive_ref(enum primitive_type primitive)
+{
+	struct type_ref t = {0};
+	t.primitive = primitive;
+	return t;
+}
+
+static struct type_ref static_bytes_ref(void)
+{
+	struct type_ref t = {0};
+	t.primitive = TYPE_STRUCT;
+	snprintf(t.struct_name, sizeof(t.struct_name), "Slice<u8,Static>");
+	return t;
+}
+
+bool effect_is_builtin(const char *name)
+{
+	return strcmp(name, BUILTIN_EFFECT_FS) == 0 ||
+	       strcmp(name, BUILTIN_EFFECT_PROCESS) == 0;
+}
+
+bool builtin_operation(const char *effect, const char *op, int *nr_params, struct type_ref *ret)
+{
+	if (strcmp(effect, BUILTIN_EFFECT_FS) == 0) {
+		if (strcmp(op, "read") == 0) {
+			*nr_params = 1;
+			*ret = static_bytes_ref();
+			return true;
+		}
+		if (strcmp(op, "write") == 0) {
+			*nr_params = 2;
+			*ret = primitive_ref(TYPE_BOOL);
+			return true;
+		}
+		if (strcmp(op, "exists") == 0) {
+			*nr_params = 1;
+			*ret = primitive_ref(TYPE_BOOL);
+			return true;
+		}
+		return false;
+	}
+	if (strcmp(effect, BUILTIN_EFFECT_PROCESS) == 0) {
+		if (strcmp(op, "argc") == 0) {
+			*nr_params = 0;
+			*ret = primitive_ref(TYPE_USIZE);
+			return true;
+		}
+		if (strcmp(op, "arg") == 0) {
+			*nr_params = 1;
+			*ret = static_bytes_ref();
+			return true;
+		}
+		if (strcmp(op, "exe_path") == 0) {
+			*nr_params = 0;
+			*ret = static_bytes_ref();
+			return true;
+		}
+		if (strcmp(op, "env") == 0) {
+			*nr_params = 1;
+			*ret = static_bytes_ref();
+			return true;
+		}
+		if (strcmp(op, "run") == 0) {
+			*nr_params = 2;
+			*ret = primitive_ref(TYPE_I32);
+			return true;
+		}
+		if (strcmp(op, "exit") == 0) {
+			*nr_params = 1;
+			*ret = primitive_ref(TYPE_VOID);
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
 bool type_ref__is_primitive_eq(const struct type_ref *ty)
 {
 	switch (ty->primitive) {

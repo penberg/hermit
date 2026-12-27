@@ -1,0 +1,47 @@
+// RUN: %hc %s -o %t && %t 2>/dev/null
+// CHECK: piped through cat
+// CHECK: statuses ok
+
+import std.alloc
+import std.vec
+
+fn sh(script: Slice<u8, Static>) uses Process -> i32 {
+  var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(argv.push("sh"))
+  assert(argv.push("-c"))
+  assert(argv.push(script))
+  var status: i32 = 0
+  with r = &argv {
+    status = Process.run(r.as_slice(), "")
+  }
+  let _alloc = Vec.free(argv)
+  return status
+}
+
+fn main() {
+  // The input is written to the child's standard input.
+  var cat: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(cat.push("cat"))
+  var status: i32 = 0
+  with r = &cat {
+    status = Process.run(r.as_slice(), "piped through cat\n")
+  }
+  let _a1 = Vec.free(cat)
+  assert(status == 0)
+
+  assert(sh("exit 0") == 0)
+  assert(sh("exit 3") == 3)
+  // A child that does not read its input is not an error.
+  assert(sh("true") == 0)
+  // A program that cannot be found reports 127, as a shell does.
+  var missing: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(missing.push("hermit-test-no-such-program"))
+  with r = &missing {
+    status = Process.run(r.as_slice(), "")
+  }
+  let _a2 = Vec.free(missing)
+  assert(status == 127)
+  // A child killed by a signal did not exit normally.
+  assert(sh("kill -9 $$") == -1)
+  print("statuses ok\n")
+}

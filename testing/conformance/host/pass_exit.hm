@@ -1,0 +1,14 @@
+// RUN: %hc %s -o %t && ( %t; code=$?; echo "exit=$code"; test $code -eq 3 )
+// CHECK: before
+// CHECK: exit=3
+
+fn stop(code: i32) uses Process {
+  Process.exit(code)
+}
+
+fn main() {
+  // Output written before the exit is not lost.
+  print("before\n")
+  stop(3)
+  print("after\n")
+}

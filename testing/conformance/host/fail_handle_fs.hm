@@ -1,0 +1,17 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: built-in effect 'Fs' cannot be handled; only 'main' provides it
+// CHECK: exit=1
+
+struct FakeFs {
+  n: i32,
+
+  fn read(&self, path: Slice<u8, Static>) -> Slice<u8, Static> {
+    return "fake"
+  }
+}
+
+fn main() {
+  let fake = FakeFs { n: 0 }
+  with Fs = fake {
+  }
+}

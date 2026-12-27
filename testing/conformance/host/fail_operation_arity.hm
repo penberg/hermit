@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operation 'Fs.read' takes 1 argument(s), but 2 given
+// CHECK: exit=1
+
+fn main() {
+  let data = Fs.read("a", "b")
+}

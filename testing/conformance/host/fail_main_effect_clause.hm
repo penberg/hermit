@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: main function cannot have an effect clause; every built-in effect is available in it
+// CHECK: exit=1
+
+fn main() uses Fs {
+  print(Fs.read("x"))
+}

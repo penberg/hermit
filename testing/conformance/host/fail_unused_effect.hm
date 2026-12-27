@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: effect 'Fs' is named in the effect clause of 'pure' but never used; remove it
+// CHECK: exit=1
+
+fn pure(n: i32) uses Fs -> i32 {
+  return n + 1
+}
+
+fn main() {
+  assert(pure(1) == 2)
+}

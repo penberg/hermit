@@ -1,0 +1,13 @@
+// RUN: %hc %s -o %t && %t >%T/out 2>%T/err && echo "out: $(cat %T/out)" && echo "err: $(cat %T/err)"
+// CHECK: out: to stdout
+// CHECK: err: to stderr
+
+fn warn<R: Region>(message: Slice<u8, R>) {
+  eprint(message)
+  eprint("\n")
+}
+
+fn main() {
+  print("to stdout\n")
+  warn("to stderr")
+}

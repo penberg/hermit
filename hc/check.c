@@ -745,7 +745,8 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 				            "region '%s' is not a type", arg_names[i]);
 			}
 			d = lookup_type(c, arg_names[i]);
-			if (!d && module__lookup_effect(c->mod, arg_names[i])) {
+			if (!d && (module__lookup_effect(c->mod, arg_names[i]) ||
+			           effect_is_builtin(arg_names[i]))) {
 				check_error(c, c->line, c->column, "effect '%s' is not a type", arg_names[i]);
 			}
 			if (!d && module__lookup_interface(c->mod, arg_names[i])) {
@@ -1282,6 +1283,9 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 		            "%s '%s' uses effect '%s', which is not allowed inside a contract; contracts must be pure",
 		            what, name, effect);
 	}
+	if (c->is_main && effect_is_builtin(effect)) {
+		return;
+	}
 	for (int i = c->nr_handled - 1; i >= 0; i--) {
 		if (strcmp(c->handled[i], effect) == 0) {
 			return;
@@ -1297,6 +1301,11 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 		check_error(c, line, column,
 		            "%s '%s' uses effect '%s', which is not available in 'main'; handle it with 'with %s = ...'",
 		            what, name, effect, effect);
+	}
+	if (effect_is_builtin(effect)) {
+		check_error(c, line, column,
+		            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature",
+		            what, name, effect, c->func->name, effect);
 	}
 	check_error(c, line, column,
 	            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or handle it with 'with %s = ...'",
@@ -2433,6 +2442,46 @@ static struct function_decl *lookup_param_method(struct checker *c, struct type_
 	return out;
 }
 
+static bool is_u8_slice_type(const struct type_ref *ty)
+{
+	if (ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	return type_name__split(ty->struct_name, base, arg_names, &nr_args) &&
+	       strcmp(base, "Slice") == 0 && nr_args == 2 &&
+	       strcmp(arg_names[0], "u8") == 0;
+}
+
+static bool is_u8_slice_slice_type(const struct type_ref *ty)
+{
+	if (ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(ty->struct_name, base, arg_names, &nr_args) ||
+	    strcmp(base, "Slice") != 0 || nr_args != 2) {
+		return false;
+	}
+	struct type_ref elem = type_ref__from_name(arg_names[0]);
+	return is_u8_slice_type(&elem);
+}
+
+static void check_u8_slice_arg(struct checker *c, struct expression *arg, const char *callee_name)
+{
+	struct type_ref arg_type = check_expr(c, arg);
+	if (!is_u8_slice_type(&arg_type)) {
+		char abuf[MAX_TYPE_NAME];
+		check_error(c, arg->line, arg->column,
+		            "%s expects a 'Slice<u8, ...>', found '%s'", callee_name,
+		            display_type_name(abuf, sizeof(abuf), type_ref_name(&arg_type)));
+	}
+}
+
 static struct type_ref check_call(struct checker *c, struct expression *expr,
                                   const struct type_ref *expected)
 {
@@ -2444,8 +2493,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	bool args_done = false;
 	bool strict_args = false;
 	bool is_print = callee->type == EXPR_IDENT &&
-	                strcmp(callee->ident_expression.name, "print") == 0 &&
-	                !lookup_binding(c, "print") && !lookup_function(c, "print");
+	                (strcmp(callee->ident_expression.name, "print") == 0 ||
+	                 strcmp(callee->ident_expression.name, "eprint") == 0) &&
+	                !lookup_binding(c, callee->ident_expression.name) &&
+	                !lookup_function(c, callee->ident_expression.name);
 	char call_name[2 * MAX_TYPE_NAME + 2] = "";
 
 	if (callee->type == EXPR_FIELD_ACCESS) {
@@ -2466,6 +2517,68 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				return check_c_call(c, expr, member);
 			}
 			effect = module__lookup_effect(c->mod, recv->ident_expression.name);
+		}
+		if (recv->type == EXPR_IDENT && !recv_is_binding &&
+		    effect_is_builtin(recv->ident_expression.name)) {
+			const char *ename = recv->ident_expression.name;
+			int nr_params = 0;
+			struct type_ref ret;
+			if (!builtin_operation(ename, member, &nr_params, &ret)) {
+				check_error(c, expr->line, expr->column,
+				            "effect '%s' has no operation '%s'", ename, member);
+			}
+			if (expr->call_expression.argc != nr_params) {
+				check_error(c, expr->line, expr->column,
+				            "operation '%s.%s' takes %d argument(s), but %d given",
+				            ename, member, nr_params, expr->call_expression.argc);
+			}
+			snprintf(call_name, sizeof(call_name), "%s.%s", ename, member);
+			require_effect(c, ename, expr->line, expr->column, "operation", call_name);
+			check_unsafe_call(c, expr, false, "operation", call_name);
+			if (ret.primitive == TYPE_STRUCT &&
+			    strcmp(ret.struct_name, "Slice<u8,Static>") == 0) {
+				c->line = expr->line;
+				c->column = expr->column;
+				lookup_type(c, "Slice<u8,Static>");
+			}
+			if (strcmp(ename, BUILTIN_EFFECT_FS) == 0) {
+				c->line = expr->line;
+				c->column = expr->column;
+				lookup_type(c, "Slice<u8,Static>");
+				check_u8_slice_arg(c, expr->call_expression.args[0], call_name);
+				if (strcmp(member, "write") == 0) {
+					check_u8_slice_arg(c, expr->call_expression.args[1], call_name);
+				}
+				return ret;
+			}
+			if (strcmp(member, "arg") == 0) {
+				const struct type_ref p[] = { primitive_type_ref(TYPE_USIZE) };
+				return check_builtin_call(c, expr, call_name, p, 1, ret);
+			}
+			if (strcmp(member, "env") == 0) {
+				check_u8_slice_arg(c, expr->call_expression.args[0], call_name);
+				return ret;
+			}
+			if (strcmp(member, "run") == 0) {
+				c->line = expr->line;
+				c->column = expr->column;
+				lookup_type(c, "Slice<u8,Static>");
+				struct expression *a0 = expr->call_expression.args[0];
+				struct type_ref t0 = check_expr(c, a0);
+				if (!is_u8_slice_slice_type(&t0)) {
+					char abuf[MAX_TYPE_NAME];
+					check_error(c, a0->line, a0->column,
+					            "Process.run expects a 'Slice<Slice<u8, ...>, ...>', found '%s'",
+					            display_type_name(abuf, sizeof(abuf), type_ref_name(&t0)));
+				}
+				check_u8_slice_arg(c, expr->call_expression.args[1], call_name);
+				return ret;
+			}
+			if (strcmp(member, "exit") == 0) {
+				const struct type_ref p[] = { primitive_type_ref(TYPE_I32) };
+				return check_builtin_call(c, expr, call_name, p, 1, ret);
+			}
+			return ret;
 		}
 		if (effect) {
 			/* Operation call: requires the effect itself. */
@@ -2658,31 +2771,20 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	}
 
 	if (is_print) {
+		const char *pname = callee->ident_expression.name;
 		if (c->in_contract) {
 			check_error(c, expr->line, expr->column,
-			            "cannot call 'print' inside a contract; contracts must be pure");
+			            "cannot call '%s' inside a contract; contracts must be pure",
+			            pname);
 		}
-		check_unsafe_call(c, expr, false, "call to", "print");
+		check_unsafe_call(c, expr, false, "call to", pname);
 		if (expr->call_expression.argc != 1) {
 			check_error(c, expr->line, expr->column,
-			            "print() takes 1 argument(s), but %d given",
-			            expr->call_expression.argc);
+			            "%s() takes 1 argument(s), but %d given",
+			            pname, expr->call_expression.argc);
 		}
-		struct expression *arg = expr->call_expression.args[0];
-		struct type_ref arg_type = check_expr(c, arg);
-		char base[MAX_TYPE_NAME];
-		char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
-		int nr_args = 0;
-		bool is_u8_slice = arg_type.primitive == TYPE_STRUCT &&
-		                   type_name__split(arg_type.struct_name, base, arg_names, &nr_args) &&
-		                   strcmp(base, "Slice") == 0 && nr_args == 2 &&
-		                   strcmp(arg_names[0], "u8") == 0;
-		if (!is_u8_slice) {
-			char abuf[MAX_TYPE_NAME];
-			check_error(c, arg->line, arg->column,
-			            "print() expects a 'Slice<u8, ...>', found '%s'",
-			            display_type_name(abuf, sizeof(abuf), type_ref_name(&arg_type)));
-		}
+		const char *label = strcmp(pname, "print") == 0 ? "print()" : "eprint()";
+		check_u8_slice_arg(c, expr->call_expression.args[0], label);
 		return primitive_type_ref(TYPE_VOID);
 	}
 
@@ -3703,6 +3805,11 @@ static void check_with(struct checker *c, struct with_statement *w)
 	for (int i = 0; i < w->nr_handlers; i++) {
 		struct handler_binding *h = &w->handlers[i];
 
+		if (effect_is_builtin(h->effect)) {
+			check_error(c, h->line, h->column,
+			            "built-in effect '%s' cannot be handled; only 'main' provides it",
+			            h->effect);
+		}
 		struct effect_decl *effect = module__lookup_effect(c->mod, h->effect);
 		if (!effect) {
 			if (module__lookup_interface(c->mod, h->effect)) {
@@ -4208,6 +4315,9 @@ static void check_function(struct checker *c, struct function_decl *func,
 	for (int i = 0; i < func->nr_effects; i++) {
 		struct effect_ref *ref = &func->effects[i];
 		c->effect_used[i] = false;
+		if (effect_is_builtin(ref->name)) {
+			continue;
+		}
 		struct effect_decl *eff = module__lookup_effect(c->mod, ref->name);
 		if (!eff) {
 			if (module__lookup_interface(c->mod, ref->name)) {
@@ -4272,7 +4382,8 @@ static void check_not_effect_type(struct checker *c, const char *path,
 		return;
 	}
 	const char *kind = NULL;
-	if (module__lookup_effect(c->mod, ty->struct_name)) {
+	if (module__lookup_effect(c->mod, ty->struct_name) ||
+	    effect_is_builtin(ty->struct_name)) {
 		kind = "effect";
 	} else if (module__lookup_interface(c->mod, ty->struct_name)) {
 		kind = "interface";
@@ -4308,6 +4419,10 @@ static void check_effect_decls(struct checker *c)
 	for (int i = 0; i < c->mod->nr_effects; i++) {
 		struct effect_decl *e = c->mod->effects[i];
 		const char *path = e->path[0] ? e->path : c->mod->path;
+		if (effect_is_builtin(e->name)) {
+			error("%s:%d:%d: error: '%s' is a built-in effect and cannot be declared",
+			      path, e->line, e->column, e->name);
+		}
 		if (lookup_type(c, e->name)) {
 			error("%s:%d:%d: error: effect '%s' has the same name as a type",
 			      path, e->line, e->column, e->name);
@@ -4325,6 +4440,10 @@ static void check_effect_decls(struct checker *c)
 	}
 	for (int i = 0; i < c->mod->nr_types; i++) {
 		struct type_decl *t = c->mod->types[i];
+		if (effect_is_builtin(t->name)) {
+			error("%s:%d:%d: error: type '%s' has the name of a built-in effect",
+			      t->path[0] ? t->path : c->mod->path, t->line, t->column, t->name);
+		}
 		if (t->intrinsic[0]) {
 			continue;
 		}
@@ -4349,6 +4468,10 @@ static void check_interface_decls(struct checker *c)
 			error("%s:%d:%d: error: interface '%s' has the same name as a type",
 			      path, iface->line, iface->column, iface->name);
 		}
+		if (effect_is_builtin(iface->name)) {
+			error("%s:%d:%d: error: interface '%s' has the name of a built-in effect",
+			      path, iface->line, iface->column, iface->name);
+		}
 		if (module__lookup_effect(c->mod, iface->name)) {
 			error("%s:%d:%d: error: interface '%s' has the same name as an effect",
 			      path, iface->line, iface->column, iface->name);
@@ -4358,6 +4481,9 @@ static void check_interface_decls(struct checker *c)
 			check_signature_types(c, iface->path, m);
 			for (int k = 0; k < m->nr_effects; k++) {
 				struct effect_ref *ref = &m->effects[k];
+				if (effect_is_builtin(ref->name)) {
+					continue;
+				}
 				struct effect_decl *eff = module__lookup_effect(c->mod, ref->name);
 				if (!eff) {
 					if (module__lookup_interface(c->mod, ref->name)) {
@@ -4422,7 +4548,7 @@ static void check_type_params(struct checker *c, const struct type_param *params
 {
 	for (int i = 0; i < n; i++) {
 		const struct type_param *p = &params[i];
-		if (module__lookup_effect(c->mod, p->name)) {
+		if (module__lookup_effect(c->mod, p->name) || effect_is_builtin(p->name)) {
 			check_error(c, p->line, p->column, "type parameter '%s' has the name of an effect",
 			            p->name);
 		}
@@ -4449,7 +4575,7 @@ static void check_type_params(struct checker *c, const struct type_param *params
 				                        p->interface_columns[k]);
 				continue;
 			}
-			if (module__lookup_effect(c->mod, bname)) {
+			if (module__lookup_effect(c->mod, bname) || effect_is_builtin(bname)) {
 				check_error(c, p->interface_lines[k], p->interface_columns[k],
 				            "effect '%s' is not an interface; only 'Free' and interfaces may bound a type parameter",
 				            bname);
@@ -4542,7 +4668,7 @@ static void check_declared_interfaces(struct checker *c, struct type_decl *t,
 		int col = t->interface_columns[i];
 		struct interface_decl *iface = module__lookup_interface(c->mod, iname);
 		if (!iface) {
-			if (module__lookup_effect(c->mod, iname)) {
+			if (module__lookup_effect(c->mod, iname) || effect_is_builtin(iname)) {
 				check_error(c, line, col,
 				            "effect '%s' is not an interface", iname);
 			}
@@ -4743,9 +4869,11 @@ static void check_declared_types(struct checker *c)
 static bool is_builtin_or_primitive_name(const char *name)
 {
 	return strcmp(name, "print") == 0 ||
+	       strcmp(name, "eprint") == 0 ||
 	       strcmp(name, "assert") == 0 ||
 	       strcmp(name, "drop") == 0 ||
 	       strcmp(name, "C") == 0 ||
+	       effect_is_builtin(name) ||
 	       strcmp(name, "bool") == 0 ||
 	       strcmp(name, "i8") == 0 ||
 	       strcmp(name, "i16") == 0 ||

@@ -1,0 +1,15 @@
+// RUN: %hc %s -o %t && HERMIT_TEST_GREETING=hello %t
+// CHECK: hello
+// CHECK: unset is empty
+
+fn lookup<R: Region>(name: Slice<u8, R>) uses Process -> Slice<u8, Static> {
+  return Process.env(name)
+}
+
+fn main() {
+  print(lookup("HERMIT_TEST_GREETING"))
+  print("\n")
+  if slice_eq(lookup("HERMIT_TEST_SURELY_NOT_SET"), "") {
+    print("unset is empty\n")
+  }
+}

@@ -2,7 +2,7 @@
 // CHECK: 'host' is in use as a handler and cannot be accessed inside the 'with' block
 // CHECK: exit=1
 
-effect Fs {
+effect Disk {
   fn read(block: u64) -> u64
 }
 
@@ -24,11 +24,11 @@ struct FakeHost {
 
 fn main() {
   let host = FakeHost { n: 0 }
-  with Fs = host {
+  with Disk = host {
     // ERROR: naming the handler in a nested 'with' is a reference to it.
     // One binding handles two effects only in a single 'with' statement.
     with Net = host {
-      assert(Net.send(Fs.read(1)) == 1)
+      assert(Net.send(Disk.read(1)) == 1)
     }
   }
 }

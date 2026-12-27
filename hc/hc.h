@@ -30,6 +30,9 @@
 #define MAX_INTERFACE_BOUNDS 8
 #define MAX_CONTRACTS 16
 
+#define BUILTIN_EFFECT_FS "Fs"
+#define BUILTIN_EFFECT_PROCESS "Process"
+
 _Noreturn void error(const char *fmt, ...);
 
 enum primitive_type {
@@ -618,6 +621,8 @@ struct module {
 	int nr_consts;
 	/* Lowered C struct name for `Slice<u8, ...>`, if instantiated. */
 	char slice_u8_type[MAX_TYPE_NAME];
+	/* Lowered C struct name for `Slice<Slice<u8, ...>, ...>`, if instantiated. */
+	char slice_slice_u8_type[MAX_TYPE_NAME];
 };
 
 struct module *module__new(void);
@@ -636,6 +641,8 @@ void module__add_const(struct module *mod, struct const_decl *cd);
 struct const_decl *module__lookup_const(struct module *mod, const char *name);
 
 bool type_ref__equal(const struct type_ref *a, const struct type_ref *b);
+bool effect_is_builtin(const char *name);
+bool builtin_operation(const char *effect, const char *op, int *nr_params, struct type_ref *ret);
 /* Whether a primitive or C ABI type conforms to the prelude `Eq` interface. */
 bool type_ref__is_primitive_eq(const struct type_ref *ty);
 /* The name of a type as written in source, without spaces. */
@@ -727,6 +734,8 @@ void check_module_no_lower(struct module *mod);
 /* Emitter                                                                  */
 /* ======================================================================== */
 
+void emit_runtime_core(FILE *out);
+void emit_runtime_host(FILE *out);
 void emit_module(struct module *mod, FILE *out);
 void dump_ir_module(struct module *mod, FILE *out);
 

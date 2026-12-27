@@ -1,0 +1,32 @@
+// RUN: %hc %s -o %t && %t one "two words" three
+// CHECK: 4
+// CHECK: one
+// CHECK: two words
+// CHECK: three
+
+import std.alloc
+import std.vec
+
+fn print_digit(n: usize) {
+  var out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(out.push(n as u8 + 48))
+  assert(out.push(10))
+  with r = &out {
+    print(r.as_slice())
+  }
+  let _alloc = Vec.free(out)
+}
+
+fn main() {
+  let n = Process.argc()
+  print_digit(n)
+  // arg 0 is the name the program was started as.
+  assert(Process.arg(0).len() > 0)
+  assert(Process.exe_path().len() > 0)
+  var i: usize = 1
+  while i < n {
+    print(Process.arg(i))
+    print("\n")
+    i = i + 1
+  }
+}

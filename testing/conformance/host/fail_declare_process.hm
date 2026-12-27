@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'Process' is a built-in effect and cannot be declared
+// CHECK: exit=1
+
+effect Process {
+  fn pid() -> i32
+}
+
+fn main() {
+}
