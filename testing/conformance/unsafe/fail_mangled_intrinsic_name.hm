@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: unknown function 'RawPtr__from_addr'
+// CHECK: an identifier may not contain '__'
 // CHECK: exit=1
 //
 // The generated name of an unsafe intrinsic is not a Hermit function, so

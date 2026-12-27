@@ -1574,6 +1574,8 @@ A string literal is double-quoted text and has type `Slice<u8, Static>`. The esc
 
 An implementation may limit the length of an identifier or a literal and the depth to which expressions and blocks nest. A program that exceeds such a limit is rejected; it is never accepted with a name or a literal cut short.
 
+An identifier may not contain two consecutive underscores (`__`); such names are reserved for the implementation. The exception is a name written after `C.`, which is looked up in the imported C headers. Apart from that, the meaning of a name is given by this document alone: a type, function, parameter, field, variant, or operation may have any name, whatever that name means to the tools an implementation is built on.
+
 ### Operators
 
 The unary operators are `!` (logical not), `+`, `-`, and `~` (bitwise complement):

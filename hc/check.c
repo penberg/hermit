@@ -2427,6 +2427,7 @@ static struct type_ref check_borrow_expr_expecting(struct checker *c, struct exp
 			if (fd && obj_type.primitive == TYPE_STRUCT) {
 				struct type_decl *ot = lookup_type(c, obj_type.struct_name);
 				if (ot && ot->is_c_type) {
+					recv->field_access_expression.is_c_field = true;
 					resolve_c_type_ref(c, &fd->type, recv->line, recv->column);
 					check_type_ref(c, &fd->type, recv->line, recv->column);
 				}
@@ -3834,6 +3835,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		if (fd && obj_type.primitive == TYPE_STRUCT) {
 			struct type_decl *ot = lookup_type(c, obj_type.struct_name);
 			if (ot && ot->is_c_type) {
+				expr->field_access_expression.is_c_field = true;
 				resolve_c_type_ref(c, &fd->type, expr->line, expr->column);
 				check_type_ref(c, &fd->type, expr->line, expr->column);
 			}

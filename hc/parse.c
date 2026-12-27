@@ -32,6 +32,8 @@ struct parser {
 	int nr_lookahead;
 	struct token lookahead[2];
 	/* How many expressions and blocks enclose the one being parsed. */
+	/* 1 after the token `C`, 2 after `C` `.`, else 0. */
+	int c_member_state;
 	int expr_nesting;
 	int block_nesting;
 	bool import_c;
@@ -380,6 +382,13 @@ restart:
 			token->value[i++] = (char)ch;
 		}
 		token->value[i] = '\0';
+		if (strstr(token->value, "__") && parser->c_member_state != 2) {
+			/* Generated names are built with `__`: `hm__Type__method`,
+			 * `name__lN`. A name after `C.` is looked up in the C
+			 * headers and may be spelled any way C allows. */
+			parse_error(parser, token,
+			            "an identifier may not contain '__'; such names are reserved for generated code");
+		}
 		if (ch != EOF) {
 			stream__ungetc(parser->stream, ch);
 		}
@@ -844,19 +853,35 @@ static struct type_ref parse_type_annotation(struct parser *parser)
 	return parse_type(parser, true);
 }
 
+/* Lex one token, tracking `C` `.` so the lexer knows when a C name follows. */
+static bool lex_token(struct parser *parser, struct token *out)
+{
+	if (!lex_next_token(parser, out)) {
+		return false;
+	}
+	if (out->type == TOKEN_IDENT && strcmp(out->value, "C") == 0) {
+		parser->c_member_state = 1;
+	} else if (parser->c_member_state == 1 && token_is_op(out, ".")) {
+		parser->c_member_state = 2;
+	} else {
+		parser->c_member_state = 0;
+	}
+	return true;
+}
+
 static bool parser_next(struct parser *parser, struct token *out)
 {
 	if (parser->nr_lookahead > 0) {
 		*out = parser->lookahead[--parser->nr_lookahead];
 		return true;
 	}
-	return lex_next_token(parser, out);
+	return lex_token(parser, out);
 }
 
 static bool parser_peek(struct parser *parser, struct token *out)
 {
 	if (parser->nr_lookahead == 0) {
-		if (!lex_next_token(parser, &parser->lookahead[0])) {
+		if (!lex_token(parser, &parser->lookahead[0])) {
 			return false;
 		}
 		parser->nr_lookahead = 1;

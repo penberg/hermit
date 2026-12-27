@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: an identifier may not contain '__'
+// CHECK: exit=1
+//
+// Names containing '__' are reserved for generated code, so no name in a
+// program can collide with one the implementation makes up.
+
+fn helper__fn() -> i32 {
+  return 1
+}
+
+fn main() {
+  assert(helper__fn() == 1)
+}
