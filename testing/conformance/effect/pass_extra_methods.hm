@@ -32,7 +32,7 @@ fn read() uses Clock -> u64 {
 fn main() {
   var watch = Stopwatch.fresh()
   watch.advance(6)
-  with Clock = watch {
+  with watch: Clock {
     assert(read() == 6)
   }
   print("effect extra methods pass\n")

@@ -17,6 +17,6 @@ struct Fixed<T: Free> {
 fn main() {
   // ERROR: Fixed<u8>.now returns u8, and Clock.now returns u64.
   let f: Fixed<u8> = Fixed { at: 1 }
-  with Clock = f {
+  with f: Clock {
   }
 }

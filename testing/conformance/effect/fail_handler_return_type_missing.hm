@@ -16,7 +16,7 @@ struct Silent {
 
 fn main() {
   let s = Silent { n: 0 }
-  with Clock = s {
+  with s: Clock {
     assert(Clock.now() == 0)
   }
 }

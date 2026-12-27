@@ -25,7 +25,7 @@ fn read() uses Clock -> u64 {
 fn main() {
   var fake = FakeClock { t: 8, calls: 0 }
   var seen = 0
-  with Clock = fake {
+  with fake: Clock {
     let fake = 1
     seen = read() + fake
   }

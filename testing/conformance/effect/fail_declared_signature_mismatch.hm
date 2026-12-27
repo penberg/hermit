@@ -1,0 +1,18 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'Bad' is not a handler for effect 'Clock': no matching method for operation 'now'
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct Bad : Clock {
+  t: u32,
+
+  fn now(&self) -> u32 {
+    return self.t
+  }
+}
+
+fn main() {
+}

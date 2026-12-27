@@ -1295,11 +1295,11 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 	}
 	if (c->is_main) {
 		check_error(c, line, column,
-		            "%s '%s' uses effect '%s', which is not available in 'main'; handle it with 'with %s = ...'",
+		            "%s '%s' uses effect '%s', which is not available in 'main'; handle it with 'with ...: %s'",
 		            what, name, effect, effect);
 	}
 	check_error(c, line, column,
-	            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or handle it with 'with %s = ...'",
+	            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or handle it with 'with ...: %s'",
 	            what, name, effect, c->func->name, effect, effect);
 }
 
@@ -3690,9 +3690,9 @@ static void check_while(struct checker *c, struct statement *stmt)
 }
 
 /*
- * `with E = b, ... { block }`: each `b` must be a handler for `E`. Inside
- * the block the effects are available and the handler bindings are
- * inaccessible by name, so each handler has one user at a time.
+ * `with b: E1 + E2, ... { block }`: each `b` must be a handler for each `E`
+ * listed after it. Inside the block the effects are available and the handler
+ * bindings are inaccessible by name, so each handler has one user at a time.
  */
 static void check_with(struct checker *c, struct with_statement *w)
 {
@@ -4529,49 +4529,65 @@ static void check_synthesized_eq(struct checker *c, struct type_decl *t)
 }
 
 /*
- * Verifies every interface declared in `t`'s `:` conformance clause against
- * `target` (`t` itself for concrete types, or its identity instantiation
- * `Base<T...>` for generic declarations).
+ * Verifies every interface and effect declared in `t`'s `:` conformance
+ * clause against `target` (`t` itself for concrete types, or its identity
+ * instantiation `Base<T...>` for generic declarations).
  */
-static void check_declared_interfaces(struct checker *c, struct type_decl *t,
-                                      struct type_decl *target)
+static void check_declared_conformances(struct checker *c, struct type_decl *t,
+                                        struct type_decl *target)
 {
 	for (int i = 0; i < t->nr_interfaces; i++) {
 		const char *iname = t->interfaces[i];
 		int line = t->interface_lines[i];
 		int col = t->interface_columns[i];
 		struct interface_decl *iface = module__lookup_interface(c->mod, iname);
-		if (!iface) {
-			if (module__lookup_effect(c->mod, iname)) {
-				check_error(c, line, col,
-				            "effect '%s' is not an interface", iname);
-			}
-			for (int j = 0; j < c->mod->nr_types; j++) {
-				struct type_decl *other = c->mod->types[j];
-				if (!other->scope && strcmp(other->name, iname) == 0) {
-					check_error(c, line, col,
-					            "type '%s' is not an interface", iname);
+		if (iface) {
+			check_interface_visible(c, iface, line, col);
+			char missing[512] = "";
+			for (int j = 0; j < iface->nr_methods; j++) {
+				struct function_decl *im = iface->methods[j];
+				if (!type_decl__interface_method(target, im)) {
+					size_t len = strlen(missing);
+					snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
+					         len ? ", " : "", im->name);
 				}
 			}
-			check_error(c, line, col,
-			            "unknown interface '%s' in declaration of '%s'",
-			            iname, t->name);
+			if (missing[0]) {
+				check_error(c, line, col,
+				            "type '%s' does not implement interface '%s': no matching method for %s",
+				            t->name, iface->name, missing);
+			}
+			continue;
 		}
-		check_interface_visible(c, iface, line, col);
-		char missing[512] = "";
-		for (int j = 0; j < iface->nr_methods; j++) {
-			struct function_decl *im = iface->methods[j];
-			if (!type_decl__interface_method(target, im)) {
-				size_t len = strlen(missing);
-				snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
-				         len ? ", " : "", im->name);
+		struct effect_decl *effect = module__lookup_effect(c->mod, iname);
+		if (effect) {
+			check_effect_visible(c, effect, line, col);
+			char missing[512] = "";
+			for (int j = 0; j < effect->nr_operations; j++) {
+				struct function_decl *op = effect->operations[j];
+				if (!type_decl__handler_method(target, op)) {
+					size_t len = strlen(missing);
+					snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
+					         len ? ", " : "", op->name);
+				}
+			}
+			if (missing[0]) {
+				check_error(c, line, col,
+				            "type '%s' is not a handler for effect '%s': no matching method for operation %s",
+				            t->name, effect->name, missing);
+			}
+			continue;
+		}
+		for (int j = 0; j < c->mod->nr_types; j++) {
+			struct type_decl *other = c->mod->types[j];
+			if (!other->scope && strcmp(other->name, iname) == 0) {
+				check_error(c, line, col,
+				            "type '%s' is not an interface or effect", iname);
 			}
 		}
-		if (missing[0]) {
-			check_error(c, line, col,
-			            "type '%s' does not implement interface '%s': no matching method for %s",
-			            t->name, iface->name, missing);
-		}
+		check_error(c, line, col,
+		            "unknown interface or effect '%s' in declaration of '%s'",
+		            iname, t->name);
 	}
 }
 
@@ -4606,7 +4622,7 @@ static void check_generic_type(struct checker *c, struct type_decl *t)
 	c->column = t->column;
 	struct type_decl *self_inst = lookup_type(c, self_name);
 	if (self_inst) {
-		check_declared_interfaces(c, t, self_inst);
+		check_declared_conformances(c, t, self_inst);
 	}
 	check_struct_invariants(c, t, self_name);
 	for (int j = 0; j < t->nr_methods; j++) {
@@ -4698,7 +4714,7 @@ static void check_declared_types(struct checker *c)
 		c->path = t->path[0] ? t->path : c->mod->path;
 		c->import_unsafe = t->import_unsafe;
 		check_synthesized_eq(c, t);
-		check_declared_interfaces(c, t, t);
+		check_declared_conformances(c, t, t);
 		check_struct_invariants(c, t, t->name);
 	}
 	for (int i = 0; i < c->mod->nr_effects; i++) {

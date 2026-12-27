@@ -16,7 +16,7 @@ struct OwnedClock : Linear {
 
 fn read() -> u64 {
   let owned = OwnedClock { t: 1 }
-  with Clock = owned {
+  with owned: Clock {
     // ERROR: the handler stays live in the block, and it is Linear.
     return Clock.now()
   }

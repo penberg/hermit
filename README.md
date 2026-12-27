@@ -221,7 +221,7 @@ fn elapsed(since: u64) uses Clock -> u64 {
     return Clock.now() - since
 }
 
-struct FakeClock {
+struct FakeClock : Clock {
     t: u64,
 
     fn now(&self) -> u64 {
@@ -231,7 +231,7 @@ struct FakeClock {
 
 fn main() {
     let fake = FakeClock { t: 100 }
-    with Clock = fake {
+    with fake: Clock {
         assert(elapsed(40) == 60)
     }
 }

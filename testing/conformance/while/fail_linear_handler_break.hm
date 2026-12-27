@@ -17,7 +17,7 @@ struct OwnedClock : Linear {
 fn main() {
   while true {
     let owned = OwnedClock { t: 1 }
-    with Clock = owned {
+    with owned: Clock {
       // ERROR: the handler stays live in the block, and break leaves it.
       break
     }

@@ -1,0 +1,22 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected '&' after '=' in 'with' statement; for an effect handler write 'with binding: Effect'
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FakeClock : Clock {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+fn main() {
+  let fake = FakeClock { t: 1 }
+  with Clock = fake {
+    assert(Clock.now() == 1)
+  }
+}

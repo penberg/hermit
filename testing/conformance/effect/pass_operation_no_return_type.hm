@@ -33,7 +33,7 @@ fn work(times: i32) uses Log {
 
 fn main() {
   var mem = MemoryLog { n: 0, last: 0 }
-  with Log = mem {
+  with mem: Log {
     work(3)
     Log.write(7)
     assert(Log.count() == 4)

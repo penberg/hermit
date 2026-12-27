@@ -460,10 +460,10 @@ field-decl ::=
 
 A struct body contains zero or more field declarations followed by zero or more method declarations; methods are described under [Methods](#methods). Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct or enum types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. A trailing comma is permitted after the last field.
 
-The optional `conformance-clause` lists at most one universe (`Free` or `Linear`) and any number of distinct [interface](#interfaces) names, separated by `+`, in any order (for example, `struct SystemAllocator : Allocator`, `struct Point : Eq`, or `struct Handle : Linear + Eq`):
+The optional `conformance-clause` lists at most one universe (`Free` or `Linear`) and any number of distinct [interface](#interfaces) or [effect](#effects) names, separated by `+`, in any order (for example, `struct SystemAllocator : Allocator`, `struct FakeClock : Clock`, `struct Point : Eq`, or `struct Handle : Linear + Eq`):
 
 - A universe item declares the struct's universe (see [Types and values](#types-and-values)): `: Linear` forces the struct to be `Linear`; `: Free` is rejected if any field is `Linear`. Without a universe item, the universe is inferred from the fields.
-- Each interface name is checked at the declaration site to ensure the struct satisfies that interface (for a generic struct, checked once against its type parameter bounds).
+- Each interface or effect name is checked at the declaration site to ensure the struct satisfies that interface or is a [handler](#handlers) for that effect (for a generic struct, checked once against its type parameter bounds).
 - If `Eq` is listed and the struct does not define a manual `eq` method, the compiler synthesizes structural `fn eq(&self, other: &Self) -> bool`, comparing every field in declaration order by borrowing each field without moving or copying it; every field's type must implement `Eq`. If the struct defines a manual `eq` method, that method is verified against `Eq` instead.
 
 The optional `type-params` makes the struct generic; see [Generics](#generics).
@@ -492,7 +492,7 @@ variant-decl ::=
 
 An enum is a disjoint union of named _variants_. A variant is either a _unit variant_ (no payload) or a _record variant_ (a named payload field list with the same grammar as a struct's field list). Variant names must be unique within an enum. A trailing comma is permitted after the last variant.
 
-The optional `conformance-clause` follows the same rules as for structs: at most one universe (`Free` or `Linear`) and any number of distinct interface names separated by `+`. `: Linear` forces the enum to be `Linear`; `: Free` is rejected if any variant payload field has a `Linear` type. Without a universe item, the universe is inferred from the variant payload fields. Every named interface is verified at the declaration site; if `Eq` is listed and the enum does not define a manual `eq` method, the compiler synthesizes `fn eq(&self, other: &Self) -> bool` comparing the variant tag and matching payload fields by borrowing without moving or copying (every payload field across all variants must implement `Eq`, and no variant may be named `eq`).
+The optional `conformance-clause` follows the same rules as for structs: at most one universe (`Free` or `Linear`) and any number of distinct interface or effect names separated by `+`. `: Linear` forces the enum to be `Linear`; `: Free` is rejected if any variant payload field has a `Linear` type. Without a universe item, the universe is inferred from the variant payload fields. Every named interface or effect is verified at the declaration site; if `Eq` is listed and the enum does not define a manual `eq` method, the compiler synthesizes `fn eq(&self, other: &Self) -> bool` comparing the variant tag and matching payload fields by borrowing without moving or copying (every payload field across all variants must implement `Eq`, and no variant may be named `eq`).
 
 The optional `type-params` makes the enum generic; see [Generics](#generics).
 
@@ -910,7 +910,7 @@ fn elapsed(since: u64) uses Clock -> u64 {
   return Clock.now() - since
 }
 
-struct FakeClock {
+struct FakeClock : Clock {
   t: u64,
   calls: u32,
 
@@ -922,7 +922,7 @@ struct FakeClock {
 
 fn test_elapsed() -> bool {
   var fake = FakeClock { t: 100, calls: 0 }
-  with Clock = fake {
+  with fake: Clock {
     assert(elapsed(40) == 60)
   }
   return fake.calls == 1
@@ -1015,7 +1015,7 @@ A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, 
 - if the operation is safe, the method must be safe (an `unsafe fn` cannot implement a safe operation); if the operation is `unsafe`, the method may be either safe or `unsafe`, and
 - the method has no effect clause.
 
-The method's receiver may be `&self` or `&!self`. The type `T` may have other methods, and may be a handler for more than one effect. A type does not declare the effects it handles; whether a value is a handler for `E` is checked at each `with` statement that uses it.
+The method's receiver may be `&self` or `&!self`. The type `T` may have other methods, and may be a handler for more than one effect. Handler conformance is _structural_: whether a value is a handler for `E` is checked at each `with` statement that uses it. A struct or enum may also list effects explicitly in its `:` conformance clause (such as `struct FakeClock : Clock` or `struct Host : Fs + Net`) to verify conformance at the declaration site (for a generic type, checked once against its type parameter bounds).
 
 **Not yet specified.** A handler method that itself uses effects and operations that do not return to their caller are not yet specified.
 
@@ -1389,20 +1389,24 @@ with-item ::=
   borrow-binding
 
 handler-binding ::=
-  identifier '=' identifier
+  identifier ':' effect-sum
+
+effect-sum ::=
+  identifier
+  effect-sum '+' identifier
 
 borrow-binding ::=
   identifier '=' '&' '!'? lvalue
 ```
 
-In each `handler-binding` of the form `E = b`, the first identifier names a declared effect `E`, and the second names the _handler binding_: a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope. Borrowed bindings (`self`, `&T`, `&!T`, and `with` borrows) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+In each `handler-binding` of the form `b: E₁ + ... + Eₖ`, the first identifier names the _handler binding_ `b` — a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope — and each `Eᵢ` after `:` names a declared effect. Borrowed bindings (`self`, `&T`, `&!T`, and `with` borrows) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for every `Eᵢ` listed after `:`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
 
-If any method that implements an operation of `E` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
+If any method that implements an operation of a handled effect `Eᵢ` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
 
-Naming the same effect twice in one `with-item-list` is a compile error. The same handler binding may be named for several effects in one `with-item-list`:
+Naming the same effect twice in one `with` statement (within one `effect-sum` or across items of the `with-item-list`) is a compile error. One handler binding may handle several effects with `+`:
 
 ```hermit
-with Fs = host, Net = host {
+with host: Fs + Net {
   run()
 }
 ```
@@ -2095,7 +2099,11 @@ with-item ::=
   borrow-binding
 
 handler-binding ::=
-  identifier '=' identifier
+  identifier ':' effect-sum
+
+effect-sum ::=
+  identifier
+  effect-sum '+' identifier
 
 borrow-binding ::=
   identifier '=' '&' '!'? lvalue

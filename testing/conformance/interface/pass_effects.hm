@@ -68,7 +68,7 @@ fn safe_peek<R: Free + RawOp>(r: R, a: usize) -> usize {
 
 fn main() {
   let clk = LiveClock {}
-  with Clock = clk {
+  with clk: Clock {
     assert(sample(ClockSource { offset: 5 }) == 211)
     assert(sample(ConstSource { v: 7 }) == 14)
   }

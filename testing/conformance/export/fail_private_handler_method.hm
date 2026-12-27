@@ -6,7 +6,7 @@ import lib
 
 fn main() {
   let h = HiddenHandler.new(7)
-  with Clock = h {
+  with h: Clock {
     assert(Clock.now() == 7)
   }
 }
