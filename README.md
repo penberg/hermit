@@ -6,7 +6,8 @@
 
 > [!NOTE]
 > Hermit is experimental. Syntax, semantics, and the compiler are subject to
-> change without notice.
+> change without notice. See [hermit-doom](https://github.com/penberg/hermit-doom)
+> for a Doom port written in Hermit.
 
 ## Why Hermit?
 
