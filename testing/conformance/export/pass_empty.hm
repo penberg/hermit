@@ -1,0 +1,8 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: export empty pass
+
+export {}
+
+fn main() {
+  print("export empty pass\n")
+}

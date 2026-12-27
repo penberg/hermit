@@ -7,7 +7,7 @@
 import clock
 
 fn main() {
-  let fixed = FixedClock { t: 41 }
+  let fixed = FixedClock.new(41)
   with Clock = fixed {
     assert(tick() == 42)
     assert(Clock.now() == 41)

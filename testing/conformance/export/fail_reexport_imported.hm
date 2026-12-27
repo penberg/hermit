@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot export 'public_add': not declared in this module
+// CHECK: exit=1
+
+import lib
+
+export {
+  public_add,
+}
+
+fn main() {
+}

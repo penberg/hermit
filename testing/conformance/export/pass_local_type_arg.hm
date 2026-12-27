@@ -1,0 +1,20 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: export local type arg pass
+//
+// A module-private struct in the caller may be passed as a type argument
+// to an exported generic struct from another module (such as `Vec`).
+
+import std.alloc
+import std.vec
+
+struct LocalItem {
+  value: i32,
+}
+
+fn main() {
+  var xs: Vec<LocalItem, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(xs.push(LocalItem { value: 42 }))
+  assert(xs.get(0).value == 42)
+  Vec.free(xs)
+  print("export local type arg pass\n")
+}

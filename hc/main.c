@@ -82,6 +82,114 @@ static void string_list_delete(struct string_list *list)
 	free(list->items);
 }
 
+static void resolve_module_exports(struct module *mod)
+{
+	/* Reject duplicate export entries. */
+	for (int i = 0; i < mod->nr_exports; i++) {
+		struct export_item *a = &mod->exports[i];
+		for (int j = 0; j < i; j++) {
+			struct export_item *b = &mod->exports[j];
+			if (strcmp(a->name, b->name) == 0 &&
+			    strcmp(a->member, b->member) == 0) {
+				if (a->member[0]) {
+					error("%s:%d:%d: error: duplicate export '%s.%s'",
+					      mod->path, a->line, a->column, a->name, a->member);
+				}
+				error("%s:%d:%d: error: duplicate export '%s'",
+				      mod->path, a->line, a->column, a->name);
+			}
+		}
+	}
+
+	/* First pass: bare `Name` exports (functions, types, effects, interfaces). */
+	for (int i = 0; i < mod->nr_exports; i++) {
+		struct export_item *item = &mod->exports[i];
+		if (item->member[0]) {
+			continue;
+		}
+		bool found = false;
+		for (int j = 0; j < mod->nr_functions; j++) {
+			if (strcmp(mod->functions[j]->name, item->name) == 0) {
+				mod->functions[j]->exported = true;
+				found = true;
+			}
+		}
+		for (int j = 0; j < mod->nr_types; j++) {
+			struct type_decl *t = mod->types[j];
+			if (strcmp(t->name, item->name) == 0) {
+				if (t->kind == TYPE_KIND_STRUCT && t->nr_methods == 0 &&
+				    t->universe_explicit && t->universe != UNIV_FREE) {
+					error("%s:%d:%d: error: cannot export methodless struct '%s' with explicit ':%s' universe; add methods so its fields are private",
+					      mod->path, item->line, item->column, t->name,
+					      t->universe == UNIV_LINEAR ? "Linear" : "Affine");
+				}
+				t->exported = true;
+				found = true;
+			}
+		}
+		for (int j = 0; j < mod->nr_effects; j++) {
+			if (strcmp(mod->effects[j]->name, item->name) == 0) {
+				mod->effects[j]->exported = true;
+				found = true;
+			}
+		}
+		for (int j = 0; j < mod->nr_interfaces; j++) {
+			if (strcmp(mod->interfaces[j]->name, item->name) == 0) {
+				mod->interfaces[j]->exported = true;
+				found = true;
+			}
+		}
+		if (!found) {
+			error("%s:%d:%d: error: cannot export '%s': not declared in this module",
+			      mod->path, item->line, item->column, item->name);
+		}
+	}
+
+	/* Second pass: dotted `Type.method` exports. */
+	for (int i = 0; i < mod->nr_exports; i++) {
+		struct export_item *item = &mod->exports[i];
+		if (!item->member[0]) {
+			continue;
+		}
+		if (module__lookup_effect(mod, item->name)) {
+			error("%s:%d:%d: error: cannot export operation '%s.%s': exporting effect '%s' exports all its operations",
+			      mod->path, item->line, item->column, item->name, item->member, item->name);
+		}
+		if (module__lookup_interface(mod, item->name)) {
+			error("%s:%d:%d: error: cannot export method '%s.%s': exporting interface '%s' exports all its methods",
+			      mod->path, item->line, item->column, item->name, item->member, item->name);
+		}
+		struct type_decl *t = NULL;
+		for (int j = 0; j < mod->nr_types; j++) {
+			if (strcmp(mod->types[j]->name, item->name) == 0) {
+				t = mod->types[j];
+				break;
+			}
+		}
+		if (!t) {
+			error("%s:%d:%d: error: cannot export '%s.%s': type '%s' is not declared in this module",
+			      mod->path, item->line, item->column, item->name, item->member, item->name);
+		}
+		if (!t->exported) {
+			error("%s:%d:%d: error: cannot export method '%s.%s' without exporting type '%s'",
+			      mod->path, item->line, item->column, item->name, item->member, item->name);
+		}
+		struct function_decl *m = NULL;
+		for (int j = 0; j < t->nr_methods; j++) {
+			if (strcmp(t->methods[j]->name, item->member) == 0) {
+				m = t->methods[j];
+				break;
+			}
+		}
+		if (!m) {
+			error("%s:%d:%d: error: cannot export '%s.%s': type '%s' has no method '%s'",
+			      mod->path, item->line, item->column, item->name, item->member,
+			      t->name, item->member);
+		}
+		m->exported = true;
+	}
+}
+
 static struct module *parse_module_file(const char *path, bool is_prelude)
 {
 	struct stream *stream = stream__open(path);
@@ -122,6 +230,8 @@ static struct module *parse_module_file(const char *path, bool is_prelude)
 		strncpy(iface->path, mod->path, sizeof(iface->path) - 1);
 		iface->path[sizeof(iface->path) - 1] = '\0';
 	}
+
+	resolve_module_exports(mod);
 
 	stream__close(stream);
 	return mod;

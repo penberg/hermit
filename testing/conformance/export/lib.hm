@@ -1,0 +1,134 @@
+// RUN: %hc -E %s >/dev/null
+
+export {
+  Point,
+  Pair,
+  Shape,
+  Handle,
+  Handle.open,
+  Handle.close,
+  Counter,
+  Counter.new,
+  Counter.get,
+  Clock,
+  HiddenHandler,
+  HiddenHandler.new,
+  Measurable,
+  PartialImpl,
+  PartialImpl.new,
+  public_add,
+}
+
+// Methodless struct: public fields when exported.
+struct Point {
+  x: i32,
+  y: i32,
+}
+
+// Generic methodless struct: public fields even when instantiated with Linear types.
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+enum Shape {
+  Circle { radius: i32 },
+  Square { side: i32 },
+}
+
+// Struct with methods: private fields; explicit `: Linear` is sound.
+struct Handle : Linear {
+  fd: i32,
+
+  fn open(fd: i32) -> Handle {
+    return Handle { fd: fd }
+  }
+
+  fn close(h: Handle) -> i32 {
+    match h {
+      Handle { fd } => { return fd }
+    }
+  }
+
+  // Not exported: private helper method.
+  fn raw_fd(&self) -> i32 {
+    return self.fd
+  }
+}
+
+struct Counter {
+  n: i32,
+
+  fn new(n: i32) -> Counter {
+    return Counter { n: n }
+  }
+
+  fn get(&self) -> i32 {
+    return self.n
+  }
+
+  // Not exported: private helper method.
+  fn bump(&!self) {
+    self.n = self.n + 1
+  }
+}
+
+effect Clock {
+  fn now() -> u64
+}
+
+// Type exported, but handler method `now` is NOT exported.
+struct HiddenHandler {
+  t: u64,
+
+  fn new(t: u64) -> HiddenHandler {
+    return HiddenHandler { t: t }
+  }
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+interface Measurable {
+  fn len(&self) -> i32
+}
+
+// Type exported, but interface method `len` is NOT exported.
+struct PartialImpl {
+  n: i32,
+
+  fn new(n: i32) -> PartialImpl {
+    return PartialImpl { n: n }
+  }
+
+  fn len(&self) -> i32 {
+    return self.n
+  }
+}
+
+fn public_add(a: i32, b: i32) -> i32 {
+  return secret_add(a, b)
+}
+
+// Private declarations (not in `export`).
+fn secret_add(a: i32, b: i32) -> i32 {
+  return a + b
+}
+
+struct SecretPoint {
+  x: i32,
+}
+
+enum SecretEnum {
+  A,
+  B,
+}
+
+effect SecretEffect {
+  fn ping() -> i32
+}
+
+interface SecretIface {
+  fn val(&self) -> i32
+}

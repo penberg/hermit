@@ -50,7 +50,7 @@ for a particular construct.
 |---|---|
 | **Binding** | A name introduced in a scope: by a `let` or `var` declaration, as a function parameter, or by a `match` pattern. |
 | **Effect** | A named set of operations. An effect is not a type; there are no values of an effect. |
-| **Entry module** | A module that defines a public function named `main` that takes no parameters. The `main` function is the process entry point. |
+| **Entry module** | A module that defines a function named `main` that takes no parameters. The `main` function is the process entry point. |
 | **Entry point** | The `main` function of an entry module. |
 | **Enum** | A user-defined aggregate type introduced by an enum declaration. An enum is a disjoint union of tagged variants. |
 | **Function** | A named module-scope declaration with a parameter list, an optional effect clause, an optional return type, and a block. |
@@ -159,7 +159,7 @@ A branch _terminates_ if its every execution path ends in `return`, `break`, or 
 
 **Assignment to a binding of moving type.** Assigning to a `var` whose type is `Affine` or `Linear` is a compile error. A correct assignment would have to release the old value before moving in the new one, and the language does not yet specify how. Such a `var` may be initialized but not reassigned.
 
-**Not yet specified.** Releasing a value without cleanup via `forget(v)`, overriding the synthesized `drop` on an `Affine` type, and restricting which code may destructure a `Linear` type are not yet specified.
+**Not yet specified.** Overriding the synthesized `drop` on an `Affine` type is not yet specified. Restricting which code may destructure a `Linear` struct is governed by [Export declarations](#export-declarations) (structs with methods have private fields outside their defining module).
 
 ### Type references
 
@@ -225,6 +225,7 @@ module ::=
 
 module-decl ::=
   import-decl
+  export-decl
   function-decl
   struct-decl
   enum-decl
@@ -234,7 +235,7 @@ module-decl ::=
 
 A source file uses the extension `.hm`.
 
-A module is called an _entry module_ if it defines a public function named `main` that takes no parameters. The `main` function is the process entry point. Like any function, it may omit its return type. Its signature has the form:
+A module is called an _entry module_ if it defines a function named `main` that takes no parameters. The `main` function is the process entry point and does not need to be listed in an `export` declaration. Like any function, it may omit its return type. Its signature has the form:
 
 ```hermit
 fn main() {
@@ -256,17 +257,93 @@ import-decl ::=
 module-path ::=
   identifier
   module-path '.' identifier
+
+export-decl ::=
+  'export' '{' export-list? '}'
+
+export-list ::=
+  export-item
+  export-list ',' export-item
+  export-list ','
+
+export-item ::=
+  identifier
+  identifier '.' identifier
 ```
 
 A module path names a source file relative to the _root directory_ of the program, which is the directory that holds the entry module. Each identifier but the last names a directory, and the last names the file: `import geometry` resolves to `geometry.hm` in the root directory, and `import compiler.parser` resolves to `compiler/parser.hm`. Every module of a program resolves its imports against the same root directory, whatever directory the importing module is in.
 
 Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit. The declarations of all modules share one namespace, so two modules of a program may not declare a function, a type, an effect, or an interface with the same name. A module is merged after the modules it imports, and a module that is imported more than once is merged once. A cycle of imports is a compile error.
 
-**Not yet specified.** Namespaces, visibility of declarations, and importing from outside the root directory are not yet specified.
+**Not yet specified.** Namespaces and importing from outside the root directory are not yet specified.
 
 The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types and memory operations listed under [C ABI types](#c-abi-types) into scope.
 
 Imports whose path begins with `std.` resolve against the bundled standard library (`HERMIT_STD` if set, otherwise `std/` relative to the compiler).
+
+### Export declarations
+
+An export declaration specifies which declarations of the current module are visible to other modules that import it. It has the form:
+
+```
+export-decl ::=
+  'export' '{' export-list? '}'
+
+export-list ::=
+  export-item
+  export-list ',' export-item
+  export-list ','
+
+export-item ::=
+  identifier
+  identifier '.' identifier
+```
+
+Everything declared in a module is always accessible within that same module. Across module boundaries, declarations are private by default: a module with no `export` declaration (or an empty `export {}`) exports nothing. A module may contain at most one `export` declaration; a second `export` declaration is a compile error.
+
+Each `export-item` must name a declaration defined in the current module (re-exporting an imported declaration is a compile error), and each item may appear at most once in the `export` block:
+
+- A bare `identifier` exports a function, struct, enum, effect, or interface declared in the current module. Exporting an `enum` exports all of its variants; exporting an `effect` exports all of its operations; exporting an `interface` exports all of its methods.
+- A dotted `Type.method` exports a type method or instance method declared on the struct or enum `Type` in the current module. `Type` must also be exported in the same `export` block, and `Type` must declare a method named `method`; otherwise it is a compile error. Using `Name.member` for an effect or interface is a compile error.
+
+**Struct field privacy.** Whether a struct's fields are accessible outside its defining module is determined by whether the struct declares any methods:
+
+- A struct with **no methods** has _public fields_: when the struct is exported, other modules may read and assign its fields, construct values with a struct literal `T { ... }`, and destructure values with `match`.
+- A struct with **one or more methods** has _private fields_: its fields are accessible only inside its defining module. Outside its defining module, reading or assigning its fields, borrowing a field as a method receiver, constructing it with a struct literal, or destructuring it with `match` are all compile errors.
+- An exported struct with no methods may not carry an explicit `: Affine` or `: Linear` universe annotation, because external code could destructure it with `match` and bypass cleanup. Add methods so its fields are private, or leave its universe inferred from its fields.
+
+**Interface conformance and effect handlers.** When checking whether a type `T` implements an interface `I` or handles an effect `E` from another module, only methods of `T` that are exported are considered.
+
+**Generics.** An instantiation of a generic type or function keeps the defining module and export status of its generic declaration; the visibility of type arguments is checked at the instantiation site.
+
+For example:
+
+```hermit
+export {
+  Point,
+  Handle,
+  Handle.open,
+  Handle.close,
+}
+
+// No methods: fields `x` and `y` are public to importing modules.
+struct Point {
+  x: i32,
+  y: i32,
+}
+
+// Has methods: field `fd` is private to this module; only `open` and `close` are exported.
+struct Handle : Linear {
+  fd: i32,
+
+  fn open(fd: i32) -> Handle { return Handle { fd: fd } }
+  fn close(h: Handle) -> i32 {
+    match h {
+      Handle { fd } => { return fd }
+    }
+  }
+}
+```
 
 ### Function declarations
 
@@ -333,7 +410,7 @@ The optional `type-params` makes the struct generic; see [Generics](#generics).
 
 A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if` or a `while`; parenthesize the expression when one is required there.
 
-Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value. A struct value is destructured into its fields by a [`match` statement](#match-statement).
+Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value. A struct value is destructured into its fields by a [`match` statement](#match-statement). Outside the struct's defining module, field access, struct literal construction, and `match` destructuring are permitted only when the struct is exported and declares no methods; see [Export declarations](#export-declarations).
 
 ### Enum declarations
 
@@ -1480,6 +1557,7 @@ module ::=
 
 module-decl ::=
   import-decl
+  export-decl
   function-decl
   struct-decl
   enum-decl
@@ -1492,6 +1570,18 @@ import-decl ::=
 module-path ::=
   identifier
   module-path '.' identifier
+
+export-decl ::=
+  'export' '{' export-list? '}'
+
+export-list ::=
+  export-item
+  export-list ',' export-item
+  export-list ','
+
+export-item ::=
+  identifier
+  identifier '.' identifier
 
 function-decl ::=
   'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block

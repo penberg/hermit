@@ -1,5 +1,10 @@
 // RUN: %hc -E %s >/dev/null
 
+export {
+  Option,
+  or_else,
+}
+
 enum Option<T> {
   None,
   Some { value: T },

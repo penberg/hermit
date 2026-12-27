@@ -1,3 +1,7 @@
+export {
+  Measurable,
+}
+
 interface Measurable {
   fn len(&self) -> i32
 }

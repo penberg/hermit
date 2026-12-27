@@ -1,3 +1,18 @@
+export {
+  Vec,
+  Vec.new,
+  Vec.len,
+  Vec.capacity,
+  Vec.is_empty,
+  Vec.reserve,
+  Vec.push,
+  Vec.pop,
+  Vec.get,
+  Vec.set,
+  Vec.clear,
+  Vec.free,
+}
+
 // Growable contiguous array owning its `A: Allocator` instance.
 //
 // `Vec<T, A>` is `Linear`, so every vector must be released explicitly with

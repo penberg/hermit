@@ -10,6 +10,11 @@
 //! Allocation can fail. `alloc` and `realloc` return `AllocResult.OutOfMemory`
 //! rather than aborting; callers must handle the failure.
 
+export {
+  AllocResult,
+  Allocator,
+}
+
 /// Outcome of an allocation.
 enum AllocResult {
   /// The allocation succeeded; `ptr` is live.

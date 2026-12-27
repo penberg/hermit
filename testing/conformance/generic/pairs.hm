@@ -2,6 +2,11 @@
 
 import option
 
+export {
+  Pair,
+  first_or,
+}
+
 struct Pair<A, B> {
   first: A,
   second: B,

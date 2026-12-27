@@ -350,6 +350,8 @@ struct function_decl {
 	char self_type[MAX_TYPE_NAME];
 	/* Whether the module declaring this function imported `C`. */
 	bool import_c;
+	/* Whether this function or method is exported by its defining module. */
+	bool exported;
 	/* Non-empty for compiler-intrinsic functions/methods declared in prelude/. */
 	char intrinsic[MAX_IDENT_LEN];
 	/* A generic function has type parameters and is never emitted itself. */
@@ -401,6 +403,8 @@ struct type_decl {
 	enum type_kind kind;
 	enum universe universe;
 	bool universe_explicit;
+	/* Whether this type is exported by its defining module. */
+	bool exported;
 	/* Non-empty for opaque compiler-backed types declared in prelude/. */
 	char intrinsic[MAX_IDENT_LEN];
 	/* A generic type has type parameters and is never emitted itself. */
@@ -441,6 +445,8 @@ struct effect_decl {
 	char path[256];
 	int line;
 	int column;
+	/* Whether this effect is exported by its defining module. */
+	bool exported;
 	/* Non-empty for compiler-backed capability effects declared in prelude/. */
 	char intrinsic[MAX_IDENT_LEN];
 	int nr_operations;
@@ -460,6 +466,8 @@ struct interface_decl {
 	char path[256];
 	int line;
 	int column;
+	/* Whether this interface is exported by its defining module. */
+	bool exported;
 	int nr_methods;
 	struct function_decl *methods[MAX_METHODS];
 };
@@ -473,9 +481,20 @@ struct import_decl {
 	char name[MAX_IMPORT_LEN];
 };
 
+/* One entry in a module's `export { ... }` declaration (`Name` or `Type.method`). */
+struct export_item {
+	char name[MAX_IDENT_LEN];
+	char member[MAX_IDENT_LEN];
+	int line;
+	int column;
+};
+
 struct module {
 	char path[256];
 	bool import_c;
+	bool has_export;
+	struct export_item *exports;
+	int nr_exports;
 	struct import_decl *imports;
 	int nr_imports;
 	struct function_decl **functions;
@@ -492,6 +511,8 @@ struct module *module__new(void);
 void module__delete(struct module *mod);
 void module__add_function(struct module *mod, struct function_decl *func);
 void module__add_import(struct module *mod, const char *name);
+void module__add_export(struct module *mod, const char *name, const char *member,
+                        int line, int column);
 void module__add_type(struct module *mod, struct type_decl *t);
 bool module__has_type(struct module *mod, const char *name);
 void module__add_effect(struct module *mod, struct effect_decl *e);

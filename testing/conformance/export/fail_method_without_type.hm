@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot export method 'Foo.bar' without exporting type 'Foo'
+// CHECK: exit=1
+
+export {
+  Foo.bar,
+}
+
+struct Foo {
+  x: i32,
+
+  fn bar(&self) -> i32 { return self.x }
+}
+
+fn main() {
+}

@@ -35,6 +35,7 @@ void module__delete(struct module *mod)
 			interface_decl__delete(mod->interfaces[i]);
 		}
 	}
+	free(mod->exports);
 	free(mod->imports);
 	free(mod->functions);
 	free(mod->types);
@@ -61,6 +62,21 @@ void module__add_import(struct module *mod, const char *name)
 	strncpy(mod->imports[mod->nr_imports].name, name, sizeof(mod->imports[0].name) - 1);
 	mod->imports[mod->nr_imports].name[sizeof(mod->imports[0].name) - 1] = '\0';
 	mod->nr_imports++;
+}
+
+void module__add_export(struct module *mod, const char *name, const char *member,
+                        int line, int column)
+{
+	mod->exports = realloc(mod->exports, sizeof(struct export_item) * (mod->nr_exports + 1));
+	if (!mod->exports) {
+		error("out of memory");
+	}
+	struct export_item *item = &mod->exports[mod->nr_exports++];
+	memset(item, 0, sizeof(*item));
+	strncpy(item->name, name, sizeof(item->name) - 1);
+	strncpy(item->member, member, sizeof(item->member) - 1);
+	item->line = line;
+	item->column = column;
 }
 
 void module__add_type(struct module *mod, struct type_decl *t)

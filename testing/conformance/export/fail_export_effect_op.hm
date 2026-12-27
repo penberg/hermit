@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot export operation 'E.op': exporting effect 'E' exports all its operations
+// CHECK: exit=1
+
+export {
+  E,
+  E.op,
+}
+
+effect E {
+  fn op() -> i32
+}
+
+fn main() {
+}

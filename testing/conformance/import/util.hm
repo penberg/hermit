@@ -1,5 +1,9 @@
 // RUN: %hc -E %s >/dev/null
 
+export {
+  inc,
+}
+
 fn inc(x: u64) -> u64 {
   return x + 1
 }
