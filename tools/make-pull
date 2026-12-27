@@ -248,12 +248,12 @@ def validate_commit_diff(
 
     touches_hc = any(f.startswith("hc/") for f in files)
     touches_behavior_spec = any(
-        f.startswith("testing/conformance/") or f == "SPEC.md" for f in files
+        f.startswith("testing/conformance/") or f == "LANGUAGE.md" for f in files
     )
     if touches_hc and touches_behavior_spec:
         return [
             "Commit claims refactor/cleanup with no functional change, but "
-            "mixes hc/ with testing/conformance/ or SPEC.md. Split cleanups "
+            "mixes hc/ with testing/conformance/ or LANGUAGE.md. Split cleanups "
             "and behavioral/spec changes into separate commits."
         ]
     return []

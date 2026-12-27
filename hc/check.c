@@ -11,7 +11,7 @@
  *
  * Walks every function body, tracks which Affine and Linear bindings are
  * currently live (not yet consumed), and rejects programs that violate
- * the rules laid out in SPEC.md under "Move semantics". Both universes
+ * the rules laid out in LANGUAGE.md under "Move semantics". Both universes
  * move; they differ in what happens to a value nobody consumed: an
  * Affine value is dropped implicitly, a Linear value is a compile error.
  *
@@ -19,7 +19,7 @@
  * about moves or effects: unknown identifiers, mismatched arities, and
  * other shape issues are still left to the C backend's diagnostics.
  *
- * It also enforces the rules under "Effects" in SPEC.md: every effect a
+ * It also enforces the rules under "Effects" in LANGUAGE.md: every effect a
  * call requires must be available at the call, every effect a function
  * names must be used, and a `with` statement must name real handlers.
  */
