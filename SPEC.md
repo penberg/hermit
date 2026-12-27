@@ -1,6 +1,67 @@
 # The Hermit Programming Language Specification
 
-This document specifies the Hermit programming language.
+## Scope
+
+This document specifies the Hermit programming language. It defines the
+language's [types and values](#types-and-values), [modules](#modules) and
+[declarations](#declarations), [generics](#generics),
+[interfaces](#interfaces), and [effects](#effects),
+[statements](#statements) and [expressions](#expressions), and the
+[standard library](#standard-library). It is independent of any
+implementation: it defines what a Hermit program is and how a conforming
+program behaves, and says nothing about how a program is compiled, run, or
+delivered.
+
+A program that is accepted by a conforming implementation conforms. A program
+that is rejected does not. A conforming implementation accepts every program
+that conforms to this document and rejects every program that does not. No
+compiler or toolchain is required to exist or to be named by this document.
+
+The contents of this document are normative everywhere except for
+informative examples.
+
+## Conventions
+
+- Grammar blocks follow an EBNF-like convention. Alternatives are written
+  with `|`; `*` means zero or more occurrences, `+` means one or more, and
+  `?` means an optional occurrence; a quoted literal (`'import'`, `'}'`)
+  denotes the literal syntax; a bare lower-case hyphenated name
+  (`integer-literal`) denotes a nonterminal defined by another rule in this
+  document; `(one of)` lists a finite set of alternatives, of which exactly
+  one may appear.
+- `shall` and `must` state a requirement; `may` grants latitude;
+  `should` recommends; `compile error` means the program is rejected by
+  an implementation, with no diagnostic message required.
+- Examples in `hermit` code blocks are illustrative, not normative. They
+  are not required to be self-contained, and any rule they happen to obey
+  is incidental.
+- A construct marked `Not yet specified` is deliberately unconstrained by
+  this document. An implementation may define it in any way whatsoever
+  without violating this document. See the inline occurrences of the
+  marker for the list of such constructs.
+
+## Terms
+
+The following terms are used throughout this document and are defined here
+without re-definition, except where a section extends or specializes one
+for a particular construct.
+
+| Term | Definition |
+|---|---|
+| **Binding** | A name introduced in a scope: by a `let` or `var` declaration, as a function parameter, or by a `match` pattern. |
+| **Effect** | A named set of operations. An effect is not a type; there are no values of an effect. |
+| **Entry module** | A module that defines a public function named `main` that takes no parameters. The `main` function is the process entry point. |
+| **Entry point** | The `main` function of an entry module. |
+| **Enum** | A user-defined aggregate type introduced by an enum declaration. An enum is a disjoint union of tagged variants. |
+| **Function** | A named module-scope declaration with a parameter list, an optional effect clause, an optional return type, and a block. |
+| **Handler** | A value of a struct or enum type that has, for each operation of an effect, an instance method named for that operation. A handler is supplied for a duration by a `with` statement. |
+| **Interface** | A named set of method signatures used to bound the type parameter of a generic declaration. An interface is neither a type nor an effect. |
+| **Lvalue** | An assignable storage location: a name bound to a mutable binding or a chain of field accesses rooted at one. |
+| **Module** | A collection of declarations in a single source file. |
+| **Moving type** | An `Affine` or `Linear` type. |
+| **Struct** | A user-defined aggregate type introduced by a struct declaration. A struct is a named set of fields. |
+| **Universe** | One of `Free`, `Affine`, or `Linear`. The universe is a property of a type, not of individual values, and it governs how values of that type may be moved, dropped, and copied. A `Free` value is copied freely and discarded silently. An `Affine` value is moved rather than copied and is dropped implicitly if nothing consumes it. A `Linear` value is moved rather than copied and must be consumed explicitly; it has no implicit drop. |
+| **Value** | The datum bound to a name or produced by an expression. |
 
 ## Types and values
 
