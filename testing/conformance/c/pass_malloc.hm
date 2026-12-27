@@ -1,7 +1,7 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: c malloc pass
 
-import C
+import C "<stdlib.h>"
 import unsafe
 
 fn main() {

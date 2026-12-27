@@ -2,7 +2,7 @@
 // CHECK: call to 'C.malloc' is unsafe; call it with 'unsafe'
 // CHECK: exit=1
 
-import C
+import C "<stdlib.h>"
 import unsafe
 
 fn main() {

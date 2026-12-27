@@ -2291,28 +2291,6 @@ static struct type_ref check_c_call(struct checker *c, struct expression *expr, 
 			return ret;
 		}
 	}
-	struct type_ref rawptr = struct_type_ref("RawPtr");
-	struct type_ref sizet = primitive_type_ref(TYPE_C_SIZET);
-	if (strcmp(member, "malloc") == 0) {
-		check_unsafe_call(c, expr, true, "call to", "C.malloc");
-		const struct type_ref p[] = { sizet };
-		return check_builtin_call(c, expr, "C.malloc", p, 1, rawptr);
-	}
-	if (strcmp(member, "aligned_alloc") == 0) {
-		check_unsafe_call(c, expr, true, "call to", "C.aligned_alloc");
-		const struct type_ref p[] = { sizet, sizet };
-		return check_builtin_call(c, expr, "C.aligned_alloc", p, 2, rawptr);
-	}
-	if (strcmp(member, "realloc") == 0) {
-		check_unsafe_call(c, expr, true, "call to", "C.realloc");
-		const struct type_ref p[] = { rawptr, sizet };
-		return check_builtin_call(c, expr, "C.realloc", p, 2, rawptr);
-	}
-	if (strcmp(member, "free") == 0) {
-		check_unsafe_call(c, expr, true, "call to", "C.free");
-		const struct type_ref p[] = { rawptr };
-		return check_builtin_call(c, expr, "C.free", p, 1, primitive_type_ref(TYPE_VOID));
-	}
 	check_error(c, expr->line, expr->column, "unknown C operation '%s'", member);
 }
 
