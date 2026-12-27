@@ -31,6 +31,8 @@ enum compile_mode {
 	MODE_BUILD,
 	MODE_EMIT_C,
 	MODE_DUMP_IR,
+	MODE_CHECK,
+	MODE_INSPECT_C,
 };
 
 struct string_list {
@@ -210,7 +212,8 @@ static void resolve_module_exports(struct module *mod)
 }
 
 static struct module *parse_module_file(const char *path, bool is_prelude,
-                                        bool is_unsafe_prelude)
+                                        bool is_unsafe_prelude,
+                                        const struct string_list *cflags)
 {
 	struct stream *stream = stream__open(path);
 	if (!stream) {
@@ -227,11 +230,24 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		mod->import_unsafe = true;
 	}
 
+	if (mod->nr_c_headers > 0) {
+		char path_copy[PATH_MAX];
+		snprintf(path_copy, sizeof(path_copy), "%s", path);
+		const char *mod_dir = dirname(path_copy);
+		for (int i = 0; i < mod->nr_c_headers; i++) {
+			snprintf(mod->c_headers[i].dir, sizeof(mod->c_headers[i].dir), "%s", mod_dir);
+		}
+		mod->c_env = c_env__load(mod->c_headers, mod->nr_c_headers,
+		                         cflags ? cflags->items : NULL,
+		                         cflags ? cflags->nr_items : 0);
+	}
+
 	for (int i = 0; i < mod->nr_functions; i++) {
 		strncpy(mod->functions[i]->path, mod->path,
 		        sizeof(mod->functions[i]->path) - 1);
 		mod->functions[i]->path[sizeof(mod->functions[i]->path) - 1] = '\0';
 		mod->functions[i]->import_c = mod->import_c;
+		mod->functions[i]->c_env = mod->c_env;
 		mod->functions[i]->import_unsafe = mod->import_unsafe;
 		mod->functions[i]->requires_import_unsafe = is_unsafe_prelude;
 	}
@@ -240,12 +256,14 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		strncpy(t->path, mod->path, sizeof(t->path) - 1);
 		t->path[sizeof(t->path) - 1] = '\0';
 		t->import_unsafe = mod->import_unsafe;
+		t->c_env = mod->c_env;
 		t->requires_import_unsafe = is_unsafe_prelude;
 		for (int j = 0; j < t->nr_methods; j++) {
 			strncpy(t->methods[j]->path, mod->path,
 			        sizeof(t->methods[j]->path) - 1);
 			t->methods[j]->path[sizeof(t->methods[j]->path) - 1] = '\0';
 			t->methods[j]->import_c = mod->import_c;
+			t->methods[j]->c_env = mod->c_env;
 			t->methods[j]->import_unsafe = mod->import_unsafe;
 		}
 	}
@@ -255,12 +273,14 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		strncpy(e->path, mod->path, sizeof(e->path) - 1);
 		e->path[sizeof(e->path) - 1] = '\0';
 		e->import_unsafe = mod->import_unsafe;
+		e->c_env = mod->c_env;
 	}
 	for (int i = 0; i < mod->nr_interfaces; i++) {
 		struct interface_decl *iface = mod->interfaces[i];
 		strncpy(iface->path, mod->path, sizeof(iface->path) - 1);
 		iface->path[sizeof(iface->path) - 1] = '\0';
 		iface->import_unsafe = mod->import_unsafe;
+		iface->c_env = mod->c_env;
 	}
 	for (int i = 0; i < mod->nr_consts; i++) {
 		struct const_decl *cd = mod->consts[i];
@@ -424,6 +444,7 @@ static void move_module_decls(struct module *dst, struct module *src)
 static void load_module_recursive(const char *path,
                                   bool is_prelude,
                                   bool is_unsafe_prelude,
+                                  const struct string_list *cflags,
                                   struct module *amalgamated,
                                   struct string_list *loaded,
                                   struct string_list *loading)
@@ -442,15 +463,33 @@ static void load_module_recursive(const char *path,
 
 	string_list_push(loading, resolved_path);
 
-	struct module *mod = parse_module_file(resolved_path, is_prelude, is_unsafe_prelude);
+	struct module *mod = parse_module_file(resolved_path, is_prelude, is_unsafe_prelude, cflags);
 	amalgamated->import_c = amalgamated->import_c || mod->import_c;
+	if (mod->c_env) {
+		module__add_c_env(amalgamated, mod->c_env);
+		for (int i = 0; i < mod->c_env->nr_headers; i++) {
+			const struct c_header_import *h = &mod->c_env->headers[i];
+			module__add_c_header(amalgamated, h->header, h->dir);
+			if (h->resolved[0]) {
+				for (int j = 0; j < amalgamated->nr_c_headers; j++) {
+					if (strcmp(amalgamated->c_headers[j].header, h->header) == 0 &&
+					    strcmp(amalgamated->c_headers[j].dir, h->dir) == 0) {
+						snprintf(amalgamated->c_headers[j].resolved,
+						         sizeof(amalgamated->c_headers[j].resolved),
+						         "%s", h->resolved);
+					}
+				}
+			}
+		}
+		mod->c_env = NULL;
+	}
 
 	for (int i = 0; i < mod->nr_imports; i++) {
 		char import_path[PATH_MAX];
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
 		}
-		load_module_recursive(import_path, false, false, amalgamated, loaded, loading);
+		load_module_recursive(import_path, false, false, cflags, amalgamated, loaded, loading);
 	}
 
 	move_module_decls(amalgamated, mod);
@@ -467,7 +506,97 @@ static const char *c_compiler(void)
 	return cc && cc[0] ? cc : "cc";
 }
 
-static int build_with_cc(struct module *mod, const char *cc, const char *output_path)
+static bool has_suffix(const char *s, const char *suffix)
+{
+	size_t slen = strlen(s);
+	size_t suflen = strlen(suffix);
+	return slen >= suflen && strcmp(s + slen - suflen, suffix) == 0;
+}
+
+static bool is_c_or_object_input(const char *path)
+{
+	return has_suffix(path, ".c") || has_suffix(path, ".o") ||
+	       has_suffix(path, ".a") || has_suffix(path, ".so") ||
+	       has_suffix(path, ".dylib");
+}
+
+static void run_pkg_config(const char *flag, const char *pkg, struct string_list *out)
+{
+	int pipe_fds[2];
+	if (pipe(pipe_fds) < 0) {
+		error("failed to create pipe for pkg-config");
+	}
+	pid_t pid = fork();
+	if (pid < 0) {
+		error("failed to fork pkg-config");
+	}
+	if (pid == 0) {
+		close(pipe_fds[0]);
+		if (dup2(pipe_fds[1], STDOUT_FILENO) < 0) {
+			perror("dup2");
+			_exit(127);
+		}
+		close(pipe_fds[1]);
+		execlp("pkg-config", "pkg-config", flag, pkg, (char *)NULL);
+		perror("pkg-config");
+		_exit(127);
+	}
+	close(pipe_fds[1]);
+
+	size_t cap = 1024;
+	size_t len = 0;
+	char *buf = malloc(cap);
+	if (!buf) {
+		error("out of memory");
+	}
+	for (;;) {
+		if (len + 512 > cap) {
+			cap *= 2;
+			char *nb = realloc(buf, cap);
+			if (!nb) {
+				error("out of memory");
+			}
+			buf = nb;
+		}
+		ssize_t n = read(pipe_fds[0], buf + len, cap - len - 1);
+		if (n <= 0) {
+			break;
+		}
+		len += (size_t)n;
+	}
+	close(pipe_fds[0]);
+	buf[len] = '\0';
+
+	int status = 0;
+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		free(buf);
+		error("pkg-config %s '%s' failed", flag, pkg);
+	}
+
+	char *p = buf;
+	while (*p) {
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+			p++;
+		}
+		if (!*p) {
+			break;
+		}
+		char *start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+			p++;
+		}
+		if (*p) {
+			*p++ = '\0';
+		}
+		string_list_push(out, start);
+	}
+	free(buf);
+}
+
+static int build_with_cc(struct module *mod, const char *cc, const char *output_path,
+                         const struct string_list *cflags,
+                         const struct string_list *extra_inputs,
+                         const struct string_list *ldflags)
 {
 	int pipe_fds[2];
 	if (pipe(pipe_fds) < 0) {
@@ -486,7 +615,35 @@ static int build_with_cc(struct module *mod, const char *cc, const char *output_
 			_exit(127);
 		}
 		close(pipe_fds[0]);
-		execlp(cc, cc, "-x", "c", "-", "-o", output_path, (char *)NULL);
+
+		int max_args = 10 + cflags->nr_items + extra_inputs->nr_items + ldflags->nr_items;
+		char **cc_argv = malloc(sizeof(char *) * max_args);
+		if (!cc_argv) {
+			_exit(127);
+		}
+		int n = 0;
+		cc_argv[n++] = (char *)cc;
+		for (int i = 0; i < cflags->nr_items; i++) {
+			cc_argv[n++] = cflags->items[i];
+		}
+		cc_argv[n++] = "-x";
+		cc_argv[n++] = "c";
+		cc_argv[n++] = "-";
+		if (extra_inputs->nr_items > 0) {
+			cc_argv[n++] = "-x";
+			cc_argv[n++] = "none";
+			for (int i = 0; i < extra_inputs->nr_items; i++) {
+				cc_argv[n++] = extra_inputs->items[i];
+			}
+		}
+		cc_argv[n++] = "-o";
+		cc_argv[n++] = (char *)output_path;
+		for (int i = 0; i < ldflags->nr_items; i++) {
+			cc_argv[n++] = ldflags->items[i];
+		}
+		cc_argv[n] = NULL;
+
+		execvp(cc, cc_argv);
 		perror(cc);
 		_exit(127);
 	}
@@ -520,6 +677,11 @@ int main(int argc, char *argv[])
 	enum compile_mode mode = MODE_BUILD;
 	const char *input_file = NULL;
 	const char *output_path = NULL;
+	const char *inspect_header = NULL;
+	const char *inspect_filter = NULL;
+	struct string_list cflags = {0};
+	struct string_list ldflags = {0};
+	struct string_list extra_inputs = {0};
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-E") == 0 || strcmp(argv[i], "--emit-c") == 0) {
@@ -530,6 +692,25 @@ int main(int argc, char *argv[])
 			mode = MODE_DUMP_IR;
 			continue;
 		}
+		if (strcmp(argv[i], "--check") == 0) {
+			mode = MODE_CHECK;
+			continue;
+		}
+		if (strcmp(argv[i], "--inspect-c") == 0) {
+			if (i + 1 >= argc) {
+				error("missing header name after --inspect-c");
+			}
+			mode = MODE_INSPECT_C;
+			inspect_header = argv[++i];
+			continue;
+		}
+		if (strcmp(argv[i], "--filter") == 0) {
+			if (i + 1 >= argc) {
+				error("missing filter string after --filter");
+			}
+			inspect_filter = argv[++i];
+			continue;
+		}
 		if (strcmp(argv[i], "-o") == 0) {
 			if (i + 1 >= argc) {
 				error("missing output path after -o");
@@ -537,13 +718,89 @@ int main(int argc, char *argv[])
 			output_path = argv[++i];
 			continue;
 		}
+		if (strcmp(argv[i], "-I") == 0) {
+			if (i + 1 >= argc) {
+				error("missing include directory after -I");
+			}
+			string_list_push(&cflags, "-I");
+			string_list_push(&cflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-I", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&cflags, argv[i]);
+			continue;
+		}
+		if (strcmp(argv[i], "-D") == 0) {
+			if (i + 1 >= argc) {
+				error("missing macro definition after -D");
+			}
+			string_list_push(&cflags, "-D");
+			string_list_push(&cflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-D", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&cflags, argv[i]);
+			continue;
+		}
+		if (strcmp(argv[i], "-L") == 0) {
+			if (i + 1 >= argc) {
+				error("missing library directory after -L");
+			}
+			string_list_push(&ldflags, "-L");
+			string_list_push(&ldflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-L", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&ldflags, argv[i]);
+			continue;
+		}
+		if (strcmp(argv[i], "-l") == 0) {
+			if (i + 1 >= argc) {
+				error("missing library name after -l");
+			}
+			string_list_push(&ldflags, "-l");
+			string_list_push(&ldflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-l", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&ldflags, argv[i]);
+			continue;
+		}
+		if (strcmp(argv[i], "--pkg-config") == 0) {
+			if (i + 1 >= argc) {
+				error("missing package name after --pkg-config");
+			}
+			const char *pkg = argv[++i];
+			run_pkg_config("--cflags", pkg, &cflags);
+			run_pkg_config("--libs", pkg, &ldflags);
+			continue;
+		}
 		if (argv[i][0] == '-') {
 			error("unknown option: %s", argv[i]);
+		}
+		if (is_c_or_object_input(argv[i])) {
+			string_list_push(&extra_inputs, argv[i]);
+			continue;
 		}
 		if (input_file) {
 			error("multiple input files are not supported");
 		}
 		input_file = argv[i];
+	}
+
+	if (mode == MODE_INSPECT_C) {
+		struct c_header_import h = {0};
+		snprintf(h.header, sizeof(h.header), "%s", inspect_header);
+		if (!getcwd(h.dir, sizeof(h.dir))) {
+			h.dir[0] = '\0';
+		}
+		struct c_env *env = c_env__load(&h, 1, cflags.items, cflags.nr_items);
+		c_env__inspect(env, inspect_filter, stdout);
+		c_env__delete(env);
+		string_list_delete(&cflags);
+		string_list_delete(&ldflags);
+		string_list_delete(&extra_inputs);
+		return 0;
 	}
 
 	if (!input_file) {
@@ -587,10 +844,10 @@ int main(int argc, char *argv[])
 		}
 		load_module_recursive(prelude_path, true,
 		                      strcmp(prelude_modules[i], "unsafe") == 0,
-		                      mod, &loaded, &loading);
+		                      &cflags, mod, &loaded, &loading);
 	}
 
-	load_module_recursive(input_file, false, false, mod, &loaded, &loading);
+	load_module_recursive(input_file, false, false, &cflags, mod, &loaded, &loading);
 	strncpy(mod->path, entry_path, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 
@@ -611,16 +868,20 @@ int main(int argc, char *argv[])
 		module__delete(mod);
 		string_list_delete(&loaded);
 		string_list_delete(&loading);
+		string_list_delete(&cflags);
+		string_list_delete(&ldflags);
+		string_list_delete(&extra_inputs);
 		return 0;
 	}
-
 	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 	check_module(mod);
 
-	if (mode == MODE_BUILD) {
+	if (mode == MODE_CHECK) {
+		/* Parse and type check only. */
+	} else if (mode == MODE_BUILD) {
 		const char *cc = c_compiler();
-		int exit_code = build_with_cc(mod, cc, output_path);
+		int exit_code = build_with_cc(mod, cc, output_path, &cflags, &extra_inputs, &ldflags);
 		if (exit_code != 0) {
 			error("%s failed with exit code %d", cc, exit_code);
 		}
@@ -640,5 +901,8 @@ int main(int argc, char *argv[])
 	module__delete(mod);
 	string_list_delete(&loaded);
 	string_list_delete(&loading);
+	string_list_delete(&cflags);
+	string_list_delete(&ldflags);
+	string_list_delete(&extra_inputs);
 	return 0;
 }

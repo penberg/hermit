@@ -25,6 +25,7 @@ struct parser {
 	int nr_lookahead;
 	struct token lookahead[2];
 	bool import_c;
+	bool has_c_headers;
 	bool is_prelude;
 	bool no_struct_literal;
 	/* True while parsing any contract (`requires`, `ensures`, `invariant`). */
@@ -538,6 +539,14 @@ static bool token_to_c_abi_type(struct token *token, enum primitive_type *out_ty
 		*out_type = TYPE_C_DOUBLE;
 		return true;
 	}
+	if (strcmp(token->value, "Bool") == 0) {
+		*out_type = TYPE_C_BOOL;
+		return true;
+	}
+	if (strcmp(token->value, "Str") == 0) {
+		*out_type = TYPE_C_STR;
+		return true;
+	}
 
 	return false;
 }
@@ -770,11 +779,17 @@ static struct type_ref parse_type(struct parser *parser, bool allow_args)
 		if (!parser_next(parser, &name)) {
 			parse_error(parser, NULL, "expected C ABI type name");
 		}
-		if (!token_to_c_abi_type(&name, &prim)) {
-			parse_error(parser, &name, "unknown C ABI type");
+		if (token_to_c_abi_type(&name, &prim)) {
+			out.primitive = prim;
+			return out;
 		}
-		out.primitive = prim;
-		return out;
+		if (parser->has_c_headers && name.type == TOKEN_IDENT && !is_reserved_ident(name.value)) {
+			out.primitive = TYPE_STRUCT;
+			snprintf(out.struct_name, sizeof(out.struct_name), "C.%.*s",
+			         MAX_IDENT_LEN - 1, name.value);
+			return out;
+		}
+		parse_error(parser, &name, "unknown C ABI type");
 	}
 	if (token.type == TOKEN_IDENT && strcmp(token.value, "Self") == 0) {
 		struct token open;
@@ -3452,6 +3467,7 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 		.stream = stream,
 		.nr_lookahead = 0,
 		.import_c = false,
+		.has_c_headers = false,
 		.is_prelude = is_prelude,
 		.no_struct_literal = false,
 		.in_ensures = false,
@@ -3573,6 +3589,16 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 			if (strcmp(dotted, "C") == 0) {
 				parser.import_c = true;
 				mod->import_c = true;
+				struct token maybe_hdr;
+				if (parser_peek(&parser, &maybe_hdr) && maybe_hdr.type == TOKEN_STRING) {
+					parser_next(&parser, &maybe_hdr);
+					if (!maybe_hdr.value[0]) {
+						parse_error(&parser, &maybe_hdr,
+						            "empty C header name in 'import C'");
+					}
+					parser.has_c_headers = true;
+					module__add_c_header(mod, maybe_hdr.value, "");
+				}
 			} else if (strncmp(dotted, "C.", 2) == 0) {
 				parse_error(&parser, &import_name,
 				            "'C' is a built-in namespace and cannot have submodules");

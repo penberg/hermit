@@ -1,4 +1,4 @@
-import C
+import C "<stdlib.h>"
 import unsafe
 
 export {

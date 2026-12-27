@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot call 'read' on pointer to opaque C type 'C.Mock_Window'
+// CHECK: exit=1
+
+import C "sdl_mock.h"
+import unsafe
+
+fn main() {
+  let p: Ptr<C.Mock_Window> = Ptr.null()
+  let _ = unsafe p.read(0)
+}

@@ -1,0 +1,25 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: vec as_ptr pass
+
+import std.alloc
+import std.vec
+import unsafe
+
+fn main() {
+  var v: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(v.push(10))
+  assert(v.push(20))
+  assert(v.push(30))
+
+  let cp = v.as_const_ptr()
+  assert(!cp.is_null())
+  assert(unsafe cp.read(0) == 10)
+  assert(unsafe cp.read(2) == 30)
+
+  let mp = v.as_ptr()
+  unsafe mp.write(1, 99)
+  assert(v.get(1) == 99)
+
+  Vec.free(v)
+  print("vec as_ptr pass\n")
+}

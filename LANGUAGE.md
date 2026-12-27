@@ -178,13 +178,14 @@ primitive-type ::= (one of)
 
 These are the recommended types for regular Hermit code.
 
-### C ABI types
+### C ABI types and C header imports
 
-C ABI compatibility types are exposed under the `C` namespace, which becomes available after `import C`. A C ABI type has the form `C.Name`:
+C ABI compatibility types are exposed under the `C` namespace, which becomes available after `import C` (or `import C "<header>"`). A built-in C ABI type has the form `C.Name`:
 
 ```
 c-abi-type ::=
   'C' '.' c-abi-name
+  'C' '.' identifier
 
 c-abi-name ::= (one of)
   Char SChar UChar
@@ -194,16 +195,23 @@ c-abi-name ::= (one of)
   LongLong ULongLong
   SizeT PtrDiffT
   Float Double
+  Bool Str
 ```
 
 C ABI types are intended for interoperability boundaries. Regular Hermit code should prefer the primitive types (`i*`, `u*`, `bool`).
 
-Importing `C` also exposes standard C17 `<stdlib.h>` memory functions directly. Each C function is an `unsafe fn`, so calling it requires `import unsafe` and an `unsafe` call expression:
+- `C.Bool` is the C17 `_Bool` type; boolean literals `true` and `false` unify with `C.Bool` when `C.Bool` is expected. `C.Bool` implements `Eq`.
+- `C.Str` is an immutable NUL-terminated C string pointer (`const char *`); string literals unify with `C.Str` when `C.Str` is expected. `C.Str` implements `Eq` by pointer address and provides type methods `C.Str.null() -> C.Str` and `C.Str.from_ptr(p: ConstPtr<C.Char>) -> C.Str`, and instance methods `is_null(&self) -> bool`, `as_ptr(&self) -> ConstPtr<C.Char>`, and `to_raw(&self) -> ConstRawPtr`.
 
-- `unsafe fn C.malloc(size: C.SizeT) -> RawPtr` — calls `malloc(size)`.
-- `unsafe fn C.aligned_alloc(align: C.SizeT, size: C.SizeT) -> RawPtr` — calls `aligned_alloc(align, size)` (`size` must be a multiple of `align`).
-- `unsafe fn C.realloc(ptr: RawPtr, size: C.SizeT) -> RawPtr` — calls `realloc(ptr, size)`.
-- `unsafe fn C.free(ptr: RawPtr)` — calls `free(ptr)`.
+A module may import declarations from C headers with `import C "<header.h>"` (angle brackets for system/include-path headers) or `import C "header.h"` (relative to the importing module's directory or `-I` paths). Multiple `import C "..."` declarations may appear in one module. Imported C declarations are scoped strictly to the importing module's `C` namespace:
+
+- **Functions:** every imported C function is an `unsafe fn` called as `unsafe C.name(...)` (requiring `import unsafe`). Variadic C functions are rejected at compile time.
+- **Opaque C types:** incomplete C structs and unions (such as `typedef struct SDL_Window SDL_Window;`) are exposed as opaque `C.Name` types. They may appear only as the element type of `Ptr<C.Name>` or `ConstPtr<C.Name>`; using an opaque C type by value or calling `read`, `write`, `elem_size`, or `elem_align` on a pointer to one is a compile error.
+- **C structs and unions:** complete C structs and unions are `Free` types exposed as `C.Name`. Both support `C.Name.zeroed()` to produce a zero-initialized value. Complete C structs also support struct literals `C.Name { field: expr, ... }` (unlisted fields are zero-initialized). Constructing a C union with a struct literal or matching on a C union or opaque C type is a compile error, and accessing a field of a C union requires `import unsafe`.
+- **C constants and globals:** C `enum` enumerators and object-like `#define` integer, floating-point, and string constant macros are exposed as `C.NAME` (integer constants take their type from integer context). External C variables (such as `C.stderr`) are exposed as `C.name`.
+- **C typedef aliases:** non-record typedefs (such as `C.Uint32` or `C.SDL_Keycode`) resolve to their underlying Hermit or C ABI types (`uint32_t` -> `u32`, `size_t` -> `C.SizeT`, `const char *` -> `C.Str`, `void *` -> `RawPtr`, `const void *` -> `ConstRawPtr`, `T *` -> `Ptr<T>`, `const T *` -> `ConstPtr<T>`).
+
+Pass `-I`, `-D`, `-L`, `-l`, `--pkg-config <pkg>`, and companion `.c`/`.o`/`.a` files to `hc` when compiling and linking against external C libraries. Use `hc --inspect-c "<header>"` (with optional `--filter <substr>`) to inspect the Hermit signatures extracted from a C header.
 
 ## Modules
 
@@ -244,6 +252,7 @@ An import declaration brings another module into the current module's scope. It 
 ```
 import-decl ::=
   'import' 'unsafe'
+  'import' 'C' string-literal?
   'import' module-path
 
 module-path ::=
@@ -269,9 +278,9 @@ Compilation uses an amalgamation strategy: all imported modules are merged into 
 
 **Not yet specified.** Namespaces and importing from outside the root directory are not yet specified.
 
-The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types and memory operations listed under [C ABI types](#c-abi-types) into scope.
+The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types listed under [C ABI types and C header imports](#c-abi-types-and-c-header-imports) into scope, and `import C "<header>"` or `import C "header.h"` additionally imports declarations from that C header into the module's `C` namespace.
 
-The keyword `unsafe` names the built-in unsafe namespace rather than a source file and has no submodules (`import unsafe.foo` is a compile error). `import unsafe` brings the unsafe prelude declarations (`bitcast`, `forget`, `RawPtr`, and `Ptr<T>`) into scope and permits `unsafe` call expressions in the importing module. A module without `import unsafe` may not reference those declarations or write `unsafe` calls.
+The keyword `unsafe` names the built-in unsafe namespace rather than a source file and has no submodules (`import unsafe.foo` is a compile error). `import unsafe` brings the unsafe prelude declarations (`bitcast`, `forget`, `RawPtr`, `ConstRawPtr`, `Ptr<T>`, and `ConstPtr<T>`) into scope and permits `unsafe` call expressions in the importing module. A module without `import unsafe` may not reference those declarations or write `unsafe` calls.
 
 Imports whose path begins with `std.` resolve against the bundled standard library (`HERMIT_STD` if set, otherwise `std/` relative to the compiler).
 
@@ -1717,7 +1726,7 @@ Every module is compiled with an implicit prelude in scope. The prelude provides
 
 ### Unsafe primitives (`prelude/unsafe.hm`)
 
-The prelude loads `prelude/unsafe.hm`, which declares the intrinsic functions `bitcast` and `forget` and the opaque `RawPtr` and `Ptr<T>` types using compiler-private `= intrinsic("...")` declarations (forbidden in user code). These declarations are visible only in modules that include `import unsafe`:
+The prelude loads `prelude/unsafe.hm`, which declares the intrinsic functions `bitcast` and `forget` and the opaque `RawPtr`, `ConstRawPtr`, `Ptr<T>`, and `ConstPtr<T>` types using compiler-private `= intrinsic("...")` declarations (forbidden in user code). These declarations are visible only in modules that include `import unsafe`:
 
 ```hermit
 unsafe fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
@@ -1728,6 +1737,7 @@ struct RawPtr = intrinsic("rawptr") {
   unsafe fn from_addr(addr: usize) -> RawPtr = intrinsic("rawptr_from_addr")
   unsafe fn copy(dst: RawPtr, src: RawPtr, len: usize) = intrinsic("rawptr_copy")
 
+  fn as_const(&self) -> ConstRawPtr = intrinsic("rawptr_as_const")
   fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
   fn eq(&self, other: &Self) -> bool = intrinsic("rawptr_eq")
   fn addr(&self) -> usize = intrinsic("rawptr_addr")
@@ -1736,11 +1746,25 @@ struct RawPtr = intrinsic("rawptr") {
   unsafe fn write_u8(&self, offset: usize, value: u8) = intrinsic("rawptr_write_u8")
 }
 
+struct ConstRawPtr = intrinsic("constrawptr") {
+  fn null() -> ConstRawPtr = intrinsic("constrawptr_null")
+  fn from_raw(raw: RawPtr) -> ConstRawPtr = intrinsic("constrawptr_from_raw")
+
+  fn is_null(&self) -> bool = intrinsic("constrawptr_is_null")
+  fn eq(&self, other: &Self) -> bool = intrinsic("constrawptr_eq")
+  fn addr(&self) -> usize = intrinsic("constrawptr_addr")
+  unsafe fn add(&self, offset: usize) -> ConstRawPtr = intrinsic("constrawptr_add")
+  unsafe fn read_u8(&self, offset: usize) -> u8 = intrinsic("constrawptr_read_u8")
+  unsafe fn cast_mut(&self) -> RawPtr = intrinsic("constrawptr_cast_mut")
+}
+
 struct Ptr<T> = intrinsic("ptr") {
   fn null() -> Ptr<T> = intrinsic("ptr_null")
   fn from_raw(raw: RawPtr) -> Ptr<T> = intrinsic("ptr_from_raw")
+  fn of(value: &!T) -> Ptr<T> = intrinsic("ptr_of")
 
   fn to_raw(&self) -> RawPtr = intrinsic("ptr_to_raw")
+  fn as_const(&self) -> ConstPtr<T> = intrinsic("ptr_as_const")
   fn is_null(&self) -> bool = intrinsic("ptr_is_null")
   fn eq(&self, other: &Self) -> bool = intrinsic("ptr_eq")
   fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
@@ -1748,14 +1772,29 @@ struct Ptr<T> = intrinsic("ptr") {
   unsafe fn read(&self, index: usize) -> T = intrinsic("ptr_read")
   unsafe fn write(&self, index: usize, value: T) = intrinsic("ptr_write")
 }
+
+struct ConstPtr<T> = intrinsic("constptr") {
+  fn null() -> ConstPtr<T> = intrinsic("constptr_null")
+  fn from_raw(raw: ConstRawPtr) -> ConstPtr<T> = intrinsic("constptr_from_raw")
+  fn from_ptr(ptr: Ptr<T>) -> ConstPtr<T> = intrinsic("constptr_from_ptr")
+  fn of(value: &T) -> ConstPtr<T> = intrinsic("constptr_of")
+
+  fn to_raw(&self) -> ConstRawPtr = intrinsic("constptr_to_raw")
+  fn is_null(&self) -> bool = intrinsic("constptr_is_null")
+  fn eq(&self, other: &Self) -> bool = intrinsic("constptr_eq")
+  fn elem_size(&self) -> usize = intrinsic("constptr_elem_size")
+  fn elem_align(&self) -> usize = intrinsic("constptr_elem_align")
+  unsafe fn read(&self, index: usize) -> T = intrinsic("constptr_read")
+  unsafe fn cast_mut(&self) -> Ptr<T> = intrinsic("constptr_cast_mut")
+}
 ```
 
 A function that propagates unchecked preconditions to its callers is declared `unsafe fn`; a safe function that upholds those invariants internally marks each unchecked call with `unsafe` inside a module that has `import unsafe`.
 
 - `unsafe bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
 - `unsafe forget(v)` consumes a `Linear` value without running cleanup.
-- `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `eq`, `addr`) requires no `unsafe` at the call site; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` are `unsafe fn`s.
-- `Ptr<T>` is an opaque `Free` typed pointer for any element type `T` (`Free` or `Linear`). Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `eq`, `elem_size`, `elem_align`) requires no `unsafe` at the call site; indexed `read` and `write` are `unsafe fn`s. `write` moves a value of `Linear` type `T` into raw memory, and `read` produces an owned value of type `T`.
+- `RawPtr` (`void *` in C) and `ConstRawPtr` (`const void *` in C) are opaque `Free` untyped memory addresses: they cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `from_raw`, `as_const`, `is_null`, `eq`, `addr`) requires no `unsafe` at the call site; `from_addr`, `copy`, `add`, `read_u8`, `write_u8`, and `cast_mut` are `unsafe fn`s.
+- `Ptr<T>` (`T *` in C) and `ConstPtr<T>` (`const T *` in C) are opaque `Free` typed pointers for any element type `T` (`Free`, `Linear`, or an opaque C type). `Ptr.of(x)` takes a mutable borrow `&!T` and `ConstPtr.of(x)` takes an immutable borrow `&T` to obtain a typed pointer to a local or field. Indexed `read`, `write`, and `cast_mut` are `unsafe fn`s. `write` moves a value of `Linear` type `T` into raw memory, and `read` produces an owned value of type `T`. Calling `read`, `write`, `elem_size`, or `elem_align` on a pointer to an opaque C type is a compile error.
 
 ### Equality interface (`prelude/eq.hm`)
 
@@ -1769,7 +1808,7 @@ interface Eq {
 
 Any struct or enum that defines `fn eq(&self, other: &Self) -> bool` — either manually (for semantic equality such as normalized fractions or container elements) or structurally by declaring `: Eq` without a manual `eq` method — satisfies `Eq` and supports `==` and `!=`. Because `eq` has no `uses` clause, equality is pure.
 
-Primitive `bool`, primitive integer types (`i8`..`isize`, `u8`..`usize`), and C ABI integer types conform to `Eq` automatically, and support both `==`/`!=` and `.eq(...)` (including through a `T: Eq` generic bound). `RawPtr` and `Ptr<T>` implement `Eq` by pointer address. IEEE floating-point types (`C.Float`, `C.Double`) do not implement `Eq` so that `Eq` remains a true equivalence relation.
+Primitive `bool`, primitive integer types (`i8`..`isize`, `u8`..`usize`), C ABI integer types, `C.Bool`, and `C.Str` conform to `Eq` automatically, and support both `==`/`!=` and `.eq(...)` (including through a `T: Eq` generic bound). `RawPtr`, `ConstRawPtr`, `Ptr<T>`, and `ConstPtr<T>` implement `Eq` by pointer address. IEEE floating-point types (`C.Float`, `C.Double`) do not implement `Eq` so that `Eq` remains a true equivalence relation.
 
 ### Allocator interface (`prelude/allocator.hm`)
 
@@ -1821,6 +1860,7 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
   - `v.clear(&!self)` — resets the length to zero while keeping the allocated buffer.
   - `v.as_slice<R: Region>(&self in R) -> Slice<T, R>` — returns an immutable view over `v`'s elements in region `R`.
   - `v.as_mut_slice<R: Region>(&!self in R) -> MutSlice<T, R>` — returns an exclusive mutable view over `v`'s elements in region `R`.
+  - `v.as_ptr(&!self) -> Ptr<T>` and `v.as_const_ptr(&self) -> ConstPtr<T>` — return raw typed pointers to the backing buffer (requiring `import unsafe` to use).
   - `Vec.free(v: Vec<T, A>) -> A` — consumes the `Linear` vector, releases its backing buffer through the owned allocator if allocated, and returns `A` to the caller.
 
 ## Appendix: Grammar
@@ -1843,6 +1883,7 @@ module-decl ::=
 
 import-decl ::=
   'import' 'unsafe'
+  'import' 'C' string-literal?
   'import' module-path
 
 module-path ::=
@@ -2001,6 +2042,7 @@ primitive-type ::= (one of)
 
 c-abi-type ::=
   'C' '.' c-abi-name
+  'C' '.' identifier
 
 c-abi-name ::= (one of)
   Char SChar UChar
@@ -2010,6 +2052,7 @@ c-abi-name ::= (one of)
   LongLong ULongLong
   SizeT PtrDiffT
   Float Double
+  Bool Str
 
 block ::=
   '{' block-item* '}'

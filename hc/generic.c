@@ -41,10 +41,13 @@ const char *type_ref__name(const struct type_ref *ty)
 	case TYPE_C_PTRDIFFT: return "C.PtrDiffT";
 	case TYPE_C_FLOAT: return "C.Float";
 	case TYPE_C_DOUBLE: return "C.Double";
+	case TYPE_C_BOOL: return "C.Bool";
+	case TYPE_C_STR: return "C.Str";
 	case TYPE_STRUCT: return ty->struct_name;
 	case TYPE_VOID: return "no value";
 	case TYPE_UNKNOWN: return "unknown";
 	case TYPE_INT_LITERAL: return "integer literal";
+	case TYPE_STRING_LITERAL: return "string literal";
 	}
 	return "unknown";
 }
@@ -638,6 +641,19 @@ static void rename_type(struct lowering *l, struct type_ref *ty)
 	}
 }
 
+static void rename_type_if_known(struct lowering *l, struct type_ref *ty)
+{
+	if (ty->primitive != TYPE_STRUCT || !strchr(ty->struct_name, '<')) {
+		return;
+	}
+	for (int i = 0; i < l->nr_renames; i++) {
+		if (strcmp(l->renames[i].from, ty->struct_name) == 0) {
+			snprintf(ty->struct_name, sizeof(ty->struct_name), "%s", l->renames[i].to);
+			return;
+		}
+	}
+}
+
 static void rename_statements(struct lowering *l, struct statement *stmt);
 
 static void rename_expression(struct lowering *l, struct expression *expr)
@@ -673,6 +689,9 @@ static void rename_expression(struct lowering *l, struct expression *expr)
 			rename_type(l, &expr->call_expression.bitcast_from);
 			rename_type(l, &expr->call_expression.bitcast_to);
 		}
+		if (expr->call_expression.is_c_call || expr->call_expression.is_c_zeroed) {
+			rename_type(l, &expr->call_expression.c_ret_type);
+		}
 		break;
 	case EXPR_STRUCT_LITERAL:
 		rename_name(l, expr->struct_literal_expression.type_name,
@@ -689,6 +708,9 @@ static void rename_expression(struct lowering *l, struct expression *expr)
 		}
 		break;
 	case EXPR_FIELD_ACCESS:
+		if (expr->field_access_expression.is_c_value) {
+			rename_type(l, &expr->field_access_expression.c_value_type);
+		}
 		rename_expression(l, expr->field_access_expression.object);
 		break;
 	case EXPR_OLD:
@@ -890,7 +912,11 @@ void lower_generics(struct module *mod)
 			}
 			for (int v = 0; v < t->nr_variants; v++) {
 				for (int f = 0; f < t->variants[v].nr_fields; f++) {
-					rename_type(&l, &t->variants[v].fields[f].type);
+					if (t->is_c_type) {
+						rename_type_if_known(&l, &t->variants[v].fields[f].type);
+					} else {
+						rename_type(&l, &t->variants[v].fields[f].type);
+					}
 				}
 			}
 			for (int k = 0; k < t->nr_invariants; k++) {

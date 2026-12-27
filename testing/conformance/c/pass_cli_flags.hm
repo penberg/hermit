@@ -1,0 +1,7 @@
+// RUN: %hc --check %s
+// RUN: %hc %s -I%S -DFOO=1 -L/usr/lib -lm -o %t && %t
+// CHECK: cli flags pass
+
+fn main() {
+  print("cli flags pass\n")
+}

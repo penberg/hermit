@@ -40,6 +40,13 @@ void module__delete(struct module *mod)
 			const_decl__delete(mod->consts[i]);
 		}
 	}
+	for (int i = 0; i < mod->nr_c_envs; i++) {
+		if (mod->c_envs[i]) {
+			c_env__delete(mod->c_envs[i]);
+		}
+	}
+	free(mod->c_headers);
+	free(mod->c_envs);
 	free(mod->exports);
 	free(mod->imports);
 	free(mod->functions);
@@ -68,6 +75,39 @@ void module__add_import(struct module *mod, const char *name)
 	strncpy(mod->imports[mod->nr_imports].name, name, sizeof(mod->imports[0].name) - 1);
 	mod->imports[mod->nr_imports].name[sizeof(mod->imports[0].name) - 1] = '\0';
 	mod->nr_imports++;
+}
+
+void module__add_c_header(struct module *mod, const char *header, const char *dir)
+{
+	for (int i = 0; i < mod->nr_c_headers; i++) {
+		if (strcmp(mod->c_headers[i].header, header) == 0 &&
+		    strcmp(mod->c_headers[i].dir, dir ? dir : "") == 0) {
+			return;
+		}
+	}
+	mod->c_headers = realloc(mod->c_headers,
+	                         sizeof(struct c_header_import) * (mod->nr_c_headers + 1));
+	if (!mod->c_headers) {
+		error("out of memory");
+	}
+	struct c_header_import *h = &mod->c_headers[mod->nr_c_headers++];
+	memset(h, 0, sizeof(*h));
+	snprintf(h->header, sizeof(h->header), "%s", header);
+	if (dir) {
+		snprintf(h->dir, sizeof(h->dir), "%s", dir);
+	}
+}
+
+void module__add_c_env(struct module *mod, struct c_env *env)
+{
+	if (!env) {
+		return;
+	}
+	mod->c_envs = realloc(mod->c_envs, sizeof(struct c_env *) * (mod->nr_c_envs + 1));
+	if (!mod->c_envs) {
+		error("out of memory");
+	}
+	mod->c_envs[mod->nr_c_envs++] = env;
 }
 
 void module__add_export(struct module *mod, const char *name, const char *member,
@@ -304,6 +344,8 @@ bool type_ref__is_primitive_eq(const struct type_ref *ty)
 	case TYPE_C_ULONGLONG:
 	case TYPE_C_SIZET:
 	case TYPE_C_PTRDIFFT:
+	case TYPE_C_BOOL:
+	case TYPE_C_STR:
 		return true;
 	default:
 		return false;

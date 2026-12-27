@@ -1,0 +1,39 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: c bool and str pass
+
+import C
+import unsafe
+
+fn check_bool(b: C.Bool) -> bool {
+  return b == true
+}
+
+fn take_str(s: C.Str) -> bool {
+  return !s.is_null()
+}
+
+fn main() {
+  let b: C.Bool = true
+  let f: C.Bool = false
+  assert(check_bool(b))
+  assert(!check_bool(f))
+  assert(b != f)
+
+  let s: C.Str = "hello"
+  assert(take_str(s))
+  assert(take_str("world"))
+  assert(!s.is_null())
+  assert(C.Str.null().is_null())
+
+  let p = s.as_ptr()
+  assert(!p.is_null())
+  assert(unsafe p.read(0) == 'h')
+  assert(unsafe p.read(4) == 'o')
+  assert(unsafe p.read(5) == '\0')
+
+  let s2 = C.Str.from_ptr(p)
+  assert(s2 == s)
+  assert(!s2.to_raw().is_null())
+
+  print("c bool and str pass\n")
+}

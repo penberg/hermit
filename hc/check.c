@@ -94,6 +94,8 @@ struct checker {
 	const char *path;
 	/* Whether the module currently being checked imported `unsafe`. */
 	bool import_unsafe;
+	/* Imported C header declarations visible in the current module, if any. */
+	struct c_env *c_env;
 	/* The function being checked, and whether it is the entry point. */
 	struct function_decl *func;
 	bool is_main;
@@ -564,12 +566,132 @@ static void check_field_visible(struct checker *c, const struct type_decl *t,
  * generic declaration being checked and are invisible outside it. The name
  * of an instantiation that does not exist yet creates it.
  */
+static void resolve_c_type_ref(struct checker *c, struct type_ref *ty, int line, int column);
+
+static struct type_decl *materialize_c_record(struct checker *c,
+                                              const struct c_record_decl *rec)
+{
+	char full_name[MAX_TYPE_NAME];
+	snprintf(full_name, sizeof(full_name), "C.%s", rec->name);
+	for (int i = 0; i < c->mod->nr_types; i++) {
+		if (strcmp(c->mod->types[i]->name, full_name) == 0) {
+			return c->mod->types[i];
+		}
+	}
+	struct type_decl *t = type_decl__new();
+	snprintf(t->name, sizeof(t->name), "%s", full_name);
+	t->kind = TYPE_KIND_STRUCT;
+	t->universe = UNIV_FREE;
+	t->universe_explicit = true;
+	t->exported = true;
+	t->is_c_type = true;
+	t->is_c_union = rec->is_union;
+	t->is_c_opaque = rec->is_opaque;
+	t->c_env = c->c_env;
+	snprintf(t->c_spelling, sizeof(t->c_spelling), "%s", rec->c_spelling);
+	t->nr_variants = 1;
+	module__add_type(c->mod, t);
+	if (!rec->is_opaque) {
+		struct variant_decl *body = &t->variants[0];
+		int limit = rec->nr_fields < MAX_FIELDS ? rec->nr_fields : MAX_FIELDS;
+		for (int i = 0; i < limit; i++) {
+			struct field_decl *fd = &body->fields[body->nr_fields++];
+			snprintf(fd->name, sizeof(fd->name), "%s", rec->fields[i].name);
+			fd->type = rec->fields[i].type;
+		}
+	}
+	return t;
+}
+
+static void resolve_c_type_ref(struct checker *c, struct type_ref *ty, int line, int column)
+{
+	if (!ty || ty->primitive != TYPE_STRUCT) {
+		return;
+	}
+	if (strncmp(ty->struct_name, "C.", 2) == 0) {
+		if (c->in_instance) {
+			for (int i = 0; i < c->mod->nr_types; i++) {
+				if (strcmp(c->mod->types[i]->name, ty->struct_name) == 0) {
+					return;
+				}
+			}
+		}
+		const char *cname = ty->struct_name + 2;
+		if (!c->c_env) {
+			check_error(c, line, column,
+			            "C type '%s' requires importing a C header with 'import C \"<header>\"'",
+			            ty->struct_name);
+		}
+		const struct c_record_decl *rec = c_env__lookup_record(c->c_env, cname);
+		if (rec) {
+			materialize_c_record(c, rec);
+			return;
+		}
+		const struct c_type_alias *alias = c_env__lookup_alias(c->c_env, cname);
+		if (alias) {
+			*ty = alias->target;
+			resolve_c_type_ref(c, ty, line, column);
+			return;
+		}
+		check_error(c, line, column, "unknown C type '%s'", ty->struct_name);
+	}
+	if (strchr(ty->struct_name, '<')) {
+		char base[MAX_TYPE_NAME];
+		char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+		int nr_args = 0;
+		if (!type_name__split(ty->struct_name, base, arg_names, &nr_args)) {
+			return;
+		}
+		bool changed = false;
+		struct type_ref resolved[MAX_TYPE_PARAMS];
+		for (int i = 0; i < nr_args; i++) {
+			resolved[i] = type_ref__from_name(arg_names[i]);
+			char before[MAX_TYPE_NAME];
+			snprintf(before, sizeof(before), "%s", type_ref__name(&resolved[i]));
+			resolve_c_type_ref(c, &resolved[i], line, column);
+			if (strcmp(before, type_ref__name(&resolved[i])) != 0) {
+				changed = true;
+			}
+		}
+		if (changed) {
+			char rebuilt[MAX_TYPE_NAME];
+			size_t len = (size_t)snprintf(rebuilt, sizeof(rebuilt), "%s<", base);
+			for (int i = 0; i < nr_args; i++) {
+				len += (size_t)snprintf(rebuilt + len, sizeof(rebuilt) - len, "%s%s",
+				                        i ? "," : "", type_ref__name(&resolved[i]));
+			}
+			snprintf(rebuilt + len, sizeof(rebuilt) - len, ">");
+			snprintf(ty->struct_name, sizeof(ty->struct_name), "%s", rebuilt);
+		}
+	}
+}
+
+static void check_not_opaque_c_type(struct checker *c, const struct type_ref *ty,
+                                    const char *where, int line, int column)
+{
+	if (!ty || ty->primitive != TYPE_STRUCT) {
+		return;
+	}
+	struct type_decl *t = lookup_type(c, ty->struct_name);
+	if (t && t->is_c_opaque) {
+		check_error(c, line, column,
+		            "opaque C type '%s' cannot be used %s; use 'Ptr<%s>' or 'ConstPtr<%s>'",
+		            t->name, where, t->name, t->name);
+	}
+}
+
 static struct type_decl *lookup_type(struct checker *c, const char *name)
 {
 	for (int i = 0; i < c->mod->nr_types; i++) {
 		struct type_decl *t = c->mod->types[i];
 		if (strcmp(t->name, name) == 0 && (!t->scope || t->scope == c->tscope)) {
 			return t;
+		}
+	}
+	if (strncmp(name, "C.", 2) == 0 && c->c_env) {
+		const struct c_record_decl *rec = c_env__lookup_record(c->c_env, name + 2);
+		if (rec) {
+			return materialize_c_record(c, rec);
 		}
 	}
 	return strchr(name, '<') ? instantiate_type(c, name) : NULL;
@@ -738,27 +860,33 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 		enum universe u = UNIV_FREE;
 		struct type_decl *d = NULL;
 		args[i] = type_ref__from_name(arg_names[i]);
+		resolve_c_type_ref(c, &args[i], c->line, c->column);
 		if (args[i].primitive == TYPE_STRUCT) {
-			if (strcmp(arg_names[i], "Region") == 0 ||
-			    lookup_region(c, arg_names[i], NULL, 0, NULL)) {
+			if (strcmp(args[i].struct_name, "Region") == 0 ||
+			    lookup_region(c, args[i].struct_name, NULL, 0, NULL)) {
 				check_error(c, c->line, c->column,
-				            "region '%s' is not a type", arg_names[i]);
+				            "region '%s' is not a type", args[i].struct_name);
 			}
-			d = lookup_type(c, arg_names[i]);
-			if (!d && module__lookup_effect(c->mod, arg_names[i])) {
-				check_error(c, c->line, c->column, "effect '%s' is not a type", arg_names[i]);
+			d = lookup_type(c, args[i].struct_name);
+			if (!d && module__lookup_effect(c->mod, args[i].struct_name)) {
+				check_error(c, c->line, c->column, "effect '%s' is not a type", args[i].struct_name);
 			}
-			if (!d && module__lookup_interface(c->mod, arg_names[i])) {
-				check_error(c, c->line, c->column, "interface '%s' is not a type", arg_names[i]);
+			if (!d && module__lookup_interface(c->mod, args[i].struct_name)) {
+				check_error(c, c->line, c->column, "interface '%s' is not a type", args[i].struct_name);
 			}
 			if (!d) {
 				check_error(c, c->line, c->column, "unknown type '%s' in the type arguments of '%s'",
-				            arg_names[i], name);
+				            args[i].struct_name, name);
 			}
 			if (d->nr_type_params > 0) {
 				check_error(c, c->line, c->column,
 				            "generic type '%s' needs type arguments, as in '%s<...>'",
 				            d->name, d->name);
+			}
+			if (d->is_c_opaque && strcmp(base, "Ptr") != 0 && strcmp(base, "ConstPtr") != 0) {
+				check_error(c, c->line, c->column,
+				            "opaque C type '%s' cannot be used as a type argument to '%s'; use 'Ptr<%s>' or 'ConstPtr<%s>'",
+				            d->name, base, d->name, d->name);
 			}
 			check_type_visible(c, d, c->line, c->column);
 			u = d->universe;
@@ -1871,7 +1999,8 @@ static void check_interface_arg(struct checker *c, const struct type_ref *slot,
 		return;
 	}
 	if (actual->primitive == TYPE_INT_LITERAL) {
-		if (slot->primitive == TYPE_BOOL || slot->primitive == TYPE_STRUCT) {
+		if (slot->primitive == TYPE_BOOL || slot->primitive == TYPE_C_BOOL ||
+		    slot->primitive == TYPE_C_STR || slot->primitive == TYPE_STRUCT) {
 			check_error(c, arg->line, arg->column,
 			            "expected a value of type '%s', found an integer",
 			            type_ref_name(slot));
@@ -1901,6 +2030,14 @@ static void check_interface_arg(struct checker *c, const struct type_ref *slot,
 			            arg->integer_expression.value, type_ref_name(slot));
 		}
 		return;
+	}
+	if (actual->primitive == TYPE_STRING_LITERAL) {
+		if (slot->primitive == TYPE_C_STR) {
+			return;
+		}
+		check_error(c, arg->line, arg->column,
+		            "expected a value of type '%s', found a string literal",
+		            type_ref_name(slot));
 	}
 	if (!type_ref__equal(slot, actual)) {
 		check_error(c, arg->line, arg->column,
@@ -2047,32 +2184,112 @@ static struct type_ref check_builtin_call(struct checker *c, struct expression *
 	return sig.return_type;
 }
 
+static void check_type_ref(struct checker *c, const struct type_ref *ty, int line, int column);
+
+static struct type_ref check_c_str_type_call(struct checker *c, struct expression *expr,
+                                             const char *member)
+{
+	if (!c->func || !c->func->import_c) {
+		check_error(c, expr->line, expr->column, "C ABI types require 'import C'");
+	}
+	if (strcmp(member, "null") == 0) {
+		check_unsafe_call(c, expr, false, "call to", "C.Str.null");
+		return check_builtin_call(c, expr, "C.Str.null", NULL, 0,
+		                          primitive_type_ref(TYPE_C_STR));
+	}
+	if (strcmp(member, "from_ptr") == 0) {
+		check_unsafe_call(c, expr, false, "call to", "C.Str.from_ptr");
+		struct type_ref pty = struct_type_ref("ConstPtr<C.Char>");
+		check_type_ref(c, &pty, expr->line, expr->column);
+		const struct type_ref p[] = { pty };
+		return check_builtin_call(c, expr, "C.Str.from_ptr", p, 1,
+		                          primitive_type_ref(TYPE_C_STR));
+	}
+	check_error(c, expr->line, expr->column, "type 'C.Str' has no type method '%s'", member);
+}
+
+static struct type_ref check_c_record_zeroed_call(struct checker *c, struct expression *expr,
+                                                  const char *cname)
+{
+	if (!c->func || !c->func->import_c) {
+		check_error(c, expr->line, expr->column, "C ABI types require 'import C'");
+	}
+	if (!c->c_env) {
+		check_error(c, expr->line, expr->column,
+		            "C type 'C.%s' requires importing a C header with 'import C \"<header>\"'",
+		            cname);
+	}
+	struct type_ref ty = struct_type_ref("C.");
+	snprintf(ty.struct_name, sizeof(ty.struct_name), "C.%s", cname);
+	resolve_c_type_ref(c, &ty, expr->line, expr->column);
+	if (ty.primitive != TYPE_STRUCT) {
+		check_error(c, expr->line, expr->column,
+		            "C.%s is not a C struct or union and has no 'zeroed' method", cname);
+	}
+	struct type_decl *td = lookup_type(c, ty.struct_name);
+	if (!td || !td->is_c_type) {
+		check_error(c, expr->line, expr->column, "unknown C type 'C.%s'", cname);
+	}
+	if (td->is_c_opaque) {
+		check_error(c, expr->line, expr->column,
+		            "cannot call 'zeroed' on opaque C type '%s'", td->name);
+	}
+	char call_name[MAX_TYPE_NAME + 16];
+	snprintf(call_name, sizeof(call_name), "%s.zeroed", td->name);
+	check_unsafe_call(c, expr, false, "call to", call_name);
+	check_builtin_call(c, expr, call_name, NULL, 0, ty);
+	expr->call_expression.is_c_zeroed = true;
+	expr->call_expression.c_ret_type = ty;
+	return ty;
+}
+
 static struct type_ref check_c_call(struct checker *c, struct expression *expr, const char *member)
 {
 	if (!c->func || !c->func->import_c) {
 		check_error(c, expr->line, expr->column, "C operations require 'import C'");
 	}
-	struct type_ref rawptr = struct_type_ref("RawPtr");
-	struct type_ref sizet = primitive_type_ref(TYPE_C_SIZET);
-	if (strcmp(member, "malloc") == 0) {
-		check_unsafe_call(c, expr, true, "call to", "C.malloc");
-		const struct type_ref p[] = { sizet };
-		return check_builtin_call(c, expr, "C.malloc", p, 1, rawptr);
-	}
-	if (strcmp(member, "aligned_alloc") == 0) {
-		check_unsafe_call(c, expr, true, "call to", "C.aligned_alloc");
-		const struct type_ref p[] = { sizet, sizet };
-		return check_builtin_call(c, expr, "C.aligned_alloc", p, 2, rawptr);
-	}
-	if (strcmp(member, "realloc") == 0) {
-		check_unsafe_call(c, expr, true, "call to", "C.realloc");
-		const struct type_ref p[] = { rawptr, sizet };
-		return check_builtin_call(c, expr, "C.realloc", p, 2, rawptr);
-	}
-	if (strcmp(member, "free") == 0) {
-		check_unsafe_call(c, expr, true, "call to", "C.free");
-		const struct type_ref p[] = { rawptr };
-		return check_builtin_call(c, expr, "C.free", p, 1, primitive_type_ref(TYPE_VOID));
+	if (c->c_env) {
+		const struct c_func_decl *cf = c_env__lookup_func(c->c_env, member);
+		if (cf) {
+			char call_name[MAX_IDENT_LEN + 8];
+			snprintf(call_name, sizeof(call_name), "C.%s", member);
+			if (cf->is_variadic) {
+				check_error(c, expr->line, expr->column,
+				            "variadic C function '%s' is not supported", call_name);
+			}
+			if (cf->unsupported) {
+				check_error(c, expr->line, expr->column,
+				            "C function '%s' has an unsupported C signature", call_name);
+			}
+			check_unsafe_call(c, expr, true, "call to", call_name);
+			struct type_ref params[MAX_ARGS];
+			for (int i = 0; i < cf->nr_params; i++) {
+				params[i] = cf->params[i];
+				resolve_c_type_ref(c, &params[i], expr->line, expr->column);
+				check_type_ref(c, &params[i], expr->line, expr->column);
+			}
+			struct type_ref ret = cf->return_type;
+			if (ret.primitive != TYPE_VOID) {
+				resolve_c_type_ref(c, &ret, expr->line, expr->column);
+				check_type_ref(c, &ret, expr->line, expr->column);
+			}
+			if (expr->call_expression.argc != cf->nr_params) {
+				check_error(c, expr->line, expr->column,
+				            "'%s' takes %d argument(s), but %d given",
+				            call_name, cf->nr_params, expr->call_expression.argc);
+			}
+			struct function_decl sig = {0};
+			snprintf(sig.name, sizeof(sig.name), "%s", call_name);
+			sig.nr_params = cf->nr_params;
+			for (int i = 0; i < cf->nr_params; i++) {
+				sig.params[i].type = params[i];
+			}
+			sig.return_type = ret;
+			check_args(c, NULL, &sig, expr, true);
+			expr->call_expression.is_c_call = true;
+			expr->call_expression.c_ret_type = ret;
+			return ret;
+		}
 	}
 	check_error(c, expr->line, expr->column, "unknown C operation '%s'", member);
 }
@@ -2102,11 +2319,23 @@ static struct type_ref check_borrow_expr_expecting(struct checker *c, struct exp
 			}
 			if (obj_type.primitive == TYPE_STRUCT) {
 				struct type_decl *ot = lookup_type(c, obj_type.struct_name);
+				if (ot && ot->is_c_union && !c->import_unsafe) {
+					check_error(c, recv->line, recv->column,
+					            "accessing field '%s' of C union '%s' requires 'import unsafe'",
+					            recv->field_access_expression.field_name, ot->name);
+				}
 				check_field_visible(c, ot, recv->field_access_expression.field_name,
 				                    recv->line, recv->column);
 			}
 			struct field_decl *fd = lookup_struct_field(
 				c, &obj_type, recv->field_access_expression.field_name);
+			if (fd && obj_type.primitive == TYPE_STRUCT) {
+				struct type_decl *ot = lookup_type(c, obj_type.struct_name);
+				if (ot && ot->is_c_type) {
+					resolve_c_type_ref(c, &fd->type, recv->line, recv->column);
+					check_type_ref(c, &fd->type, recv->line, recv->column);
+				}
+			}
 			return fd ? fd->type : free_type();
 		}
 	}
@@ -2461,6 +2690,18 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		struct effect_decl *effect = NULL;
 		bool recv_is_binding = recv->type == EXPR_IDENT &&
 		                       lookup_binding(c, recv->ident_expression.name) != NULL;
+		if (recv->type == EXPR_FIELD_ACCESS &&
+		    recv->field_access_expression.object->type == EXPR_IDENT &&
+		    strcmp(recv->field_access_expression.object->ident_expression.name, "C") == 0 &&
+		    !lookup_binding(c, "C")) {
+			if (strcmp(recv->field_access_expression.field_name, "Str") == 0) {
+				return check_c_str_type_call(c, expr, member);
+			}
+			if (strcmp(member, "zeroed") == 0) {
+				return check_c_record_zeroed_call(
+					c, expr, recv->field_access_expression.field_name);
+			}
+		}
 		if (recv->type == EXPR_IDENT && !recv_is_binding) {
 			if (strcmp(recv->ident_expression.name, "C") == 0) {
 				return check_c_call(c, expr, member);
@@ -2549,6 +2790,20 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				fn = lookup_method(recv_type, member);
 				check_method_visible(c, recv_type, fn, expr->line, expr->column);
 				recv_name = recv_type->name;
+			} else if (rt.primitive == TYPE_C_STR && strcmp(member, "is_null") == 0) {
+				check_unsafe_call(c, expr, false, "method", "C.Str.is_null");
+				return check_builtin_call(c, expr, "C.Str.is_null", NULL, 0,
+				                          primitive_type_ref(TYPE_BOOL));
+			} else if (rt.primitive == TYPE_C_STR && strcmp(member, "as_ptr") == 0) {
+				check_unsafe_call(c, expr, false, "method", "C.Str.as_ptr");
+				struct type_ref pty = struct_type_ref("ConstPtr<C.Char>");
+				check_type_ref(c, &pty, expr->line, expr->column);
+				return check_builtin_call(c, expr, "C.Str.as_ptr", NULL, 0, pty);
+			} else if (rt.primitive == TYPE_C_STR && strcmp(member, "to_raw") == 0) {
+				check_unsafe_call(c, expr, false, "method", "C.Str.to_raw");
+				struct type_ref rty = struct_type_ref("ConstRawPtr");
+				check_type_ref(c, &rty, expr->line, expr->column);
+				return check_builtin_call(c, expr, "C.Str.to_raw", NULL, 0, rty);
 			} else if (strcmp(member, "eq") == 0 && type_ref__is_primitive_eq(&rt)) {
 				/* Built-in `Eq` conformance for primitive/C integer types and `bool`. */
 				memset(&param_method_sig, 0, sizeof(param_method_sig));
@@ -2577,6 +2832,20 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			if (fn->has_self && fn->self_mut) {
 				check_mut_receiver(c, recv, recv_name, member,
 				                   expr->line, expr->column);
+			}
+			if (recv_type &&
+			    (strcmp(recv_type->intrinsic, "ptr") == 0 ||
+			     strcmp(recv_type->intrinsic, "constptr") == 0) &&
+			    recv_type->nr_type_args >= 1 &&
+			    recv_type->type_args[0].primitive == TYPE_STRUCT &&
+			    (strcmp(member, "read") == 0 || strcmp(member, "write") == 0 ||
+			     strcmp(member, "elem_size") == 0 || strcmp(member, "elem_align") == 0)) {
+				struct type_decl *elem = lookup_type(c, recv_type->type_args[0].struct_name);
+				if (elem && elem->is_c_opaque) {
+					check_error(c, expr->line, expr->column,
+					            "cannot call '%s' on pointer to opaque C type '%s'",
+					            member, elem->name);
+				}
 			}
 			snprintf(call_name, sizeof(call_name), "%s.%s", recv_name, member);
 		}
@@ -2928,6 +3197,13 @@ static struct type_ref check_eq_expr(struct checker *c, struct expression *expr)
 	if (left.primitive == TYPE_UNKNOWN || right.primitive == TYPE_UNKNOWN) {
 		return primitive_type_ref(TYPE_BOOL);
 	}
+	if (left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_STRING_LITERAL) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if ((left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_C_STR) ||
+	    (right.primitive == TYPE_STRING_LITERAL && left.primitive == TYPE_C_STR)) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
 	if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
 		return primitive_type_ref(TYPE_BOOL);
 	}
@@ -3064,6 +3340,10 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			check_error(c, expr->line, expr->column,
 			            "string literals are not supported in const initializers");
 		}
+		if (expected && expected->primitive == TYPE_C_STR) {
+			expr->string_expression.is_c_str = true;
+			return primitive_type_ref(TYPE_C_STR);
+		}
 		struct type_ref st = struct_type_ref("Slice<u8,Static>");
 		lookup_type(c, st.struct_name);
 		return st;
@@ -3071,6 +3351,9 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 	case EXPR_INTEGER:
 		return primitive_type_ref(TYPE_INT_LITERAL);
 	case EXPR_BOOL:
+		if (expected && expected->primitive == TYPE_C_BOOL) {
+			return primitive_type_ref(TYPE_C_BOOL);
+		}
 		return primitive_type_ref(TYPE_BOOL);
 	case EXPR_UNARY: {
 		const char *op = expr->unary_expression.op;
@@ -3103,6 +3386,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return operand;
 	}
 	case EXPR_CAST: {
+		resolve_c_type_ref(c, &expr->cast_expression.type, expr->line, expr->column);
 		const struct type_ref *target = &expr->cast_expression.type;
 		struct type_ref operand = check_expr(c, expr->cast_expression.operand);
 		if (!type_is_integer(target)) {
@@ -3206,7 +3490,14 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 				expr->binary_expression.op_type = right;
 				return right;
 			}
-			if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
+			if (left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_STRING_LITERAL) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if ((left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_C_STR) ||
+	    (right.primitive == TYPE_STRING_LITERAL && left.primitive == TYPE_C_STR)) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
 				struct type_ref resolved =
 					int_expected ? *int_expected : primitive_type_ref(TYPE_I32);
 				resolve_int_literal_expr(lhs, resolved);
@@ -3265,6 +3556,39 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 	case EXPR_FIELD_ACCESS: {
 		struct expression *obj = expr->field_access_expression.object;
 		if (obj->type == EXPR_IDENT && !lookup_binding(c, obj->ident_expression.name)) {
+			if (strcmp(obj->ident_expression.name, "C") == 0) {
+				const char *cname = expr->field_access_expression.field_name;
+				if (!c->func || !c->func->import_c) {
+					check_error(c, expr->line, expr->column,
+					            "C operations require 'import C'");
+				}
+				if (!c->c_env) {
+					check_error(c, expr->line, expr->column,
+					            "C symbol 'C.%s' requires importing a C header with 'import C \"<header>\"'",
+					            cname);
+				}
+				const struct c_const_decl *cc = c_env__lookup_const(c->c_env, cname);
+				if (cc) {
+					expr->field_access_expression.is_c_value = true;
+					if (cc->kind == C_CONST_INT) {
+						expr->field_access_expression.c_value_type =
+							(expected && type_is_integer(expected)) ? *expected : cc->type;
+						return primitive_type_ref(TYPE_INT_LITERAL);
+					}
+					expr->field_access_expression.c_value_type = cc->type;
+					return cc->type;
+				}
+				const struct c_var_decl *cv = c_env__lookup_var(c->c_env, cname);
+				if (cv) {
+					struct type_ref vty = cv->type;
+					resolve_c_type_ref(c, &vty, expr->line, expr->column);
+					check_type_ref(c, &vty, expr->line, expr->column);
+					expr->field_access_expression.is_c_value = true;
+					expr->field_access_expression.c_value_type = vty;
+					return vty;
+				}
+				check_error(c, expr->line, expr->column, "unknown C symbol 'C.%s'", cname);
+			}
 			/* `Enum.Variant` constructs a unit variant of the enum. */
 			struct type_decl *e = lookup_type(c, obj->ident_expression.name);
 			if (e && !e->is_param && e->kind == TYPE_KIND_ENUM) {
@@ -3282,11 +3606,23 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		}
 		if (obj_type.primitive == TYPE_STRUCT) {
 			struct type_decl *ot = lookup_type(c, obj_type.struct_name);
+			if (ot && ot->is_c_union && !c->import_unsafe) {
+				check_error(c, expr->line, expr->column,
+				            "accessing field '%s' of C union '%s' requires 'import unsafe'",
+				            expr->field_access_expression.field_name, ot->name);
+			}
 			check_field_visible(c, ot, expr->field_access_expression.field_name,
 			                    expr->line, expr->column);
 		}
 		struct field_decl *fd = lookup_struct_field(c, &obj_type,
 		                                            expr->field_access_expression.field_name);
+		if (fd && obj_type.primitive == TYPE_STRUCT) {
+			struct type_decl *ot = lookup_type(c, obj_type.struct_name);
+			if (ot && ot->is_c_type) {
+				resolve_c_type_ref(c, &fd->type, expr->line, expr->column);
+				check_type_ref(c, &fd->type, expr->line, expr->column);
+			}
+		}
 		if (fd && type_is_linear(c, &fd->type)) {
 			check_error(c, expr->line, expr->column,
 			            "cannot access %s field '%s' by '.'; use match to destructure",
@@ -3308,6 +3644,51 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return check_struct_literal(c, expr, expected);
 	case EXPR_ENUM_CONSTRUCTOR: {
 		struct enum_constructor_expression *ctor = &expr->enum_constructor_expression;
+		if (strcmp(ctor->enum_name, "C") == 0 && !lookup_binding(c, "C")) {
+			if (!c->func || !c->func->import_c) {
+				check_error(c, expr->line, expr->column, "C ABI types require 'import C'");
+			}
+			if (!c->c_env) {
+				check_error(c, expr->line, expr->column,
+				            "C type 'C.%s' requires importing a C header with 'import C \"<header>\"'",
+				            ctor->variant_name);
+			}
+			struct type_ref ty = {0};
+			ty.primitive = TYPE_STRUCT;
+			snprintf(ty.struct_name, sizeof(ty.struct_name), "C.%s", ctor->variant_name);
+			resolve_c_type_ref(c, &ty, expr->line, expr->column);
+			struct type_decl *td = ty.primitive == TYPE_STRUCT ? lookup_type(c, ty.struct_name) : NULL;
+			if (!td || !td->is_c_type) {
+				check_error(c, expr->line, expr->column,
+				            "'C.%s' is not a C struct", ctor->variant_name);
+			}
+			if (td->is_c_opaque) {
+				check_error(c, expr->line, expr->column,
+				            "cannot construct opaque C type '%s' with a struct literal", td->name);
+			}
+			if (td->is_c_union) {
+				check_error(c, expr->line, expr->column,
+				            "cannot construct C union '%s' with a struct literal; use '%s.zeroed()'",
+				            td->name, td->name);
+			}
+			/* Canonicalize variant_name if constructed through a C typedef alias. */
+			if (strncmp(td->name, "C.", 2) == 0) {
+				snprintf(ctor->variant_name, sizeof(ctor->variant_name), "%s", td->name + 2);
+			}
+			for (int i = 0; i < ctor->nr_fields; i++) {
+				struct field_decl *fd = find_field(&td->variants[0], ctor->fields[i].name);
+				if (!fd) {
+					check_error(c, ctor->fields[i].value->line, ctor->fields[i].value->column,
+					            "'%s' has no field '%s'", td->name, ctor->fields[i].name);
+				}
+				resolve_c_type_ref(c, &fd->type, ctor->fields[i].value->line,
+				                   ctor->fields[i].value->column);
+				check_type_ref(c, &fd->type, ctor->fields[i].value->line,
+				               ctor->fields[i].value->column);
+			}
+			check_field_inits(c, NULL, &td->variants[0], ctor->fields, ctor->nr_fields, td->name);
+			return ty;
+		}
 		return check_enum_value(c, expr, ctor->enum_name, sizeof(ctor->enum_name),
 		                        ctor->variant_name, ctor->fields, ctor->nr_fields, expected);
 	}
@@ -3519,6 +3900,11 @@ static void check_match(struct checker *c, struct match_statement *m)
 	if (subject_decl && subject_decl->intrinsic[0]) {
 		check_error(c, m->subject->line, m->subject->column,
 		            "cannot match on opaque intrinsic type '%s'", subject_decl->name);
+	}
+	if (subject_decl && (subject_decl->is_c_opaque || subject_decl->is_c_union)) {
+		check_error(c, m->subject->line, m->subject->column,
+		            "cannot match on %s C type '%s'",
+		            subject_decl->is_c_opaque ? "opaque" : "union", subject_decl->name);
 	}
 	if (!c->in_instance && struct_has_private_fields(subject_decl) &&
 	    !same_module(c->path, subject_decl->path)) {
@@ -3947,7 +4333,8 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 	}
 
 	if (init_type->primitive == TYPE_INT_LITERAL) {
-		if (ann->primitive == TYPE_BOOL || ann->primitive == TYPE_STRUCT) {
+		if (ann->primitive == TYPE_BOOL || ann->primitive == TYPE_C_BOOL ||
+		    ann->primitive == TYPE_C_STR || ann->primitive == TYPE_STRUCT) {
 			check_error(c, init->line, init->column,
 			            "%s binding '%s' is annotated '%s' but its initializer is an integer",
 			            keyword, name, type_ref_name(ann));
@@ -3978,6 +4365,14 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 		}
 		return;
 	}
+	if (init_type->primitive == TYPE_STRING_LITERAL) {
+		if (ann->primitive == TYPE_C_STR) {
+			return;
+		}
+		check_error(c, init->line, init->column,
+		            "%s binding '%s' is annotated '%s' but its initializer is a string literal",
+		            keyword, name, type_ref_name(ann));
+	}
 
 	if (!type_ref__equal(ann, init_type)) {
 		char abuf[MAX_TYPE_NAME];
@@ -4002,7 +4397,10 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		bool annotated = stmt->binding_statement.has_type;
 		if (annotated) {
 			canonicalize_type_ref(c, &stmt->binding_statement.type);
+			resolve_c_type_ref(c, &stmt->binding_statement.type, stmt->line, stmt->column);
 			check_type_ref(c, &stmt->binding_statement.type, stmt->line, stmt->column);
+			check_not_opaque_c_type(c, &stmt->binding_statement.type, "as a binding type",
+			                        stmt->line, stmt->column);
 		}
 		struct type_ref rt = check_expr_expecting(c, stmt->binding_statement.initializer,
 		                                          annotated ? &stmt->binding_statement.type : NULL);
@@ -4013,14 +4411,22 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			check_annotation(c, stmt, &rt);
 			rt = stmt->binding_statement.type;
 		} else if (rt.primitive == TYPE_INT_LITERAL) {
-			/* An integer literal with no annotation is an i32. */
-			rt = primitive_type_ref(TYPE_I32);
+			if (stmt->binding_statement.initializer->type == EXPR_FIELD_ACCESS &&
+			    stmt->binding_statement.initializer->field_access_expression.is_c_value) {
+				rt = stmt->binding_statement.initializer->field_access_expression.c_value_type;
+			} else {
+				/* An integer literal with no annotation is an i32. */
+				rt = primitive_type_ref(TYPE_I32);
+			}
+		} else if (rt.primitive == TYPE_STRING_LITERAL && c->func && c->func->import_c) {
+			rt = primitive_type_ref(TYPE_C_STR);
 		} else if (rt.primitive == TYPE_STRUCT && strchr(rt.struct_name, '<')) {
 			/* Record the inferred instantiation, so the emitter need
 			 * not work it out again. */
 			stmt->binding_statement.has_type = true;
 			stmt->binding_statement.type = rt;
 		}
+		check_not_opaque_c_type(c, &rt, "as a binding type", stmt->line, stmt->column);
 		add_binding(c, stmt->binding_statement.name, rt, stmt->type == STMT_VAR,
 		            stmt->line, stmt->column);
 		break;
@@ -4165,6 +4571,8 @@ static void check_function(struct checker *c, struct function_decl *func,
 {
 	c->path = func->path[0] ? func->path : c->mod->path;
 	c->import_unsafe = func->import_unsafe;
+	c->c_env = func->c_env;
+	bool skip_opaque_check = c->in_instance && func->intrinsic[0] != '\0';
 	int saved_regions = c->nr_regions;
 	const void *saved_tscope = c->tscope;
 	if (self_type_name && func->nr_type_params > 0) {
@@ -4198,9 +4606,19 @@ static void check_function(struct checker *c, struct function_decl *func,
 				            func->params[i].region, func->params[i].name, func->name);
 			}
 		}
+		resolve_c_type_ref(c, &func->params[i].type, func->params[i].line, func->params[i].column);
 		check_type_ref(c, &func->params[i].type, func->params[i].line, func->params[i].column);
+		if (!skip_opaque_check) {
+			check_not_opaque_c_type(c, &func->params[i].type, "as a parameter type",
+			                        func->params[i].line, func->params[i].column);
+		}
 	}
+	resolve_c_type_ref(c, &func->return_type, func->line, func->column);
 	check_type_ref(c, &func->return_type, func->line, func->column);
+	if (!skip_opaque_check) {
+		check_not_opaque_c_type(c, &func->return_type, "as a return type",
+		                        func->line, func->column);
+	}
 	c->func = func;
 	c->is_main = !self_type_name && strcmp(func->name, "main") == 0;
 	c->loop = NULL;
@@ -4395,6 +4813,8 @@ static void finalize_universes(struct checker *c)
 				continue;
 			}
 			c->path = t->path[0] ? t->path : c->mod->path;
+			c->import_unsafe = t->import_unsafe;
+			c->c_env = t->c_env;
 			c->line = t->line;
 			c->column = t->column;
 			enum universe strictest = strictest_field_universe(c, t);
@@ -4595,12 +5015,15 @@ static void check_generic_type(struct checker *c, struct type_decl *t)
 {
 	c->path = t->path[0] ? t->path : c->mod->path;
 	c->import_unsafe = t->import_unsafe;
+	c->c_env = t->c_env;
 	int saved_regions = enter_generic(c, t, t->path, t->type_params, t->nr_type_params);
 
 	for (int v = 0; v < t->nr_variants; v++) {
 		for (int f = 0; f < t->variants[v].nr_fields; f++) {
 			struct field_decl *fd = &t->variants[v].fields[f];
+			resolve_c_type_ref(c, &fd->type, fd->line, fd->column);
 			check_type_ref(c, &fd->type, fd->line, fd->column);
+			check_not_opaque_c_type(c, &fd->type, "as a field type", fd->line, fd->column);
 		}
 	}
 	check_synthesized_eq(c, t);
@@ -4636,6 +5059,7 @@ static void check_generic_function(struct checker *c, struct function_decl *f)
 {
 	c->path = f->path[0] ? f->path : c->mod->path;
 	c->import_unsafe = f->import_unsafe;
+	c->c_env = f->c_env;
 	for (int i = 0; i < f->nr_type_params; i++) {
 		const struct type_param *p = &f->type_params[i];
 		bool used = f->return_type.primitive == TYPE_STRUCT &&
@@ -4691,15 +5115,18 @@ static void check_declared_types(struct checker *c)
 {
 	for (int i = 0; i < c->mod->nr_types; i++) {
 		struct type_decl *t = c->mod->types[i];
-		if (t->nr_type_params > 0 || t->scope || t->generic) {
+		if (t->nr_type_params > 0 || t->scope || t->generic || t->is_c_type) {
 			continue;
 		}
 		c->path = t->path[0] ? t->path : c->mod->path;
 		c->import_unsafe = t->import_unsafe;
+		c->c_env = t->c_env;
 		for (int v = 0; v < t->nr_variants; v++) {
 			for (int f = 0; f < t->variants[v].nr_fields; f++) {
 				struct field_decl *fd = &t->variants[v].fields[f];
+				resolve_c_type_ref(c, &fd->type, fd->line, fd->column);
 				check_type_ref(c, &fd->type, fd->line, fd->column);
+				check_not_opaque_c_type(c, &fd->type, "as a field type", fd->line, fd->column);
 				if (fd->type.primitive == TYPE_STRUCT) {
 					check_final_bounds(c, fd->type.struct_name);
 				}
@@ -4708,11 +5135,12 @@ static void check_declared_types(struct checker *c)
 	}
 	for (int i = 0; i < c->mod->nr_types; i++) {
 		struct type_decl *t = c->mod->types[i];
-		if (t->nr_type_params > 0 || t->scope || t->generic) {
+		if (t->nr_type_params > 0 || t->scope || t->generic || t->is_c_type) {
 			continue;
 		}
 		c->path = t->path[0] ? t->path : c->mod->path;
 		c->import_unsafe = t->import_unsafe;
+		c->c_env = t->c_env;
 		check_synthesized_eq(c, t);
 		check_declared_conformances(c, t, t);
 		check_struct_invariants(c, t, t->name);
@@ -4721,13 +5149,21 @@ static void check_declared_types(struct checker *c)
 		struct effect_decl *e = c->mod->effects[i];
 		c->path = e->path[0] ? e->path : c->mod->path;
 		c->import_unsafe = e->import_unsafe;
+		c->c_env = e->c_env;
 		for (int j = 0; j < e->nr_operations; j++) {
 			struct function_decl *op = e->operations[j];
 			for (int k = 0; k < op->nr_params; k++) {
+				resolve_c_type_ref(c, &op->params[k].type, op->params[k].line,
+				                   op->params[k].column);
 				check_type_ref(c, &op->params[k].type, op->params[k].line,
 				               op->params[k].column);
+				check_not_opaque_c_type(c, &op->params[k].type, "as a parameter type",
+				                        op->params[k].line, op->params[k].column);
 			}
+			resolve_c_type_ref(c, &op->return_type, op->line, op->column);
 			check_type_ref(c, &op->return_type, op->line, op->column);
+			check_not_opaque_c_type(c, &op->return_type, "as a return type",
+			                        op->line, op->column);
 			check_function_contracts(c, op, NULL);
 		}
 	}
@@ -4735,6 +5171,7 @@ static void check_declared_types(struct checker *c)
 		struct interface_decl *iface = c->mod->interfaces[i];
 		c->path = iface->path[0] ? iface->path : c->mod->path;
 		c->import_unsafe = iface->import_unsafe;
+		c->c_env = iface->c_env;
 		for (int j = 0; j < iface->nr_methods; j++) {
 			struct function_decl *m = iface->methods[j];
 			for (int k = 0; k < m->nr_params; k++) {
@@ -4742,15 +5179,22 @@ static void check_declared_types(struct checker *c)
 				    type_name__mentions(m->params[k].type.struct_name, "Self")) {
 					continue;
 				}
+				resolve_c_type_ref(c, &m->params[k].type, m->params[k].line,
+				                   m->params[k].column);
 				check_type_ref(c, &m->params[k].type, m->params[k].line,
 				               m->params[k].column);
+				check_not_opaque_c_type(c, &m->params[k].type, "as a parameter type",
+				                        m->params[k].line, m->params[k].column);
 			}
 			if (m->return_type.primitive == TYPE_STRUCT &&
 			    type_name__mentions(m->return_type.struct_name, "Self")) {
 				check_function_contracts(c, m, NULL);
 				continue;
 			}
+			resolve_c_type_ref(c, &m->return_type, m->line, m->column);
 			check_type_ref(c, &m->return_type, m->line, m->column);
+			check_not_opaque_c_type(c, &m->return_type, "as a return type",
+			                        m->line, m->column);
 			check_function_contracts(c, m, NULL);
 		}
 	}
