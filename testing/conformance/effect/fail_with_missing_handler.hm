@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: expected '=' after effect name
+// CHECK: expected ':' or '=' after name in 'with' statement
 // CHECK: exit=1
 
 effect Clock {

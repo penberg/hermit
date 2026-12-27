@@ -50,7 +50,7 @@ fn main() {
   // Fixed<u64> is a handler for Clock; Fixed<u8> would not be.
   let f: Fixed<u64> = Fixed { at: 100 }
   var c = Count { n: 0 }
-  with Clock = f, Sink = c {
+  with f: Clock, c: Sink {
     let p = stamp(true)
     assert(p.first)
     assert(p.second == 100)

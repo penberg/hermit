@@ -17,7 +17,7 @@ struct FixedClock {
 fn main() {
   let a = FixedClock { t: 1 }
   let b = FixedClock { t: 2 }
-  with Clock = a, Clock = b {
+  with a: Clock, b: Clock {
     assert(Clock.now() == 1)
   }
 }

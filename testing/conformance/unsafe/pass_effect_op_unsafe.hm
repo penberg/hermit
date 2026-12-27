@@ -25,12 +25,12 @@ fn convert(x: i32) uses Reinterpret -> u32 {
 
 fn main() {
   let h1 = BitcastHandler {}
-  with Reinterpret = h1 {
+  with h1: Reinterpret {
     assert(convert(-1) == 0xffff_ffff)
   }
 
   let h2 = SafeMockHandler {}
-  with Reinterpret = h2 {
+  with h2: Reinterpret {
     assert(unsafe Reinterpret.to_u32(7) == 7)
   }
 

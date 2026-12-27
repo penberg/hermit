@@ -21,7 +21,7 @@ struct FakeClock {
 
 fn test_elapsed() -> bool {
   var fake = FakeClock { t: 100, calls: 0 }
-  with Clock = fake {
+  with fake: Clock {
     assert(elapsed(40) == 60)
     assert(elapsed(100) == 0)
   }

@@ -15,7 +15,7 @@ struct FakeClock {
 }
 
 fn run(c: &FakeClock) -> u64 {
-  with Clock = c {
+  with c: Clock {
     return Clock.now()
   }
 }

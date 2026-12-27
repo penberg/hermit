@@ -24,10 +24,10 @@ fn read() uses Clock -> u64 {
 fn main() {
   let fixed = Source.Fixed { t: 9 }
   let zero = Source.Zero
-  with Clock = fixed {
+  with fixed: Clock {
     assert(read() == 9)
   }
-  with Clock = zero {
+  with zero: Clock {
     assert(read() == 0)
   }
   print("effect enum handler pass\n")

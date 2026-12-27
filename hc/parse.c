@@ -1969,11 +1969,12 @@ static struct statement *parse_block(struct parser *parser);
 
 /*
  * with-stmt ::= 'with' with-item-list block
- * with-item ::= identifier '=' identifier
+ * with-item ::= identifier ':' effect-sum
  *             | identifier '=' '&' '!'? lvalue
  *
- * Each item either supplies a handler for an effect or introduces a lexical
- * regional borrow (`r = &x` or `m = &!x`).
+ * Each item either supplies a handler binding for one or more `+`-separated
+ * effects (`fake: Clock`, `host: Fs + Net`) or introduces a lexical regional
+ * borrow (`r = &x`, `m = &!x`).
  */
 static struct statement *parse_with_statement(struct parser *parser)
 {
@@ -1986,16 +1987,22 @@ static struct statement *parse_with_statement(struct parser *parser)
 		struct token lhs;
 		if (!parser_next(parser, &lhs) || lhs.type != TOKEN_IDENT ||
 		    is_reserved_ident(lhs.value)) {
-			parse_error(parser, &lhs, "expected effect or borrow name after 'with'");
-		}
-		struct token eq;
-		if (!parser_next(parser, &eq) || !token_is_op(&eq, "=")) {
-			parse_error(parser, &eq, "expected '=' after effect name or borrow name");
+			parse_error(parser, &lhs, "expected handler or borrow name after 'with'");
 		}
 
-		struct token rhs_peek;
-		if (parser_peek(parser, &rhs_peek) && token_is_op(&rhs_peek, "&")) {
-			parser_next(parser, &rhs_peek);
+		struct token op;
+		if (!parser_next(parser, &op) ||
+		    (!token_is_op(&op, ":") && !token_is_op(&op, "="))) {
+			parse_error(parser, &op,
+			            "expected ':' or '=' after name in 'with' statement");
+		}
+
+		if (token_is_op(&op, "=")) {
+			struct token amp;
+			if (!parser_next(parser, &amp) || !token_is_op(&amp, "&")) {
+				parse_error(parser, &amp,
+				            "expected '&' after '=' in 'with' statement; for an effect handler write 'with binding: Effect'");
+			}
 			if (is_builtin_region_name(lhs.value) || strcmp(lhs.value, "self") == 0) {
 				parse_error(parser, &lhs, "invalid borrow name in 'with' statement");
 			}
@@ -2054,30 +2061,43 @@ static struct statement *parse_with_statement(struct parser *parser)
 			bb->line = lhs.line;
 			bb->column = lhs.column;
 		} else {
-			struct token binding;
-			if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
-			    is_reserved_ident(binding.value)) {
-				parse_error(parser, &binding, "expected handler binding name after '='");
-			}
 			char binding_name[MAX_IDENT_LEN] = "";
-			strncpy(binding_name, binding.value, MAX_IDENT_LEN - 1);
+			strncpy(binding_name, lhs.value, MAX_IDENT_LEN - 1);
 			binding_name[MAX_IDENT_LEN - 1] = '\0';
-			if (w->nr_handlers >= MAX_EFFECTS) {
-				parse_error(parser, &lhs, "too many effects in 'with' statement");
-			}
-			for (int i = 0; i < w->nr_handlers; i++) {
-				if (strcmp(w->handlers[i].effect, lhs.value) == 0) {
-					parse_error(parser, &lhs,
-					            "effect is named twice in 'with' statement");
+
+			bool first_effect = true;
+			while (1) {
+				struct token effect;
+				if (!parser_next(parser, &effect) || effect.type != TOKEN_IDENT ||
+				    is_reserved_ident(effect.value)) {
+					parse_error(parser, &effect,
+					            first_effect ? "expected effect name after ':'"
+					                         : "expected effect name after '+'");
 				}
+				first_effect = false;
+				if (w->nr_handlers >= MAX_EFFECTS) {
+					parse_error(parser, &effect, "too many effects in 'with' statement");
+				}
+				for (int i = 0; i < w->nr_handlers; i++) {
+					if (strcmp(w->handlers[i].effect, effect.value) == 0) {
+						parse_error(parser, &effect,
+						            "effect is named twice in 'with' statement");
+					}
+				}
+				struct handler_binding *h = &w->handlers[w->nr_handlers++];
+				strncpy(h->effect, effect.value, MAX_IDENT_LEN - 1);
+				h->effect[MAX_IDENT_LEN - 1] = '\0';
+				strncpy(h->binding, binding_name, MAX_IDENT_LEN - 1);
+				h->binding[MAX_IDENT_LEN - 1] = '\0';
+				h->line = effect.line;
+				h->column = effect.column;
+
+				struct token plus;
+				if (!parser_peek(parser, &plus) || !token_is_op(&plus, "+")) {
+					break;
+				}
+				parser_next(parser, &plus);
 			}
-			struct handler_binding *h = &w->handlers[w->nr_handlers++];
-			strncpy(h->effect, lhs.value, MAX_IDENT_LEN - 1);
-			h->effect[MAX_IDENT_LEN - 1] = '\0';
-			strncpy(h->binding, binding_name, MAX_IDENT_LEN - 1);
-			h->binding[MAX_IDENT_LEN - 1] = '\0';
-			h->line = lhs.line;
-			h->column = lhs.column;
 		}
 
 		struct token sep;

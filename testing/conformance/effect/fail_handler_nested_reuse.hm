@@ -24,10 +24,10 @@ struct FakeHost {
 
 fn main() {
   let host = FakeHost { n: 0 }
-  with Fs = host {
+  with host: Fs {
     // ERROR: naming the handler in a nested 'with' is a reference to it.
     // One binding handles two effects only in a single 'with' statement.
-    with Net = host {
+    with host: Net {
       assert(Net.send(Fs.read(1)) == 1)
     }
   }

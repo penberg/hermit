@@ -1295,11 +1295,11 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 	}
 	if (c->is_main) {
 		check_error(c, line, column,
-		            "%s '%s' uses effect '%s', which is not available in 'main'; handle it with 'with %s = ...'",
+		            "%s '%s' uses effect '%s', which is not available in 'main'; handle it with 'with ...: %s'",
 		            what, name, effect, effect);
 	}
 	check_error(c, line, column,
-	            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or handle it with 'with %s = ...'",
+	            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or handle it with 'with ...: %s'",
 	            what, name, effect, c->func->name, effect, effect);
 }
 
@@ -3690,9 +3690,9 @@ static void check_while(struct checker *c, struct statement *stmt)
 }
 
 /*
- * `with E = b, ... { block }`: each `b` must be a handler for `E`. Inside
- * the block the effects are available and the handler bindings are
- * inaccessible by name, so each handler has one user at a time.
+ * `with b: E1 + E2, ... { block }`: each `b` must be a handler for each `E`
+ * listed after it. Inside the block the effects are available and the handler
+ * bindings are inaccessible by name, so each handler has one user at a time.
  */
 static void check_with(struct checker *c, struct with_statement *w)
 {

@@ -305,7 +305,7 @@ struct match_statement {
 	struct match_arm arms[MAX_VARIANTS];
 };
 
-/* One `Effect = binding` pair of a `with` statement. */
+/* One `binding: Effect` pair of a `with` statement. */
 struct handler_binding {
 	char effect[MAX_IDENT_LEN];
 	char binding[MAX_IDENT_LEN];

@@ -16,7 +16,7 @@ struct BadHandler {
 
 fn main() {
   let h = BadHandler {}
-  with SafeEff = h {
+  with h: SafeEff {
     assert(SafeEff.run() == 1)
   }
 }
