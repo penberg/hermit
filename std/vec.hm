@@ -30,7 +30,12 @@ struct Vec<T: Free, A: Allocator> : Linear {
   len: usize,
   cap: usize,
 
-  fn new(alloc: A) -> Vec<T, A> {
+  invariant self.len <= self.cap
+
+  fn new(alloc: A) -> v: Vec<T, A>
+    ensures v.len == 0
+    ensures v.cap == 0
+  {
     return Vec {
       alloc: alloc,
       mem: Memory.nil(),
@@ -39,19 +44,29 @@ struct Vec<T: Free, A: Allocator> : Linear {
     }
   }
 
-  fn len(&self) -> usize {
+  fn len(&self) -> n: usize
+    ensures n == self.len
+  {
     return self.len
   }
 
-  fn capacity(&self) -> usize {
+  fn capacity(&self) -> n: usize
+    ensures n == self.cap
+  {
     return self.cap
   }
 
-  fn is_empty(&self) -> bool {
+  fn is_empty(&self) -> b: bool
+    ensures b == (self.len == 0)
+  {
     return self.len == 0
   }
 
-  fn reserve(&!self, additional: usize) -> bool {
+  fn reserve(&!self, additional: usize) -> ok: bool
+    ensures self.len == old(self.len)
+    ensures !ok || self.cap >= self.len + additional
+    ensures additional > old(self.cap) - old(self.len) || (ok && self.cap == old(self.cap))
+  {
     let max_usize: usize = -1 as usize
     if additional > max_usize - self.len {
       return false
@@ -91,7 +106,10 @@ struct Vec<T: Free, A: Allocator> : Linear {
     return true
   }
 
-  fn push(&!self, value: T) -> bool {
+  fn push(&!self, value: T) -> ok: bool
+    ensures !ok || self.len == old(self.len) + 1
+    ensures ok || self.len == old(self.len)
+  {
     if self.len == self.cap {
       if !self.reserve(1) {
         return false
@@ -103,35 +121,52 @@ struct Vec<T: Free, A: Allocator> : Linear {
     return true
   }
 
-  fn pop(&!self) -> T {
+  fn pop(&!self) -> T
+    requires self.len > 0
+    ensures self.len == old(self.len) - 1
+    ensures self.cap == old(self.cap)
+  {
     assert(self.len > 0)
     self.len = self.len - 1
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     return unsafe p.read(self.len)
   }
 
-  fn get(&self, index: usize) -> T {
+  fn get(&self, index: usize) -> T
+    requires index < self.len
+  {
     assert(index < self.len)
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     return unsafe p.read(index)
   }
 
-  fn set(&!self, index: usize, value: T) {
+  fn set(&!self, index: usize, value: T)
+    requires index < self.len
+    ensures self.len == old(self.len)
+    ensures self.cap == old(self.cap)
+  {
     assert(index < self.len)
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     unsafe p.write(index, value)
   }
 
-  fn clear(&!self) {
+  fn clear(&!self)
+    ensures self.len == 0
+    ensures self.cap == old(self.cap)
+  {
     self.len = 0
   }
 
-  fn as_slice<R: Region>(&self in R) -> Slice<T, R> {
+  fn as_slice<R: Region>(&self in R) -> s: Slice<T, R>
+    ensures s.len() == self.len
+  {
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     return unsafe Slice.from_raw_parts(p, self.len)
   }
 
-  fn as_mut_slice<R: Region>(&!self in R) -> MutSlice<T, R> {
+  fn as_mut_slice<R: Region>(&!self in R) -> s: MutSlice<T, R>
+    ensures s.len() == self.len
+  {
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     return unsafe MutSlice.from_raw_parts(p, self.len)
   }

@@ -1,0 +1,14 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: not allowed inside a contract; contracts must be pure
+
+effect Clock {
+  fn now() -> u64
+}
+
+fn check(t: u64) uses Clock -> u64
+  requires Clock.now() >= t
+{
+  return Clock.now()
+}
+
+fn main() {}

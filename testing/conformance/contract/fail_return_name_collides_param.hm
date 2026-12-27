@@ -1,0 +1,10 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: return binding name collides with parameter name
+
+fn bad(x: i32) -> x: i32
+  ensures x >= 0
+{
+  return x
+}
+
+fn main() {}

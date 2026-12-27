@@ -30,6 +30,7 @@ _Noreturn void error(const char *fmt, ...)
 enum compile_mode {
 	MODE_BUILD,
 	MODE_EMIT_C,
+	MODE_DUMP_IR,
 };
 
 struct string_list {
@@ -526,6 +527,10 @@ int main(int argc, char *argv[])
 			mode = MODE_EMIT_C;
 			continue;
 		}
+		if (strcmp(argv[i], "--dump-ir") == 0) {
+			mode = MODE_DUMP_IR;
+			continue;
+		}
 		if (strcmp(argv[i], "-o") == 0) {
 			if (i + 1 >= argc) {
 				error("missing output path after -o");
@@ -565,9 +570,11 @@ int main(int argc, char *argv[])
 	}
 
 	char resolved_input[PATH_MAX];
+	char entry_path[PATH_MAX];
 	if (!realpath(input_file, resolved_input)) {
 		error("failed to open input file: %s", input_file);
 	}
+	snprintf(entry_path, sizeof(entry_path), "%s", resolved_input);
 	strncpy(root_dir, dirname(resolved_input), sizeof(root_dir) - 1);
 	root_dir[sizeof(root_dir) - 1] = '\0';
 
@@ -585,6 +592,29 @@ int main(int argc, char *argv[])
 	}
 
 	load_module_recursive(input_file, false, false, mod, &loaded, &loading);
+	strncpy(mod->path, entry_path, sizeof(mod->path) - 1);
+	mod->path[sizeof(mod->path) - 1] = '\0';
+
+	if (mode == MODE_DUMP_IR) {
+		check_module_no_lower(mod);
+		if (output_path) {
+			FILE *out = fopen(output_path, "w");
+			if (!out) {
+				error("failed to open output file: %s", output_path);
+			}
+			dump_ir_module(mod, out);
+			if (fclose(out) != 0) {
+				error("failed to write output file: %s", output_path);
+			}
+		} else {
+			dump_ir_module(mod, stdout);
+		}
+		module__delete(mod);
+		string_list_delete(&loaded);
+		string_list_delete(&loading);
+		return 0;
+	}
+
 	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 	check_module(mod);

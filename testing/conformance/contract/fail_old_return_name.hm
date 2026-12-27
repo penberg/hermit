@@ -1,0 +1,10 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: cannot refer to return binding 'r' inside 'old()'
+
+fn bad(x: i32) -> r: i32
+  ensures r == old(r)
+{
+  return x
+}
+
+fn main() {}

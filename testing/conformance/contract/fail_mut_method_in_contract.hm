@@ -1,0 +1,18 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: cannot call mutating method 'Counter.bump' inside a contract
+
+struct Counter {
+  n: i32,
+
+  fn bump(&!self) -> bool {
+    self.n = self.n + 1
+    return true
+  }
+
+  fn bad(&!self)
+    requires self.bump()
+  {
+  }
+}
+
+fn main() {}

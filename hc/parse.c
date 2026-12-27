@@ -22,11 +22,17 @@ struct token {
 
 struct parser {
 	struct stream *stream;
-	bool has_lookahead;
-	struct token lookahead;
+	int nr_lookahead;
+	struct token lookahead[2];
 	bool import_c;
 	bool is_prelude;
 	bool no_struct_literal;
+	/* True while parsing any contract (`requires`, `ensures`, `invariant`). */
+	bool in_contract;
+	/* True while parsing an `ensures` clause, where `old(expr)` is allowed. */
+	bool in_ensures;
+	/* True while parsing the argument of `old(...)`, forbidding nested `old`. */
+	bool in_old;
 	/* Number of `while` bodies enclosing the current point in a function. */
 	int loop_depth;
 	/* Whether the function being parsed declares a return type, which
@@ -403,6 +409,9 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "interface") == 0 ||
 	       strcmp(name, "uses") == 0 ||
 	       strcmp(name, "with") == 0 ||
+	       strcmp(name, "requires") == 0 ||
+	       strcmp(name, "ensures") == 0 ||
+	       strcmp(name, "invariant") == 0 ||
 	       strcmp(name, "as") == 0 ||
 	       strcmp(name, "true") == 0 ||
 	       strcmp(name, "false") == 0 ||
@@ -814,9 +823,8 @@ static struct type_ref parse_type_annotation(struct parser *parser)
 
 static bool parser_next(struct parser *parser, struct token *out)
 {
-	if (parser->has_lookahead) {
-		*out = parser->lookahead;
-		parser->has_lookahead = false;
+	if (parser->nr_lookahead > 0) {
+		*out = parser->lookahead[--parser->nr_lookahead];
 		return true;
 	}
 	return lex_next_token(parser, out);
@@ -824,20 +832,22 @@ static bool parser_next(struct parser *parser, struct token *out)
 
 static bool parser_peek(struct parser *parser, struct token *out)
 {
-	if (!parser->has_lookahead) {
-		if (!lex_next_token(parser, &parser->lookahead)) {
+	if (parser->nr_lookahead == 0) {
+		if (!lex_next_token(parser, &parser->lookahead[0])) {
 			return false;
 		}
-		parser->has_lookahead = true;
+		parser->nr_lookahead = 1;
 	}
-	*out = parser->lookahead;
+	*out = parser->lookahead[parser->nr_lookahead - 1];
 	return true;
 }
 
 static void parser_unget(struct parser *parser, struct token *token)
 {
-	parser->lookahead = *token;
-	parser->has_lookahead = true;
+	if (parser->nr_lookahead >= 2) {
+		error("internal error: parser lookahead overflow");
+	}
+	parser->lookahead[parser->nr_lookahead++] = *token;
 }
 
 static int integer_digit_value(char ch)
@@ -1022,6 +1032,39 @@ static struct expression *parse_primary(struct parser *parser)
 		}
 		if (is_reserved_ident(token.value)) {
 			parse_error(parser, &token, "expected expression");
+		}
+
+		if (parser->in_contract && strcmp(token.value, "old") == 0) {
+			struct token maybe_paren;
+			if (parser_peek(parser, &maybe_paren) && token_is_op(&maybe_paren, "(")) {
+				if (!parser->in_ensures) {
+					parse_error(parser, &token, "'old()' is only allowed inside 'ensures' clauses");
+				}
+				parser_next(parser, &maybe_paren);
+				if (parser->in_old) {
+					parse_error(parser, &token, "nested 'old()' is not allowed");
+				}
+				bool saved_in_old = parser->in_old;
+				bool saved_no_struct_literal = parser->no_struct_literal;
+				parser->in_old = true;
+				parser->no_struct_literal = false;
+				struct expression *inner = parse_expression(parser);
+				parser->in_old = saved_in_old;
+				parser->no_struct_literal = saved_no_struct_literal;
+				if (!inner) {
+					parse_error(parser, &token, "expected expression inside 'old()'");
+				}
+				struct token close;
+				if (!parser_next(parser, &close) || !token_is_op(&close, ")")) {
+					parse_error(parser, &close, "'old()' takes exactly one argument");
+				}
+				struct expression *expr = expression__new();
+				expr->type = EXPR_OLD;
+				expr->line = token.line;
+				expr->column = token.column;
+				expr->old_expression.operand = inner;
+				return expr;
+			}
 		}
 
 		if (!parser->no_struct_literal) {
@@ -1708,7 +1751,7 @@ static struct statement *parse_if_statement(struct parser *parser)
 
 static struct statement *parse_block(struct parser *parser);
 
-/* while-stmt ::= 'while' expression block */
+/* while-stmt ::= 'while' expression ('invariant' expression)* block */
 static struct statement *parse_while_statement(struct parser *parser)
 {
 	struct statement *stmt = statement__new();
@@ -1719,10 +1762,28 @@ static struct statement *parse_while_statement(struct parser *parser)
 	bool saved_no_struct_literal = parser->no_struct_literal;
 	parser->no_struct_literal = true;
 	stmt->while_statement.condition = parse_expression(parser);
-	parser->no_struct_literal = saved_no_struct_literal;
 	if (!stmt->while_statement.condition) {
+		parser->no_struct_literal = saved_no_struct_literal;
 		parse_error(parser, NULL, "expected while condition");
 	}
+
+	struct token peek;
+	while (parser_peek(parser, &peek) && token_is_ident(&peek, "invariant")) {
+		parser_next(parser, &peek);
+		if (stmt->while_statement.nr_invariants >= MAX_CONTRACTS) {
+			parse_error(parser, &peek, "too many 'invariant' clauses on while loop");
+		}
+		bool saved_in_contract = parser->in_contract;
+		parser->in_contract = true;
+		struct expression *inv = parse_expression(parser);
+		parser->in_contract = saved_in_contract;
+		if (!inv) {
+			parser->no_struct_literal = saved_no_struct_literal;
+			parse_error(parser, &peek, "expected expression after 'invariant'");
+		}
+		stmt->while_statement.invariants[stmt->while_statement.nr_invariants++] = inv;
+	}
+	parser->no_struct_literal = saved_no_struct_literal;
 
 	parser->loop_depth++;
 	stmt->while_statement.body = parse_block(parser);
@@ -2300,6 +2361,94 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 	}
 }
 
+/*
+ * Parses an optional return type: `-> Type` or `-> name: Type`.
+ */
+static void parse_optional_return_type(struct parser *parser, struct function_decl *func)
+{
+	struct token maybe_arrow;
+	if (!parser_peek(parser, &maybe_arrow) || !token_is_op(&maybe_arrow, "-")) {
+		return;
+	}
+	struct token dash;
+	struct token gt;
+	parser_next(parser, &dash);
+	if (!parser_next(parser, &gt) || !token_is_op(&gt, ">")) {
+		parse_error(parser, &gt, "expected '>' after '-' in return type");
+	}
+
+	struct token first;
+	if (!parser_next(parser, &first)) {
+		parse_error(parser, NULL, "expected return type");
+	}
+	struct token second;
+	if (parser_peek(parser, &second) && token_is_op(&second, ":")) {
+		enum primitive_type prim;
+		if (first.type != TOKEN_IDENT || is_reserved_ident(first.value) ||
+		    token_to_primitive_type(&first, &prim) ||
+		    strcmp(first.value, "C") == 0 || strcmp(first.value, "self") == 0) {
+			parse_error(parser, &first, "invalid return binding name");
+		}
+		for (int i = 0; i < func->nr_params; i++) {
+			if (strcmp(func->params[i].name, first.value) == 0) {
+				parse_error(parser, &first,
+				            "return binding name collides with parameter name");
+			}
+		}
+		parser_next(parser, &second);
+		strncpy(func->return_name, first.value, MAX_IDENT_LEN - 1);
+		func->return_name[MAX_IDENT_LEN - 1] = '\0';
+		func->return_name_line = first.line;
+		func->return_name_column = first.column;
+	} else {
+		parser_unget(parser, &first);
+	}
+
+	func->return_type = parse_type_annotation(parser);
+}
+
+/*
+ * contract-clause ::= 'requires' expression | 'ensures' expression
+ */
+static void parse_contract_clauses(struct parser *parser, struct function_decl *func, bool is_main)
+{
+	struct token peek;
+	while (parser_peek(parser, &peek) &&
+	       (token_is_ident(&peek, "requires") || token_is_ident(&peek, "ensures"))) {
+		bool is_ensures = token_is_ident(&peek, "ensures");
+		parser_next(parser, &peek);
+		if (!is_ensures && is_main) {
+			parse_error(parser, &peek, "main function cannot have a 'requires' clause");
+		}
+		bool saved_no_struct_literal = parser->no_struct_literal;
+		bool saved_in_contract = parser->in_contract;
+		bool saved_in_ensures = parser->in_ensures;
+		parser->no_struct_literal = true;
+		parser->in_contract = true;
+		parser->in_ensures = is_ensures;
+		struct expression *expr = parse_expression(parser);
+		parser->no_struct_literal = saved_no_struct_literal;
+		parser->in_contract = saved_in_contract;
+		parser->in_ensures = saved_in_ensures;
+		if (!expr) {
+			parse_error(parser, &peek,
+			            is_ensures ? "expected expression after 'ensures'"
+			                       : "expected expression after 'requires'");
+		}
+		if (is_ensures) {
+			if (func->nr_ensures >= MAX_CONTRACTS) {
+				parse_error(parser, &peek, "too many 'ensures' clauses");
+			}
+			func->ensures[func->nr_ensures++] = expr;
+		} else {
+			if (func->nr_requires >= MAX_CONTRACTS) {
+				parse_error(parser, &peek, "too many 'requires' clauses");
+			}
+			func->requires[func->nr_requires++] = expr;
+		}
+	}
+}
+
 static struct function_decl *parse_function(struct parser *parser, bool is_unsafe)
 {
 	struct function_decl *func = function_decl__new();
@@ -2349,31 +2498,21 @@ static struct function_decl *parse_function(struct parser *parser, bool is_unsaf
 	}
 
 	parse_effect_clause(parser, func);
-	if (strcmp(func->name, "main") == 0 && func->nr_effects > 0) {
+	bool is_main = strcmp(func->name, "main") == 0;
+	if (is_main && func->nr_effects > 0) {
 		parse_error(parser, &name, "main function cannot have an effect clause");
 	}
 
-	struct token maybe_arrow;
-	if (!parser_peek(parser, &maybe_arrow)) {
-		parse_error(parser, NULL, "expected '{' or return type");
+	parse_optional_return_type(parser, func);
+	struct token after_ret;
+	if (parser_peek(parser, &after_ret) && token_is_ident(&after_ret, "uses")) {
+		parse_error(parser, &after_ret,
+		            "effect clause must appear before return type ('uses ... -> ...')");
 	}
-	if (token_is_op(&maybe_arrow, "-")) {
-		struct token dash;
-		struct token gt;
-		parser_next(parser, &dash);
-		if (!parser_next(parser, &gt)) {
-			parse_error(parser, NULL, "expected '>' after '-' in return type");
-		}
-		if (!token_is_op(&gt, ">")) {
-			parse_error(parser, &gt, "expected '>' after '-' in return type");
-		}
-		func->return_type = parse_type_annotation(parser);
-
-		struct token after_ret;
-		if (parser_peek(parser, &after_ret) && token_is_ident(&after_ret, "uses")) {
-			parse_error(parser, &after_ret,
-			            "effect clause must appear before return type ('uses ... -> ...')");
-		}
+	parse_contract_clauses(parser, func, is_main);
+	if (parser_peek(parser, &after_ret) && token_is_ident(&after_ret, "uses")) {
+		parse_error(parser, &after_ret,
+		            "effect clause must appear before return type and contracts");
 	}
 
 	if (parse_optional_intrinsic(parser, func->intrinsic, sizeof(func->intrinsic))) {
@@ -2483,27 +2622,16 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 
 	parse_effect_clause(parser, func);
 
-	struct token maybe_arrow;
-	if (!parser_peek(parser, &maybe_arrow)) {
-		parse_error(parser, NULL, "expected '{' or return type");
+	parse_optional_return_type(parser, func);
+	struct token after_ret;
+	if (parser_peek(parser, &after_ret) && token_is_ident(&after_ret, "uses")) {
+		parse_error(parser, &after_ret,
+		            "effect clause must appear before return type ('uses ... -> ...')");
 	}
-	if (token_is_op(&maybe_arrow, "-")) {
-		struct token dash;
-		struct token gt;
-		parser_next(parser, &dash);
-		if (!parser_next(parser, &gt)) {
-			parse_error(parser, NULL, "expected '>' after '-' in return type");
-		}
-		if (!token_is_op(&gt, ">")) {
-			parse_error(parser, &gt, "expected '>' after '-' in return type");
-		}
-		func->return_type = parse_type_annotation(parser);
-
-		struct token after_ret;
-		if (parser_peek(parser, &after_ret) && token_is_ident(&after_ret, "uses")) {
-			parse_error(parser, &after_ret,
-			            "effect clause must appear before return type ('uses ... -> ...')");
-		}
+	parse_contract_clauses(parser, func, false);
+	if (parser_peek(parser, &after_ret) && token_is_ident(&after_ret, "uses")) {
+		parse_error(parser, &after_ret,
+		            "effect clause must appear before return type and contracts");
 	}
 
 	if (parse_optional_intrinsic(parser, func->intrinsic, sizeof(func->intrinsic))) {
@@ -2593,19 +2721,12 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
 			parse_error(parser, &peek, "an operation cannot have an effect clause");
 		}
-		if (parser_peek(parser, &peek) && token_is_op(&peek, "-")) {
-			struct token dash;
-			struct token gt;
-			parser_next(parser, &dash);
-			if (!parser_next(parser, &gt) || !token_is_op(&gt, ">")) {
-				parse_error(parser, &gt, "expected '>' after '-' in return type");
-			}
-			op->return_type = parse_type_annotation(parser);
-		}
+		parse_optional_return_type(parser, op);
 
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
 			parse_error(parser, &peek, "an operation cannot have an effect clause");
 		}
+		parse_contract_clauses(parser, op, false);
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {
 			parse_error(parser, &peek, "an operation has no body");
 		}
@@ -2739,20 +2860,13 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
 			parse_effect_clause(parser, m);
 		}
-		if (parser_peek(parser, &peek) && token_is_op(&peek, "-")) {
-			struct token dash;
-			struct token gt;
-			parser_next(parser, &dash);
-			if (!parser_next(parser, &gt) || !token_is_op(&gt, ">")) {
-				parse_error(parser, &gt, "expected '>' after '-' in return type");
-			}
-			m->return_type = parse_type_annotation(parser);
-		}
+		parse_optional_return_type(parser, m);
 
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
 			parse_error(parser, &peek,
 			            "an interface method effect clause must appear before the return type");
 		}
+		parse_contract_clauses(parser, m, false);
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {
 			parse_error(parser, &peek, "an interface method has no body");
 		}
@@ -2916,16 +3030,39 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 
 	struct variant_decl *body = &t->variants[0];
 	bool fields_done = false;
+	bool methods_started = false;
 	const char *saved_self = parser->self_type;
 	parser->self_type = self_name;
 
 	while (1) {
 		struct token tok;
 		if (!parser_next(parser, &tok)) {
-			parse_error(parser, NULL, "expected field, method, or '}'");
+			parse_error(parser, NULL, "expected field, invariant, method, or '}'");
 		}
 		if (token_is_op(&tok, "}")) {
 			break;
+		}
+
+		if (token_is_ident(&tok, "invariant")) {
+			if (methods_started) {
+				parse_error(parser, &tok, "invariants must precede methods in struct");
+			}
+			if (t->nr_invariants >= MAX_CONTRACTS) {
+				parse_error(parser, &tok, "too many 'invariant' clauses in struct");
+			}
+			bool saved_no_struct_literal = parser->no_struct_literal;
+			bool saved_in_contract = parser->in_contract;
+			parser->no_struct_literal = true;
+			parser->in_contract = true;
+			struct expression *inv = parse_expression(parser);
+			parser->no_struct_literal = saved_no_struct_literal;
+			parser->in_contract = saved_in_contract;
+			if (!inv) {
+				parse_error(parser, &tok, "expected expression after 'invariant'");
+			}
+			t->invariants[t->nr_invariants++] = inv;
+			fields_done = true;
+			continue;
 		}
 
 		if (token_is_ident(&tok, "fn") || token_is_ident(&tok, "unsafe")) {
@@ -2948,11 +3085,12 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 			}
 			t->methods[t->nr_methods++] = method;
 			fields_done = true;
+			methods_started = true;
 			continue;
 		}
 
 		if (fields_done) {
-			parse_error(parser, &tok, "fields must precede methods in struct");
+			parse_error(parser, &tok, "fields must precede invariants and methods in struct");
 		}
 
 		if (tok.type != TOKEN_IDENT) {
@@ -2999,8 +3137,9 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 			parser_next(parser, &sep);
 			continue;
 		}
-		if (token_is_ident(&sep, "fn") || token_is_ident(&sep, "unsafe")) {
-			/* No comma required between last field and first method. */
+		if (token_is_ident(&sep, "fn") || token_is_ident(&sep, "unsafe") ||
+		    token_is_ident(&sep, "invariant")) {
+			/* No comma required between last field and first invariant/method. */
 			continue;
 		}
 		parse_error(parser, &sep, "expected ',' or '}'");
@@ -3301,10 +3440,12 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 {
 	struct parser parser = {
 		.stream = stream,
-		.has_lookahead = false,
+		.nr_lookahead = 0,
 		.import_c = false,
 		.is_prelude = is_prelude,
 		.no_struct_literal = false,
+		.in_ensures = false,
+		.in_old = false,
 		.loop_depth = 0,
 		.fn_returns_value = false,
 	};

@@ -21,6 +21,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+
       - name: Build hc
         run: |
           set -o pipefail
@@ -38,6 +41,9 @@ jobs:
 
       - name: Run fuzz tests
         run: make fuzz
+
+      - name: Verify standard library contracts
+        run: make verify
 
       - name: Verify make install
         run: |

@@ -1,0 +1,10 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: nested 'old()' is not allowed
+
+fn bad(x: i32) -> r: i32
+  ensures r == old(old(x))
+{
+  return x
+}
+
+fn main() {}

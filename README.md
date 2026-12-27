@@ -46,6 +46,13 @@ verifiable code.
   `import unsafe` and explicit `unsafe` call expressions. Memory allocation
   goes through the safe `Allocator` interface and opaque `Linear` `Memory`
   handle, so containers like `Vec<T, A>` own their allocator explicitly.
+- **Contracts and SMT verification.** Functions, methods, interfaces, and
+  effects can specify pure `requires` preconditions and `ensures`
+  postconditions (with named return bindings and `old(...)`), and structs and
+  `while` loops can declare `invariant`s. `hc` validates contract purity and
+  read-only rules and exports IR via `--dump-ir`, and `tools/hermit-verify`
+  verifies each function modularly with Z3, producing concrete counterexamples
+  when a proof fails.
 
 ## Getting Started
 
@@ -68,6 +75,12 @@ generated C:
 
 ```console
 hc -E hello.hm
+```
+
+Verify contracts (`invariant`, `requires`, `ensures`) statically with Z3:
+
+```console
+make verify
 ```
 
 ## A Quick Tour
@@ -358,13 +371,34 @@ with `&self in R` or `&!self in R` (for example,
 `fn as_slice<R: Region>(&self in R) -> Slice<T, R>`). Regions exist only at
 compile time and are erased completely before C code generation.
 
+Functions, methods, structs, and `while` loops can carry contracts —
+`requires`, `ensures` (with named return bindings and `old(...)`), and
+`invariant` — verified modularly by `tools/hermit-verify` using Z3:
+
+```
+struct Counter {
+    value: i32,
+    max: i32,
+
+    invariant self.value >= 0
+    invariant self.value <= self.max
+
+    fn inc(&!self)
+        requires self.value < self.max
+        ensures self.value == old(self.value) + 1
+    {
+        self.value = self.value + 1
+    }
+}
+```
 That's the whole language.
 
 ## Documentation
 
 - [The Language Specification](LANGUAGE.md) — the normative reference for
   the language: types and values, move semantics, lexical regions, modules,
-  declarations, generics, interfaces, effects, and the standard library.
+  declarations, generics, interfaces, effects, contracts, and the standard
+  library.
 
 ## License
 

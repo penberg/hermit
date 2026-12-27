@@ -28,6 +28,7 @@
 #define MAX_EFFECTS 16
 #define MAX_OPERATIONS 32
 #define MAX_INTERFACE_BOUNDS 8
+#define MAX_CONTRACTS 16
 
 _Noreturn void error(const char *fmt, ...);
 
@@ -127,6 +128,11 @@ enum expression_type {
 	EXPR_STRUCT_LITERAL,
 	EXPR_ENUM_CONSTRUCTOR,
 	EXPR_FIELD_ACCESS,
+	EXPR_OLD,
+};
+
+struct old_expression {
+	struct expression *operand;
 };
 
 struct ident_expression {
@@ -220,6 +226,7 @@ struct expression {
 		struct struct_literal_expression struct_literal_expression;
 		struct enum_constructor_expression enum_constructor_expression;
 		struct field_access_expression field_access_expression;
+		struct old_expression old_expression;
 	};
 };
 
@@ -274,6 +281,8 @@ struct if_statement {
 
 struct while_statement {
 	struct expression *condition;
+	int nr_invariants;
+	struct expression *invariants[MAX_CONTRACTS];
 	struct statement *body;
 };
 
@@ -370,8 +379,15 @@ struct function_decl {
 	int nr_params;
 	struct function_param params[MAX_ARGS];
 	struct type_ref return_type;
+	char return_name[MAX_IDENT_LEN];
+	int return_name_line;
+	int return_name_column;
 	int nr_effects;
 	struct effect_ref effects[MAX_EFFECTS];
+	int nr_requires;
+	struct expression *requires[MAX_CONTRACTS];
+	int nr_ensures;
+	struct expression *ensures[MAX_CONTRACTS];
 	struct statement *body;
 	bool has_self;
 	bool self_mut;
@@ -474,6 +490,8 @@ struct type_decl {
 	bool checked;
 	int nr_variants;
 	struct variant_decl variants[MAX_VARIANTS];
+	int nr_invariants;
+	struct expression *invariants[MAX_CONTRACTS];
 	int nr_methods;
 	struct function_decl *methods[MAX_METHODS];
 };
@@ -663,6 +681,9 @@ struct function_decl *function_decl__instantiate(const struct function_decl *f,
                                                  const struct type_param *params,
                                                  const struct type_ref *args, int n,
                                                  bool with_body);
+struct expression *expression__clone_subst(const struct expression *expr,
+                                           const struct type_param *params,
+                                           const struct type_ref *args, int n);
 /*
  * Run after checking. Removes the generic declarations, leaving their
  * instantiations under names that are C identifiers, and orders the types
@@ -701,11 +722,13 @@ struct module *parse_prelude(struct stream *stream);
 /* ======================================================================== */
 
 void check_module(struct module *mod);
+void check_module_no_lower(struct module *mod);
 
 /* ======================================================================== */
 /* Emitter                                                                  */
 /* ======================================================================== */
 
 void emit_module(struct module *mod, FILE *out);
+void dump_ir_module(struct module *mod, FILE *out);
 
 #endif

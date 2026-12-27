@@ -1,0 +1,7 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: main function cannot have a 'requires' clause
+
+fn main()
+  requires true
+{
+}

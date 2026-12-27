@@ -27,24 +27,36 @@ struct Slice<T: Free, R: Region> : Free {
   ptr: Ptr<T>,
   len: usize,
 
-  unsafe fn from_raw_parts(ptr: Ptr<T>, len: usize) -> Slice<T, R> {
+  unsafe fn from_raw_parts(ptr: Ptr<T>, len: usize) -> s: Slice<T, R>
+    ensures s.len == len
+    ensures s.ptr == ptr
+  {
     return Slice { ptr: ptr, len: len }
   }
 
-  fn len(&self) -> usize {
+  fn len(&self) -> n: usize
+    ensures n == self.len
+  {
     return self.len
   }
 
-  fn is_empty(&self) -> bool {
+  fn is_empty(&self) -> b: bool
+    ensures b == (self.len == 0)
+  {
     return self.len == 0
   }
 
-  fn get(&self, index: usize) -> T {
+  fn get(&self, index: usize) -> T
+    requires index < self.len
+  {
     assert(index < self.len)
     return unsafe self.ptr.read(index)
   }
 
-  fn slice(&self, start: usize, end: usize) -> Slice<T, R> {
+  fn slice(&self, start: usize, end: usize) -> s: Slice<T, R>
+    requires start <= end && end <= self.len
+    ensures s.len == end - start
+  {
     assert(start <= end && end <= self.len)
     if start == 0 {
       return Slice { ptr: self.ptr, len: end }
@@ -62,29 +74,44 @@ struct MutSlice<T: Free, R: Region> : Affine {
   ptr: Ptr<T>,
   len: usize,
 
-  unsafe fn from_raw_parts(ptr: Ptr<T>, len: usize) -> MutSlice<T, R> {
+  unsafe fn from_raw_parts(ptr: Ptr<T>, len: usize) -> s: MutSlice<T, R>
+    ensures s.len == len
+    ensures s.ptr == ptr
+  {
     return MutSlice { ptr: ptr, len: len }
   }
 
-  fn len(&self) -> usize {
+  fn len(&self) -> n: usize
+    ensures n == self.len
+  {
     return self.len
   }
 
-  fn is_empty(&self) -> bool {
+  fn is_empty(&self) -> b: bool
+    ensures b == (self.len == 0)
+  {
     return self.len == 0
   }
 
-  fn get(&self, index: usize) -> T {
+  fn get(&self, index: usize) -> T
+    requires index < self.len
+  {
     assert(index < self.len)
     return unsafe self.ptr.read(index)
   }
 
-  fn set(&!self, index: usize, value: T) {
+  fn set(&!self, index: usize, value: T)
+    requires index < self.len
+    ensures self.len == old(self.len)
+  {
     assert(index < self.len)
     unsafe self.ptr.write(index, value)
   }
 
-  fn slice(s: MutSlice<T, R>, start: usize, end: usize) -> MutSlice<T, R> {
+  fn slice(s: MutSlice<T, R>, start: usize, end: usize) -> out: MutSlice<T, R>
+    requires start <= end && end <= s.len
+    ensures out.len == end - start
+  {
     match s {
       MutSlice { ptr, len } => {
         assert(start <= end && end <= len)
@@ -98,7 +125,9 @@ struct MutSlice<T: Free, R: Region> : Affine {
     }
   }
 
-  fn into_slice(s: MutSlice<T, R>) -> Slice<T, R> {
+  fn into_slice(s: MutSlice<T, R>) -> out: Slice<T, R>
+    ensures out.len == s.len
+  {
     match s {
       MutSlice { ptr, len } => {
         return Slice { ptr: ptr, len: len }
@@ -106,7 +135,11 @@ struct MutSlice<T: Free, R: Region> : Affine {
     }
   }
 
-  fn split_at(s: MutSlice<T, R>, mid: usize) -> SplitMut<T, R> {
+  fn split_at(s: MutSlice<T, R>, mid: usize) -> out: SplitMut<T, R>
+    requires mid <= s.len
+    ensures out.left.len == mid
+    ensures out.right.len == s.len - mid
+  {
     match s {
       MutSlice { ptr, len } => {
         assert(mid <= len)
@@ -138,12 +171,16 @@ struct SplitMut<T: Free, R: Region> {
 fn slice_eq<T: Free + Eq, R1: Region, R2: Region>(
   a: Slice<T, R1>,
   b: Slice<T, R2>
-) -> bool {
+) -> eq: bool
+  ensures !eq || a.len() == b.len()
+{
   if a.len() != b.len() {
     return false
   }
   var i: usize = 0
-  while i < a.len() {
+  while i < a.len()
+    invariant i <= a.len()
+  {
     if a.get(i) != b.get(i) {
       return false
     }

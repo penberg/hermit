@@ -1,0 +1,14 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: invariants must precede methods in struct
+
+struct Bad {
+  x: i32,
+
+  fn get(&self) -> i32 {
+    return self.x
+  }
+
+  invariant self.x >= 0
+}
+
+fn main() {}

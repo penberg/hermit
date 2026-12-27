@@ -1,0 +1,9 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: invariant expression must have type 'bool'
+
+struct Bad {
+  x: i32,
+  invariant self.x
+}
+
+fn main() {}

@@ -1,4 +1,4 @@
-.PHONY: install conformance fuzz test-tools check test
+.PHONY: install conformance fuzz verify test-tools check test
 
 BINDIR ?= $(HOME)/bin
 
@@ -16,6 +16,10 @@ conformance:
 fuzz:
 	@./testing/fuzz/run.sh
 
+verify:
+	@$(MAKE) -s -C hc
+	@./tools/hermit-verify prelude/*.hm std/*.hm
+
 test-tools:
 	@python3 -B -m unittest discover -s tools -p 'test_*.py'
 
@@ -23,6 +27,8 @@ check:
 	@./testing/conformance/all.sh
 	@echo
 	@./testing/fuzz/run.sh
+	@echo
+	@$(MAKE) -s verify
 	@echo
 	@$(MAKE) -s test-tools
 

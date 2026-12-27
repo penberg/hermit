@@ -125,6 +125,12 @@ struct checker {
 	struct event *events;
 	int nr_events;
 	int max_events;
+	/* True while checking a contract (`requires`, `ensures`, `invariant`). */
+	bool in_contract;
+	/* True while checking inside `old(...)`. */
+	bool in_old;
+	/* Name of the return binding while checking `ensures`, if any. */
+	const char *ensures_return_name;
 };
 
 struct snap_entry {
@@ -467,6 +473,10 @@ static void check_unsafe_call(struct checker *c, struct expression *expr,
                               bool callee_is_unsafe, const char *what, const char *name)
 {
 	bool marked_unsafe = expr->call_expression.is_unsafe;
+	if (c->in_contract && (callee_is_unsafe || marked_unsafe)) {
+		check_error(c, expr->line, expr->column,
+		            "cannot perform 'unsafe' %s '%s' inside a contract", what, name);
+	}
 	if (marked_unsafe && !c->in_instance && !c->import_unsafe) {
 		check_error(c, expr->line, expr->column,
 		            "'unsafe' calls require 'import unsafe'");
@@ -837,6 +847,11 @@ static struct type_decl *instantiate_type(struct checker *c, const char *name)
 	/* Registered before its fields are looked at, so that a type that
 	 * mentions itself finds this one instead of instantiating forever. */
 	module__add_type(c->mod, t);
+	t->nr_invariants = g->nr_invariants;
+	for (int k = 0; k < g->nr_invariants; k++) {
+		t->invariants[k] = expression__clone_subst(g->invariants[k], g->type_params,
+		                                           args, g->nr_type_params);
+	}
 	for (int j = 0; j < g->nr_methods; j++) {
 		t->methods[t->nr_methods++] = function_decl__instantiate(
 			g->methods[j], g->type_params, args, g->nr_type_params, !abstract);
@@ -1195,6 +1210,10 @@ static void consume_if_ident(struct checker *c, struct expression *expr)
 	if (!b || !type_moves(c, &b->type)) {
 		return;
 	}
+	if (c->in_contract) {
+		check_error(c, expr->line, expr->column,
+		            "cannot move value '%s' inside a contract", b->name);
+	}
 	if (b->is_borrow) {
 		check_error(c, expr->line, expr->column,
 		            "cannot move out of borrowed '%s'", b->name);
@@ -1268,6 +1287,11 @@ static const char *extract_expr_region(struct checker *c, struct expression *exp
 static void require_effect(struct checker *c, const char *effect, int line, int column,
                            const char *what, const char *name)
 {
+	if (c->in_contract) {
+		check_error(c, line, column,
+		            "%s '%s' uses effect '%s', which is not allowed inside a contract; contracts must be pure",
+		            what, name, effect);
+	}
 	for (int i = c->nr_handled - 1; i >= 0; i--) {
 		if (strcmp(c->handled[i], effect) == 0) {
 			return;
@@ -2110,6 +2134,11 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
                                const char *type_name, const char *method_name,
                                int line, int column)
 {
+	if (c->in_contract) {
+		check_error(c, line, column,
+		            "cannot call mutating method '%s.%s' inside a contract; contracts must be read-only",
+		            type_name, method_name);
+	}
 	struct expression *root_expr = recv;
 	while (root_expr->type == EXPR_FIELD_ACCESS) {
 		root_expr = root_expr->field_access_expression.object;
@@ -2164,6 +2193,11 @@ static void check_mut_borrow_arg(struct checker *c, struct expression *arg,
                                  const char *callee_name, const char *param_name,
                                  int line, int column)
 {
+	if (c->in_contract) {
+		check_error(c, line, column,
+		            "cannot pass mutable borrow to parameter '%s' of '%s' inside a contract; contracts must be read-only",
+		            param_name, callee_name);
+	}
 	struct expression *root_expr = arg;
 	while (root_expr->type == EXPR_FIELD_ACCESS) {
 		root_expr = root_expr->field_access_expression.object;
@@ -2559,6 +2593,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			snprintf(call_name, sizeof(call_name), "%s.%s", recv_name, member);
 		}
 	} else if (callee->type == EXPR_IDENT && !is_drop && !is_print) {
+		if (c->in_contract && strcmp(callee->ident_expression.name, "assert") == 0) {
+			check_error(c, expr->line, expr->column,
+			            "cannot call 'assert' inside a contract; contracts must be pure");
+		}
 		fn = lookup_function(c, callee->ident_expression.name);
 		if (!fn && !lookup_binding(c, callee->ident_expression.name)) {
 			struct const_decl *cd = module__lookup_const(c->mod, callee->ident_expression.name);
@@ -2632,6 +2670,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	}
 
 	if (is_print) {
+		if (c->in_contract) {
+			check_error(c, expr->line, expr->column,
+			            "cannot call 'print' inside a contract; contracts must be pure");
+		}
 		check_unsafe_call(c, expr, false, "call to", "print");
 		if (expr->call_expression.argc != 1) {
 			check_error(c, expr->line, expr->column,
@@ -2657,6 +2699,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	}
 
 	if (is_drop) {
+		if (c->in_contract) {
+			check_error(c, expr->line, expr->column,
+			            "cannot call 'drop' inside a contract");
+		}
 		check_unsafe_call(c, expr, false, "call to", "drop");
 		if (expr->call_expression.argc != 1) {
 			check_error(c, expr->line, expr->column,
@@ -3011,6 +3057,12 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 
 	switch (expr->type) {
 	case EXPR_IDENT: {
+		if (c->in_old && c->ensures_return_name &&
+		    strcmp(expr->ident_expression.name, c->ensures_return_name) == 0) {
+			check_error(c, expr->line, expr->column,
+			            "cannot refer to return binding '%s' inside 'old()'",
+			            c->ensures_return_name);
+		}
 		struct binding *b = lookup_binding(c, expr->ident_expression.name);
 		if (!b) {
 			struct const_decl *cd = module__lookup_const(c->mod, expr->ident_expression.name);
@@ -3302,8 +3354,87 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return check_enum_value(c, expr, ctor->enum_name, sizeof(ctor->enum_name),
 		                        ctor->variant_name, ctor->fields, ctor->nr_fields, expected);
 	}
+	case EXPR_OLD: {
+		bool saved_in_old = c->in_old;
+		c->in_old = true;
+		struct type_ref rt = check_expr_expecting(c, expr->old_expression.operand, expected);
+		c->in_old = saved_in_old;
+		return rt;
+	}
 	}
 	return free_type();
+}
+
+static void check_contract_expr(struct checker *c, struct expression *expr, const char *kind)
+{
+	struct type_ref bool_ty = primitive_type_ref(TYPE_BOOL);
+	bool saved_in_contract = c->in_contract;
+	c->in_contract = true;
+	c->nr_events = 0;
+	struct type_ref rt = check_expr_expecting(c, expr, &bool_ty);
+	c->in_contract = saved_in_contract;
+	if (rt.primitive != TYPE_BOOL && rt.primitive != TYPE_UNKNOWN) {
+		check_error(c, expr->line, expr->column,
+		            "%s expression must have type 'bool', found '%s'",
+		            kind, type_ref_name(&rt));
+	}
+}
+
+static void check_struct_invariants(struct checker *c, struct type_decl *t,
+                                    const char *self_name)
+{
+	if (t->nr_invariants == 0) {
+		return;
+	}
+	push_scope(c);
+	struct binding *b = add_binding(c, "self", struct_type_ref(self_name), false, 0, 0);
+	b->is_borrow = true;
+	for (int i = 0; i < t->nr_invariants; i++) {
+		check_contract_expr(c, t->invariants[i], "invariant");
+	}
+	pop_scope(c);
+}
+
+static void check_function_contracts(struct checker *c, struct function_decl *func,
+                                     const char *self_type_name)
+{
+	if (func->nr_requires == 0 && func->nr_ensures == 0) {
+		return;
+	}
+	push_scope(c);
+	if (func->has_self && self_type_name) {
+		struct binding *b = add_binding(c, "self",
+		                                struct_type_ref(self_type_name),
+		                                false, 0, 0);
+		b->is_borrow = true;
+	} else if (func->has_self) {
+		struct binding *b = add_binding(c, "self", free_type(), false, 0, 0);
+		b->is_borrow = true;
+	}
+	for (int i = 0; i < func->nr_params; i++) {
+		struct binding *b = add_binding(c, func->params[i].name, func->params[i].type,
+		                                false,
+		                                func->params[i].line, func->params[i].column);
+		b->is_param = true;
+		b->is_borrow = true;
+	}
+	for (int i = 0; i < func->nr_requires; i++) {
+		check_contract_expr(c, func->requires[i], "requires");
+	}
+	if (func->nr_ensures > 0) {
+		if (func->return_name[0]) {
+			struct binding *rb = add_binding(c, func->return_name, func->return_type,
+			                                 false, func->return_name_line,
+			                                 func->return_name_column);
+			rb->is_borrow = true;
+			c->ensures_return_name = func->return_name;
+		}
+		for (int i = 0; i < func->nr_ensures; i++) {
+			check_contract_expr(c, func->ensures[i], "ensures");
+		}
+		c->ensures_return_name = NULL;
+	}
+	pop_scope(c);
 }
 
 static void check_if(struct checker *c, struct if_statement *iff)
@@ -3580,6 +3711,10 @@ static void check_while(struct checker *c, struct statement *stmt)
 	/* The condition is evaluated before every iteration. */
 	check_expr(c, w->condition);
 	check_loop_state(c, &entry, w->condition->line, w->condition->column, "a loop condition");
+
+	for (int i = 0; i < w->nr_invariants; i++) {
+		check_contract_expr(c, w->invariants[i], "invariant");
+	}
 
 	struct loop loop = { .entry = &entry, .outer = c->scope, .parent = c->loop };
 	c->loop = &loop;
@@ -4126,6 +4261,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 		}
 		check_effect_visible(c, eff, ref->line, ref->column);
 	}
+	check_function_contracts(c, func, self_type_name);
 	if (func->intrinsic[0]) {
 		c->nr_regions = saved_regions;
 		c->tscope = saved_tscope;
@@ -4515,6 +4651,7 @@ static void check_generic_type(struct checker *c, struct type_decl *t)
 	if (self_inst) {
 		check_declared_interfaces(c, t, self_inst);
 	}
+	check_struct_invariants(c, t, self_name);
 	for (int j = 0; j < t->nr_methods; j++) {
 		check_function(c, t->methods[j], self_name);
 	}
@@ -4605,6 +4742,7 @@ static void check_declared_types(struct checker *c)
 		c->import_unsafe = t->import_unsafe;
 		check_synthesized_eq(c, t);
 		check_declared_interfaces(c, t, t);
+		check_struct_invariants(c, t, t->name);
 	}
 	for (int i = 0; i < c->mod->nr_effects; i++) {
 		struct effect_decl *e = c->mod->effects[i];
@@ -4617,6 +4755,7 @@ static void check_declared_types(struct checker *c)
 				               op->params[k].column);
 			}
 			check_type_ref(c, &op->return_type, op->line, op->column);
+			check_function_contracts(c, op, NULL);
 		}
 	}
 	for (int i = 0; i < c->mod->nr_interfaces; i++) {
@@ -4635,9 +4774,11 @@ static void check_declared_types(struct checker *c)
 			}
 			if (m->return_type.primitive == TYPE_STRUCT &&
 			    type_name__mentions(m->return_type.struct_name, "Self")) {
+				check_function_contracts(c, m, NULL);
 				continue;
 			}
 			check_type_ref(c, &m->return_type, m->line, m->column);
+			check_function_contracts(c, m, NULL);
 		}
 	}
 }
@@ -5514,7 +5655,7 @@ static void elide_function_regions(struct checker *c, struct function_decl *f)
 	}
 }
 
-void check_module(struct module *mod)
+void check_module_no_lower(struct module *mod)
 {
 	struct checker c = { .mod = mod, .scope = NULL, .path = mod->path };
 	for (int i = 0; i < mod->nr_functions; i++) {
@@ -5626,5 +5767,10 @@ void check_module(struct module *mod)
 	}
 
 	free(c.events);
+}
+
+void check_module(struct module *mod)
+{
+	check_module_no_lower(mod);
 	lower_generics(mod);
 }
