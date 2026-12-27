@@ -717,6 +717,7 @@ int main(int argc, char *argv[])
 	const char *output_path = NULL;
 	const char *inspect_header = NULL;
 	const char *inspect_filter = NULL;
+	bool sanitizer_requested = false;
 	struct string_list cflags = {0};
 	struct string_list ldflags = {0};
 	struct string_list extra_inputs = {0};
@@ -804,6 +805,14 @@ int main(int argc, char *argv[])
 			string_list_push(&ldflags, argv[i]);
 			continue;
 		}
+		if (strncmp(argv[i], "-fsanitize=", 11) == 0) {
+			if (argv[i][11] == '\0') {
+				error("missing sanitizer name after -fsanitize=");
+			}
+			sanitizer_requested = true;
+			string_list_push(&cflags, argv[i]);
+			continue;
+		}
 		if (strcmp(argv[i], "--pkg-config") == 0) {
 			if (i + 1 >= argc) {
 				error("missing package name after --pkg-config");
@@ -824,6 +833,10 @@ int main(int argc, char *argv[])
 			error("multiple input files are not supported");
 		}
 		input_file = argv[i];
+	}
+
+	if (sanitizer_requested) {
+		string_list_push(&cflags, "-g");
 	}
 
 	if (mode == MODE_INSPECT_C) {

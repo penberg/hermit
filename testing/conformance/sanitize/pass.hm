@@ -1,0 +1,7 @@
+// RUN: %hc --check %s -fsanitize=address
+// RUN: %hc --check %s -fsanitize=undefined,address
+// RUN: %hc --check %s -fsanitize=thread
+
+fn main() {
+  print("sanitize flag pass\n")
+}

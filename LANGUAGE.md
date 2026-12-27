@@ -213,6 +213,8 @@ A module may import declarations from C headers with `import C "<header.h>"` (an
 
 Pass `-I`, `-D`, `-L`, `-l`, `--pkg-config <pkg>`, and companion `.c`/`.o`/`.a` files to `hc` when compiling and linking against external C libraries. Use `hc --inspect-c "<header>"` (with optional `--filter <substr>`) to inspect the Hermit signatures extracted from a C header.
 
+Pass `-fsanitize=<kind>` to forward a sanitizer flag through to the system compiler — `-fsanitize=address`, `-fsanitize=undefined`, `-fsanitize=thread`, or a comma list such as `-fsanitize=undefined,address`. `hc` forwards the flag verbatim and adds `-g` automatically, so optimized stack traces carry line information. Extra `.c`/`.o`/`.a` inputs are not recompiled, so they are not instrumented; build them with their own sanitizer-enabled `$CC` wrapper if they need coverage.
+
 ## Modules
 
 An Hermit program organizes code into _modules_. A module is a collection of declarations defined in a single source file. A source file has the form:

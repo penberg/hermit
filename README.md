@@ -50,6 +50,19 @@ generated C:
 hc -E hello.hm
 ```
 
+Sanitizer runs pass straight through to the system compiler. `-fsanitize=<kind>`
+is forwarded to `cc` (e.g. `-fsanitize=address`, `-fsanitize=undefined,address`,
+`-fsanitize=thread`) and `-g` is added automatically so stack traces carry line
+information:
+
+```console
+hc hello.hm -fsanitize=address -o hello
+```
+
+Note that sanitizers instrument the generated C and Hermit-managed code; extra
+`.c`/`.o`/`.a` inputs passed as compile-time arguments are not recompiled by
+`hc`, so they need their own sanitizer-enabled `$CC` wrapper.
+
 Verify contracts (`invariant`, `requires`, `ensures`) statically with Z3:
 
 ```console
