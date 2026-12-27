@@ -1186,6 +1186,67 @@ fn abs_val(x: i32) -> r: i32
             self.assertEqual(data[0]["status"], "proved")
             self.assertTrue((smt_dir / "abs_val.smt2").is_file())
 
+    def test_repeated_field_method_mutations_stay_compact(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "prog.hm"
+            smt_dir = Path(td) / "smt"
+            src.write_text("""
+struct Acc {
+  n: i32,
+
+  fn bump(&!self)
+    ensures self.n == old(self.n) + 1
+  {
+    self.n = self.n + 1
+  }
+}
+
+struct Wide {
+  a: Acc,
+  f1: i32,
+  f2: i32,
+  f3: i32,
+  f4: i32,
+  f5: i32,
+  f6: i32,
+  f7: i32,
+  f8: i32,
+  f9: i32,
+}
+
+fn bump_ten(w: &!Wide, c: bool)
+  requires w.a.n >= 0 && w.a.n < 100
+  ensures w.a.n == old(w.a.n) + 10
+{
+  w.a.bump()
+  w.a.bump()
+  w.a.bump()
+  w.a.bump()
+  w.a.bump()
+  w.a.bump()
+  w.a.bump()
+  w.a.bump()
+  w.a.bump()
+  w.a.bump()
+  if c { w.f1 = 1 }
+  if c { w.f2 = 2 }
+  if c { w.f3 = 3 }
+  if c { w.f4 = 4 }
+  if c { w.f5 = 5 }
+}
+""", encoding="utf-8")
+            proc = subprocess.run(
+                [str(VERIFY_PATH), "--hc", str(HC_PATH), "--json", "--dump-smt", str(smt_dir), str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = {item["name"]: item["status"] for item in json.loads(proc.stdout)}
+            self.assertEqual(data["bump_ten"], "proved")
+            smt_size = (smt_dir / "bump_ten.smt2").stat().st_size
+            self.assertLess(smt_size, 65536)
+
 
 if __name__ == "__main__":
     unittest.main()

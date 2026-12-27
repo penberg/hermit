@@ -850,7 +850,10 @@ class FunctionVerifier:
             else:
                 args.append(cur)
         ctor = f"mk_{sname}"
-        return f"({ctor} {' '.join(args)})" if args else ctor
+        expr = f"({ctor} {' '.join(args)})" if args else ctor
+        sym = self.fresh("upd", root_ty)
+        self.z3.send(f"(assert (= {sym} {expr}))")
+        return sym
 
     def _check_enclosing_invariants(
         self,
@@ -1649,7 +1652,12 @@ class FunctionVerifier:
                 j = self.fresh(f"{k}_phi", ty)
                 self.z3.send(f"(assert (= {j} (ite {cond} {st} {se})))")
                 merged[k] = (j, ty)
-        return merged, self.or_bool(pc_t, pc_e)
+        merged_pc = self.or_bool(pc_t, pc_e)
+        if merged_pc not in ("true", "false"):
+            pc_sym = self.fresh("pc", "bool")
+            self.z3.send(f"(assert (= {pc_sym} {merged_pc}))")
+            merged_pc = pc_sym
+        return merged, merged_pc
 
     def _exit_frame(self, frame: dict[str, Any], env: dict[str, tuple[str, str]], pc: str) -> str:
         """Apply to `env` what leaving the scope `frame` does. Returns the new pc."""
