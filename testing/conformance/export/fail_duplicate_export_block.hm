@@ -1,0 +1,17 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: duplicate 'export' declaration in module
+// CHECK: exit=1
+
+export {
+  foo,
+}
+
+export {
+  bar,
+}
+
+fn foo() -> i32 { return 1 }
+fn bar() -> i32 { return 2 }
+
+fn main() {
+}

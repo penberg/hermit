@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot export method 'I.m': exporting interface 'I' exports all its methods
+// CHECK: exit=1
+
+export {
+  I,
+  I.m,
+}
+
+interface I {
+  fn m(&self) -> i32
+}
+
+fn main() {
+}

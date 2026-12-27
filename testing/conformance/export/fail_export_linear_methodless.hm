@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot export methodless struct 'Bad' with explicit ':Linear' universe
+// CHECK: exit=1
+
+export {
+  Bad,
+}
+
+struct Bad : Linear {
+  fd: i32,
+}
+
+fn main() {
+}

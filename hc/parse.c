@@ -381,6 +381,7 @@ static bool is_reserved_ident(const char *name)
 {
 	return strcmp(name, "fn") == 0 ||
 	       strcmp(name, "import") == 0 ||
+	       strcmp(name, "export") == 0 ||
 	       strcmp(name, "if") == 0 ||
 	       strcmp(name, "else") == 0 ||
 	       strcmp(name, "while") == 0 ||
@@ -2818,6 +2819,61 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	return t;
 }
 
+static void parse_export_decl(struct parser *parser, struct module *mod, struct token *kw)
+{
+	if (mod->has_export) {
+		parse_error(parser, kw, "duplicate 'export' declaration in module");
+	}
+	mod->has_export = true;
+
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
+		parse_error(parser, &open, "expected '{' after 'export'");
+	}
+
+	while (1) {
+		struct token tok;
+		if (!parser_next(parser, &tok)) {
+			parse_error(parser, NULL, "expected export item or '}'");
+		}
+		if (token_is_op(&tok, "}")) {
+			break;
+		}
+		if (tok.type != TOKEN_IDENT || is_reserved_ident(tok.value)) {
+			parse_error(parser, &tok, "expected exported declaration name");
+		}
+
+		char member[MAX_IDENT_LEN] = "";
+		struct token next;
+		if (!parser_peek(parser, &next)) {
+			parse_error(parser, NULL, "expected ',', '.', or '}'");
+		}
+		if (token_is_op(&next, ".")) {
+			parser_next(parser, &next);
+			struct token m;
+			if (!parser_next(parser, &m) || m.type != TOKEN_IDENT ||
+			    is_reserved_ident(m.value)) {
+				parse_error(parser, &m, "expected method name after '.'");
+			}
+			strncpy(member, m.value, sizeof(member) - 1);
+			member[sizeof(member) - 1] = '\0';
+		}
+
+		module__add_export(mod, tok.value, member, tok.line, tok.column);
+
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',' or '}'");
+		}
+		if (token_is_op(&sep, "}")) {
+			break;
+		}
+		if (!token_is_op(&sep, ",")) {
+			parse_error(parser, &sep, "expected ',' or '}'");
+		}
+	}
+}
+
 static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 {
 	struct parser parser = {
@@ -2875,6 +2931,10 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 				      stream->path, iface->line, iface->column, iface->name);
 			}
 			module__add_interface(mod, iface);
+			continue;
+		}
+		if (token_is_ident(&token, "export")) {
+			parse_export_decl(&parser, mod, &token);
 			continue;
 		}
 		if (token_is_ident(&token, "import")) {
