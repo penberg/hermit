@@ -4,6 +4,7 @@
 // Vectors owning distinct allocators (including a Linear allocator) coexist
 // simultaneously; each grows and frees exclusively through its own allocator.
 
+import unsafe
 import std.alloc
 import std.vec
 
@@ -22,11 +23,11 @@ struct QuotaAllocator : Linear {
     }
   }
 
-  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult {
+  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult {
     if self.live_bytes + size > self.max_bytes {
       return AllocResult.OutOfMemory
     }
-    match self.inner.alloc(size, align) {
+    match unsafe self.inner.alloc(size, align) {
       Ok { ptr } => {
         self.live_allocs = self.live_allocs + 1
         self.live_bytes = self.live_bytes + size
@@ -38,11 +39,11 @@ struct QuotaAllocator : Linear {
     }
   }
 
-  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult {
+  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
     if self.live_bytes - old_size + new_size > self.max_bytes {
       return AllocResult.OutOfMemory
     }
-    match self.inner.realloc(ptr, old_size, new_size, align) {
+    match unsafe self.inner.realloc(ptr, old_size, new_size, align) {
       Ok { ptr as next } => {
         self.live_bytes = self.live_bytes - old_size + new_size
         return AllocResult.Ok { ptr: next }
@@ -53,8 +54,8 @@ struct QuotaAllocator : Linear {
     }
   }
 
-  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe {
-    self.inner.free(ptr, size, align)
+  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize) {
+    unsafe self.inner.free(ptr, size, align)
     self.live_allocs = self.live_allocs - 1
     self.live_bytes = self.live_bytes - size
   }

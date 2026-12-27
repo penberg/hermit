@@ -1,6 +1,8 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: unsafe forget pass
 
+import unsafe
+
 struct Handle : Linear {
   fd: i32,
 }
@@ -9,23 +11,17 @@ struct Token : Affine {
   id: u32,
 }
 
-fn leak_handle(h: Handle) uses Unsafe {
-  Unsafe.forget(h)
+unsafe fn leak_handle(h: Handle) {
+  unsafe forget(h)
 }
 
 fn main() {
-  // 'unsafe' is NOT a keyword and can be used as an ordinary identifier.
-  let unsafe = 1
-  assert(unsafe == 1)
-
   let h1 = Handle { fd: 7 }
   let h2 = Handle { fd: 9 }
   let tok = Token { id: 42 }
-  with Unsafe {
-    leak_handle(h1)
-    Unsafe.forget(h2)
-    Unsafe.forget(tok)
-  }
+  unsafe leak_handle(h1)
+  unsafe forget(h2)
+  unsafe forget(tok)
 
   print("unsafe forget pass\n")
 }

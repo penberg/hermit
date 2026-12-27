@@ -199,7 +199,8 @@ static void resolve_module_exports(struct module *mod)
 	}
 }
 
-static struct module *parse_module_file(const char *path, bool is_prelude)
+static struct module *parse_module_file(const char *path, bool is_prelude,
+                                        bool is_unsafe_prelude)
 {
 	struct stream *stream = stream__open(path);
 	if (!stream) {
@@ -212,20 +213,30 @@ static struct module *parse_module_file(const char *path, bool is_prelude)
 	}
 	strncpy(mod->path, path, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
+	if (is_unsafe_prelude) {
+		mod->import_unsafe = true;
+	}
 
 	for (int i = 0; i < mod->nr_functions; i++) {
 		strncpy(mod->functions[i]->path, mod->path,
 		        sizeof(mod->functions[i]->path) - 1);
 		mod->functions[i]->path[sizeof(mod->functions[i]->path) - 1] = '\0';
+		mod->functions[i]->import_c = mod->import_c;
+		mod->functions[i]->import_unsafe = mod->import_unsafe;
+		mod->functions[i]->requires_import_unsafe = is_unsafe_prelude;
 	}
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		strncpy(t->path, mod->path, sizeof(t->path) - 1);
 		t->path[sizeof(t->path) - 1] = '\0';
+		t->import_unsafe = mod->import_unsafe;
+		t->requires_import_unsafe = is_unsafe_prelude;
 		for (int j = 0; j < t->nr_methods; j++) {
 			strncpy(t->methods[j]->path, mod->path,
 			        sizeof(t->methods[j]->path) - 1);
 			t->methods[j]->path[sizeof(t->methods[j]->path) - 1] = '\0';
+			t->methods[j]->import_c = mod->import_c;
+			t->methods[j]->import_unsafe = mod->import_unsafe;
 		}
 	}
 
@@ -233,11 +244,13 @@ static struct module *parse_module_file(const char *path, bool is_prelude)
 		struct effect_decl *e = mod->effects[i];
 		strncpy(e->path, mod->path, sizeof(e->path) - 1);
 		e->path[sizeof(e->path) - 1] = '\0';
+		e->import_unsafe = mod->import_unsafe;
 	}
 	for (int i = 0; i < mod->nr_interfaces; i++) {
 		struct interface_decl *iface = mod->interfaces[i];
 		strncpy(iface->path, mod->path, sizeof(iface->path) - 1);
 		iface->path[sizeof(iface->path) - 1] = '\0';
+		iface->import_unsafe = mod->import_unsafe;
 	}
 
 	resolve_module_exports(mod);
@@ -381,6 +394,7 @@ static void move_module_decls(struct module *dst, struct module *src)
 
 static void load_module_recursive(const char *path,
                                   bool is_prelude,
+                                  bool is_unsafe_prelude,
                                   struct module *amalgamated,
                                   struct string_list *loaded,
                                   struct string_list *loading)
@@ -399,7 +413,7 @@ static void load_module_recursive(const char *path,
 
 	string_list_push(loading, resolved_path);
 
-	struct module *mod = parse_module_file(resolved_path, is_prelude);
+	struct module *mod = parse_module_file(resolved_path, is_prelude, is_unsafe_prelude);
 	amalgamated->import_c = amalgamated->import_c || mod->import_c;
 
 	for (int i = 0; i < mod->nr_imports; i++) {
@@ -407,7 +421,7 @@ static void load_module_recursive(const char *path,
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
 		}
-		load_module_recursive(import_path, false, amalgamated, loaded, loading);
+		load_module_recursive(import_path, false, false, amalgamated, loaded, loading);
 	}
 
 	move_module_decls(amalgamated, mod);
@@ -536,10 +550,12 @@ int main(int argc, char *argv[])
 			error("failed to locate prelude/%s.hm (set HERMIT_PRELUDE if needed)",
 			      prelude_modules[i]);
 		}
-		load_module_recursive(prelude_path, true, mod, &loaded, &loading);
+		load_module_recursive(prelude_path, true,
+		                      strcmp(prelude_modules[i], "unsafe") == 0,
+		                      mod, &loaded, &loading);
 	}
 
-	load_module_recursive(input_file, false, mod, &loaded, &loading);
+	load_module_recursive(input_file, false, false, mod, &loaded, &loading);
 	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 	check_module(mod);

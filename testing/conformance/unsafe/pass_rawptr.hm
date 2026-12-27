@@ -1,8 +1,10 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: rawptr pass
 
+import unsafe
+
 fn main() {
-  // Safe inspection requires no Unsafe effect.
+  // Safe inspection requires no `unsafe` at the call site.
   let n = RawPtr.null()
   assert(n.is_null())
   assert(n.addr() == 0)
@@ -12,15 +14,13 @@ fn main() {
   assert(n.is_null())
   assert(n2.is_null())
 
-  with Unsafe {
-    let p = RawPtr.from_addr(4096)
-    assert(!p.is_null())
-    assert(p.addr() == 4096)
-    let q = p.add(16)
-    assert(q.addr() == 4112)
-    let same = p.add(0)
-    assert(same.addr() == 4096)
-  }
+  let p = unsafe RawPtr.from_addr(4096)
+  assert(!p.is_null())
+  assert(p.addr() == 4096)
+  let q = unsafe p.add(16)
+  assert(q.addr() == 4112)
+  let same = unsafe p.add(0)
+  assert(same.addr() == 4096)
 
   print("rawptr pass\n")
 }

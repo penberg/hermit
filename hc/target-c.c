@@ -244,12 +244,9 @@ static bool function_is_method(struct function_decl *func)
 static void emit_handler_params(struct function_decl *func, struct module *mod,
                                 bool *first, FILE *out)
 {
+	(void)mod;
 	for (int i = 0; i < func->nr_effects; i++) {
 		const char *effect = func->effects[i].name;
-		struct effect_decl *e = module__lookup_effect(mod, effect);
-		if (e && e->intrinsic[0]) {
-			continue;
-		}
 		fprintf(out, "%sconst %s__handler *%s__h", *first ? "" : ", ", effect, effect);
 		*first = false;
 	}
@@ -259,12 +256,9 @@ static void emit_handler_params(struct function_decl *func, struct module *mod,
 static void emit_handler_args(struct function_decl *callee, struct module *mod,
                               bool *first, FILE *out)
 {
+	(void)mod;
 	for (int i = 0; i < callee->nr_effects; i++) {
 		const char *effect = callee->effects[i].name;
-		struct effect_decl *e = module__lookup_effect(mod, effect);
-		if (e && e->intrinsic[0]) {
-			continue;
-		}
 		fprintf(out, "%s%s__h", *first ? "" : ", ", effect);
 		*first = false;
 	}
@@ -348,9 +342,6 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
-			if (op && strcmp(op->intrinsic, "unsafe_bitcast") == 0) {
-				return call_expr->call_expression.bitcast_to;
-			}
 			return op ? op->return_type : unknown_type();
 		}
 		struct type_decl *t = sym ? NULL : module__lookup_type(ctx->mod, recv->ident_expression.name);
@@ -537,7 +528,7 @@ static void bitcast_list__add(struct bitcast_list *list,
 		return;
 	}
 	if (list->n >= MAX_BITCASTS) {
-		error("too many distinct Unsafe.bitcast() pairs");
+		error("too many distinct bitcast() pairs");
 	}
 	snprintf(list->items[list->n].from, sizeof(list->items[list->n].from), "%s", from);
 	snprintf(list->items[list->n].to, sizeof(list->items[list->n].to), "%s", to);
@@ -713,24 +704,6 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		struct effect_decl *e = sym ? NULL : module__lookup_effect(ctx->mod, recv->ident_expression.name);
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
-			if (op && strcmp(op->intrinsic, "unsafe_bitcast") == 0) {
-				const char *from = type_ref_c_name(&expr->call_expression.bitcast_from);
-				const char *to = type_ref_c_name(&expr->call_expression.bitcast_to);
-				int id = bitcast_list__find(ctx->bitcasts, from, to);
-				if (id < 0) {
-					error("internal error: missing bitcast helper");
-				}
-				fprintf(out, "hermit_bitcast_%d(", id);
-				emit_expression(expr->call_expression.args[0], ctx, out);
-				fprintf(out, ")");
-				return;
-			}
-			if (op && strcmp(op->intrinsic, "unsafe_forget") == 0) {
-				fprintf(out, "((void)(");
-				emit_expression(expr->call_expression.args[0], ctx, out);
-				fprintf(out, "))");
-				return;
-			}
 			/* Operation call: dispatch through the handler in effect. */
 			fprintf(out, "%s__h->%s(%s__h->__hc_self", e->name, method_name, e->name);
 			for (int i = 0; i < expr->call_expression.argc; i++) {
@@ -921,6 +894,24 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		break;
 	}
 	case EXPR_CALL:
+		if (expr->call_expression.is_bitcast) {
+			const char *from = type_ref_c_name(&expr->call_expression.bitcast_from);
+			const char *to = type_ref_c_name(&expr->call_expression.bitcast_to);
+			int id = bitcast_list__find(ctx->bitcasts, from, to);
+			if (id < 0) {
+				error("internal error: missing bitcast helper");
+			}
+			fprintf(out, "hermit_bitcast_%d(", id);
+			emit_expression(expr->call_expression.args[0], ctx, out);
+			fprintf(out, ")");
+			break;
+		}
+		if (expr->call_expression.is_forget) {
+			fprintf(out, "((void)(");
+			emit_expression(expr->call_expression.args[0], ctx, out);
+			fprintf(out, "))");
+			break;
+		}
 		if (expr->call_expression.callee->type == EXPR_FIELD_ACCESS) {
 			emit_method_call(expr, ctx, out);
 			break;
@@ -1449,9 +1440,6 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		for (int i = 0; i < w->nr_handlers; i++) {
 			struct handler_binding *h = &w->handlers[i];
 			struct effect_decl *e = module__lookup_effect(ctx->mod, h->effect);
-			if (e && e->intrinsic[0]) {
-				continue;
-			}
 			struct symbol *sym = ctx__lookup(ctx, h->binding);
 			if (!e || !sym || sym->type.primitive != TYPE_STRUCT) {
 				error("cannot resolve handler '%s' for effect '%s'", h->binding, h->effect);
@@ -1799,9 +1787,6 @@ void emit_module(struct module *mod, FILE *out)
 	}
 
 	for (int i = 0; i < mod->nr_effects; i++) {
-		if (mod->effects[i]->intrinsic[0]) {
-			continue;
-		}
 		emit_effect_decl(mod->effects[i], out);
 	}
 
@@ -1820,9 +1805,6 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "\n");
 
 	for (int i = 0; i < mod->nr_effects; i++) {
-		if (mod->effects[i]->intrinsic[0]) {
-			continue;
-		}
 		for (int j = 0; j < mod->nr_types; j++) {
 			if (type_decl__handles(mod->types[j], mod->effects[i])) {
 				emit_handler_thunks(mod->effects[i], mod->types[j], out);
@@ -1845,7 +1827,7 @@ void emit_module(struct module *mod, FILE *out)
 		const char *to = bitcasts.items[i].to;
 		fprintf(out, "static %s hermit_bitcast_%d(%s src)\n", to, i, from);
 		fprintf(out, "{\n");
-		fprintf(out, "\t_Static_assert(sizeof(%s) == sizeof(%s), \"Unsafe.bitcast requires types of equal size\");\n",
+		fprintf(out, "\t_Static_assert(sizeof(%s) == sizeof(%s), \"bitcast requires types of equal size\");\n",
 		        from, to);
 		fprintf(out, "\t%s dst;\n", to);
 		fprintf(out, "\tmemcpy(&dst, &src, sizeof(dst));\n");

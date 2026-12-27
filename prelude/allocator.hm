@@ -10,6 +10,8 @@
 //! Allocation can fail. `alloc` and `realloc` return `AllocResult.OutOfMemory`
 //! rather than aborting; callers must handle the failure.
 
+import unsafe
+
 export {
   AllocResult,
   Allocator,
@@ -29,12 +31,12 @@ enum AllocResult {
 /// Sizes and alignments are byte counts.
 interface Allocator {
   /// Allocate `size` bytes with `align`-byte alignment.
-  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult
+  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult
 
   /// Resize a live allocation, preserving `min(old_size, new_size)` bytes.
   /// On failure `ptr` remains valid and untouched.
-  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
+  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult
 
   /// Release a live allocation. Always succeeds.
-  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe
+  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize)
 }

@@ -2,7 +2,7 @@
 // CHECK: 'Allocator' is an interface, not an effect
 // CHECK: exit=1
 
-fn helper() uses Allocator, Unsafe -> AllocResult {
+fn helper() uses Allocator -> AllocResult {
   return AllocResult.OutOfMemory
 }
 

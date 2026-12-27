@@ -1,0 +1,17 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: call to 'bitcast' is unsafe; call it with 'unsafe'
+// CHECK: exit=1
+//
+// Calling an unsafe function inside an `unsafe fn` body still requires `unsafe`
+// at the call site.
+
+import unsafe
+
+unsafe fn bad(x: i32) -> u32 {
+  return bitcast(x)
+}
+
+fn main() {
+  let y = unsafe bad(-1)
+  assert(y > 0)
+}

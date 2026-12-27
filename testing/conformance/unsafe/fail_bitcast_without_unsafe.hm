@@ -1,9 +1,11 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: uses effect 'Unsafe'
+// CHECK: call to 'bitcast' is unsafe; call it with 'unsafe'
 // CHECK: exit=1
+
+import unsafe
 
 fn main() {
   let x: i32 = -1
-  let y: u32 = Unsafe.bitcast(x)
+  let y: u32 = bitcast(x)
   assert(y > 0)
 }

@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'unsafe' calls require 'import unsafe'
+// CHECK: exit=1
+
+unsafe fn danger() -> i32 {
+  return 42
+}
+
+fn main() {
+  let x = unsafe danger()
+  assert(x == 42)
+}

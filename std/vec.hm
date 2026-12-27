@@ -1,3 +1,5 @@
+import unsafe
+
 export {
   Vec,
   Vec.new,
@@ -76,30 +78,26 @@ struct Vec<T: Free, A: Allocator> : Linear {
     let new_bytes = new_cap * elem_size
 
     if self.cap == 0 {
-      with Unsafe {
-        match self.alloc.alloc(new_bytes, elem_align) {
-          Ok { ptr } => {
-            self.ptr = Ptr.from_raw(ptr)
-            self.cap = new_cap
-            return true
-          }
-          OutOfMemory => {
-            return false
-          }
+      match unsafe self.alloc.alloc(new_bytes, elem_align) {
+        Ok { ptr } => {
+          self.ptr = Ptr.from_raw(ptr)
+          self.cap = new_cap
+          return true
+        }
+        OutOfMemory => {
+          return false
         }
       }
     } else {
       let old_bytes = self.cap * elem_size
-      with Unsafe {
-        match self.alloc.realloc(self.ptr.to_raw(), old_bytes, new_bytes, elem_align) {
-          Ok { ptr } => {
-            self.ptr = Ptr.from_raw(ptr)
-            self.cap = new_cap
-            return true
-          }
-          OutOfMemory => {
-            return false
-          }
+      match unsafe self.alloc.realloc(self.ptr.to_raw(), old_bytes, new_bytes, elem_align) {
+        Ok { ptr } => {
+          self.ptr = Ptr.from_raw(ptr)
+          self.cap = new_cap
+          return true
+        }
+        OutOfMemory => {
+          return false
         }
       }
     }
@@ -111,9 +109,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
         return false
       }
     }
-    with Unsafe {
-      self.ptr.write(self.len, value)
-    }
+    unsafe self.ptr.write(self.len, value)
     self.len = self.len + 1
     return true
   }
@@ -121,23 +117,17 @@ struct Vec<T: Free, A: Allocator> : Linear {
   fn pop(&!self) -> T {
     assert(self.len > 0)
     self.len = self.len - 1
-    with Unsafe {
-      return self.ptr.read(self.len)
-    }
+    return unsafe self.ptr.read(self.len)
   }
 
   fn get(&self, index: usize) -> T {
     assert(index < self.len)
-    with Unsafe {
-      return self.ptr.read(index)
-    }
+    return unsafe self.ptr.read(index)
   }
 
   fn set(&!self, index: usize, value: T) {
     assert(index < self.len)
-    with Unsafe {
-      self.ptr.write(index, value)
-    }
+    unsafe self.ptr.write(index, value)
   }
 
   fn clear(&!self) {
@@ -151,9 +141,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
         if cap > 0 {
           let bytes = cap * ptr.elem_size()
           let align = ptr.elem_align()
-          with Unsafe {
-            a.free(ptr.to_raw(), bytes, align)
-          }
+          unsafe a.free(ptr.to_raw(), bytes, align)
         }
         return a
       }

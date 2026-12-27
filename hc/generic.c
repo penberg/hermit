@@ -737,9 +737,6 @@ void lower_generics(struct module *mod)
 		rename_function(&l, mod->functions[i]);
 	}
 	for (int i = 0; i < mod->nr_effects; i++) {
-		if (mod->effects[i]->intrinsic[0]) {
-			continue;
-		}
 		for (int j = 0; j < mod->effects[i]->nr_operations; j++) {
 			rename_function(&l, mod->effects[i]->operations[j]);
 		}

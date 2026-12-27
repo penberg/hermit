@@ -2,6 +2,8 @@
 // CHECK: cannot construct opaque intrinsic type 'RawPtr' with a struct literal
 // CHECK: exit=1
 
+import unsafe
+
 fn main() {
   let p = RawPtr {}
   assert(p.is_null())

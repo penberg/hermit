@@ -1,6 +1,8 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: uses effect 'Unsafe'
+// CHECK: call to 'Ptr<i32>.write' is unsafe; call it with 'unsafe'
 // CHECK: exit=1
+
+import unsafe
 
 fn main() {
   let p: Ptr<i32> = Ptr.null()

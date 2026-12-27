@@ -1,12 +1,10 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: intrinsic effect 'Unsafe' takes no handler
+// CHECK: 'unsafe' must precede a function or method call
 // CHECK: exit=1
 
-struct Fake {}
+import unsafe
 
 fn main() {
-  let f = Fake {}
-  with Unsafe = f {
-    print("never reached\n")
-  }
+  let x = unsafe 42
+  assert(x == 42)
 }

@@ -255,10 +255,11 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 		    !type_ref__equal(&m->return_type, &op->return_type)) {
 			return NULL;
 		}
-		for (int j = 0; j < m->nr_effects; j++) {
-			if (!function_decl__has_effect(op, m->effects[j].name)) {
-				return NULL;
-			}
+		if (m->is_unsafe && !op->is_unsafe) {
+			return NULL;
+		}
+		if (m->nr_effects > 0) {
+			return NULL;
 		}
 		for (int j = 0; j < m->nr_params; j++) {
 			if (m->params[j].is_borrow != op->params[j].is_borrow ||
@@ -304,6 +305,9 @@ struct function_decl *type_decl__interface_method(struct type_decl *t, struct fu
 		}
 		if (m->nr_params != im->nr_params ||
 		    !type_ref__equal(&m->return_type, &expected_ret)) {
+			return NULL;
+		}
+		if (m->is_unsafe && !im->is_unsafe) {
 			return NULL;
 		}
 		for (int j = 0; j < m->nr_effects; j++) {

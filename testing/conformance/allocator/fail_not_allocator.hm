@@ -2,6 +2,8 @@
 // CHECK: type argument 'IncompleteAllocator' does not implement interface 'Allocator' (required by type parameter 'A' of 'probe'): no matching method for 'free'
 // CHECK: exit=1
 
+import unsafe
+
 struct IncompleteAllocator {
   fn alloc(&self, size: usize, align: usize) -> AllocResult {
     return AllocResult.OutOfMemory
@@ -14,11 +16,9 @@ struct IncompleteAllocator {
 
 fn probe<A: Free + Allocator>(alloc: A) {
   var a = alloc
-  with Unsafe {
-    match a.alloc(16, 8) {
-      Ok { ptr } => { a.free(ptr, 16, 8) }
-      OutOfMemory => {}
-    }
+  match unsafe a.alloc(16, 8) {
+    Ok { ptr } => { unsafe a.free(ptr, 16, 8) }
+    OutOfMemory => {}
   }
 }
 
