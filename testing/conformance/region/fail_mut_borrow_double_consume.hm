@@ -1,0 +1,23 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: use of moved value 'm'
+// CHECK: exit=1
+
+struct MutView<T: Free, R: Region> : Affine {
+  val: T,
+}
+
+struct Cell {
+  v: i32,
+
+  fn mut_view<R: Region>(&!self in R) -> MutView<i32, R> {
+    return MutView { val: self.v }
+  }
+}
+
+fn main() {
+  var c = Cell { v: 1 }
+  with m = &!c {
+    let v1 = m.mut_view()
+    let v2 = m.mut_view()
+  }
+}

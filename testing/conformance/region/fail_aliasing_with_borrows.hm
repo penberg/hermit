@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot borrow 'x' mutably while it is also borrowed in the same 'with' statement
+// CHECK: exit=1
+
+fn main() {
+  var x = 1
+  with a = &x, b = &!x {
+  }
+}

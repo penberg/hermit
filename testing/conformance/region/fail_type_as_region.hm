@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'i32' is not a region
+// CHECK: exit=1
+
+struct View<T: Free, R: Region> : Free {
+  val: T,
+}
+
+fn main() {
+  let v: View<i32, i32> = View { val: 1 }
+}

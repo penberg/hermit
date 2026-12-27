@@ -1,0 +1,20 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot move 'c' while it is borrowed by 'with'
+// CHECK: exit=1
+
+struct Cell : Linear {
+  v: i32,
+
+  fn close(c: Cell) -> i32 {
+    match c {
+      Cell { v } => { return v }
+    }
+  }
+}
+
+fn main() {
+  let c = Cell { v: 1 }
+  with r = &c {
+    let _ = Cell.close(c)
+  }
+}

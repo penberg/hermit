@@ -1671,6 +1671,28 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			fprintf(out, " };\n");
 		}
 		int saved = ctx->nr_locals;
+		char borrow_c_names[MAX_EFFECTS][MAX_C_NAME_LEN];
+		struct type_ref borrow_types[MAX_EFFECTS];
+		for (int i = 0; i < w->nr_borrows; i++) {
+			struct borrow_binding *bb = &w->borrows[i];
+			borrow_types[i] = bb->type.primitive != TYPE_UNKNOWN
+			                      ? bb->type
+			                      : infer_type(bb->target, ctx);
+			snprintf(borrow_c_names[i], sizeof(borrow_c_names[i]), "%s__l%d",
+			         bb->name, ctx__next_local_id(ctx));
+			for (int k = 0; k < indent + 1; k++) {
+				fprintf(out, "\t");
+			}
+			fprintf(out, "%s%s *%s = ", bb->is_mut ? "" : "const ",
+			        type_ref_c_name(&borrow_types[i]), borrow_c_names[i]);
+			emit_borrow_arg(bb->target, &borrow_types[i], ctx, out);
+			fprintf(out, ";\n");
+		}
+		for (int i = 0; i < w->nr_borrows; i++) {
+			struct borrow_binding *bb = &w->borrows[i];
+			ctx__push(ctx, bb->name, borrow_c_names[i], borrow_types[i], true,
+			          bb->is_mut ? BINDING_BORROW_MUT : BINDING_BORROW_IMMUT);
+		}
 		for (struct statement *body = w->body; body; body = body->next) {
 			emit_statement(body, ctx, indent + 1, out);
 		}

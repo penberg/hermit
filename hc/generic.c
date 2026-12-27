@@ -398,9 +398,18 @@ static struct statement *statement__clone(const struct statement *stmt, struct s
 			s->nr_shadowed = saved_shadowed;
 		}
 		break;
-	case STMT_WITH:
+	case STMT_WITH: {
+		int saved_shadowed = s->nr_shadowed;
+		for (int i = 0; i < c->with_statement.nr_borrows; i++) {
+			c->with_statement.borrows[i].target =
+				expression__clone(stmt->with_statement.borrows[i].target, s);
+			subst_type(&c->with_statement.borrows[i].type, s);
+			subst_push_shadow(s, stmt->with_statement.borrows[i].name);
+		}
 		c->with_statement.body = statement_list__clone(stmt->with_statement.body, s);
+		s->nr_shadowed = saved_shadowed;
 		break;
+	}
 	case STMT_RETURN:
 		c->return_statement.expr = expression__clone(stmt->return_statement.expr, s);
 		break;
@@ -432,16 +441,36 @@ struct function_decl *function_decl__instantiate(const struct function_decl *f,
 	struct subst s = { .params = params, .args = args, .n = n };
 	struct function_decl *c = function_decl__new();
 	*c = *f;
-	c->nr_type_params = 0;
+	/* Keep any method-level region parameters that are not in `params`. */
+	int kept = 0;
+	for (int i = 0; i < f->nr_type_params; i++) {
+		bool substituted = false;
+		for (int j = 0; j < n; j++) {
+			if (strcmp(f->type_params[i].name, params[j].name) == 0) {
+				substituted = true;
+				break;
+			}
+		}
+		if (!substituted) {
+			c->type_params[kept++] = f->type_params[i];
+		}
+	}
+	c->nr_type_params = kept;
 	c->checked = false;
 	c->scope = NULL;
 	for (int i = 0; i < c->nr_params; i++) {
 		subst_type(&c->params[i].type, &s);
+		if (c->params[i].region[0]) {
+			subst_name(c->params[i].region, sizeof(c->params[i].region), params, args, n);
+		}
 		subst_push_shadow(&s, c->params[i].name);
 	}
 	subst_type(&c->return_type, &s);
 	if (c->self_type[0]) {
 		subst_name(c->self_type, sizeof(c->self_type), params, args, n);
+	}
+	if (c->self_region[0]) {
+		subst_name(c->self_region, sizeof(c->self_region), params, args, n);
 	}
 	c->body = with_body ? statement_list__clone(f->body, &s) : NULL;
 	return c;
@@ -451,6 +480,12 @@ struct function_decl *function_decl__instantiate(const struct function_decl *f,
 /* Lowering                                                                 */
 /* ======================================================================== */
 
+struct region_mask {
+	char base[MAX_TYPE_NAME];
+	int nr_params;
+	bool is_region[MAX_TYPE_PARAMS];
+};
+
 struct rename {
 	char from[MAX_TYPE_NAME];
 	char to[MAX_TYPE_NAME];
@@ -458,18 +493,100 @@ struct rename {
 
 struct lowering {
 	struct module *mod;
+	struct region_mask *masks;
+	int nr_masks;
 	struct rename *renames;
 	int nr_renames;
 };
 
-static void add_rename(struct lowering *l, const char *from, const char *base)
+static void add_mask(struct lowering *l, const char *base,
+                     const struct type_param *params, int nr_params)
+{
+	if (nr_params <= 0) {
+		return;
+	}
+	for (int i = 0; i < l->nr_masks; i++) {
+		if (strcmp(l->masks[i].base, base) == 0) {
+			return;
+		}
+	}
+	l->masks = realloc(l->masks, sizeof(*l->masks) * (l->nr_masks + 1));
+	if (!l->masks) {
+		error("out of memory");
+	}
+	struct region_mask *m = &l->masks[l->nr_masks++];
+	memset(m, 0, sizeof(*m));
+	snprintf(m->base, sizeof(m->base), "%s", base);
+	m->nr_params = nr_params;
+	for (int i = 0; i < nr_params; i++) {
+		m->is_region[i] = params[i].is_region;
+	}
+}
+
+static const struct region_mask *find_mask(const struct lowering *l, const char *base)
+{
+	for (int i = 0; i < l->nr_masks; i++) {
+		if (strcmp(l->masks[i].base, base) == 0) {
+			return &l->masks[i];
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Erases all Region arguments recursively from an instantiation name, so
+ * `Slice<u8,Static>` and `Slice<u8,h__r1>` both become `Slice<u8>`, and
+ * `Header<h__r1>` becomes `Header`.
+ */
+static void erase_regions_name(const struct lowering *l, const char *src,
+                               char *dst, size_t size)
+{
+	char base[MAX_TYPE_NAME];
+	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(src, base, args, &nr_args)) {
+		snprintf(dst, size, "%s", src);
+		return;
+	}
+	const struct region_mask *mask = find_mask(l, base);
+	char kept[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_kept = 0;
+	for (int i = 0; i < nr_args; i++) {
+		if (mask && i < mask->nr_params && mask->is_region[i]) {
+			continue;
+		}
+		erase_regions_name(l, args[i], kept[nr_kept], sizeof(kept[nr_kept]));
+		nr_kept++;
+	}
+	if (nr_kept == 0) {
+		snprintf(dst, size, "%s", base);
+		return;
+	}
+	size_t len = (size_t)snprintf(dst, size, "%s<", base);
+	for (int i = 0; i < nr_kept; i++) {
+		len += (size_t)snprintf(dst + len, size - len, "%s%s", i ? "," : "", kept[i]);
+	}
+	snprintf(dst + len, size - len, ">");
+}
+
+static const char *lookup_rename(const struct lowering *l, const char *erased)
+{
+	for (int i = 0; i < l->nr_renames; i++) {
+		if (strcmp(l->renames[i].from, erased) == 0) {
+			return l->renames[i].to;
+		}
+	}
+	return NULL;
+}
+
+static void add_rename(struct lowering *l, const char *erased, const char *base)
 {
 	l->renames = realloc(l->renames, sizeof(*l->renames) * (l->nr_renames + 1));
 	if (!l->renames) {
 		error("out of memory");
 	}
 	struct rename *r = &l->renames[l->nr_renames];
-	snprintf(r->from, sizeof(r->from), "%s", from);
+	snprintf(r->from, sizeof(r->from), "%s", erased);
 	/* `__g<n>` marks an instantiation, as `__l<n>` marks a local. */
 	snprintf(r->to, sizeof(r->to), "%s__g%d", base, l->nr_renames);
 	l->nr_renames++;
@@ -480,11 +597,12 @@ static void rename_name(struct lowering *l, char *name, size_t size)
 	if (!strchr(name, '<')) {
 		return;
 	}
-	for (int i = 0; i < l->nr_renames; i++) {
-		if (strcmp(l->renames[i].from, name) == 0) {
-			snprintf(name, size, "%s", l->renames[i].to);
-			return;
-		}
+	char erased[MAX_TYPE_NAME];
+	erase_regions_name(l, name, erased, sizeof(erased));
+	const char *to = lookup_rename(l, erased);
+	if (to) {
+		snprintf(name, size, "%s", to);
+		return;
 	}
 	error("internal error: '%s' was never instantiated", name);
 }
@@ -588,6 +706,10 @@ static void rename_statements(struct lowering *l, struct statement *stmt)
 			}
 			break;
 		case STMT_WITH:
+			for (int i = 0; i < stmt->with_statement.nr_borrows; i++) {
+				rename_expression(l, stmt->with_statement.borrows[i].target);
+				rename_type(l, &stmt->with_statement.borrows[i].type);
+			}
 			rename_statements(l, stmt->with_statement.body);
 			break;
 		case STMT_RETURN:
@@ -654,14 +776,42 @@ void lower_generics(struct module *mod)
 {
 	struct lowering l = { .mod = mod };
 
+	/* Record which parameters of each generic declaration are regions before
+	 * removing the generic templates. */
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		if (t->nr_type_params > 0) {
+			add_mask(&l, t->name, t->type_params, t->nr_type_params);
+		}
+	}
+	for (int i = 0; i < mod->nr_functions; i++) {
+		struct function_decl *f = mod->functions[i];
+		if (f->nr_type_params > 0) {
+			add_mask(&l, f->name, f->type_params, f->nr_type_params);
+		}
+	}
+
 	/* Only what a program can run is left: no generic declaration, and no
-	 * type or function that mentions a type parameter. */
+	 * type or function that mentions a type parameter. Deduplicate concrete
+	 * instantiations that differ only in erased region arguments. */
 	int n = 0;
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		if (t->nr_type_params > 0 || t->scope) {
 			type_decl__delete(t);
 			continue;
+		}
+		const char *open = strchr(t->name, '<');
+		if (open) {
+			char erased[MAX_TYPE_NAME];
+			erase_regions_name(&l, t->name, erased, sizeof(erased));
+			if (lookup_rename(&l, erased)) {
+				type_decl__delete(t);
+				continue;
+			}
+			char base[MAX_TYPE_NAME];
+			snprintf(base, sizeof(base), "%.*s", (int)(open - t->name), t->name);
+			add_rename(&l, erased, base);
 		}
 		t->generic = NULL;
 		mod->types[n++] = t;
@@ -675,9 +825,51 @@ void lower_generics(struct module *mod)
 			function_decl__delete(f);
 			continue;
 		}
+		const char *open = strchr(f->name, '<');
+		if (open) {
+			char erased[MAX_TYPE_NAME];
+			erase_regions_name(&l, f->name, erased, sizeof(erased));
+			if (lookup_rename(&l, erased)) {
+				function_decl__delete(f);
+				continue;
+			}
+			char base[MAX_TYPE_NAME];
+			snprintf(base, sizeof(base), "%.*s", (int)(open - f->name), f->name);
+			add_rename(&l, erased, base);
+		}
 		mod->functions[n++] = f;
 	}
 	mod->nr_functions = n;
+
+	if (l.nr_renames > 0) {
+		for (int i = 0; i < mod->nr_types; i++) {
+			struct type_decl *t = mod->types[i];
+			rename_name(&l, t->name, sizeof(t->name));
+			for (int k = 0; k < t->nr_type_args; k++) {
+				rename_type(&l, &t->type_args[k]);
+			}
+			for (int v = 0; v < t->nr_variants; v++) {
+				for (int f = 0; f < t->variants[v].nr_fields; f++) {
+					rename_type(&l, &t->variants[v].fields[f].type);
+				}
+			}
+			for (int j = 0; j < t->nr_methods; j++) {
+				rename_function(&l, t->methods[j]);
+			}
+		}
+		for (int i = 0; i < mod->nr_functions; i++) {
+			rename_function(&l, mod->functions[i]);
+		}
+		for (int i = 0; i < mod->nr_effects; i++) {
+			for (int j = 0; j < mod->effects[i]->nr_operations; j++) {
+				rename_function(&l, mod->effects[i]->operations[j]);
+			}
+		}
+		for (int i = 0; i < mod->nr_consts; i++) {
+			rename_type(&l, &mod->consts[i]->type);
+			rename_expression(&l, mod->consts[i]->initializer);
+		}
+	}
 
 	if (mod->nr_types > 0) {
 		int *state = calloc(mod->nr_types, sizeof(*state));
@@ -696,54 +888,6 @@ void lower_generics(struct module *mod)
 		free(ordered);
 	}
 
-	for (int i = 0; i < mod->nr_types; i++) {
-		const char *name = mod->types[i]->name;
-		const char *open = strchr(name, '<');
-		if (open) {
-			char base[MAX_TYPE_NAME];
-			snprintf(base, sizeof(base), "%.*s", (int)(open - name), name);
-			add_rename(&l, name, base);
-		}
-	}
-	for (int i = 0; i < mod->nr_functions; i++) {
-		const char *name = mod->functions[i]->name;
-		const char *open = strchr(name, '<');
-		if (open) {
-			char base[MAX_TYPE_NAME];
-			snprintf(base, sizeof(base), "%.*s", (int)(open - name), name);
-			add_rename(&l, name, base);
-		}
-	}
-	if (l.nr_renames == 0) {
-		return;
-	}
-
-	for (int i = 0; i < mod->nr_types; i++) {
-		struct type_decl *t = mod->types[i];
-		rename_name(&l, t->name, sizeof(t->name));
-		for (int k = 0; k < t->nr_type_args; k++) {
-			rename_type(&l, &t->type_args[k]);
-		}
-		for (int v = 0; v < t->nr_variants; v++) {
-			for (int f = 0; f < t->variants[v].nr_fields; f++) {
-				rename_type(&l, &t->variants[v].fields[f].type);
-			}
-		}
-		for (int j = 0; j < t->nr_methods; j++) {
-			rename_function(&l, t->methods[j]);
-		}
-	}
-	for (int i = 0; i < mod->nr_functions; i++) {
-		rename_function(&l, mod->functions[i]);
-	}
-	for (int i = 0; i < mod->nr_effects; i++) {
-		for (int j = 0; j < mod->effects[i]->nr_operations; j++) {
-			rename_function(&l, mod->effects[i]->operations[j]);
-		}
-	}
-	for (int i = 0; i < mod->nr_consts; i++) {
-		rename_type(&l, &mod->consts[i]->type);
-		rename_expression(&l, mod->consts[i]->initializer);
-	}
 	free(l.renames);
+	free(l.masks);
 }
