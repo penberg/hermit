@@ -1,0 +1,66 @@
+// RUN: %hc %s -o %t && %t
+
+struct Counter {
+  value: i32,
+  max: i32,
+
+  invariant self.value >= 0
+  invariant self.value <= self.max
+
+  fn new(max: i32) -> c: Counter
+    requires max >= 0
+    ensures c.value == 0
+    ensures c.max == max
+  {
+    return Counter { value: 0, max: max }
+  }
+
+  fn inc(&!self)
+    requires self.value < self.max
+    ensures self.value == old(self.value) + 1
+  {
+    self.value = self.value + 1
+  }
+
+  fn get(&self) -> v: i32
+    ensures v == self.value
+  {
+    return self.value
+  }
+}
+
+fn clamp(x: i32, lo: i32, hi: i32) -> r: i32
+  requires lo <= hi
+  ensures r >= lo && r <= hi
+{
+  if x < lo {
+    return lo
+  }
+  if x > hi {
+    return hi
+  }
+  return x
+}
+
+fn count_up(n: i32) -> r: i32
+  requires n >= 0
+  ensures r == n
+{
+  var i: i32 = 0
+  while i < n
+    invariant i >= 0
+    invariant i <= n
+  {
+    i = i + 1
+  }
+  return i
+}
+
+fn main() {
+  var c = Counter.new(5)
+  c.inc()
+  c.inc()
+  assert(c.get() == 2)
+  assert(clamp(10, 0, 5) == 5)
+  assert(count_up(4) == 4)
+}

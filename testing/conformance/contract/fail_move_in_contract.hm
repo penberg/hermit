@@ -1,0 +1,22 @@
+// RUN: ! %hc %s -o %t 2>&1
+// CHECK: cannot move value 'h' inside a contract
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn consume(h: Handle) -> bool {
+  match h {
+    Handle { fd } => { return fd >= 0 }
+  }
+}
+
+fn bad(h: Handle) -> i32
+  requires consume(h)
+{
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn main() {}

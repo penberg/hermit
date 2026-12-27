@@ -346,8 +346,19 @@ static struct expression *expression__clone(const struct expression *expr, const
 		c->field_access_expression.object =
 			expression__clone(expr->field_access_expression.object, s);
 		break;
+	case EXPR_OLD:
+		c->old_expression.operand = expression__clone(expr->old_expression.operand, s);
+		break;
 	}
 	return c;
+}
+
+struct expression *expression__clone_subst(const struct expression *expr,
+                                           const struct type_param *params,
+                                           const struct type_ref *args, int n)
+{
+	struct subst s = { .params = params, .args = args, .n = n };
+	return expression__clone(expr, &s);
 }
 
 static struct statement *statement__clone(const struct statement *stmt, struct subst *s)
@@ -377,6 +388,10 @@ static struct statement *statement__clone(const struct statement *stmt, struct s
 		break;
 	case STMT_WHILE:
 		c->while_statement.condition = expression__clone(stmt->while_statement.condition, s);
+		for (int i = 0; i < c->while_statement.nr_invariants; i++) {
+			c->while_statement.invariants[i] =
+				expression__clone(stmt->while_statement.invariants[i], s);
+		}
 		c->while_statement.body = statement_list__clone(stmt->while_statement.body, s);
 		break;
 	case STMT_BREAK:
@@ -471,6 +486,15 @@ struct function_decl *function_decl__instantiate(const struct function_decl *f,
 	}
 	if (c->self_region[0]) {
 		subst_name(c->self_region, sizeof(c->self_region), params, args, n);
+	}
+	for (int i = 0; i < c->nr_requires; i++) {
+		c->requires[i] = expression__clone(f->requires[i], &s);
+	}
+	if (c->return_name[0]) {
+		subst_push_shadow(&s, c->return_name);
+	}
+	for (int i = 0; i < c->nr_ensures; i++) {
+		c->ensures[i] = expression__clone(f->ensures[i], &s);
 	}
 	c->body = with_body ? statement_list__clone(f->body, &s) : NULL;
 	return c;
@@ -667,6 +691,9 @@ static void rename_expression(struct lowering *l, struct expression *expr)
 	case EXPR_FIELD_ACCESS:
 		rename_expression(l, expr->field_access_expression.object);
 		break;
+	case EXPR_OLD:
+		rename_expression(l, expr->old_expression.operand);
+		break;
 	}
 }
 
@@ -692,6 +719,9 @@ static void rename_statements(struct lowering *l, struct statement *stmt)
 			break;
 		case STMT_WHILE:
 			rename_expression(l, stmt->while_statement.condition);
+			for (int i = 0; i < stmt->while_statement.nr_invariants; i++) {
+				rename_expression(l, stmt->while_statement.invariants[i]);
+			}
 			rename_statements(l, stmt->while_statement.body);
 			break;
 		case STMT_BREAK:
@@ -730,6 +760,12 @@ static void rename_function(struct lowering *l, struct function_decl *f)
 		rename_type(l, &f->params[i].type);
 	}
 	rename_type(l, &f->return_type);
+	for (int i = 0; i < f->nr_requires; i++) {
+		rename_expression(l, f->requires[i]);
+	}
+	for (int i = 0; i < f->nr_ensures; i++) {
+		rename_expression(l, f->ensures[i]);
+	}
 	rename_statements(l, f->body);
 }
 
@@ -856,6 +892,9 @@ void lower_generics(struct module *mod)
 				for (int f = 0; f < t->variants[v].nr_fields; f++) {
 					rename_type(&l, &t->variants[v].fields[f].type);
 				}
+			}
+			for (int k = 0; k < t->nr_invariants; k++) {
+				rename_expression(&l, t->invariants[k]);
 			}
 			for (int j = 0; j < t->nr_methods; j++) {
 				rename_function(&l, t->methods[j]);

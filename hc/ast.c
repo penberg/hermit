@@ -440,6 +440,9 @@ struct type_decl *type_decl__new(void)
 
 void type_decl__delete(struct type_decl *t)
 {
+	for (int i = 0; i < t->nr_invariants; i++) {
+		expression__delete(t->invariants[i]);
+	}
 	for (int i = 0; i < t->nr_methods; i++) {
 		function_decl__delete(t->methods[i]);
 	}
@@ -467,6 +470,12 @@ static void statement_list__delete(struct statement *stmt)
 
 void function_decl__delete(struct function_decl *f)
 {
+	for (int i = 0; i < f->nr_requires; i++) {
+		expression__delete(f->requires[i]);
+	}
+	for (int i = 0; i < f->nr_ensures; i++) {
+		expression__delete(f->ensures[i]);
+	}
 	statement_list__delete(f->body);
 	free(f);
 }
@@ -499,6 +508,9 @@ void statement__delete(struct statement *stmt)
 		break;
 	case STMT_WHILE:
 		expression__delete(stmt->while_statement.condition);
+		for (int i = 0; i < stmt->while_statement.nr_invariants; i++) {
+			expression__delete(stmt->while_statement.invariants[i]);
+		}
 		statement_list__delete(stmt->while_statement.body);
 		break;
 	case STMT_BREAK:
@@ -571,6 +583,9 @@ void expression__delete(struct expression *expr)
 		break;
 	case EXPR_FIELD_ACCESS:
 		expression__delete(expr->field_access_expression.object);
+		break;
+	case EXPR_OLD:
+		expression__delete(expr->old_expression.operand);
 		break;
 	case EXPR_IDENT:
 	case EXPR_STRING:
