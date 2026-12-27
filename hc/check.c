@@ -1871,7 +1871,8 @@ static void check_interface_arg(struct checker *c, const struct type_ref *slot,
 		return;
 	}
 	if (actual->primitive == TYPE_INT_LITERAL) {
-		if (slot->primitive == TYPE_BOOL || slot->primitive == TYPE_STRUCT) {
+		if (slot->primitive == TYPE_BOOL || slot->primitive == TYPE_C_BOOL ||
+		    slot->primitive == TYPE_C_STR || slot->primitive == TYPE_STRUCT) {
 			check_error(c, arg->line, arg->column,
 			            "expected a value of type '%s', found an integer",
 			            type_ref_name(slot));
@@ -1901,6 +1902,14 @@ static void check_interface_arg(struct checker *c, const struct type_ref *slot,
 			            arg->integer_expression.value, type_ref_name(slot));
 		}
 		return;
+	}
+	if (actual->primitive == TYPE_STRING_LITERAL) {
+		if (slot->primitive == TYPE_C_STR) {
+			return;
+		}
+		check_error(c, arg->line, arg->column,
+		            "expected a value of type '%s', found a string literal",
+		            type_ref_name(slot));
 	}
 	if (!type_ref__equal(slot, actual)) {
 		check_error(c, arg->line, arg->column,
@@ -2045,6 +2054,30 @@ static struct type_ref check_builtin_call(struct checker *c, struct expression *
 	sig.return_type = ret;
 	check_args(c, NULL, &sig, call, false);
 	return sig.return_type;
+}
+
+static void check_type_ref(struct checker *c, const struct type_ref *ty, int line, int column);
+
+static struct type_ref check_c_str_type_call(struct checker *c, struct expression *expr,
+                                             const char *member)
+{
+	if (!c->func || !c->func->import_c) {
+		check_error(c, expr->line, expr->column, "C ABI types require 'import C'");
+	}
+	if (strcmp(member, "null") == 0) {
+		check_unsafe_call(c, expr, false, "call to", "C.Str.null");
+		return check_builtin_call(c, expr, "C.Str.null", NULL, 0,
+		                          primitive_type_ref(TYPE_C_STR));
+	}
+	if (strcmp(member, "from_ptr") == 0) {
+		check_unsafe_call(c, expr, false, "call to", "C.Str.from_ptr");
+		struct type_ref pty = struct_type_ref("ConstPtr<C.Char>");
+		check_type_ref(c, &pty, expr->line, expr->column);
+		const struct type_ref p[] = { pty };
+		return check_builtin_call(c, expr, "C.Str.from_ptr", p, 1,
+		                          primitive_type_ref(TYPE_C_STR));
+	}
+	check_error(c, expr->line, expr->column, "type 'C.Str' has no type method '%s'", member);
 }
 
 static struct type_ref check_c_call(struct checker *c, struct expression *expr, const char *member)
@@ -2461,6 +2494,13 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		struct effect_decl *effect = NULL;
 		bool recv_is_binding = recv->type == EXPR_IDENT &&
 		                       lookup_binding(c, recv->ident_expression.name) != NULL;
+		if (recv->type == EXPR_FIELD_ACCESS &&
+		    recv->field_access_expression.object->type == EXPR_IDENT &&
+		    strcmp(recv->field_access_expression.object->ident_expression.name, "C") == 0 &&
+		    !lookup_binding(c, "C") &&
+		    strcmp(recv->field_access_expression.field_name, "Str") == 0) {
+			return check_c_str_type_call(c, expr, member);
+		}
 		if (recv->type == EXPR_IDENT && !recv_is_binding) {
 			if (strcmp(recv->ident_expression.name, "C") == 0) {
 				return check_c_call(c, expr, member);
@@ -2549,6 +2589,20 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				fn = lookup_method(recv_type, member);
 				check_method_visible(c, recv_type, fn, expr->line, expr->column);
 				recv_name = recv_type->name;
+			} else if (rt.primitive == TYPE_C_STR && strcmp(member, "is_null") == 0) {
+				check_unsafe_call(c, expr, false, "method", "C.Str.is_null");
+				return check_builtin_call(c, expr, "C.Str.is_null", NULL, 0,
+				                          primitive_type_ref(TYPE_BOOL));
+			} else if (rt.primitive == TYPE_C_STR && strcmp(member, "as_ptr") == 0) {
+				check_unsafe_call(c, expr, false, "method", "C.Str.as_ptr");
+				struct type_ref pty = struct_type_ref("ConstPtr<C.Char>");
+				check_type_ref(c, &pty, expr->line, expr->column);
+				return check_builtin_call(c, expr, "C.Str.as_ptr", NULL, 0, pty);
+			} else if (rt.primitive == TYPE_C_STR && strcmp(member, "to_raw") == 0) {
+				check_unsafe_call(c, expr, false, "method", "C.Str.to_raw");
+				struct type_ref rty = struct_type_ref("ConstRawPtr");
+				check_type_ref(c, &rty, expr->line, expr->column);
+				return check_builtin_call(c, expr, "C.Str.to_raw", NULL, 0, rty);
 			} else if (strcmp(member, "eq") == 0 && type_ref__is_primitive_eq(&rt)) {
 				/* Built-in `Eq` conformance for primitive/C integer types and `bool`. */
 				memset(&param_method_sig, 0, sizeof(param_method_sig));
@@ -2928,6 +2982,13 @@ static struct type_ref check_eq_expr(struct checker *c, struct expression *expr)
 	if (left.primitive == TYPE_UNKNOWN || right.primitive == TYPE_UNKNOWN) {
 		return primitive_type_ref(TYPE_BOOL);
 	}
+	if (left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_STRING_LITERAL) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if ((left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_C_STR) ||
+	    (right.primitive == TYPE_STRING_LITERAL && left.primitive == TYPE_C_STR)) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
 	if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
 		return primitive_type_ref(TYPE_BOOL);
 	}
@@ -3064,6 +3125,10 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			check_error(c, expr->line, expr->column,
 			            "string literals are not supported in const initializers");
 		}
+		if (expected && expected->primitive == TYPE_C_STR) {
+			expr->string_expression.is_c_str = true;
+			return primitive_type_ref(TYPE_C_STR);
+		}
 		struct type_ref st = struct_type_ref("Slice<u8,Static>");
 		lookup_type(c, st.struct_name);
 		return st;
@@ -3071,6 +3136,9 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 	case EXPR_INTEGER:
 		return primitive_type_ref(TYPE_INT_LITERAL);
 	case EXPR_BOOL:
+		if (expected && expected->primitive == TYPE_C_BOOL) {
+			return primitive_type_ref(TYPE_C_BOOL);
+		}
 		return primitive_type_ref(TYPE_BOOL);
 	case EXPR_UNARY: {
 		const char *op = expr->unary_expression.op;
@@ -3206,7 +3274,14 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 				expr->binary_expression.op_type = right;
 				return right;
 			}
-			if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
+			if (left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_STRING_LITERAL) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if ((left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_C_STR) ||
+	    (right.primitive == TYPE_STRING_LITERAL && left.primitive == TYPE_C_STR)) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
 				struct type_ref resolved =
 					int_expected ? *int_expected : primitive_type_ref(TYPE_I32);
 				resolve_int_literal_expr(lhs, resolved);
@@ -3947,7 +4022,8 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 	}
 
 	if (init_type->primitive == TYPE_INT_LITERAL) {
-		if (ann->primitive == TYPE_BOOL || ann->primitive == TYPE_STRUCT) {
+		if (ann->primitive == TYPE_BOOL || ann->primitive == TYPE_C_BOOL ||
+		    ann->primitive == TYPE_C_STR || ann->primitive == TYPE_STRUCT) {
 			check_error(c, init->line, init->column,
 			            "%s binding '%s' is annotated '%s' but its initializer is an integer",
 			            keyword, name, type_ref_name(ann));
@@ -3977,6 +4053,14 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 			            init->integer_expression.value, type_ref_name(ann), keyword, name);
 		}
 		return;
+	}
+	if (init_type->primitive == TYPE_STRING_LITERAL) {
+		if (ann->primitive == TYPE_C_STR) {
+			return;
+		}
+		check_error(c, init->line, init->column,
+		            "%s binding '%s' is annotated '%s' but its initializer is a string literal",
+		            keyword, name, type_ref_name(ann));
 	}
 
 	if (!type_ref__equal(ann, init_type)) {
@@ -4015,6 +4099,8 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		} else if (rt.primitive == TYPE_INT_LITERAL) {
 			/* An integer literal with no annotation is an i32. */
 			rt = primitive_type_ref(TYPE_I32);
+		} else if (rt.primitive == TYPE_STRING_LITERAL && c->func && c->func->import_c) {
+			rt = primitive_type_ref(TYPE_C_STR);
 		} else if (rt.primitive == TYPE_STRUCT && strchr(rt.struct_name, '<')) {
 			/* Record the inferred instantiation, so the emitter need
 			 * not work it out again. */

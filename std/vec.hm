@@ -14,6 +14,8 @@ export {
   Vec.clear,
   Vec.as_slice,
   Vec.as_mut_slice,
+  Vec.as_ptr,
+  Vec.as_const_ptr,
   Vec.free,
 }
 
@@ -169,6 +171,15 @@ struct Vec<T: Free, A: Allocator> : Linear {
   {
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     return unsafe MutSlice.from_raw_parts(p, self.len)
+  }
+
+  fn as_ptr(&!self) -> Ptr<T> {
+    return Ptr.from_raw(unsafe self.mem.as_raw())
+  }
+
+  fn as_const_ptr(&self) -> ConstPtr<T> {
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
+    return p.as_const()
   }
 
   fn free(v: Vec<T, A>) -> A {

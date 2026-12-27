@@ -538,6 +538,14 @@ static bool token_to_c_abi_type(struct token *token, enum primitive_type *out_ty
 		*out_type = TYPE_C_DOUBLE;
 		return true;
 	}
+	if (strcmp(token->value, "Bool") == 0) {
+		*out_type = TYPE_C_BOOL;
+		return true;
+	}
+	if (strcmp(token->value, "Str") == 0) {
+		*out_type = TYPE_C_STR;
+		return true;
+	}
 
 	return false;
 }

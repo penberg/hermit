@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot pass let binding 'x' as mutable borrow parameter 'value' of 'of'
+// CHECK: exit=1
+
+import unsafe
+
+fn main() {
+  let x: i32 = 1
+  let p = Ptr.of(x)
+  assert(!p.is_null())
+}

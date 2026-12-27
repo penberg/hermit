@@ -304,6 +304,8 @@ bool type_ref__is_primitive_eq(const struct type_ref *ty)
 	case TYPE_C_ULONGLONG:
 	case TYPE_C_SIZET:
 	case TYPE_C_PTRDIFFT:
+	case TYPE_C_BOOL:
+	case TYPE_C_STR:
 		return true;
 	default:
 		return false;

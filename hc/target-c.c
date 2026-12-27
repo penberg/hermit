@@ -1,6 +1,7 @@
 #include "hc.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -176,6 +177,11 @@ static const char *primitive_type_c_name(enum primitive_type type)
 	case TYPE_UNKNOWN:
 	case TYPE_INT_LITERAL:
 		error("primitive_type_c_name called with a checker-only type");
+	case TYPE_STRING_LITERAL:
+	case TYPE_C_STR:
+		return "hm__c_str";
+	case TYPE_C_BOOL:
+		return "_Bool";
 	case TYPE_BOOL:
 		return "int";
 	case TYPE_I8:
@@ -413,11 +419,34 @@ static struct type_ref unknown_type(void)
 
 static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx);
 
+static struct type_decl *module__find_ptr_type(struct module *mod, const char *intrinsic,
+                                               enum primitive_type elem_prim)
+{
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		if (strcmp(t->intrinsic, intrinsic) == 0 && t->nr_type_args == 1 &&
+		    t->type_args[0].primitive == elem_prim) {
+			return t;
+		}
+	}
+	return NULL;
+}
+
 static struct type_ref infer_method_call_return(struct expression *call_expr, struct emit_ctx *ctx)
 {
 	struct expression *callee = call_expr->call_expression.callee;
 	struct expression *recv = callee->field_access_expression.object;
 	const char *method_name = callee->field_access_expression.field_name;
+
+	if (recv->type == EXPR_FIELD_ACCESS &&
+	    recv->field_access_expression.object->type == EXPR_IDENT &&
+	    strcmp(recv->field_access_expression.object->ident_expression.name, "C") == 0 &&
+	    !ctx__lookup(ctx, "C") &&
+	    strcmp(recv->field_access_expression.field_name, "Str") == 0) {
+		struct type_ref out = {0};
+		out.primitive = TYPE_C_STR;
+		return out;
+	}
 
 	if (recv->type == EXPR_IDENT) {
 		/* Value symbols shadow type and effect names in expression position. */
@@ -451,6 +480,26 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 	}
 
 	struct type_ref recv_type = infer_type(recv, ctx);
+	if (recv_type.primitive == TYPE_C_STR) {
+		struct type_ref out = {0};
+		if (strcmp(method_name, "is_null") == 0 || strcmp(method_name, "eq") == 0) {
+			out.primitive = TYPE_BOOL;
+			return out;
+		}
+		if (strcmp(method_name, "as_ptr") == 0) {
+			struct type_decl *pt = module__find_ptr_type(ctx->mod, "constptr", TYPE_C_CHAR);
+			if (pt) {
+				out.primitive = TYPE_STRUCT;
+				snprintf(out.struct_name, sizeof(out.struct_name), "%s", pt->name);
+				return out;
+			}
+		}
+		if (strcmp(method_name, "to_raw") == 0) {
+			out.primitive = TYPE_STRUCT;
+			snprintf(out.struct_name, sizeof(out.struct_name), "ConstRawPtr");
+			return out;
+		}
+	}
 	if (recv_type.primitive != TYPE_STRUCT &&
 	    strcmp(method_name, "eq") == 0 && type_ref__is_primitive_eq(&recv_type)) {
 		struct type_ref out = {0};
@@ -480,12 +529,14 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		out.primitive = TYPE_BOOL;
 		return out;
 	case EXPR_STRING:
-		if (ctx->mod->slice_u8_type[0]) {
+		if (expr->string_expression.is_c_str) {
+			out.primitive = TYPE_C_STR;
+		} else if (ctx->mod->slice_u8_type[0]) {
 			out.primitive = TYPE_STRUCT;
 			snprintf(out.struct_name, sizeof(out.struct_name), "%s",
 			         ctx->mod->slice_u8_type);
 		} else {
-			out.primitive = TYPE_C_CHAR;
+			out.primitive = TYPE_C_STR;
 		}
 		return out;
 	case EXPR_IDENT: {
@@ -846,6 +897,24 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	struct expression *recv = callee->field_access_expression.object;
 	const char *method_name = callee->field_access_expression.field_name;
 
+	if (recv->type == EXPR_FIELD_ACCESS &&
+	    recv->field_access_expression.object->type == EXPR_IDENT &&
+	    strcmp(recv->field_access_expression.object->ident_expression.name, "C") == 0 &&
+	    !ctx__lookup(ctx, "C") &&
+	    strcmp(recv->field_access_expression.field_name, "Str") == 0) {
+		if (strcmp(method_name, "null") == 0) {
+			fprintf(out, "((hm__c_str)NULL)");
+			return;
+		}
+		if (strcmp(method_name, "from_ptr") == 0) {
+			fprintf(out, "((hm__c_str)(");
+			emit_expression(expr->call_expression.args[0], ctx, out);
+			fprintf(out, "))");
+			return;
+		}
+		error("unknown C.Str method: %s", method_name);
+	}
+
 	if (recv->type == EXPR_IDENT) {
 		/* Value symbols shadow type and effect names in expression position. */
 		struct symbol *sym = ctx__lookup(ctx, recv->ident_expression.name);
@@ -911,6 +980,26 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	}
 
 	struct type_ref recv_type = infer_type(recv, ctx);
+	if (recv_type.primitive == TYPE_C_STR) {
+		if (strcmp(method_name, "is_null") == 0) {
+			fprintf(out, "((");
+			emit_expression(recv, ctx, out);
+			fprintf(out, ") == NULL)");
+			return;
+		}
+		if (strcmp(method_name, "as_ptr") == 0) {
+			fprintf(out, "(");
+			emit_expression(recv, ctx, out);
+			fprintf(out, ")");
+			return;
+		}
+		if (strcmp(method_name, "to_raw") == 0) {
+			fprintf(out, "((const void *)(");
+			emit_expression(recv, ctx, out);
+			fprintf(out, "))");
+			return;
+		}
+	}
 	if (recv_type.primitive != TYPE_STRUCT &&
 	    strcmp(method_name, "eq") == 0 && type_ref__is_primitive_eq(&recv_type)) {
 		fprintf(out, "((");
@@ -1007,7 +1096,11 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		break;
 	}
 	case EXPR_STRING:
-		fprintf(out, "(hm__%s){ .ptr = (void *)\"", ctx->mod->slice_u8_type);
+		if (expr->string_expression.is_c_str) {
+			fprintf(out, "\"");
+		} else {
+			fprintf(out, "(hm__%s){ .ptr = (void *)\"", ctx->mod->slice_u8_type);
+		}
 		for (int i = 0; expr->string_expression.value[i]; i++) {
 			switch (expr->string_expression.value[i]) {
 			case '\n':
@@ -1030,7 +1123,11 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				break;
 			}
 		}
-		fprintf(out, "\", .len = %zuULL }", strlen(expr->string_expression.value));
+		if (expr->string_expression.is_c_str) {
+			fprintf(out, "\"");
+		} else {
+			fprintf(out, "\", .len = %zuULL }", strlen(expr->string_expression.value));
+		}
 		break;
 	case EXPR_INTEGER:
 		/* A value above the signed 64-bit range has no signed C type;
@@ -1742,6 +1839,8 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\treturn (void *)addr;\n");
 	} else if (strcmp(intr, "rawptr_copy") == 0) {
 		fprintf(out, "\tif (len > 0) {\n\t\tmemmove(dst, src, (size_t)len);\n\t}\n");
+	} else if (strcmp(intr, "rawptr_as_const") == 0) {
+		fprintf(out, "\treturn *self;\n");
 	} else if (strcmp(intr, "rawptr_is_null") == 0) {
 		fprintf(out, "\treturn *self == NULL;\n");
 	} else if (strcmp(intr, "rawptr_eq") == 0) {
@@ -1754,25 +1853,45 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\treturn ((const uint8_t *)(*self))[offset];\n");
 	} else if (strcmp(intr, "rawptr_write_u8") == 0) {
 		fprintf(out, "\t((uint8_t *)(*self))[offset] = value;\n");
+	} else if (strcmp(intr, "constrawptr_null") == 0) {
+		fprintf(out, "\treturn NULL;\n");
+	} else if (strcmp(intr, "constrawptr_from_raw") == 0) {
+		fprintf(out, "\treturn raw;\n");
+	} else if (strcmp(intr, "constrawptr_is_null") == 0) {
+		fprintf(out, "\treturn *self == NULL;\n");
+	} else if (strcmp(intr, "constrawptr_eq") == 0) {
+		fprintf(out, "\treturn (*self) == (*other);\n");
+	} else if (strcmp(intr, "constrawptr_addr") == 0) {
+		fprintf(out, "\treturn (uintptr_t)(*self);\n");
+	} else if (strcmp(intr, "constrawptr_add") == 0) {
+		fprintf(out, "\treturn offset == 0 ? *self : (const void *)((const uint8_t *)(*self) + offset);\n");
+	} else if (strcmp(intr, "constrawptr_read_u8") == 0) {
+		fprintf(out, "\treturn ((const uint8_t *)(*self))[offset];\n");
+	} else if (strcmp(intr, "constrawptr_cast_mut") == 0) {
+		fprintf(out, "\treturn (void *)(*self);\n");
 	} else if (strcmp(intr, "ptr_null") == 0) {
 		fprintf(out, "\treturn NULL;\n");
 	} else if (strcmp(intr, "ptr_from_raw") == 0) {
-		fprintf(out, "\treturn raw;\n");
+		fprintf(out, "\treturn (hm__%s)raw;\n", func->self_type);
+	} else if (strcmp(intr, "ptr_of") == 0) {
+		fprintf(out, "\treturn value;\n");
 	} else if (strcmp(intr, "ptr_to_raw") == 0) {
+		fprintf(out, "\treturn (void *)(*self);\n");
+	} else if (strcmp(intr, "ptr_as_const") == 0) {
 		fprintf(out, "\treturn *self;\n");
 	} else if (strcmp(intr, "ptr_is_null") == 0) {
 		fprintf(out, "\treturn *self == NULL;\n");
 	} else if (strcmp(intr, "ptr_eq") == 0) {
 		fprintf(out, "\treturn (*self) == (*other);\n");
-	} else if (strcmp(intr, "ptr_elem_size") == 0) {
+	} else if (strcmp(intr, "ptr_elem_size") == 0 || strcmp(intr, "constptr_elem_size") == 0) {
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\t(void)self;\n");
 		fprintf(out, "\treturn sizeof(%s);\n", elem);
-	} else if (strcmp(intr, "ptr_elem_align") == 0) {
+	} else if (strcmp(intr, "ptr_elem_align") == 0 || strcmp(intr, "constptr_elem_align") == 0) {
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\t(void)self;\n");
 		fprintf(out, "\treturn _Alignof(%s);\n", elem);
-	} else if (strcmp(intr, "ptr_read") == 0) {
+	} else if (strcmp(intr, "ptr_read") == 0 || strcmp(intr, "constptr_read") == 0) {
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\t%s value;\n", elem);
 		fprintf(out, "\tmemcpy(&value, (const uint8_t *)(*self) + index * sizeof(%s), sizeof(%s));\n",
@@ -1782,6 +1901,22 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\tmemcpy((uint8_t *)(*self) + index * sizeof(%s), &value, sizeof(%s));\n",
 		        elem, elem);
+	} else if (strcmp(intr, "constptr_null") == 0) {
+		fprintf(out, "\treturn NULL;\n");
+	} else if (strcmp(intr, "constptr_from_raw") == 0) {
+		fprintf(out, "\treturn (hm__%s)raw;\n", func->self_type);
+	} else if (strcmp(intr, "constptr_from_ptr") == 0) {
+		fprintf(out, "\treturn ptr;\n");
+	} else if (strcmp(intr, "constptr_of") == 0) {
+		fprintf(out, "\treturn value;\n");
+	} else if (strcmp(intr, "constptr_to_raw") == 0) {
+		fprintf(out, "\treturn (const void *)(*self);\n");
+	} else if (strcmp(intr, "constptr_is_null") == 0) {
+		fprintf(out, "\treturn *self == NULL;\n");
+	} else if (strcmp(intr, "constptr_eq") == 0) {
+		fprintf(out, "\treturn (*self) == (*other);\n");
+	} else if (strcmp(intr, "constptr_cast_mut") == 0) {
+		fprintf(out, "\treturn (%s)(*self);\n", type_ref_c_name(&func->return_type));
 	} else if (strcmp(intr, "derive_eq") == 0) {
 		struct type_decl *owner = module__lookup_type(mod, func->self_type);
 		if (!owner) {
@@ -2050,10 +2185,12 @@ static void emit_const_decl(const struct const_decl *cd, FILE *out)
 void emit_module(struct module *mod, FILE *out)
 {
 	fprintf(out, "#include <stdio.h>\n");
-	fprintf(out, "#include <stdlib.h>\n\n");
-	fprintf(out, "#include <stdint.h>\n\n");
-	fprintf(out, "#include <stddef.h>\n\n");
+	fprintf(out, "#include <stdlib.h>\n");
+	fprintf(out, "#include <stdbool.h>\n");
+	fprintf(out, "#include <stdint.h>\n");
+	fprintf(out, "#include <stddef.h>\n");
 	fprintf(out, "#include <string.h>\n\n");
+	fprintf(out, "typedef const char *hm__c_str;\n\n");
 	fprintf(out, "static void hermit_assert(int cond)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tif (!cond) {\n");
@@ -2062,14 +2199,56 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "\t}\n");
 	fprintf(out, "}\n\n");
 
+	/* Emit non-pointer type forward declarations first, then typed Ptr/ConstPtr
+	 * typedefs in dependency order so nested pointers like Ptr<Ptr<T>> resolve. */
+	bool *emitted_fwd = mod->nr_types > 0 ? calloc(mod->nr_types, sizeof(bool)) : NULL;
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
-		if (strcmp(t->intrinsic, "rawptr") == 0 || strcmp(t->intrinsic, "ptr") == 0) {
+		if (strcmp(t->intrinsic, "rawptr") == 0) {
 			fprintf(out, "typedef void *hm__%s;\n", t->name);
-		} else {
+			emitted_fwd[i] = true;
+		} else if (strcmp(t->intrinsic, "constrawptr") == 0) {
+			fprintf(out, "typedef const void *hm__%s;\n", t->name);
+			emitted_fwd[i] = true;
+		} else if (strcmp(t->intrinsic, "ptr") != 0 &&
+		           strcmp(t->intrinsic, "constptr") != 0) {
 			fprintf(out, "typedef struct hm__%s hm__%s;\n", t->name, t->name);
+			emitted_fwd[i] = true;
 		}
 	}
+	bool fwd_progress = true;
+	while (fwd_progress) {
+		fwd_progress = false;
+		for (int i = 0; i < mod->nr_types; i++) {
+			if (emitted_fwd[i]) {
+				continue;
+			}
+			struct type_decl *t = mod->types[i];
+			bool ready = true;
+			if (t->nr_type_args >= 1 && t->type_args[0].primitive == TYPE_STRUCT) {
+				for (int j = 0; j < mod->nr_types; j++) {
+					if (strcmp(mod->types[j]->name, t->type_args[0].struct_name) == 0) {
+						if (!emitted_fwd[j]) {
+							ready = false;
+						}
+						break;
+					}
+				}
+			}
+			if (!ready) {
+				continue;
+			}
+			const char *elem = type_ref_c_name(&t->type_args[0]);
+			if (strcmp(t->intrinsic, "ptr") == 0) {
+				fprintf(out, "typedef %s *hm__%s;\n", elem, t->name);
+			} else {
+				fprintf(out, "typedef const %s *hm__%s;\n", elem, t->name);
+			}
+			emitted_fwd[i] = true;
+			fwd_progress = true;
+		}
+	}
+	free(emitted_fwd);
 	if (mod->nr_types > 0) {
 		fprintf(out, "\n");
 	}

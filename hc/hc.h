@@ -59,6 +59,8 @@ enum primitive_type {
 	TYPE_C_PTRDIFFT,
 	TYPE_C_FLOAT,
 	TYPE_C_DOUBLE,
+	TYPE_C_BOOL,
+	TYPE_C_STR,
 	TYPE_STRUCT,
 	/* The return type of a function that declares none. Not nameable in source. */
 	TYPE_VOID,
@@ -66,6 +68,8 @@ enum primitive_type {
 	TYPE_UNKNOWN,
 	/* Checker only: an integer literal, which takes its type from context. */
 	TYPE_INT_LITERAL,
+	/* Checker only: a string literal, which unifies with C.Str or print(). */
+	TYPE_STRING_LITERAL,
 };
 
 struct type_ref {
@@ -140,6 +144,8 @@ struct ident_expression {
 
 struct string_expression {
 	char value[MAX_STRING_LEN];
+	/* Set by the checker when this literal unifies with `C.Str`. */
+	bool is_c_str;
 };
 
 struct integer_expression {

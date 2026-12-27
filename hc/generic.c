@@ -41,10 +41,13 @@ const char *type_ref__name(const struct type_ref *ty)
 	case TYPE_C_PTRDIFFT: return "C.PtrDiffT";
 	case TYPE_C_FLOAT: return "C.Float";
 	case TYPE_C_DOUBLE: return "C.Double";
+	case TYPE_C_BOOL: return "C.Bool";
+	case TYPE_C_STR: return "C.Str";
 	case TYPE_STRUCT: return ty->struct_name;
 	case TYPE_VOID: return "no value";
 	case TYPE_UNKNOWN: return "unknown";
 	case TYPE_INT_LITERAL: return "integer literal";
+	case TYPE_STRING_LITERAL: return "string literal";
 	}
 	return "unknown";
 }
