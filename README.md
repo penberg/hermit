@@ -55,6 +55,11 @@ hc -E hello.hm
 
 ## A Quick Tour
 
+> [!NOTE]
+> This tour is an overview, not the whole language. For the normative,
+> complete reference — universes, effects, generics, interfaces, and every
+> rule — see the [language specification](LANGUAGE.md).
+
 Hello, world (a source file is `name.hm`; a function that returns nothing declares no return type):
 
 ```
@@ -273,7 +278,13 @@ fn main() {
 failure, and `Vec.free(xs)` releases the buffer through the owned allocator
 and returns it.
 
-That's the whole language. See [the language specification](LANGUAGE.md) for the details.
+That's the whole language.
+
+## Documentation
+
+- [The Language Specification](LANGUAGE.md) — the normative reference for
+  the language: types and values, move semantics, modules, declarations,
+  generics, interfaces, effects, and the standard library.
 
 ## License
 
