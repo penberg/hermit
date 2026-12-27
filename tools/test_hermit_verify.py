@@ -298,6 +298,31 @@ fn push_and_read() {
 """)
         self.assertTrue(all(r.status == "proved" for r in ok), ok)
 
+    def test_string_literal_slice(self):
+        ok = self._verify_source("""
+struct Named {
+  tag: i32,
+  label: Slice<u8, Static>,
+}
+
+fn make_named(t: i32) -> n: Named
+  ensures n.tag == t
+  ensures n.label.len() == 5
+{
+  return Named { tag: t, label: "hello" }
+}
+
+fn non_empty_fallback(s: Slice<u8, Static>) -> out: Slice<u8, Static>
+  ensures out.len() >= 1
+{
+  if s.len() > 0 {
+    return s
+  }
+  return "."
+}
+""")
+        self.assertTrue(all(r.status == "proved" for r in ok), ok)
+
         bad = self._verify_source("""
 import std.alloc
 import std.vec

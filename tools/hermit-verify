@@ -786,6 +786,14 @@ class FunctionVerifier:
         if k == "bool":
             return ("true" if e["value"] else "false"), "bool", pc
         if k == "string":
+            sty = "Slice<u8,Static>"
+            if sty in self.index.types_by_name or "Slice" in self.index.types_by_name:
+                self.ensure_sort(sty)
+                sym = self.fresh("str", sty)
+                slen = len(e["value"].encode("utf-8"))
+                len_acc, _ = self._field_access_smt(sym, sty, "len")
+                pc = self.and_bool(pc, f"(= {len_acc} {smt_int(slen)})")
+                return sym, sty, pc
             return self.fresh("str", "Opaque"), "Opaque", pc
         if k == "ident":
             name = e["name"]
