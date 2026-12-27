@@ -1,0 +1,16 @@
+// RUN: %hc %s -o %t && ! %t 2>/dev/null
+
+import std.alloc
+import std.vec
+import std.process
+
+fn main() {
+  let proc = SystemProcess.new()
+  var empty: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  with proc: Process {
+    with a = &empty {
+      let _s = Process.run(a.as_slice(), "")
+    }
+  }
+  Vec.free(empty)
+}

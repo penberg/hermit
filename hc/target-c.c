@@ -385,12 +385,18 @@ static void emit_param_decl(const struct function_param *p, FILE *out)
 	}
 }
 
+static bool module_has_intrinsic_prefix(struct module *mod, const char *prefix);
+
 static void emit_function_signature(struct function_decl *func, struct module *mod, FILE *out)
 {
 	bool is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
 
 	if (is_main) {
-		fprintf(out, "int %s(void)", func->name);
+		if (module_has_intrinsic_prefix(mod, "host_process_")) {
+			fprintf(out, "int %s(int argc, char **argv)", func->name);
+		} else {
+			fprintf(out, "int %s(void)", func->name);
+		}
 		return;
 	}
 
@@ -2033,6 +2039,94 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\tint ok = access(p, F_OK) == 0;\n");
 		fprintf(out, "\tfree(p);\n");
 		fprintf(out, "\treturn ok;\n");
+	} else if (strcmp(intr, "host_process_arg_count") == 0) {
+		fprintf(out, "\treturn hermit_argc > 0 ? (size_t)hermit_argc : 0;\n");
+	} else if (strcmp(intr, "host_process_arg_ptr") == 0) {
+		fprintf(out, "\tif (hermit_argc <= 0 || index >= (size_t)hermit_argc) {\n");
+		fprintf(out, "\t\tfputs(\"Process.arg: index out of bounds\\n\", stderr);\n");
+		fprintf(out, "\t\texit(1);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\treturn (void *)hermit_argv[index];\n");
+	} else if (strcmp(intr, "host_process_arg_len") == 0) {
+		fprintf(out, "\tif (hermit_argc <= 0 || index >= (size_t)hermit_argc) {\n");
+		fprintf(out, "\t\tfputs(\"Process.arg: index out of bounds\\n\", stderr);\n");
+		fprintf(out, "\t\texit(1);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\treturn strlen(hermit_argv[index]);\n");
+	} else if (strcmp(intr, "host_process_env_ptr") == 0) {
+		fprintf(out, "\tif (name_len == 0) return NULL;\n");
+		fprintf(out, "\tchar *k = hermit_cstr(name, (size_t)name_len);\n");
+		fprintf(out, "\tif (!k) return NULL;\n");
+		fprintf(out, "\tconst char *v = getenv(k);\n");
+		fprintf(out, "\tfree(k);\n");
+		fprintf(out, "\treturn (void *)v;\n");
+	} else if (strcmp(intr, "host_process_env_len") == 0) {
+		fprintf(out, "\treturn val ? strlen((const char *)val) : 0;\n");
+	} else if (strcmp(intr, "host_process_run") == 0) {
+		if (!mod->slice_u8_type[0]) {
+			error("internal error: Slice<u8> not instantiated for host_process_run");
+		}
+		fprintf(out, "\tif (argv_len == 0) {\n");
+		fprintf(out, "\t\tfputs(\"Process.run: empty argument list\\n\", stderr);\n");
+		fprintf(out, "\t\texit(1);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tconst hm__%s *items = (const hm__%s *)argv_ptr;\n",
+		        mod->slice_u8_type, mod->slice_u8_type);
+		fprintf(out, "\tchar **cargv = calloc((size_t)argv_len + 1, sizeof(char *));\n");
+		fprintf(out, "\tif (!cargv) return 127;\n");
+		fprintf(out, "\tfor (size_t i = 0; i < (size_t)argv_len; i++) {\n");
+		fprintf(out, "\t\tcargv[i] = hermit_cstr(items[i].ptr, items[i].len);\n");
+		fprintf(out, "\t\tif (!cargv[i]) {\n");
+		fprintf(out, "\t\t\tfor (size_t j = 0; j < i; j++) free(cargv[j]);\n");
+		fprintf(out, "\t\t\tfree(cargv);\n");
+		fprintf(out, "\t\t\treturn 127;\n");
+		fprintf(out, "\t\t}\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tint fds[2];\n");
+		fprintf(out, "\tif (pipe(fds) < 0) {\n");
+		fprintf(out, "\t\tfor (size_t i = 0; i < (size_t)argv_len; i++) free(cargv[i]);\n");
+		fprintf(out, "\t\tfree(cargv);\n");
+		fprintf(out, "\t\treturn 127;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tfflush(NULL);\n");
+		fprintf(out, "\tpid_t pid = fork();\n");
+		fprintf(out, "\tif (pid < 0) {\n");
+		fprintf(out, "\t\tclose(fds[0]);\n");
+		fprintf(out, "\t\tclose(fds[1]);\n");
+		fprintf(out, "\t\tfor (size_t i = 0; i < (size_t)argv_len; i++) free(cargv[i]);\n");
+		fprintf(out, "\t\tfree(cargv);\n");
+		fprintf(out, "\t\treturn 127;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tif (pid == 0) {\n");
+		fprintf(out, "\t\tclose(fds[1]);\n");
+		fprintf(out, "\t\tif (dup2(fds[0], STDIN_FILENO) < 0) _exit(127);\n");
+		fprintf(out, "\t\tclose(fds[0]);\n");
+		fprintf(out, "\t\texecvp(cargv[0], cargv);\n");
+		fprintf(out, "\t\t_exit(127);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tclose(fds[0]);\n");
+		fprintf(out, "\tvoid (*old_pipe)(int) = signal(SIGPIPE, SIG_IGN);\n");
+		fprintf(out, "\tsize_t off = 0;\n");
+		fprintf(out, "\twhile (off < (size_t)input_len) {\n");
+		fprintf(out, "\t\tssize_t w = write(fds[1], (const uint8_t *)input_ptr + off, (size_t)input_len - off);\n");
+		fprintf(out, "\t\tif (w < 0) {\n");
+		fprintf(out, "\t\t\tif (errno == EINTR) continue;\n");
+		fprintf(out, "\t\t\tbreak;\n");
+		fprintf(out, "\t\t}\n");
+		fprintf(out, "\t\toff += (size_t)w;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tclose(fds[1]);\n");
+		fprintf(out, "\tsignal(SIGPIPE, old_pipe);\n");
+		fprintf(out, "\tfor (size_t i = 0; i < (size_t)argv_len; i++) free(cargv[i]);\n");
+		fprintf(out, "\tfree(cargv);\n");
+		fprintf(out, "\tint status = 0;\n");
+		fprintf(out, "\tpid_t waited;\n");
+		fprintf(out, "\tdo { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);\n");
+		fprintf(out, "\tif (waited < 0) return -1;\n");
+		fprintf(out, "\treturn WIFEXITED(status) ? (int32_t)WEXITSTATUS(status) : -1;\n");
+	} else if (strcmp(intr, "host_process_exit") == 0) {
+		fprintf(out, "\tfflush(NULL);\n");
+		fprintf(out, "\texit((int)code);\n");
 	} else {
 		error("unknown compiler intrinsic '%s'", intr);
 	}
@@ -2052,6 +2146,10 @@ static void emit_function(struct function_decl *func, struct module *mod,
 
 	struct emit_ctx ctx = { .mod = mod, .bitcasts = bitcasts, .nr_locals = 0, .next_local_id = 0 };
 	ctx.is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
+	if (ctx.is_main && module_has_intrinsic_prefix(mod, "host_process_")) {
+		fprintf(out, "\thermit_argc = argc;\n");
+		fprintf(out, "\thermit_argv = argv;\n");
+	}
 	if (func->has_self) {
 		struct type_ref self_type = {0};
 		self_type.primitive = TYPE_STRUCT;
@@ -2302,16 +2400,24 @@ void emit_module(struct module *mod, FILE *out)
 {
 	current_emit_mod = mod;
 	bool needs_host_fs = module_has_intrinsic_prefix(mod, "host_fs_");
+	bool needs_host_process = module_has_intrinsic_prefix(mod, "host_process_");
 	fprintf(out, "#include <stdio.h>\n");
 	fprintf(out, "#include <stdlib.h>\n");
 	fprintf(out, "#include <stdbool.h>\n");
 	fprintf(out, "#include <stdint.h>\n");
 	fprintf(out, "#include <stddef.h>\n");
 	fprintf(out, "#include <string.h>\n");
-	if (needs_host_fs) {
+	if (needs_host_fs || needs_host_process) {
 		fprintf(out, "#include <errno.h>\n");
-		fprintf(out, "#include <fcntl.h>\n");
 		fprintf(out, "#include <unistd.h>\n");
+	}
+	if (needs_host_fs) {
+		fprintf(out, "#include <fcntl.h>\n");
+	}
+	if (needs_host_process) {
+		fprintf(out, "#include <signal.h>\n");
+		fprintf(out, "#include <sys/types.h>\n");
+		fprintf(out, "#include <sys/wait.h>\n");
 	}
 	for (int i = 0; i < mod->nr_c_headers; i++) {
 		const struct c_header_import *h = &mod->c_headers[i];
@@ -2324,6 +2430,10 @@ void emit_module(struct module *mod, FILE *out)
 		}
 	}
 	fprintf(out, "\ntypedef const char *hm__c_str;\n\n");
+	if (needs_host_process) {
+		fprintf(out, "static int hermit_argc;\n");
+		fprintf(out, "static char **hermit_argv;\n\n");
+	}
 	fprintf(out, "static void hermit_assert(int cond)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tif (!cond) {\n");
@@ -2341,6 +2451,8 @@ void emit_module(struct module *mod, FILE *out)
 		fprintf(out, "\tdefault:\n\t\treturn -4;\n");
 		fprintf(out, "\t}\n");
 		fprintf(out, "}\n\n");
+	}
+	if (needs_host_fs || needs_host_process) {
 		fprintf(out, "static char *hermit_cstr(const void *ptr, size_t len)\n");
 		fprintf(out, "{\n");
 		fprintf(out, "\tif (len > 0 && (!ptr || memchr(ptr, '\\0', len) != NULL)) {\n");
