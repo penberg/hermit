@@ -160,11 +160,11 @@ class TestCommitDiffValidation(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertIn("no functional change", errs[0].lower())
 
-    def test_nfc_refactor_subject_mixing_spec_fails(self) -> None:
+    def test_nfc_refactor_subject_mixing_language_fails(self) -> None:
         errs = make_pull.validate_commit_diff(
             "hc: Refactor effect lowering",
             "Split lowering into two functions.\n\nVerified: make test.",
-            ["hc/target-c.c", "SPEC.md"],
+            ["hc/target-c.c", "LANGUAGE.md"],
         )
         self.assertEqual(len(errs), 1)
 
@@ -180,7 +180,7 @@ class TestCommitDiffValidation(unittest.TestCase):
         errs = make_pull.validate_commit_diff(
             "hc: Remove built-in Stdio effect",
             "Remove Stdio effect.\n\nVerified: make check.",
-            ["hc/check.c", "SPEC.md", "testing/conformance/effect/pass.hm"],
+            ["hc/check.c", "LANGUAGE.md", "testing/conformance/effect/pass.hm"],
         )
         self.assertEqual(errs, [])
 

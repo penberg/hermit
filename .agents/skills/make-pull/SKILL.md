@@ -35,7 +35,7 @@ Before staging anything, divide the diff into an ordered commit series:
 1. **Cleanups and refactorings first (no functional changes).**
    - Put renames, helper extractions, formatting, or structural
      reorganizations in their own preparatory commits.
-   - Do not mix behavioral changes, `SPEC.md` changes, or conformance
+   - Do not mix behavioral changes, `LANGUAGE.md` changes, or conformance
      test expectation changes into a refactoring commit.
    - Explicitly write `No functional change.` in the commit body.
 2. **One independent logical change per commit.**

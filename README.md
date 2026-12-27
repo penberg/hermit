@@ -273,7 +273,7 @@ fn main() {
 failure, and `Vec.free(xs)` releases the buffer through the owned allocator
 and returns it.
 
-That's the whole language. See [the language specification](SPEC.md) for the details.
+That's the whole language. See [the language specification](LANGUAGE.md) for the details.
 
 ## License
 
