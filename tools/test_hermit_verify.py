@@ -336,6 +336,100 @@ fn f() -> r: i32
         self.assertEqual(self._statuses(src % 0)["f"], "failed")
         self.assertEqual(self._statuses(src % 5)["f"], "proved")
 
+    def test_with_mut_borrow_written_back_on_return_break_continue(self):
+        prelude = """
+struct B { v: i32 }
+
+fn set(b: &!B)
+  ensures b.v == 5
+{
+  b.v = 5
+}
+"""
+        ret = prelude + """
+fn g(b: &!B)
+  ensures b.v == %s
+{
+  with m = &!b {
+    set(m)
+    return
+  }
+}
+"""
+        self.assertEqual(self._statuses(ret % "old(b.v)")["g"], "failed")
+        self.assertEqual(self._statuses(ret % "5")["g"], "proved")
+
+        brk = prelude + """
+fn f() -> r: i32
+  ensures r == %d
+{
+  var b = B { v: 0 }
+  while true {
+    with m = &!b {
+      set(m)
+      break
+    }
+  }
+  return b.v
+}
+"""
+        self.assertEqual(self._statuses(brk % 0)["f"], "failed")
+        self.assertEqual(self._statuses(brk % 5)["f"], "proved")
+
+        cont = self._verify_source("""
+struct B { v: i32 }
+
+fn f() {
+  var b = B { v: 0 }
+  var i = 0
+  while i < 1
+    invariant b.v == 0
+  {
+    i = i + 1
+    with m = &!b {
+      m.v = 5
+      continue
+    }
+  }
+}
+""")
+        failed = [o.message for o in cont[0].obligations if o.status == "failed"]
+        self.assertEqual(len(failed), 1, cont)
+        self.assertIn("preserved at continue", failed[0])
+
+    def test_handler_havoced_when_break_leaves_with(self):
+        res = self._statuses("""
+effect Log {
+  fn put(x: i32)
+}
+
+struct H {
+  n: i32,
+
+  fn put(&!self, x: i32)
+    ensures self.n == x
+  {
+    self.n = x
+  }
+}
+
+fn f() -> r: i32
+  ensures r == 0
+{
+  var h = H { n: 0 }
+  while true
+    invariant h.n == 0
+  {
+    with h: Log {
+      Log.put(5)
+      break
+    }
+  }
+  return h.n
+}
+""")
+        self.assertEqual(res["f"], "failed")
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"

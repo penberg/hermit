@@ -484,6 +484,10 @@ class FunctionVerifier:
         self.obligations: list[ObligationResult] = []
         self.old_env: dict[str, tuple[str, str]] = {}
         self.loop_stack: list[dict[str, Any]] = []
+        # Scopes that are open at the current statement, innermost last.
+        # A `return`, `break` or `continue` leaves them without reaching
+        # their end, so `_unwind` replays what each one does on exit.
+        self.frames: list[dict[str, Any]] = []
 
         # Base uninterpreted sorts & pointer axioms.
         self._init_preamble()
@@ -1448,6 +1452,48 @@ class FunctionVerifier:
                 merged[k] = (j, ty)
         return merged, self.or_bool(pc_t, pc_e)
 
+    def _exit_frame(self, frame: dict[str, Any], env: dict[str, tuple[str, str]], pc: str) -> str:
+        """Apply to `env` what leaving the scope `frame` does. Returns the new pc."""
+        if frame["kind"] == "with":
+            alias_vals = {
+                bname: env[bname][0] for bname, _, _ in frame["mut_targets"] if bname in env
+            }
+            # The borrow names go out of scope; an outer binding of the same
+            # name becomes visible again.
+            for name, saved in frame["saved"].items():
+                if saved is None:
+                    env.pop(name, None)
+                else:
+                    env[name] = saved
+            # Write the mutable borrows back into their target lvalues.
+            for bname, root, chain in frame["mut_targets"]:
+                if bname in alias_vals and root in env:
+                    root_s, root_ty = env[root]
+                    updated = self._update_field_chain(root_s, root_ty, chain, alias_vals[bname])
+                    sym = self.fresh(f"{root}_post_borrow", root_ty)
+                    self.z3.send(f"(assert (= {sym} {updated}))")
+                    env[root] = (sym, root_ty)
+            # The handlers may have been mutated by any operation call.
+            for bname in frame["handlers"]:
+                if bname in env:
+                    _, bty = env[bname]
+                    fresh_h = self.fresh(f"{bname}_post_with", bty)
+                    pc = self.assume_type_constraints(fresh_h, bty, pc, assume_inv=True)
+                    env[bname] = (fresh_h, bty)
+        return pc
+
+    def _unwind(
+        self,
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        depth: int,
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        """The state after leaving every scope opened since `self.frames[depth]`."""
+        out = dict(env)
+        for frame in reversed(self.frames[depth:]):
+            pc = self._exit_frame(frame, out, pc)
+        return out, pc
+
     def _check_exit_contracts(
         self,
         ret_val: tuple[str, str] | None,
@@ -1539,7 +1585,8 @@ class FunctionVerifier:
                     rsym = self.fresh("ret", final_rty)
                     self.z3.send(f"(assert (= {rsym} {val_s}))")
                     ret_val = (rsym, final_rty)
-                self._check_exit_contracts(ret_val, env, pc, s["line"], s["column"])
+                exit_env, exit_pc = self._unwind(env, pc, 0)
+                self._check_exit_contracts(ret_val, exit_env, exit_pc, s["line"], s["column"])
                 pc = "false"
             elif k == "if":
                 cond_s, _, pc = self.encode_expr(s["condition"], env, pc, True, "bool", mutate_env=True)
@@ -1553,17 +1600,20 @@ class FunctionVerifier:
             elif k == "continue":
                 if self.loop_stack:
                     linfo = self.loop_stack[-1]
+                    exit_env, pc = self._unwind(env, pc, linfo["depth"])
                     for inv in linfo["invariants"]:
-                        inv_smt, _, pc = self.encode_expr(inv, env, pc, check_obligations=False)
+                        inv_smt, _, pc = self.encode_expr(inv, exit_env, pc, check_obligations=False)
                         pc = self.check_assert(
-                            inv_smt, pc, env,
+                            inv_smt, pc, exit_env,
                             f"loop invariant `{format_expr(inv)}` preserved at continue",
                             s["line"], s["column"],
                         )
                 pc = "false"
             elif k == "break":
                 if self.loop_stack:
-                    self.loop_stack[-1]["breaks"].append((pc, dict(env)))
+                    linfo = self.loop_stack[-1]
+                    exit_env, exit_pc = self._unwind(env, pc, linfo["depth"])
+                    linfo["breaks"].append((exit_pc, exit_env))
                 pc = "false"
             elif k == "match":
                 env, pc = self._walk_match(s, env, pc)
@@ -1584,28 +1634,16 @@ class FunctionVerifier:
                         lv = self._extract_lvalue_chain(bb["target"])
                         if lv is not None and lv[0] in env:
                             mut_targets.append((bname, lv[0], lv[1]))
-                post_env, pc = self.walk_block(s["body"], with_env, pc)
-                # Propagate mutations of outer bindings made inside the block.
-                for k_out in list(env.keys()):
-                    if k_out in post_env and all(k_out != b["name"] for b in borrows):
-                        env[k_out] = post_env[k_out]
-                # Write back any mutated `with` borrows into their target lvalues.
-                for bname, root, chain in mut_targets:
-                    if bname in post_env and root in env:
-                        new_val, _ = post_env[bname]
-                        root_s, root_ty = env[root]
-                        updated = self._update_field_chain(root_s, root_ty, chain, new_val)
-                        sym = self.fresh(f"{root}_post_borrow", root_ty)
-                        self.z3.send(f"(assert (= {sym} {updated}))")
-                        env[root] = (sym, root_ty)
-                # Conservatively havoc any handlers on exit.
-                for h in s["handlers"]:
-                    bname = h["binding"]
-                    if bname in env:
-                        _, bty = env[bname]
-                        fresh_h = self.fresh(f"{bname}_post_with", bty)
-                        pc = self.assume_type_constraints(fresh_h, bty, pc, assume_inv=True)
-                        env[bname] = (fresh_h, bty)
+                frame = {
+                    "kind": "with",
+                    "saved": {bb["name"]: env.get(bb["name"]) for bb in borrows},
+                    "mut_targets": mut_targets,
+                    "handlers": [h["binding"] for h in s["handlers"]],
+                }
+                self.frames.append(frame)
+                env, pc = self.walk_block(s["body"], with_env, pc)
+                self.frames.pop()
+                pc = self._exit_frame(frame, env, pc)
 
         # Restore outer scope: drop locals created in this block and restore shadowed outer bindings.
         out_env: dict[str, tuple[str, str]] = {}
@@ -1651,7 +1689,7 @@ class FunctionVerifier:
         cond_s, _, loop_pc = self.encode_expr(s["condition"], loop_env, loop_pc, True, "bool")
 
         # 4. Verify the loop body preserves invariants.
-        linfo: dict[str, Any] = {"invariants": invs, "breaks": []}
+        linfo: dict[str, Any] = {"invariants": invs, "breaks": [], "depth": len(self.frames)}
         self.loop_stack.append(linfo)
         body_env, body_pc = self.walk_block(s["body"], dict(loop_env), self.and_bool(loop_pc, cond_s))
         self.loop_stack.pop()
