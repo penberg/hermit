@@ -32,6 +32,10 @@ struct parser {
 	/* Whether the function being parsed declares a return type, which
 	 * decides whether its `return` statements take an expression. */
 	bool fn_returns_value;
+	/* Enclosing struct/enum identity name for `Self`, or NULL outside one. */
+	const char *self_type;
+	/* True while parsing an `interface` declaration, where `Self` stays symbolic. */
+	bool in_interface;
 };
 
 static void parse_error(struct parser *parser, struct token *token, const char *msg)
@@ -399,7 +403,8 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "with") == 0 ||
 	       strcmp(name, "as") == 0 ||
 	       strcmp(name, "true") == 0 ||
-	       strcmp(name, "false") == 0;
+	       strcmp(name, "false") == 0 ||
+	       strcmp(name, "Self") == 0;
 }
 
 static bool token_to_primitive_type(struct token *token, enum primitive_type *out_type)
@@ -736,6 +741,23 @@ static struct type_ref parse_type(struct parser *parser, bool allow_args)
 		}
 		out.primitive = prim;
 		return out;
+	}
+	if (token.type == TOKEN_IDENT && strcmp(token.value, "Self") == 0) {
+		struct token open;
+		if (parser_peek(parser, &open) && token_is_op(&open, "<")) {
+			parse_error(parser, &open, "'Self' takes no type arguments");
+		}
+		if (parser->in_interface) {
+			out.primitive = TYPE_STRUCT;
+			snprintf(out.struct_name, sizeof(out.struct_name), "Self");
+			return out;
+		}
+		if (parser->self_type && parser->self_type[0]) {
+			out.primitive = TYPE_STRUCT;
+			snprintf(out.struct_name, sizeof(out.struct_name), "%s", parser->self_type);
+			return out;
+		}
+		parse_error(parser, &token, "'Self' can only be used inside a struct, enum, or interface");
 	}
 	if (token.type == TOKEN_IDENT && !is_reserved_ident(token.value)) {
 		struct token open;
@@ -1979,6 +2001,61 @@ static bool parse_optional_intrinsic(struct parser *parser, char *out, size_t si
 	return true;
 }
 
+static void parse_param_list(struct parser *parser, struct function_decl *func)
+{
+	while (1) {
+		struct token param;
+		if (!parser_next(parser, &param) || param.type != TOKEN_IDENT) {
+			parse_error(parser, &param, "expected parameter name");
+		}
+		if (is_reserved_ident(param.value)) {
+			parse_error(parser, &param, "invalid parameter name");
+		}
+		if (func->nr_params >= MAX_ARGS) {
+			parse_error(parser, &param, "too many parameters");
+		}
+		strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
+		func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
+		func->params[func->nr_params].line = param.line;
+		func->params[func->nr_params].column = param.column;
+
+		struct token colon;
+		if (!parser_next(parser, &colon)) {
+			parse_error(parser, NULL, "expected ':' after parameter name");
+		}
+		if (!token_is_op(&colon, ":")) {
+			parse_error(parser, &colon, "expected ':' after parameter name");
+		}
+		bool is_borrow = false;
+		bool is_mut = false;
+		struct token peek;
+		if (parser_peek(parser, &peek) && token_is_op(&peek, "&")) {
+			parser_next(parser, &peek);
+			is_borrow = true;
+			struct token maybe_bang;
+			if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
+				parser_next(parser, &maybe_bang);
+				is_mut = true;
+			}
+		}
+		func->params[func->nr_params].is_borrow = is_borrow;
+		func->params[func->nr_params].is_mut = is_mut;
+		func->params[func->nr_params].type = parse_type_annotation(parser);
+		func->nr_params++;
+
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',' or ')'");
+		}
+		if (token_is_op(&sep, ")")) {
+			return;
+		}
+		if (!token_is_op(&sep, ",")) {
+			parse_error(parser, &sep, "expected ',' or ')'");
+		}
+	}
+}
+
 static struct function_decl *parse_function(struct parser *parser)
 {
 	struct function_decl *func = function_decl__new();
@@ -2012,47 +2089,10 @@ static struct function_decl *parse_function(struct parser *parser)
 	if (!parser_peek(parser, &token)) {
 		parse_error(parser, NULL, "expected ')' or parameter");
 	}
-	if (!token_is_op(&token, ")")) {
-		while (1) {
-			struct token param;
-			if (!parser_next(parser, &param) || param.type != TOKEN_IDENT) {
-				parse_error(parser, &param, "expected parameter name");
-			}
-			if (is_reserved_ident(param.value)) {
-				parse_error(parser, &param, "invalid parameter name");
-			}
-			if (func->nr_params >= MAX_ARGS) {
-				parse_error(parser, &param, "too many parameters");
-			}
-			strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
-			func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
-			func->params[func->nr_params].line = param.line;
-			func->params[func->nr_params].column = param.column;
-			{
-				struct token colon;
-				if (!parser_next(parser, &colon)) {
-					parse_error(parser, NULL, "expected ':' after parameter name");
-				}
-				if (!token_is_op(&colon, ":")) {
-					parse_error(parser, &colon, "expected ':' after parameter name");
-				}
-				func->params[func->nr_params].type = parse_type_annotation(parser);
-			}
-
-			func->nr_params++;
-
-			if (!parser_next(parser, &token)) {
-				parse_error(parser, NULL, "expected ',' or ')'");
-			}
-			if (token_is_op(&token, ")")) {
-				break;
-			}
-			if (!token_is_op(&token, ",")) {
-				parse_error(parser, &token, "expected ',' or ')'");
-			}
-		}
-	} else {
+	if (token_is_op(&token, ")")) {
 		parser_next(parser, &token);
+	} else {
+		parse_param_list(parser, func);
 	}
 
 	if (strcmp(func->name, "main") == 0 && func->nr_params > 0) {
@@ -2094,47 +2134,6 @@ static struct function_decl *parse_function(struct parser *parser)
 	parser->fn_returns_value = func->return_type.primitive != TYPE_VOID;
 	func->body = parse_block(parser);
 	return func;
-}
-
-static void parse_param_list(struct parser *parser, struct function_decl *func)
-{
-	while (1) {
-		struct token param;
-		if (!parser_next(parser, &param) || param.type != TOKEN_IDENT) {
-			parse_error(parser, &param, "expected parameter name");
-		}
-		if (is_reserved_ident(param.value)) {
-			parse_error(parser, &param, "invalid parameter name");
-		}
-		if (func->nr_params >= MAX_ARGS) {
-			parse_error(parser, &param, "too many parameters");
-		}
-		strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
-		func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
-		func->params[func->nr_params].line = param.line;
-		func->params[func->nr_params].column = param.column;
-
-		struct token colon;
-		if (!parser_next(parser, &colon)) {
-			parse_error(parser, NULL, "expected ':' after parameter name");
-		}
-		if (!token_is_op(&colon, ":")) {
-			parse_error(parser, &colon, "expected ':' after parameter name");
-		}
-		func->params[func->nr_params].type = parse_type_annotation(parser);
-		func->nr_params++;
-
-		struct token sep;
-		if (!parser_next(parser, &sep)) {
-			parse_error(parser, NULL, "expected ',' or ')'");
-		}
-		if (token_is_op(&sep, ")")) {
-			return;
-		}
-		if (!token_is_op(&sep, ",")) {
-			parse_error(parser, &sep, "expected ',' or ')'");
-		}
-	}
 }
 
 static struct function_decl *parse_method(struct parser *parser, const char *type_name)
@@ -2383,6 +2382,8 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		parse_error(parser, &open, "expected '{' after interface name");
 	}
 
+	parser->in_interface = true;
+
 	while (1) {
 		struct token tok;
 		if (!parser_next(parser, &tok) || tok.type == TOKEN_EOF) {
@@ -2490,13 +2491,15 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		iface->methods[iface->nr_methods++] = m;
 	}
 
+	parser->in_interface = false;
+
 	if (iface->nr_methods == 0) {
 		parse_error(parser, &name, "interface must declare at least one method");
 	}
 	return iface;
 }
 
-static void parse_universe_annotation(struct parser *parser, struct type_decl *t)
+static void parse_type_conformance(struct parser *parser, struct type_decl *t)
 {
 	struct token peek;
 	if (!parser_peek(parser, &peek) || !token_is_op(&peek, ":")) {
@@ -2504,20 +2507,106 @@ static void parse_universe_annotation(struct parser *parser, struct type_decl *t
 	}
 	parser_next(parser, &peek);
 
-	struct token kind;
-	if (!parser_next(parser, &kind) || kind.type != TOKEN_IDENT) {
-		parse_error(parser, &kind, "expected 'Free', 'Affine', or 'Linear' after ':'");
+	while (1) {
+		struct token item;
+		enum primitive_type prim;
+		if (!parser_next(parser, &item) || item.type != TOKEN_IDENT ||
+		    is_reserved_ident(item.value)) {
+			parse_error(parser, &item,
+			            "expected 'Free', 'Affine', 'Linear', or interface name after ':'");
+		}
+		if (token_to_primitive_type(&item, &prim) || strcmp(item.value, "C") == 0) {
+			parse_error(parser, &item, "a built-in type cannot be used in a ':' clause");
+		}
+		if (strcmp(item.value, "Free") == 0 ||
+		    strcmp(item.value, "Affine") == 0 ||
+		    strcmp(item.value, "Linear") == 0) {
+			if (t->universe_explicit) {
+				parse_error(parser, &item, "duplicate universe annotation on type");
+			}
+			if (strcmp(item.value, "Free") == 0) {
+				t->universe = UNIV_FREE;
+			} else if (strcmp(item.value, "Affine") == 0) {
+				t->universe = UNIV_AFFINE;
+			} else {
+				t->universe = UNIV_LINEAR;
+			}
+			t->universe_explicit = true;
+		} else {
+			for (int i = 0; i < t->nr_interfaces; i++) {
+				if (strcmp(t->interfaces[i], item.value) == 0) {
+					parse_error(parser, &item, "duplicate interface in ':' clause");
+				}
+			}
+			if (t->nr_interfaces >= MAX_INTERFACE_BOUNDS) {
+				parse_error(parser, &item, "too many interfaces in ':' clause");
+			}
+			strcpy(t->interfaces[t->nr_interfaces], item.value);
+			t->interface_lines[t->nr_interfaces] = item.line;
+			t->interface_columns[t->nr_interfaces] = item.column;
+			t->nr_interfaces++;
+		}
+		if (!parser_peek(parser, &peek) || !token_is_op(&peek, "+")) {
+			break;
+		}
+		parser_next(parser, &peek);
 	}
-	if (strcmp(kind.value, "Free") == 0) {
-		t->universe = UNIV_FREE;
-	} else if (strcmp(kind.value, "Affine") == 0) {
-		t->universe = UNIV_AFFINE;
-	} else if (strcmp(kind.value, "Linear") == 0) {
-		t->universe = UNIV_LINEAR;
-	} else {
-		parse_error(parser, &kind, "expected 'Free', 'Affine', or 'Linear' after ':'");
+}
+
+static void attach_synthesized_eq(struct parser *parser, struct token *at,
+                                  struct type_decl *t, const char *self_name)
+{
+	int eq_idx = -1;
+	for (int i = 0; i < t->nr_interfaces; i++) {
+		if (strcmp(t->interfaces[i], "Eq") == 0) {
+			eq_idx = i;
+			break;
+		}
 	}
-	t->universe_explicit = true;
+	if (eq_idx < 0) {
+		return;
+	}
+	/* If the type defines a manual `eq` method, verify it against `Eq`
+	 * rather than synthesizing a structural implementation. */
+	for (int i = 0; i < t->nr_methods; i++) {
+		if (strcmp(t->methods[i]->name, "eq") == 0) {
+			return;
+		}
+	}
+	if (t->kind == TYPE_KIND_ENUM) {
+		for (int i = 0; i < t->nr_variants; i++) {
+			if (strcmp(t->variants[i].name, "eq") == 0) {
+				parse_error(parser, at,
+				            "synthesized method 'eq' collides with variant name in enum");
+			}
+		}
+	}
+	if (t->nr_methods >= MAX_METHODS) {
+		parse_error(parser, at, "too many methods in type");
+	}
+	t->derives_eq = true;
+	t->derives_eq_line = t->interface_lines[eq_idx];
+	t->derives_eq_column = t->interface_columns[eq_idx];
+
+	struct function_decl *eq = function_decl__new();
+	snprintf(eq->name, sizeof(eq->name), "eq");
+	snprintf(eq->self_type, sizeof(eq->self_type), "%s", self_name);
+	eq->has_self = true;
+	eq->self_mut = false;
+	eq->nr_params = 1;
+	snprintf(eq->params[0].name, sizeof(eq->params[0].name), "other");
+	eq->params[0].type.primitive = TYPE_STRUCT;
+	snprintf(eq->params[0].type.struct_name, sizeof(eq->params[0].type.struct_name),
+	         "%s", self_name);
+	eq->params[0].is_borrow = true;
+	eq->params[0].is_mut = false;
+	eq->params[0].line = t->derives_eq_line;
+	eq->params[0].column = t->derives_eq_column;
+	eq->return_type.primitive = TYPE_BOOL;
+	snprintf(eq->intrinsic, sizeof(eq->intrinsic), "derive_eq");
+	eq->line = t->derives_eq_line;
+	eq->column = t->derives_eq_column;
+	t->methods[t->nr_methods++] = eq;
 }
 
 static struct type_decl *parse_struct_decl(struct parser *parser)
@@ -2545,7 +2634,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	identity_name(parser, &name, self_name, sizeof(self_name), t->name,
 	              t->type_params, t->nr_type_params);
 
-	parse_universe_annotation(parser, t);
+	parse_type_conformance(parser, t);
 	parse_optional_intrinsic(parser, t->intrinsic, sizeof(t->intrinsic));
 
 	struct token open;
@@ -2555,6 +2644,8 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 
 	struct variant_decl *body = &t->variants[0];
 	bool fields_done = false;
+	const char *saved_self = parser->self_type;
+	parser->self_type = self_name;
 
 	while (1) {
 		struct token tok;
@@ -2635,6 +2726,8 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 		parse_error(parser, &sep, "expected ',' or '}'");
 	}
 
+	parser->self_type = saved_self;
+	attach_synthesized_eq(parser, &name, t, self_name);
 	return t;
 }
 
@@ -2660,7 +2753,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	identity_name(parser, &name, self_name, sizeof(self_name), t->name,
 	              t->type_params, t->nr_type_params);
 
-	parse_universe_annotation(parser, t);
+	parse_type_conformance(parser, t);
 	parse_optional_intrinsic(parser, t->intrinsic, sizeof(t->intrinsic));
 
 	struct token open;
@@ -2669,6 +2762,8 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	}
 
 	bool variants_done = false;
+	const char *saved_self = parser->self_type;
+	parser->self_type = self_name;
 
 	while (1) {
 		struct token tok;
@@ -2812,9 +2907,11 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 		parser_next(parser, &sep);
 	}
 
+	parser->self_type = saved_self;
 	if (t->nr_variants == 0) {
 		parse_error(parser, &name, "enum must declare at least one variant");
 	}
+	attach_synthesized_eq(parser, &name, t, self_name);
 
 	return t;
 }

@@ -92,7 +92,7 @@ A _moving_ type is an `Affine` or `Linear` type. A value of moving type has one 
 - `let x = e` — moves the value of `e` into `x`.
 - `var x = e` — moves the value of `e` into `x`.
 - `return e` — moves the value of `e` out of the function.
-- A function call `f(e₁, ..., eₙ)` — for each parameter slot of moving type, moves the corresponding argument into the slot.
+- A function call `f(e₁, ..., eₙ)` — for each by-value parameter slot of moving type, moves the corresponding argument into the slot. A borrowed parameter (`&T` or `&!T`) borrows its argument without consuming it.
 - A struct literal or enum constructor — moves each field initializer of moving type into the new value.
 - `match e { ... }` — destructures `e`; each payload binding owns its field, and `e` itself is no longer accessible after the statement.
 - `drop(v)` — explicitly releases the `Affine` value `v` by running its synthesized destructor at this point.
@@ -119,7 +119,7 @@ The synthesized `drop` for an `Affine` struct walks each field in declaration or
 - A `match` pattern that leaves a `Linear` field unbound, whether through `..` or otherwise.
 - A field access or method call whose receiver is a `Linear` value that no name holds, such as `make().fd`. The value must be bound first.
 
-These rules apply to every binding: `let` and `var` bindings, function parameters, and `match` payload bindings. The borrowed `self` of a method is exempt, since the caller still owns the value.
+These rules apply to every binding: `let` and `var` bindings, value parameters, and `match` payload bindings. Borrowed bindings (`&self`, `&!self`, and `&T` / `&!T` parameters) are exempt, since the caller still owns the value.
 
 The obligation to consume a `Linear` value is passed on by moving the value: into another binding, into a function, out through `return`, or into a struct literal or enum constructor, whose type is then itself `Linear`. The obligation is discharged only by destructuring the value with `match`, which consumes it and hands each field to a binding. A `Linear` value whose fields are all `Free` is thereby released; any `Linear` field becomes a binding with the same obligation.
 
@@ -153,9 +153,11 @@ A branch _terminates_ if its every execution path ends in `return`, `break`, or 
 - If `f` has `Free` type, `e.f` yields a copy of the field and `e` remains live.
 - If `f` has `Affine` or `Linear` type, `e.f` is a compile error. The field can only be obtained by destructuring `e` with `match`.
 
-**Method calls on values of moving type.** The currently available receivers (`&self`, `&!self`) borrow rather than consume; calling such a method on a value of moving type does not consume it. A field chain rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)`) may likewise be borrowed in place as the receiver of a `&self` or `&!self` method call even when a field along the chain has `Affine` or `Linear` type. A consuming receiver is not yet specified.
+**Borrowed parameters and receivers.** Receivers (`&self`, `&!self`) and borrowed parameters (`x: &T`, `x: &!T`) borrow rather than consume; passing a value of moving type to a borrowed parameter or receiver does not consume it. A field chain rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)` or `w.h` in `inspect(w.h)`) may likewise be borrowed in place even when a field along the chain has `Affine` or `Linear` type. Passing an unbound `Linear` temporary to a borrowed receiver or parameter is a compile error; bind it to a name first. A consuming receiver is not yet specified.
 
-**Borrowed `self` may not be moved.** Inside the body of a `&self` or `&!self` method, the name `self` denotes a borrow. Any consuming operation on `self` — `let x = self`, `var x = self`, `return self`, passing `self` to a function whose parameter takes the value by move, embedding `self` in a struct literal or enum constructor, or using `self` as the subject of `match` — is a compile error when the type of `self` is a moving type. Bindings introduced inside the method body follow the normal rules and may be moved.
+Within a single call, if any borrowed receiver or argument is mutable (`&!self` or `&!T`), no other borrowed receiver or argument in that call may overlap the same place (the same root binding with one field chain a prefix of the other). Multiple immutable borrows of the same place (such as `a == a` or `a.eq(a)`) and mutable borrows of disjoint struct fields (such as `swap(p.x, p.y)`) are permitted.
+
+**Borrowed bindings may not be moved.** Inside the body of a function or method, a `&self`, `&!self`, `&T`, or `&!T` binding denotes a borrow. Any consuming operation on it — `let x = b`, `var x = b`, `return b`, passing `b` to a by-value parameter of moving type, embedding `b` in a struct literal or enum constructor, or using `b` as the subject of `match` — is a compile error when its type is a moving type. Bindings introduced inside the body follow the normal rules and may be moved.
 
 **Assignment to a binding of moving type.** Assigning to a `var` whose type is `Affine` or `Linear` is a compile error. A correct assignment would have to release the old value before moving in the new one, and the language does not yet specify how. Such a `var` may be initialized but not reassigned.
 
@@ -169,11 +171,12 @@ A type annotation appears in a parameter declaration, a return type, a struct fi
 type-ref ::=
   primitive-type
   c-abi-type
+  'Self'
   identifier
   identifier type-args
 ```
 
-The third alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The fourth alternative names a generic struct or enum together with its [type arguments](#type-arguments). The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
+The third alternative, `Self`, is permitted only inside a struct, enum, or interface declaration: inside a struct or enum it denotes the enclosing type (applied to its own type parameters if generic), and inside an interface it stands for the implementing type. `Self` is reserved and takes no type arguments. The fourth alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The fifth alternative names a generic struct or enum together with its [type arguments](#type-arguments). The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
 
 ### Primitive types
 
@@ -358,13 +361,18 @@ parameter-list ::=
   parameter-list ',' parameter
 
 parameter ::=
-  identifier ':' type-ref
+  identifier ':' param-type
+
+param-type ::=
+  '&' type-ref
+  '&!' type-ref
+  type-ref
 
 return-type ::=
   '->' type-ref
 ```
 
-A function takes zero or more parameters. Each parameter must carry a type annotation of the form `name: type`. The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
+A function takes zero or more parameters. Each parameter carries a parameter type: `name: T` takes a value by move (or copy for `Free` types), `name: &T` borrows a value immutably, and `name: &!T` borrows a value mutably. Borrowed parameters are non-escaping parameter modes rather than first-class types: `&T` and `&!T` may appear only in parameter lists (functions, methods, effects, and interfaces), not in fields, local annotations, return types, or type arguments. Passing an argument to a `&!T` parameter requires a mutable lvalue root (`var`, `&!self`, or `&!T`), under the same rules as [Assignment statement](#assignment-statement). The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
 
 A function without a return type returns no value. A call to such a function has no value: it may appear only as an [expression statement](#expression-statement), and using it anywhere a value is required — as an initializer, an operand, an argument, a condition, or the expression of a `return` — is a compile error.
 
@@ -385,13 +393,20 @@ A struct declaration introduces a user-defined aggregate type at module scope. I
 
 ```
 struct-decl ::=
-  'struct' identifier type-params? universe-annotation? '{' field-list? method-decl* '}'
+  'struct' identifier type-params? conformance-clause? '{' field-list? method-decl* '}'
 
-universe-annotation ::=
-  ':' kind
+conformance-clause ::=
+  ':' conformance-list
 
-kind ::= (one of)
-  Free Affine Linear
+conformance-list ::=
+  conformance-item
+  conformance-list '+' conformance-item
+
+conformance-item ::=
+  'Free'
+  'Affine'
+  'Linear'
+  identifier
 
 field-list ::=
   field-decl
@@ -404,7 +419,11 @@ field-decl ::=
 
 A struct body contains zero or more field declarations followed by zero or more method declarations; methods are described under [Methods](#methods). Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct or enum types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. A trailing comma is permitted after the last field.
 
-The optional `universe-annotation` declares the struct's universe (see [Types and values](#types-and-values)): `: Linear` forces the struct to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any field is `Linear`; `: Free` is rejected if any field is `Affine` or `Linear`. Without an annotation the universe is inferred from the fields.
+The optional `conformance-clause` lists at most one universe (`Free`, `Affine`, or `Linear`) and any number of distinct [interface](#interfaces) names, separated by `+`, in any order (for example, `struct SystemAllocator : Allocator`, `struct Point : Eq`, or `struct Handle : Linear + Eq`):
+
+- A universe item declares the struct's universe (see [Types and values](#types-and-values)): `: Linear` forces the struct to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any field is `Linear`; `: Free` is rejected if any field is `Affine` or `Linear`. Without a universe item, the universe is inferred from the fields.
+- Each interface name is checked at the declaration site to ensure the struct satisfies that interface (for a generic struct, checked once against its type parameter bounds).
+- If `Eq` is listed and the struct does not define a manual `eq` method, the compiler synthesizes structural `fn eq(&self, other: &Self) -> bool`, comparing every field in declaration order by borrowing each field without moving or copying it; every field's type must implement `Eq`. If the struct defines a manual `eq` method, that method is verified against `Eq` instead.
 
 The optional `type-params` makes the struct generic; see [Generics](#generics).
 
@@ -418,7 +437,7 @@ An enum declaration introduces a tagged union type at module scope. It has the f
 
 ```
 enum-decl ::=
-  'enum' identifier type-params? universe-annotation? '{' variant-decl-list? method-decl* '}'
+  'enum' identifier type-params? conformance-clause? '{' variant-decl-list? method-decl* '}'
 
 variant-decl-list ::=
   variant-decl
@@ -432,7 +451,7 @@ variant-decl ::=
 
 An enum is a disjoint union of named _variants_. A variant is either a _unit variant_ (no payload) or a _record variant_ (a named payload field list with the same grammar as a struct's field list). Variant names must be unique within an enum. A trailing comma is permitted after the last variant.
 
-The optional `universe-annotation` declares the enum's universe under the same rules as for structs: `: Linear` forces the enum to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any variant payload field has a `Linear` type; `: Free` is rejected if any variant payload field has an `Affine` or `Linear` type. Without an annotation the universe is inferred from the variant payload fields.
+The optional `conformance-clause` follows the same rules as for structs: at most one universe (`Free`, `Affine`, or `Linear`) and any number of distinct interface names separated by `+`. `: Linear` forces the enum to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any variant payload field has a `Linear` type; `: Free` is rejected if any variant payload field has an `Affine` or `Linear` type. Without a universe item, the universe is inferred from the variant payload fields. Every named interface is verified at the declaration site; if `Eq` is listed and the enum does not define a manual `eq` method, the compiler synthesizes `fn eq(&self, other: &Self) -> bool` comparing the variant tag and matching payload fields by borrowing without moving or copying (every payload field across all variants must implement `Eq`, and no variant may be named `eq`).
 
 The optional `type-params` makes the enum generic; see [Generics](#generics).
 
@@ -686,9 +705,10 @@ Inside a generic declaration, nothing is known about a type parameter except its
 - copied, if the parameter is bounded by `Free`;
 - released by going out of scope, if the parameter is bounded by `Affine` or by `Free`;
 - released by `drop`, if the parameter is bounded by `Affine`;
-- the receiver of an instance method declared by an interface in the parameter's bounds (and a type method declared by such an interface may be called on the parameter name itself).
+- the receiver of an instance method declared by an interface in the parameter's bounds (and a type method declared by such an interface may be called on the parameter name itself);
+- an operand of `==` or `!=`, if the parameter is bounded by the prelude [`Eq`](#equality-interface-preludeeqhm) interface.
 
-Every other use is a compile error: an operator, including `==`; a [cast](#cast-expression) to or from the parameter type; a field access; a method call not in the parameter's interface bounds; a `match` on the value; and a struct literal or enum constructor of the parameter type. An integer, boolean, or string literal does not have a parameter type.
+Every other use is a compile error: any other operator (including `<`, `+`, and `==`/`!=` without an `Eq` bound); a [cast](#cast-expression) to or from the parameter type; a field access; a method call not in the parameter's interface bounds; a `match` on the value; and a struct literal or enum constructor of the parameter type. An integer, boolean, or string literal does not have a parameter type.
 
 ### Inference of type arguments
 
@@ -734,7 +754,7 @@ A generic function and a method of a generic type may carry an [effect clause](#
 
 This specification does not say how generic code is compiled. An implementation may compile each instantiation separately or share code between them; the two are not distinguishable by a program.
 
-**Not yet specified.** Type arguments written in expressions, type parameters on methods, generic effects, default type arguments, and operator bounds on type parameters are not yet specified.
+**Not yet specified.** Type arguments written in expressions, type parameters on methods, generic effects, default type arguments, and ordering or arithmetic operator bounds on type parameters are not yet specified.
 
 ## Interfaces
 
@@ -782,21 +802,21 @@ interface-method-decl ::=
   'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
 ```
 
-An interface declares one or more method signatures without bodies. Each method may be an instance method (`&self` or `&!self`) or a type method (no receiver), may carry a `uses` effect clause before the optional return type, and declares no type parameters of its own. Method names must be unique within an interface.
+An interface declares one or more method signatures without bodies. Each method may be an instance method (`&self` or `&!self`) or a type method (no receiver), may take value or borrowed (`&T`, `&!T`) parameters, may refer to `Self` in parameter and return types (including nested inside generic type arguments), may carry a `uses` effect clause before the optional return type, and declares no type parameters of its own. Method names must be unique within an interface.
 
 An interface shares a namespace with structs, enums, and effects: a program may not declare an interface with the same name as a type or an effect. An interface is neither a type nor an effect: naming an interface as a type reference, in a struct literal, in `uses`, in `with`, or as the direct receiver of a call is a compile error.
 
 ### Conformance
 
-Interface conformance is _structural_. A struct or enum type `T` (including an instantiation of a generic struct or enum, with its type arguments substituted into its method signatures) satisfies an interface `I` if, for every method `im` declared in `I`, `T` has a method `m` with the same name such that:
+Interface conformance is _structural_. A struct or enum type `T` (including an instantiation of a generic struct or enum, with its type arguments substituted into its method signatures) satisfies an interface `I` if, for every method `im` declared in `I` (with `Self` substituted by `T`), `T` has a method `m` with the same name such that:
 
 - `m` is an instance method if `im` is an instance method, and a type method if `im` is a type method;
 - if `im` takes `&self`, `m` takes `&self` (a `&!self` method cannot satisfy `&self`); if `im` takes `&!self`, `m` may take either `&self` or `&!self`;
-- `m`'s parameter types, in order, are identical to `im`'s parameter types;
+- `m`'s parameter types, in order, are identical to `im`'s parameter types, with matching borrow modes (for a borrowed parameter, `&U` satisfies both `&U` and `&!U`, while `&!U` cannot satisfy `&U`);
 - `m`'s return type is identical to `im`'s return type, or neither has one;
 - every effect in `m`'s effect clause is also in `im`'s effect clause (`m` may use fewer effects, including none).
 
-A type may have additional methods and may satisfy multiple interfaces. Primitive types and C ABI types have no methods and satisfy no interface. A type parameter `U` satisfies `I` if and only if `I` appears in `U`'s own bounds.
+A struct or enum may also list interfaces explicitly in its `:` conformance clause (such as `struct SystemAllocator : Allocator` or `enum Mode : Affine + Eq`) to verify conformance at the declaration site — and for `Eq`, to synthesize structural equality when no manual `eq` method is defined. A type may have additional methods and may satisfy multiple interfaces. Primitive `bool`, primitive integer types, and C ABI integer types conform built-in to the prelude [`Eq`](#equality-interface-preludeeqhm) interface; primitive and C ABI types satisfy no other interface, and IEEE floating-point types (`C.Float`, `C.Double`) do not satisfy `Eq`. A type parameter `U` satisfies `I` if and only if `I` appears in `U`'s own bounds.
 
 ### Calling interface methods
 
@@ -808,7 +828,7 @@ Inside a generic declaration whose type parameter `T` is bounded by an interface
 
 If two interface bounds on the same type parameter declare a method with the same name, their parameter types, return type, receiver kind, and effect clauses must agree (otherwise calling the method is a compile error); if one bound guarantees `&self` and another `&!self`, `&self` applies.
 
-**Not yet specified.** Generic interfaces, a `Self` type in interface signatures, default method implementations, superinterfaces, and dynamic dispatch via interface values are not yet specified.
+**Not yet specified.** Generic interfaces, default method implementations, superinterfaces, and dynamic dispatch via interface values are not yet specified.
 
 ## Effects
 
@@ -929,7 +949,7 @@ A function whose effect clause names `E` receives, at each call, the handler in 
 
 A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, for each operation `op` of `E`, an instance method named `op` such that:
 
-- the method's parameter types, in order, are identical to the operation's parameter types,
+- the method's parameter types and borrow modes, in order, match the operation's parameter types (for a borrowed parameter, `&U` satisfies both `&U` and `&!U`),
 - the method's return type is identical to the operation's return type, or neither has one, and
 - the method has no effect clause.
 
@@ -1044,9 +1064,10 @@ lvalue ::=
 The left-hand side is an _lvalue_: an identifier, or a chain of field accesses rooted at an identifier. The assignment is permitted only when the root identifier names a _mutable_ binding. The mutable bindings are:
 
 - a `var` binding,
-- the `&!self` receiver of an instance method.
+- the `&!self` receiver of an instance method,
+- a mutable borrow parameter (`&!T`).
 
-`let` bindings, value parameters, and the `&self` receiver of an instance method are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
+`let` bindings, value parameters, `&self` receivers, and immutable borrow parameters (`&T`) are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
 
 The bare receiver name `self` is not itself assignable, even with a `&!self` receiver; only fields reachable from it.
 
@@ -1232,7 +1253,7 @@ handler-binding ::=
   identifier
 ```
 
-In each `handler-binding` of the form `E = b`, the first identifier names a declared effect `E`, and the second names the _handler binding_: a `let` or `var` binding, a function parameter, or a `match` payload binding that is in scope. The name `self` is not permitted. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+In each `handler-binding` of the form `E = b`, the first identifier names a declared effect `E`, and the second names the _handler binding_: a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope. Borrowed bindings (`self`, `&T`, `&!T`) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
 
 The bare form `E` (with no `= binding`) is used for prelude intrinsic capability effects (such as `Unsafe`), making the capability available for the duration of the block with zero runtime cost. Using the bare form for a regular effect, or supplying `= b` for an intrinsic effect, is a compile error. A bare intrinsic capability in `with` is exact: it is a compile error if the capability is already available (via `uses` or an enclosing `with`), or if the block performs no operation that requires it.
 
@@ -1383,6 +1404,23 @@ comparison-op ::= (one of)
 
 Below comparison sit `&&` (logical and) and `||` (logical or), which appear directly in the expression grammar.
 
+The equality operators `==` and `!=` desugar through the prelude [`Eq`](#equality-interface-preludeeqhm) interface (`a.eq(b)` and `!a.eq(b)` respectively) and yield `bool`:
+
+- Both operands must have the same type `T`, and `T` must implement `Eq`. Comparing values of different types, comparing a non-integer type with an integer literal, or comparing a type that does not implement `Eq` (including `C.Float`, `C.Double`, and an unbounded type parameter) is a compile error.
+- Both operands are borrowed without consuming them, so `==` and `!=` work on `Free`, `Affine`, and `Linear` values. As with any borrow, an unbound `Linear` temporary is a compile error and must be bound first.
+- `a != b` is always the exact negation `!(a == b)` and cannot be overridden independently.
+- If one operand is a generic constructor or call needing an expected type and the other has a known type, that known type serves as the expected type for inference (for example, `o == Option.None` and `Option.None == o`).
+
+The ordering operators (`<`, `<=`, `>`, `>=`) and arithmetic operators apply to numeric types and are compile errors on structs and enums.
+
+```hermit
+enum Color : Eq { Red, Green, Blue }
+
+fn is_red(c: Color) -> bool {
+  return c == Color.Red
+}
+```
+
 ### Cast expression
 
 A cast expression `e as T` converts the integer value of `e` to the integer type `T`:
@@ -1484,6 +1522,7 @@ struct RawPtr = intrinsic("rawptr") {
   fn copy(dst: RawPtr, src: RawPtr, len: usize) uses Unsafe = intrinsic("rawptr_copy")
 
   fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
+  fn eq(&self, other: &Self) -> bool = intrinsic("rawptr_eq")
   fn addr(&self) -> usize = intrinsic("rawptr_addr")
   fn add(&self, offset: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_add")
   fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
@@ -1496,6 +1535,7 @@ struct Ptr<T> = intrinsic("ptr") {
 
   fn to_raw(&self) -> RawPtr = intrinsic("ptr_to_raw")
   fn is_null(&self) -> bool = intrinsic("ptr_is_null")
+  fn eq(&self, other: &Self) -> bool = intrinsic("ptr_eq")
   fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
   fn elem_align(&self) -> usize = intrinsic("ptr_elem_align")
   fn read(&self, index: usize) uses Unsafe -> T = intrinsic("ptr_read")
@@ -1507,8 +1547,22 @@ struct Ptr<T> = intrinsic("ptr") {
 
 - `Unsafe.bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
 - `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
-- `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `addr`) requires no effects; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` require `Unsafe`.
-- `Ptr<T>` is an opaque `Free` typed pointer for any element type `T` (`Free`, `Affine`, or `Linear`). Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `elem_size`, `elem_align`) requires no effects; indexed `read` and `write` require `Unsafe`. `write` moves a value of moving type `T` into raw memory, and `read` produces an owned value of type `T`.
+- `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `eq`, `addr`) requires no effects; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` require `Unsafe`.
+- `Ptr<T>` is an opaque `Free` typed pointer for any element type `T` (`Free`, `Affine`, or `Linear`). Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `eq`, `elem_size`, `elem_align`) requires no effects; indexed `read` and `write` require `Unsafe`. `write` moves a value of moving type `T` into raw memory, and `read` produces an owned value of type `T`.
+
+### Equality interface (`prelude/eq.hm`)
+
+The prelude brings the `Eq` interface into scope from `prelude/eq.hm`:
+
+```hermit
+interface Eq {
+  fn eq(&self, other: &Self) -> bool
+}
+```
+
+Any struct or enum that defines `fn eq(&self, other: &Self) -> bool` — either manually (for semantic equality such as normalized fractions or container elements) or structurally by declaring `: Eq` without a manual `eq` method — satisfies `Eq` and supports `==` and `!=`. Because `eq` has no `uses` clause, equality is pure.
+
+Primitive `bool`, primitive integer types (`i8`..`isize`, `u8`..`usize`), and C ABI integer types conform to `Eq` automatically, and support both `==`/`!=` and `.eq(...)` (including through a `T: Eq` generic bound). `RawPtr` and `Ptr<T>` implement `Eq` by pointer address. IEEE floating-point types (`C.Float`, `C.Double`) do not implement `Eq` so that `Eq` remains a true equivalence relation.
 
 ### Allocator interface (`prelude/allocator.hm`)
 
@@ -1591,7 +1645,12 @@ parameter-list ::=
   parameter-list ',' parameter
 
 parameter ::=
-  identifier ':' type-ref
+  identifier ':' param-type
+
+param-type ::=
+  '&' type-ref
+  '&!' type-ref
+  type-ref
 
 return-type ::=
   '->' type-ref
@@ -1617,13 +1676,20 @@ interface-method-decl ::=
   'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
 
 struct-decl ::=
-  'struct' identifier type-params? universe-annotation? '{' field-list? method-decl* '}'
+  'struct' identifier type-params? conformance-clause? '{' field-list? method-decl* '}'
 
-universe-annotation ::=
-  ':' kind
+conformance-clause ::=
+  ':' conformance-list
 
-kind ::= (one of)
-  Free Affine Linear
+conformance-list ::=
+  conformance-item
+  conformance-list '+' conformance-item
+
+conformance-item ::=
+  'Free'
+  'Affine'
+  'Linear'
+  identifier
 
 field-list ::=
   field-decl
@@ -1634,7 +1700,7 @@ field-decl ::=
   identifier ':' type-ref
 
 enum-decl ::=
-  'enum' identifier type-params? universe-annotation? '{' variant-decl-list? method-decl* '}'
+  'enum' identifier type-params? conformance-clause? '{' variant-decl-list? method-decl* '}'
 
 variant-decl-list ::=
   variant-decl
@@ -1683,6 +1749,7 @@ bound ::=
 type-ref ::=
   primitive-type
   c-abi-type
+  'Self'
   identifier
   identifier type-args
 

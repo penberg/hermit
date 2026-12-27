@@ -13,6 +13,8 @@ enum binding_kind {
 	BINDING_LET,
 	BINDING_VAR,
 	BINDING_PARAM,
+	BINDING_BORROW_IMMUT,
+	BINDING_BORROW_MUT,
 	BINDING_SELF_IMMUT,
 	BINDING_SELF_MUT,
 };
@@ -268,6 +270,16 @@ static void emit_handler_args(struct function_decl *callee, struct module *mod,
 	}
 }
 
+static void emit_param_decl(const struct function_param *p, FILE *out)
+{
+	if (p->is_borrow) {
+		fprintf(out, "%s%s *%s", p->is_mut ? "" : "const ",
+		        type_ref_c_name(&p->type), p->name);
+	} else {
+		fprintf(out, "%s %s", type_ref_c_name(&p->type), p->name);
+	}
+}
+
 static void emit_function_signature(struct function_decl *func, struct module *mod, FILE *out)
 {
 	bool is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
@@ -291,9 +303,8 @@ static void emit_function_signature(struct function_decl *func, struct module *m
 	}
 	emit_handler_params(func, mod, &first, out);
 	for (int i = 0; i < func->nr_params; i++) {
-		fprintf(out, "%s%s %s", first ? "" : ", ",
-		        type_ref_c_name(&func->params[i].type),
-		        func->params[i].name);
+		fprintf(out, "%s", first ? "" : ", ");
+		emit_param_decl(&func->params[i], out);
 		first = false;
 	}
 	if (first) {
@@ -352,6 +363,12 @@ static struct type_ref infer_method_call_return(struct expression *call_expr, st
 	}
 
 	struct type_ref recv_type = infer_type(recv, ctx);
+	if (recv_type.primitive != TYPE_STRUCT &&
+	    strcmp(method_name, "eq") == 0 && type_ref__is_primitive_eq(&recv_type)) {
+		struct type_ref out = {0};
+		out.primitive = TYPE_BOOL;
+		return out;
+	}
 	if (recv_type.primitive == TYPE_STRUCT) {
 		struct type_decl *t = module__lookup_type(ctx->mod, recv_type.struct_name);
 		if (t) {
@@ -435,9 +452,22 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		}
 		return out;
 	}
-	case EXPR_BINARY:
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+		    strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
+		    strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+			out.primitive = TYPE_BOOL;
+			return out;
+		}
 		return infer_type(expr->binary_expression.left, ctx);
+	}
 	case EXPR_UNARY:
+		if (strcmp(expr->unary_expression.op, "!") == 0) {
+			out.primitive = TYPE_BOOL;
+			return out;
+		}
 		return infer_type(expr->unary_expression.operand, ctx);
 	case EXPR_CAST:
 		return expr->cast_expression.type;
@@ -609,6 +639,37 @@ static void collect_bitcasts_stmts(struct statement *stmt, struct bitcast_list *
 
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out);
 
+static void emit_borrow_arg(struct expression *expr, const struct type_ref *param_type,
+                            struct emit_ctx *ctx, FILE *out)
+{
+	if (ident_is_pointer(expr, ctx)) {
+		struct symbol *sym = ctx__lookup(ctx, expr->ident_expression.name);
+		fprintf(out, "%s", sym->c_name);
+	} else if (expression_is_lvalue(expr, ctx)) {
+		fprintf(out, "&");
+		emit_expression(expr, ctx, out);
+	} else {
+		/*
+		 * Argument is an rvalue (for example a function call or literal).
+		 * Materialize it in a compound-literal array slot of the expected
+		 * parameter type to get a stable address for the call.
+		 */
+		fprintf(out, "&((%s[]){", type_ref_c_name(param_type));
+		emit_expression(expr, ctx, out);
+		fprintf(out, "})[0]");
+	}
+}
+
+static void emit_call_arg(struct expression *arg, struct function_decl *fn, int idx,
+                          struct emit_ctx *ctx, FILE *out)
+{
+	if (fn && idx < fn->nr_params && fn->params[idx].is_borrow) {
+		emit_borrow_arg(arg, &fn->params[idx].type, ctx, out);
+	} else {
+		emit_expression(arg, ctx, out);
+	}
+}
+
 static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE *out)
 {
 	struct expression *callee = expr->call_expression.callee;
@@ -674,7 +735,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 			fprintf(out, "%s__h->%s(%s__h->__hc_self", e->name, method_name, e->name);
 			for (int i = 0; i < expr->call_expression.argc; i++) {
 				fprintf(out, ", ");
-				emit_expression(expr->call_expression.args[i], ctx, out);
+				emit_call_arg(expr->call_expression.args[i], op, i, ctx, out);
 			}
 			fprintf(out, ")");
 			return;
@@ -688,7 +749,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 				emit_handler_args(m, ctx->mod, &first, out);
 				for (int i = 0; i < expr->call_expression.argc; i++) {
 					fprintf(out, "%s", first ? "" : ", ");
-					emit_expression(expr->call_expression.args[i], ctx, out);
+					emit_call_arg(expr->call_expression.args[i], m, i, ctx, out);
 					first = false;
 				}
 				fprintf(out, ")");
@@ -698,6 +759,15 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	}
 
 	struct type_ref recv_type = infer_type(recv, ctx);
+	if (recv_type.primitive != TYPE_STRUCT &&
+	    strcmp(method_name, "eq") == 0 && type_ref__is_primitive_eq(&recv_type)) {
+		fprintf(out, "((");
+		emit_expression(recv, ctx, out);
+		fprintf(out, ") == (");
+		emit_expression(expr->call_expression.args[0], ctx, out);
+		fprintf(out, "))");
+		return;
+	}
 	if (recv_type.primitive != TYPE_STRUCT) {
 		error("method call receiver has no resolved type: .%s", method_name);
 	}
@@ -726,35 +796,26 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		case BINDING_PARAM:
 			error("cannot call mutating method '%s.%s' on value parameter '%s'",
 			      t->name, method_name, root->name);
+		case BINDING_BORROW_IMMUT:
+			error("cannot call mutating method '%s.%s' through immutable borrow '%s'",
+			      t->name, method_name, root->name);
 		case BINDING_SELF_IMMUT:
 			error("cannot call mutating method '%s.%s' through immutable '&self' receiver",
 			      t->name, method_name);
 		case BINDING_VAR:
+		case BINDING_BORROW_MUT:
 		case BINDING_SELF_MUT:
 			break;
 		}
 	}
 
 	fprintf(out, "%s__%s(", t->name, method_name);
-	if (ident_is_pointer(recv, ctx)) {
-		emit_expression(recv, ctx, out);
-	} else if (expression_is_lvalue(recv, ctx)) {
-		fprintf(out, "&");
-		emit_expression(recv, ctx, out);
-	} else {
-		/*
-		 * Receiver is an rvalue (for example a function call). Materialize it in
-		 * a compound-literal array slot to get a stable address for the call.
-		 */
-		fprintf(out, "&((%s[]){", recv_type.struct_name);
-		emit_expression(recv, ctx, out);
-		fprintf(out, "})[0]");
-	}
+	emit_borrow_arg(recv, &recv_type, ctx, out);
 	bool first = false;
 	emit_handler_args(m, ctx->mod, &first, out);
 	for (int i = 0; i < expr->call_expression.argc; i++) {
 		fprintf(out, ", ");
-		emit_expression(expr->call_expression.args[i], ctx, out);
+		emit_call_arg(expr->call_expression.args[i], m, i, ctx, out);
 	}
 	fprintf(out, ")");
 }
@@ -773,7 +834,11 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			break;
 		}
 		struct symbol *sym = ctx__lookup(ctx, name);
-		fprintf(out, "%s", sym ? sym->c_name : name);
+		if (sym && sym->is_pointer) {
+			fprintf(out, "(*%s)", sym->c_name);
+		} else {
+			fprintf(out, "%s", sym ? sym->c_name : name);
+		}
 		break;
 	}
 	case EXPR_STRING:
@@ -823,13 +888,38 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		emit_expression(expr->cast_expression.operand, ctx, out);
 		fprintf(out, ")");
 		break;
-	case EXPR_BINARY:
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		struct expression *left = expr->binary_expression.left;
+		struct expression *right = expr->binary_expression.right;
+		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+			struct type_ref lt = infer_type(left, ctx);
+			if (lt.primitive == TYPE_STRUCT) {
+				struct type_decl *td = module__lookup_type(ctx->mod, lt.struct_name);
+				if (td) {
+					bool is_ne = strcmp(op, "!=") == 0;
+					if (is_ne) {
+						fprintf(out, "(!");
+					}
+					fprintf(out, "%s__eq(", td->name);
+					emit_borrow_arg(left, &lt, ctx, out);
+					fprintf(out, ", ");
+					emit_borrow_arg(right, &lt, ctx, out);
+					fprintf(out, ")");
+					if (is_ne) {
+						fprintf(out, ")");
+					}
+					break;
+				}
+			}
+		}
 		fprintf(out, "(");
-		emit_expression(expr->binary_expression.left, ctx, out);
-		fprintf(out, " %s ", expr->binary_expression.op);
-		emit_expression(expr->binary_expression.right, ctx, out);
+		emit_expression(left, ctx, out);
+		fprintf(out, " %s ", op);
+		emit_expression(right, ctx, out);
 		fprintf(out, ")");
 		break;
+	}
 	case EXPR_CALL:
 		if (expr->call_expression.callee->type == EXPR_FIELD_ACCESS) {
 			emit_method_call(expr, ctx, out);
@@ -858,7 +948,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			}
 			for (int i = 0; i < expr->call_expression.argc; i++) {
 				fprintf(out, "%s", first ? "" : ", ");
-				emit_expression(expr->call_expression.args[i], ctx, out);
+				emit_call_arg(expr->call_expression.args[i], f, i, ctx, out);
 				first = false;
 			}
 		}
@@ -933,10 +1023,13 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				break;
 			}
 		}
+		if (ident_is_pointer(obj, ctx)) {
+			struct symbol *sym = ctx__lookup(ctx, obj->ident_expression.name);
+			fprintf(out, "%s->%s", sym->c_name, expr->field_access_expression.field_name);
+			break;
+		}
 		emit_expression(obj, ctx, out);
-		fprintf(out, "%s%s",
-		        ident_is_pointer(obj, ctx) ? "->" : ".",
-		        expr->field_access_expression.field_name);
+		fprintf(out, ".%s", expr->field_access_expression.field_name);
 		break;
 	}
 	}
@@ -991,9 +1084,14 @@ static void emit_struct_match(struct statement *stmt, struct type_decl *s,
 	for (int i = 0; i < indent + 1; i++) {
 		fprintf(out, "\t");
 	}
-	fprintf(out, "%s %s__hc_match = ", s->name, subject_is_pointer ? "*" : "");
-	emit_expression(subject, ctx, out);
-	fprintf(out, ";\n");
+	if (subject_is_pointer) {
+		struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
+		fprintf(out, "const %s *__hc_match = %s;\n", s->name, sym->c_name);
+	} else {
+		fprintf(out, "%s __hc_match = ", s->name);
+		emit_expression(subject, ctx, out);
+		fprintf(out, ";\n");
+	}
 
 	int saved_locals = ctx->nr_locals;
 	for (int j = 0; j < arm->nr_bindings; j++) {
@@ -1045,11 +1143,10 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		bool annotated = stmt->binding_statement.has_type;
 		struct type_ref t = annotated ? stmt->binding_statement.type
 		                              : infer_type(stmt->binding_statement.initializer, ctx);
-		bool is_ptr = ident_is_pointer(stmt->binding_statement.initializer, ctx);
 		char c_name[MAX_C_NAME_LEN];
 		snprintf(c_name, MAX_C_NAME_LEN, "%s__l%d", stmt->binding_statement.name,
 		         ctx__next_local_id(ctx));
-		if (annotated && !is_ptr) {
+		if (annotated) {
 			/* The annotation fixes the C type, so an integer literal
 			 * initializer is stored at the declared width. */
 			fprintf(out, "%s %s = ", type_ref_c_name(&t), c_name);
@@ -1058,7 +1155,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		}
 		emit_expression(stmt->binding_statement.initializer, ctx, out);
 		fprintf(out, ";\n");
-		ctx__push(ctx, stmt->binding_statement.name, c_name, t, is_ptr, kind);
+		ctx__push(ctx, stmt->binding_statement.name, c_name, t, false, kind);
 		break;
 	}
 	case STMT_ASSIGN: {
@@ -1083,6 +1180,9 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		case BINDING_PARAM:
 			error("%s:%d: error: cannot assign to value parameter '%s'",
 			      ctx->mod->path, line, sym->name);
+		case BINDING_BORROW_IMMUT:
+			error("%s:%d: error: cannot assign through immutable borrow '%s'",
+			      ctx->mod->path, line, sym->name);
 		case BINDING_SELF_IMMUT:
 			error("%s:%d: error: cannot assign through immutable '&self' receiver",
 			      ctx->mod->path, line);
@@ -1096,6 +1196,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 				      ctx->mod->path, line);
 			}
 			break;
+		case BINDING_BORROW_MUT:
 		case BINDING_VAR:
 			break;
 		}
@@ -1258,12 +1359,13 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			fprintf(out, "\t");
 		}
 		if (subject_is_pointer) {
-			fprintf(out, "%s *__hc_match = ", e->name);
+			struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
+			fprintf(out, "const %s *__hc_match = %s;\n", e->name, sym->c_name);
 		} else {
 			fprintf(out, "%s __hc_match = ", e->name);
+			emit_expression(subject, ctx, out);
+			fprintf(out, ";\n");
 		}
-		emit_expression(subject, ctx, out);
-		fprintf(out, ";\n");
 
 		for (int i = 0; i < indent + 1; i++) {
 			fprintf(out, "\t");
@@ -1419,6 +1521,8 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\tif (len > 0) {\n\t\tmemmove(dst, src, (size_t)len);\n\t}\n");
 	} else if (strcmp(intr, "rawptr_is_null") == 0) {
 		fprintf(out, "\treturn *self == NULL;\n");
+	} else if (strcmp(intr, "rawptr_eq") == 0) {
+		fprintf(out, "\treturn (*self) == (*other);\n");
 	} else if (strcmp(intr, "rawptr_addr") == 0) {
 		fprintf(out, "\treturn (uintptr_t)(*self);\n");
 	} else if (strcmp(intr, "rawptr_add") == 0) {
@@ -1435,6 +1539,8 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\treturn *self;\n");
 	} else if (strcmp(intr, "ptr_is_null") == 0) {
 		fprintf(out, "\treturn *self == NULL;\n");
+	} else if (strcmp(intr, "ptr_eq") == 0) {
+		fprintf(out, "\treturn (*self) == (*other);\n");
 	} else if (strcmp(intr, "ptr_elem_size") == 0) {
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\t(void)self;\n");
@@ -1453,6 +1559,50 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\tmemcpy((uint8_t *)(*self) + index * sizeof(%s), &value, sizeof(%s));\n",
 		        elem, elem);
+	} else if (strcmp(intr, "derive_eq") == 0) {
+		struct type_decl *owner = module__lookup_type(mod, func->self_type);
+		if (!owner) {
+			error("internal error: missing owner type '%s' for derive_eq", func->self_type);
+		}
+		fprintf(out, "\t(void)self;\n\t(void)other;\n");
+		if (owner->kind == TYPE_KIND_STRUCT) {
+			struct variant_decl *body = &owner->variants[0];
+			for (int i = 0; i < body->nr_fields; i++) {
+				struct field_decl *fd = &body->fields[i];
+				if (fd->type.primitive == TYPE_STRUCT) {
+					fprintf(out, "\tif (!%s__eq(&self->%s, &other->%s)) return 0;\n",
+					        fd->type.struct_name, fd->name, fd->name);
+				} else {
+					fprintf(out, "\tif (self->%s != other->%s) return 0;\n",
+					        fd->name, fd->name);
+				}
+			}
+			fprintf(out, "\treturn 1;\n");
+		} else {
+			fprintf(out, "\tif (self->tag != other->tag) return 0;\n");
+			if (enum_decl__has_any_payload(owner)) {
+				fprintf(out, "\tswitch (self->tag) {\n");
+				for (int v = 0; v < owner->nr_variants; v++) {
+					struct variant_decl *var = &owner->variants[v];
+					fprintf(out, "\tcase %s__%s:\n", owner->name, var->name);
+					for (int i = 0; i < var->nr_fields; i++) {
+						struct field_decl *fd = &var->fields[i];
+						if (fd->type.primitive == TYPE_STRUCT) {
+							fprintf(out, "\t\tif (!%s__eq(&self->payload.%s.%s, &other->payload.%s.%s)) return 0;\n",
+							        fd->type.struct_name, var->name, fd->name, var->name, fd->name);
+						} else {
+							fprintf(out, "\t\tif (self->payload.%s.%s != other->payload.%s.%s) return 0;\n",
+							        var->name, fd->name, var->name, fd->name);
+						}
+					}
+					fprintf(out, "\t\treturn 1;\n");
+				}
+				fprintf(out, "\tdefault:\n\t\tabort();\n");
+				fprintf(out, "\t}\n");
+			} else {
+				fprintf(out, "\treturn 1;\n");
+			}
+		}
 	} else {
 		error("unknown compiler intrinsic '%s'", intr);
 	}
@@ -1480,8 +1630,12 @@ static void emit_function(struct function_decl *func, struct module *mod,
 		          func->self_mut ? BINDING_SELF_MUT : BINDING_SELF_IMMUT);
 	}
 	for (int i = 0; i < func->nr_params; i++) {
+		enum binding_kind kind = BINDING_PARAM;
+		if (func->params[i].is_borrow) {
+			kind = func->params[i].is_mut ? BINDING_BORROW_MUT : BINDING_BORROW_IMMUT;
+		}
 		ctx__push(&ctx, func->params[i].name, func->params[i].name,
-		          func->params[i].type, false, BINDING_PARAM);
+		          func->params[i].type, func->params[i].is_borrow, kind);
 	}
 
 	struct statement *stmt = func->body;
@@ -1566,7 +1720,8 @@ static void emit_effect_decl(struct effect_decl *e, FILE *out)
 		struct function_decl *op = e->operations[i];
 		fprintf(out, "\t%s (*%s)(void *__hc_self", type_ref_c_name(&op->return_type), op->name);
 		for (int j = 0; j < op->nr_params; j++) {
-			fprintf(out, ", %s %s", type_ref_c_name(&op->params[j].type), op->params[j].name);
+			fprintf(out, ", ");
+			emit_param_decl(&op->params[j], out);
 		}
 		fprintf(out, ");\n");
 	}
@@ -1587,7 +1742,8 @@ static void emit_handler_thunks(struct effect_decl *e, struct type_decl *t, FILE
 		fprintf(out, "static %s %s__%s__%s(void *__hc_self", type_ref_c_name(&op->return_type),
 		        e->name, t->name, op->name);
 		for (int j = 0; j < op->nr_params; j++) {
-			fprintf(out, ", %s %s", type_ref_c_name(&op->params[j].type), op->params[j].name);
+			fprintf(out, ", ");
+			emit_param_decl(&op->params[j], out);
 		}
 		fprintf(out, ")\n{\n\t%s%s__%s((%s *)__hc_self",
 		        op->return_type.primitive == TYPE_VOID ? "" : "return ",

@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'Bad' does not implement interface 'Eq': no matching method for 'eq'
+// CHECK: exit=1
+
+// Manual `eq` with wrong signature is checked right at the declaration site.
+struct Bad : Eq {
+  x: i32,
+
+  fn eq(&self, other: Self) -> bool {
+    return self.x == other.x
+  }
+}
+
+fn main() {
+}

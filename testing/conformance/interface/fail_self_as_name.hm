@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: invalid struct name
+// CHECK: exit=1
+
+struct Self {
+  x: i32,
+}
+
+fn main() {
+}

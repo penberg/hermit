@@ -1,0 +1,73 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: eq generic and primitives pass
+
+import C
+
+struct Handle : Linear {
+  fd: i32,
+
+  fn eq(&self, other: &Self) -> bool {
+    return self.fd == other.fd
+  }
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn are_equal<T: Eq>(a: &T, b: &T) -> bool {
+  return a == b
+}
+
+fn are_different<T: Eq>(a: &T, b: &T) -> bool {
+  return a != b
+}
+
+fn via_method<T: Eq>(a: &T, b: &T) -> bool {
+  return a.eq(b)
+}
+
+fn main() {
+  // Primitives satisfy `Eq` for both operators and `.eq()`.
+  assert(are_equal(5, 5))
+  assert(are_different(5, 6))
+  assert(via_method(5, 5))
+  assert(!via_method(5, 6))
+
+  let u1: u8 = 42
+  let u2: u8 = 42
+  assert(are_equal(u1, u2))
+  assert(u1.eq(42))
+  assert(!u1.eq(43))
+
+  assert(are_equal(true, true))
+  assert(are_different(true, false))
+  assert(via_method(false, false))
+
+  let ci1: C.Int = 9
+  let ci2: C.Int = 9
+  assert(are_equal(ci1, ci2))
+
+  // RawPtr and Ptr<T> implement Eq by address.
+  let r1 = RawPtr.null()
+  let r2 = RawPtr.null()
+  assert(r1 == r2)
+  assert(are_equal(r1, r2))
+  let p1: Ptr<i32> = Ptr.null()
+  let p2: Ptr<i32> = Ptr.null()
+  assert(p1 == p2)
+  assert(are_equal(p1, p2))
+
+  // Linear types satisfy `Eq` without moving.
+  let h1 = Handle { fd: 3 }
+  let h2 = Handle { fd: 3 }
+  let h3 = Handle { fd: 4 }
+  assert(are_equal(h1, h2))
+  assert(are_different(h1, h3))
+  assert(via_method(h1, h1))
+  assert(close(h1) + close(h2) + close(h3) == 10)
+
+  print("eq generic and primitives pass\n")
+}

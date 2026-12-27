@@ -1,0 +1,71 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: eq synthesized struct pass
+
+struct Empty : Eq {
+}
+
+struct Point : Free + Eq {
+  x: i32,
+  y: i32,
+}
+
+struct Rect : Eq {
+  origin: Point,
+  size: Point,
+}
+
+// Explicit `: Eq` with a manual `eq` verifies the manual method instead of synthesizing.
+struct Rational : Eq {
+  num: i32,
+  den: i32,
+
+  fn eq(&self, other: &Self) -> bool {
+    return self.num * other.den == other.num * self.den
+  }
+}
+
+struct Handle : Linear + Eq {
+  fd: i32,
+}
+
+struct Bundle : Linear + Eq {
+  first: Handle,
+  second: Handle,
+}
+
+fn close_handle(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
+fn close_bundle(b: Bundle) -> i32 {
+  match b {
+    Bundle { first, second } => {
+      return close_handle(first) + close_handle(second)
+    }
+  }
+}
+
+fn main() {
+  assert(Empty {} == Empty {})
+  assert(!(Empty {} != Empty {}))
+
+  let r1 = Rect { origin: Point { x: 1, y: 2 }, size: Point { x: 10, y: 20 } }
+  let r2 = Rect { origin: Point { x: 1, y: 2 }, size: Point { x: 10, y: 20 } }
+  let r3 = Rect { origin: Point { x: 1, y: 2 }, size: Point { x: 10, y: 21 } }
+  assert(r1 == r2)
+  assert(r1 != r3)
+
+  assert(Rational { num: 1, den: 2 } == Rational { num: 2, den: 4 })
+  assert(Rational { num: 1, den: 2 } != Rational { num: 1, den: 3 })
+
+  let b1 = Bundle { first: Handle { fd: 1 }, second: Handle { fd: 2 } }
+  let b2 = Bundle { first: Handle { fd: 1 }, second: Handle { fd: 2 } }
+  let b3 = Bundle { first: Handle { fd: 1 }, second: Handle { fd: 9 } }
+  assert(b1 == b2)
+  assert(b1 != b3)
+  assert(close_bundle(b1) + close_bundle(b2) + close_bundle(b3) == 16)
+
+  print("eq synthesized struct pass\n")
+}

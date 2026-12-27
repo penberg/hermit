@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'Self' takes no type arguments
+// CHECK: exit=1
+
+interface Bad {
+  fn make(&self) -> Self<i32>
+}
+
+fn main() {
+}

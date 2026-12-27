@@ -1,0 +1,20 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'Broken' does not implement interface 'Counter': no matching method for 'bump'
+// CHECK: exit=1
+
+interface Counter {
+  fn get(&self) -> i32
+  fn bump(&!self, delta: i32) -> i32
+}
+
+// Caught at the declaration site even though `Broken` is never passed to a generic.
+struct Broken : Counter {
+  n: i32,
+
+  fn get(&self) -> i32 {
+    return self.n
+  }
+}
+
+fn main() {
+}

@@ -1,0 +1,28 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type argument 'Alpha' does not implement interface 'Same'
+// CHECK: exit=1
+
+interface Same {
+  fn same(&self, other: &Self) -> bool
+}
+
+struct Beta {
+  x: i32,
+}
+
+struct Alpha {
+  x: i32,
+
+  fn same(&self, other: &Beta) -> bool {
+    return self.x == other.x
+  }
+}
+
+fn check_same<T: Same>(a: &T, b: &T) -> bool {
+  return a.same(b)
+}
+
+fn main() {
+  let a = Alpha { x: 1 }
+  assert(check_same(a, a))
+}

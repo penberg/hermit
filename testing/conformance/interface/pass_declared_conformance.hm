@@ -1,0 +1,54 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: interface declared conformance pass
+
+interface Counter {
+  fn get(&self) -> i32
+  fn bump(&!self, delta: i32) -> i32
+}
+
+struct Simple : Affine + Counter + Eq {
+  n: i32,
+
+  fn get(&self) -> i32 {
+    return self.n
+  }
+
+  fn bump(&!self, delta: i32) -> i32 {
+    self.n = self.n + delta
+    return self.n
+  }
+}
+
+struct Box<T: Free> : Counter {
+  v: T,
+  count: i32,
+
+  fn get(&self) -> i32 {
+    return self.count
+  }
+
+  fn bump(&!self, delta: i32) -> i32 {
+    self.count = self.count + delta
+    return self.count
+  }
+}
+
+fn step<T: Affine + Counter>(c: T) -> i32 {
+  var m = c
+  return m.bump(3) + m.get()
+}
+
+fn main() {
+  var a = Simple { n: 1 }
+  let b = Simple { n: 1 }
+  assert(a == b)
+  assert(a.bump(2) == 3)
+  assert(a != b)
+  assert(step(a) == 12)
+  drop(b)
+
+  let bx: Box<bool> = Box { v: true, count: 4 }
+  assert(step(bx) == 14)
+
+  print("interface declared conformance pass\n")
+}

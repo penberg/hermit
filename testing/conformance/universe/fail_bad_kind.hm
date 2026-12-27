@@ -1,8 +1,8 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: expected 'Free', 'Affine', or 'Linear' after ':'
+// CHECK: unknown interface 'Unique' in declaration of 'Bad'
 // CHECK: exit=1
 //
-// Only the three universe names are accepted in an annotation.
+// Only the three universe names and declared interfaces are accepted after ':'.
 
 struct Bad : Unique {
   x: i32,

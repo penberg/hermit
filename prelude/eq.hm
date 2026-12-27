@@ -1,0 +1,17 @@
+// Structural equality interface.
+//
+// Types implementing `Eq` support `==` and `!=`, where `a != b` is always
+// `!(a == b)`. Both operands are borrowed without consuming moving values,
+// and `eq` has no effect clause so equality is pure.
+//
+// Primitive `bool`, primitive integers, and C ABI integer types conform to
+// `Eq` automatically. IEEE floating-point types (`C.Float`, `C.Double`) do
+// not conform so that `Eq` remains an equivalence relation.
+
+export {
+  Eq,
+}
+
+interface Eq {
+  fn eq(&self, other: &Self) -> bool
+}

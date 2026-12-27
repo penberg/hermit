@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: synthesized method 'eq' collides with variant name in enum
+// CHECK: exit=1
+
+enum Bad : Eq {
+  eq,
+  other,
+}
+
+fn main() {
+}

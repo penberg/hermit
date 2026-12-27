@@ -201,6 +201,39 @@ bool type_ref__equal(const struct type_ref *a, const struct type_ref *b)
 	return a->primitive != TYPE_STRUCT || strcmp(a->struct_name, b->struct_name) == 0;
 }
 
+bool type_ref__is_primitive_eq(const struct type_ref *ty)
+{
+	switch (ty->primitive) {
+	case TYPE_BOOL:
+	case TYPE_I8:
+	case TYPE_I16:
+	case TYPE_I32:
+	case TYPE_I64:
+	case TYPE_ISIZE:
+	case TYPE_U8:
+	case TYPE_U16:
+	case TYPE_U32:
+	case TYPE_U64:
+	case TYPE_USIZE:
+	case TYPE_C_CHAR:
+	case TYPE_C_SCHAR:
+	case TYPE_C_UCHAR:
+	case TYPE_C_SHORT:
+	case TYPE_C_USHORT:
+	case TYPE_C_INT:
+	case TYPE_C_UINT:
+	case TYPE_C_LONG:
+	case TYPE_C_ULONG:
+	case TYPE_C_LONGLONG:
+	case TYPE_C_ULONGLONG:
+	case TYPE_C_SIZET:
+	case TYPE_C_PTRDIFFT:
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool function_decl__has_effect(const struct function_decl *f, const char *name)
 {
 	for (int i = 0; i < f->nr_effects; i++) {
@@ -228,7 +261,9 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 			}
 		}
 		for (int j = 0; j < m->nr_params; j++) {
-			if (!type_ref__equal(&m->params[j].type, &op->params[j].type)) {
+			if (m->params[j].is_borrow != op->params[j].is_borrow ||
+			    (op->params[j].is_borrow && !op->params[j].is_mut && m->params[j].is_mut) ||
+			    !type_ref__equal(&m->params[j].type, &op->params[j].type)) {
 				return NULL;
 			}
 		}
@@ -249,6 +284,13 @@ bool type_decl__handles(struct type_decl *t, struct effect_decl *e)
 
 struct function_decl *type_decl__interface_method(struct type_decl *t, struct function_decl *im)
 {
+	struct type_param self_param = {0};
+	snprintf(self_param.name, sizeof(self_param.name), "Self");
+	struct type_ref self_arg = { .primitive = TYPE_STRUCT };
+	snprintf(self_arg.struct_name, sizeof(self_arg.struct_name), "%s", t->name);
+
+	struct type_ref expected_ret = type_ref__subst(&im->return_type, &self_param, &self_arg, 1);
+
 	for (int i = 0; i < t->nr_methods; i++) {
 		struct function_decl *m = t->methods[i];
 		if (strcmp(m->name, im->name) != 0) {
@@ -261,7 +303,7 @@ struct function_decl *type_decl__interface_method(struct type_decl *t, struct fu
 			return NULL;
 		}
 		if (m->nr_params != im->nr_params ||
-		    !type_ref__equal(&m->return_type, &im->return_type)) {
+		    !type_ref__equal(&m->return_type, &expected_ret)) {
 			return NULL;
 		}
 		for (int j = 0; j < m->nr_effects; j++) {
@@ -270,7 +312,11 @@ struct function_decl *type_decl__interface_method(struct type_decl *t, struct fu
 			}
 		}
 		for (int j = 0; j < m->nr_params; j++) {
-			if (!type_ref__equal(&m->params[j].type, &im->params[j].type)) {
+			struct type_ref expected_param =
+				type_ref__subst(&im->params[j].type, &self_param, &self_arg, 1);
+			if (m->params[j].is_borrow != im->params[j].is_borrow ||
+			    (im->params[j].is_borrow && !im->params[j].is_mut && m->params[j].is_mut) ||
+			    !type_ref__equal(&m->params[j].type, &expected_param)) {
 				return NULL;
 			}
 		}

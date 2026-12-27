@@ -160,6 +160,23 @@ fn area(s: Shape) -> i32 {
 A last arm `_ => { ... }` covers every variant not named above it, for an
 enum that is `Free`.
 
+Equality (`==` and `!=`) goes through the prelude `Eq` interface
+(`fn eq(&self, other: &Self) -> bool`). Structs and enums declare `: Eq` to
+synthesize structural equality (or write a manual `fn eq` and verify it with
+`: Eq`), combining freely with universe annotations like `: Affine + Eq`:
+
+```
+enum Color : Eq {
+    Red,
+    Green,
+    Blue,
+}
+
+fn is_red(c: Color) -> bool {
+    return c == Color.Red
+}
+```
+
 Every type belongs to one of three universes — `Free`, `Affine`, or
 `Linear`. `Free` values are copied and discarded silently. `Affine` and
 `Linear` values are moved instead of copied:
