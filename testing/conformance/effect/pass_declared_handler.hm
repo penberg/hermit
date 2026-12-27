@@ -1,0 +1,109 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: declared effect handler pass
+//
+// Structs, enums, and generic types may declare the effects they handle
+// in their ':' conformance clause, combined with universes and interfaces.
+
+effect Clock {
+  fn now() -> u64
+}
+
+effect Fs {
+  fn read(block: u64) -> u64
+}
+
+effect Net {
+  fn send(value: u64) -> u64
+}
+
+struct FakeClock : Linear + Clock + Eq {
+  t: u64,
+  calls: u32,
+
+  fn now(&!self) -> u64 {
+    self.calls = self.calls + 1
+    return self.t
+  }
+
+  fn finish(c: FakeClock) -> u32 {
+    match c {
+      FakeClock { t, calls } => { return calls }
+    }
+  }
+}
+
+enum ClockMode : Clock {
+  Zero,
+  Fixed { t: u64 },
+
+  fn now(&self) -> u64 {
+    match self {
+      Zero => { return 0 }
+      Fixed { t } => { return t }
+    }
+  }
+}
+
+struct Host : Fs + Net {
+  reads: u64,
+  sent: u64,
+
+  fn read(&!self, block: u64) -> u64 {
+    self.reads = self.reads + 1
+    return block * 2
+  }
+
+  fn send(&!self, value: u64) -> u64 {
+    self.sent = self.sent + value
+    return self.sent
+  }
+}
+
+struct TaggedClock<T: Free> : Clock {
+  tag: T,
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+fn elapsed(since: u64) uses Clock -> u64 {
+  return Clock.now() - since
+}
+
+fn sync(block: u64) uses Fs, Net -> u64 {
+  return Net.send(Fs.read(block))
+}
+
+fn main() {
+  var fake = FakeClock { t: 100, calls: 0 }
+  let same = FakeClock { t: 100, calls: 0 }
+  assert(fake == same)
+  assert(FakeClock.finish(same) == 0)
+
+  with Clock = fake {
+    assert(elapsed(40) == 60)
+  }
+  assert(FakeClock.finish(fake) == 1)
+
+  let mode = ClockMode.Fixed { t: 42 }
+  with Clock = mode {
+    assert(Clock.now() == 42)
+  }
+
+  var host = Host { reads: 0, sent: 0 }
+  with Fs = host, Net = host {
+    assert(sync(3) == 6)
+    assert(sync(4) == 14)
+  }
+  assert(host.reads == 2)
+  assert(host.sent == 14)
+
+  let tagged: TaggedClock<bool> = TaggedClock { tag: true, t: 77 }
+  with Clock = tagged {
+    assert(Clock.now() == 77)
+  }
+
+  print("declared effect handler pass\n")
+}

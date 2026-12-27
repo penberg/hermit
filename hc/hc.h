@@ -475,7 +475,7 @@ struct type_decl {
 	/* Stands for a type or region parameter while its generic declaration is checked. */
 	bool is_param;
 	bool is_region;
-	/* Interface bounds of a type parameter, or interfaces declared on a struct/enum. */
+	/* Interface bounds of a type parameter, or interfaces/effects declared on a struct/enum. */
 	int nr_interfaces;
 	char interfaces[MAX_INTERFACE_BOUNDS][MAX_IDENT_LEN];
 	int interface_lines[MAX_INTERFACE_BOUNDS];

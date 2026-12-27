@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: effect 'SecretEffect' is not exported
+// CHECK: exit=1
+
+import lib
+
+struct Bad : SecretEffect {
+  fn ping(&self) -> i32 {
+    return 1
+  }
+}
+
+fn main() {
+}

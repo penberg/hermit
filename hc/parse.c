@@ -2892,7 +2892,7 @@ static void parse_type_conformance(struct parser *parser, struct type_decl *t)
 		if (!parser_next(parser, &item) || item.type != TOKEN_IDENT ||
 		    is_reserved_ident(item.value)) {
 			parse_error(parser, &item,
-			            "expected 'Free', 'Linear', or interface name after ':'");
+			            "expected 'Free', 'Linear', interface, or effect name after ':'");
 		}
 		if (token_to_primitive_type(&item, &prim) || strcmp(item.value, "C") == 0) {
 			parse_error(parser, &item, "a built-in type cannot be used in a ':' clause");
@@ -2911,11 +2911,11 @@ static void parse_type_conformance(struct parser *parser, struct type_decl *t)
 		} else {
 			for (int i = 0; i < t->nr_interfaces; i++) {
 				if (strcmp(t->interfaces[i], item.value) == 0) {
-					parse_error(parser, &item, "duplicate interface in ':' clause");
+					parse_error(parser, &item, "duplicate interface or effect in ':' clause");
 				}
 			}
 			if (t->nr_interfaces >= MAX_INTERFACE_BOUNDS) {
-				parse_error(parser, &item, "too many interfaces in ':' clause");
+				parse_error(parser, &item, "too many interfaces or effects in ':' clause");
 			}
 			strcpy(t->interfaces[t->nr_interfaces], item.value);
 			t->interface_lines[t->nr_interfaces] = item.line;

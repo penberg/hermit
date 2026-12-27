@@ -1,13 +1,17 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: effect 'Clock' is not an interface
+// CHECK: duplicate interface or effect in ':' clause
 // CHECK: exit=1
 
 effect Clock {
   fn now() -> u64
 }
 
-struct Bad : Clock {
+struct Bad : Clock + Clock {
   t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
 }
 
 fn main() {

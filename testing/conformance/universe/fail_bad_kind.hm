@@ -1,8 +1,8 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: unknown interface 'Unique' in declaration of 'Bad'
+// CHECK: unknown interface or effect 'Unique' in declaration of 'Bad'
 // CHECK: exit=1
 //
-// Only the two universe names and declared interfaces are accepted after ':'.
+// Only the two universe names and declared interfaces or effects are accepted after ':'.
 
 struct Bad : Unique {
   x: i32,
