@@ -5,6 +5,7 @@ import std.alloc
 import std.vec
 
 export {
+  require_alloc,
   str_eq,
   str_ne,
   str_concat,
@@ -32,6 +33,15 @@ export {
   fatal_line,
 }
 
+fn require_alloc(ok: bool) uses Process
+  ensures ok
+{
+  if !ok {
+    eprint("hermit: out of memory\n")
+    Process.exit(1)
+  }
+}
+
 fn str_eq(a: Slice<u8, Static>, b: Slice<u8, Static>) -> eq: bool
   ensures !eq || a.len() == b.len()
 {
@@ -45,7 +55,7 @@ fn str_ne(a: Slice<u8, Static>, b: Slice<u8, Static>) -> ne: bool
 }
 
 // Converts a byte Vec into an owned static byte slice and frees the Vec.
-fn bytes_to_str(buf: Vec<u8, SystemAllocator>) -> out: Slice<u8, Static>
+fn bytes_to_str(buf: Vec<u8, SystemAllocator>) uses Process -> out: Slice<u8, Static>
   ensures out.len() == buf.len()
 {
   let n = buf.len()
@@ -55,7 +65,7 @@ fn bytes_to_str(buf: Vec<u8, SystemAllocator>) -> out: Slice<u8, Static>
   }
   let alloc = SystemAllocator.new()
   var mem = Memory.nil()
-  assert(alloc.resize(mem, n, 1))
+  require_alloc(alloc.resize(mem, n, 1))
   let dst = unsafe mem.as_raw()
   let p: Ptr<u8> = Ptr.from_raw(dst)
   with r = &buf {
@@ -83,13 +93,13 @@ struct StrBuf : Linear {
     return StrBuf { bytes: Vec.new(SystemAllocator.new()) }
   }
 
-  fn push_byte(&!self, b: u8)
+  fn push_byte(&!self, b: u8) uses Process
     ensures self.bytes.len() == old(self.bytes.len()) + 1
   {
-    assert(self.bytes.push(b))
+    require_alloc(self.bytes.push(b))
   }
 
-  fn push_str(&!self, s: Slice<u8, Static>)
+  fn push_str(&!self, s: Slice<u8, Static>) uses Process
     ensures self.bytes.len() == old(self.bytes.len()) + s.len()
   {
     let start_len = self.bytes.len()
@@ -98,7 +108,7 @@ struct StrBuf : Linear {
       invariant i <= s.len()
       invariant self.bytes.len() == start_len + i
     {
-      assert(self.bytes.push(s.get(i)))
+      require_alloc(self.bytes.push(s.get(i)))
       i = i + 1
     }
   }
@@ -109,7 +119,7 @@ struct StrBuf : Linear {
     return self.bytes.len()
   }
 
-  fn finish(buf: StrBuf) -> out: Slice<u8, Static>
+  fn finish(buf: StrBuf) uses Process -> out: Slice<u8, Static>
     ensures out.len() == buf.bytes.len()
   {
     match buf {
@@ -128,7 +138,7 @@ struct StrBuf : Linear {
   }
 }
 
-fn str_concat(a: Slice<u8, Static>, b: Slice<u8, Static>) -> out: Slice<u8, Static>
+fn str_concat(a: Slice<u8, Static>, b: Slice<u8, Static>) uses Process -> out: Slice<u8, Static>
   ensures out.len() == a.len() + b.len()
 {
   if a.len() == 0 {
@@ -143,7 +153,7 @@ fn str_concat(a: Slice<u8, Static>, b: Slice<u8, Static>) -> out: Slice<u8, Stat
   return StrBuf.finish(sb)
 }
 
-fn str_concat3(a: Slice<u8, Static>, b: Slice<u8, Static>, c: Slice<u8, Static>) -> out: Slice<u8, Static>
+fn str_concat3(a: Slice<u8, Static>, b: Slice<u8, Static>, c: Slice<u8, Static>) uses Process -> out: Slice<u8, Static>
   ensures out.len() == a.len() + b.len() + c.len()
 {
   var sb = StrBuf.make()
@@ -158,7 +168,7 @@ fn str_concat4(
   b: Slice<u8, Static>,
   c: Slice<u8, Static>,
   d: Slice<u8, Static>
-) -> out: Slice<u8, Static>
+) uses Process -> out: Slice<u8, Static>
   ensures out.len() == a.len() + b.len() + c.len() + d.len()
 {
   var sb = StrBuf.make()
@@ -175,7 +185,7 @@ fn str_concat5(
   c: Slice<u8, Static>,
   d: Slice<u8, Static>,
   e: Slice<u8, Static>
-) -> out: Slice<u8, Static>
+) uses Process -> out: Slice<u8, Static>
   ensures out.len() == a.len() + b.len() + c.len() + d.len() + e.len()
 {
   var sb = StrBuf.make()
@@ -188,18 +198,18 @@ fn str_concat5(
 }
 
 // The decimal form of an unsigned integer.
-fn text_from_u64(n: u64) -> out: Slice<u8, Static>
+fn text_from_u64(n: u64) uses Process -> out: Slice<u8, Static>
   ensures out.len() >= 1
 {
   var digits: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
   var v = n
   if v == 0 {
-    assert(digits.push('0'))
+    require_alloc(digits.push('0'))
   }
   while v > 0
     invariant digits.len() > 0 || v > 0
   {
-    assert(digits.push((v % 10) as u8 + '0'))
+    require_alloc(digits.push((v % 10) as u8 + '0'))
     v = v / 10
   }
   var out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
@@ -209,14 +219,14 @@ fn text_from_u64(n: u64) -> out: Slice<u8, Static>
     invariant out.len() == digits.len() - i
   {
     i = i - 1
-    assert(out.push(digits.get(i)))
+    require_alloc(out.push(digits.get(i)))
   }
   Vec.free(digits)
   return bytes_to_str(out)
 }
 
 // The decimal form of a signed integer.
-fn text_from_int(n: i64) -> out: Slice<u8, Static>
+fn text_from_int(n: i64) uses Process -> out: Slice<u8, Static>
   ensures out.len() >= 1
 {
   if n < 0 {
@@ -264,7 +274,7 @@ fn text_basename(path: Slice<u8, Static>) -> out: Slice<u8, Static>
 }
 
 // A copy of `s` with every `from` byte replaced by `to`.
-fn text_replace_byte(s: Slice<u8, Static>, from: u8, to: u8) -> out: Slice<u8, Static>
+fn text_replace_byte(s: Slice<u8, Static>, from: u8, to: u8) uses Process -> out: Slice<u8, Static>
   ensures out.len() == s.len()
 {
   var out = StrBuf.make()

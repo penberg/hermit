@@ -43,6 +43,7 @@ fuzz: hermit
 verify:
 	@$(MAKE) -s -C hc
 	@./tools/hermit-verify prelude/*.hm std/*.hm
+	@./tools/hermit-verify --all --contracted hermit/main.hm
 
 test-tools:
 	@python3 -B -m unittest discover -s tools -p 'test_*.py'

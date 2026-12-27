@@ -532,7 +532,7 @@ fn type_name_subst_single(
   src: Slice<u8, Static>,
   param_name: Slice<u8, Static>,
   arg_name: Slice<u8, Static>
-) -> Slice<u8, Static> {
+) uses Process -> Slice<u8, Static> {
   var out = StrBuf.make()
   var i: usize = 0
   while i < src.len()
@@ -563,7 +563,7 @@ fn type_subst_single(
   ty: TypeRef,
   param_name: Slice<u8, Static>,
   arg_name: Slice<u8, Static>
-) -> TypeRef {
+) uses Process -> TypeRef {
   if ty.kind != TypeKind.Struct {
     return ty
   }
@@ -1341,7 +1341,7 @@ fn mod_add_const_val(m: &!Module, cv: ConstVal) -> i32 {
   return id
 }
 
-fn mod_commit_ids(m: &!Module, items: Vec<i32, SystemAllocator>) -> start: usize
+fn mod_commit_ids(m: &!Module, items: Vec<i32, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.ids.len())
   ensures m.ids.len() == old(m.ids.len()) + items.len()
 {
@@ -1351,14 +1351,14 @@ fn mod_commit_ids(m: &!Module, items: Vec<i32, SystemAllocator>) -> start: usize
     invariant i <= items.len()
     invariant m.ids.len() == start + i
   {
-    assert(m.ids.push(items.get(i)))
+    require_alloc(m.ids.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_field_inits(m: &!Module, items: Vec<FieldInit, SystemAllocator>) -> start: usize
+fn mod_commit_field_inits(m: &!Module, items: Vec<FieldInit, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.field_inits.len())
   ensures m.field_inits.len() == old(m.field_inits.len()) + items.len()
 {
@@ -1368,14 +1368,14 @@ fn mod_commit_field_inits(m: &!Module, items: Vec<FieldInit, SystemAllocator>) -
     invariant i <= items.len()
     invariant m.field_inits.len() == start + i
   {
-    assert(m.field_inits.push(items.get(i)))
+    require_alloc(m.field_inits.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_field_bindings(m: &!Module, items: Vec<FieldBinding, SystemAllocator>) -> start: usize
+fn mod_commit_field_bindings(m: &!Module, items: Vec<FieldBinding, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.field_bindings.len())
   ensures m.field_bindings.len() == old(m.field_bindings.len()) + items.len()
 {
@@ -1385,14 +1385,14 @@ fn mod_commit_field_bindings(m: &!Module, items: Vec<FieldBinding, SystemAllocat
     invariant i <= items.len()
     invariant m.field_bindings.len() == start + i
   {
-    assert(m.field_bindings.push(items.get(i)))
+    require_alloc(m.field_bindings.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_match_arms(m: &!Module, items: Vec<MatchArm, SystemAllocator>) -> start: usize
+fn mod_commit_match_arms(m: &!Module, items: Vec<MatchArm, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.match_arms.len())
   ensures m.match_arms.len() == old(m.match_arms.len()) + items.len()
 {
@@ -1402,14 +1402,14 @@ fn mod_commit_match_arms(m: &!Module, items: Vec<MatchArm, SystemAllocator>) -> 
     invariant i <= items.len()
     invariant m.match_arms.len() == start + i
   {
-    assert(m.match_arms.push(items.get(i)))
+    require_alloc(m.match_arms.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_handlers(m: &!Module, items: Vec<HandlerBinding, SystemAllocator>) -> start: usize
+fn mod_commit_handlers(m: &!Module, items: Vec<HandlerBinding, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.handlers.len())
   ensures m.handlers.len() == old(m.handlers.len()) + items.len()
 {
@@ -1419,14 +1419,14 @@ fn mod_commit_handlers(m: &!Module, items: Vec<HandlerBinding, SystemAllocator>)
     invariant i <= items.len()
     invariant m.handlers.len() == start + i
   {
-    assert(m.handlers.push(items.get(i)))
+    require_alloc(m.handlers.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_borrows(m: &!Module, items: Vec<BorrowBinding, SystemAllocator>) -> start: usize
+fn mod_commit_borrows(m: &!Module, items: Vec<BorrowBinding, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.borrows.len())
   ensures m.borrows.len() == old(m.borrows.len()) + items.len()
 {
@@ -1436,14 +1436,14 @@ fn mod_commit_borrows(m: &!Module, items: Vec<BorrowBinding, SystemAllocator>) -
     invariant i <= items.len()
     invariant m.borrows.len() == start + i
   {
-    assert(m.borrows.push(items.get(i)))
+    require_alloc(m.borrows.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_params(m: &!Module, items: Vec<Param, SystemAllocator>) -> start: usize
+fn mod_commit_params(m: &!Module, items: Vec<Param, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.params.len())
   ensures m.params.len() == old(m.params.len()) + items.len()
 {
@@ -1453,14 +1453,14 @@ fn mod_commit_params(m: &!Module, items: Vec<Param, SystemAllocator>) -> start: 
     invariant i <= items.len()
     invariant m.params.len() == start + i
   {
-    assert(m.params.push(items.get(i)))
+    require_alloc(m.params.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_type_params(m: &!Module, items: Vec<TypeParam, SystemAllocator>) -> start: usize
+fn mod_commit_type_params(m: &!Module, items: Vec<TypeParam, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.type_params.len())
   ensures m.type_params.len() == old(m.type_params.len()) + items.len()
 {
@@ -1470,14 +1470,14 @@ fn mod_commit_type_params(m: &!Module, items: Vec<TypeParam, SystemAllocator>) -
     invariant i <= items.len()
     invariant m.type_params.len() == start + i
   {
-    assert(m.type_params.push(items.get(i)))
+    require_alloc(m.type_params.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_iface_bounds(m: &!Module, items: Vec<IfaceBound, SystemAllocator>) -> start: usize
+fn mod_commit_iface_bounds(m: &!Module, items: Vec<IfaceBound, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.iface_bounds.len())
   ensures m.iface_bounds.len() == old(m.iface_bounds.len()) + items.len()
 {
@@ -1487,14 +1487,14 @@ fn mod_commit_iface_bounds(m: &!Module, items: Vec<IfaceBound, SystemAllocator>)
     invariant i <= items.len()
     invariant m.iface_bounds.len() == start + i
   {
-    assert(m.iface_bounds.push(items.get(i)))
+    require_alloc(m.iface_bounds.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_type_refs(m: &!Module, items: Vec<TypeRef, SystemAllocator>) -> start: usize
+fn mod_commit_type_refs(m: &!Module, items: Vec<TypeRef, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.type_refs.len())
   ensures m.type_refs.len() == old(m.type_refs.len()) + items.len()
 {
@@ -1504,14 +1504,14 @@ fn mod_commit_type_refs(m: &!Module, items: Vec<TypeRef, SystemAllocator>) -> st
     invariant i <= items.len()
     invariant m.type_refs.len() == start + i
   {
-    assert(m.type_refs.push(items.get(i)))
+    require_alloc(m.type_refs.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_effects(m: &!Module, items: Vec<EffectRef, SystemAllocator>) -> start: usize
+fn mod_commit_effects(m: &!Module, items: Vec<EffectRef, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.effects.len())
   ensures m.effects.len() == old(m.effects.len()) + items.len()
 {
@@ -1521,14 +1521,14 @@ fn mod_commit_effects(m: &!Module, items: Vec<EffectRef, SystemAllocator>) -> st
     invariant i <= items.len()
     invariant m.effects.len() == start + i
   {
-    assert(m.effects.push(items.get(i)))
+    require_alloc(m.effects.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_field_decls(m: &!Module, items: Vec<FieldDecl, SystemAllocator>) -> start: usize
+fn mod_commit_field_decls(m: &!Module, items: Vec<FieldDecl, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.field_decls.len())
   ensures m.field_decls.len() == old(m.field_decls.len()) + items.len()
 {
@@ -1538,14 +1538,14 @@ fn mod_commit_field_decls(m: &!Module, items: Vec<FieldDecl, SystemAllocator>) -
     invariant i <= items.len()
     invariant m.field_decls.len() == start + i
   {
-    assert(m.field_decls.push(items.get(i)))
+    require_alloc(m.field_decls.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
   return start
 }
 
-fn mod_commit_variants(m: &!Module, items: Vec<VariantDecl, SystemAllocator>) -> start: usize
+fn mod_commit_variants(m: &!Module, items: Vec<VariantDecl, SystemAllocator>) uses Process -> start: usize
   ensures start == old(m.variants.len())
   ensures m.variants.len() == old(m.variants.len()) + items.len()
 {
@@ -1555,7 +1555,7 @@ fn mod_commit_variants(m: &!Module, items: Vec<VariantDecl, SystemAllocator>) ->
     invariant i <= items.len()
     invariant m.variants.len() == start + i
   {
-    assert(m.variants.push(items.get(i)))
+    require_alloc(m.variants.push(items.get(i)))
     i = i + 1
   }
   Vec.free(items)
@@ -1812,7 +1812,7 @@ fn mod_type_handles(m: &Module, type_id: i32, eff_id: i32) -> bool {
   return true
 }
 
-fn mod_type_interface_method(m: &Module, type_id: i32, im_id: i32) -> i32 {
+fn mod_type_interface_method(m: &Module, type_id: i32, im_id: i32) uses Process -> i32 {
   let t = m.types.get(type_id as usize)
   let im = m.functions.get(im_id as usize)
   let expected_ret = type_subst_single(im.return_type, "Self", t.name)
@@ -1863,7 +1863,7 @@ fn mod_type_interface_method(m: &Module, type_id: i32, im_id: i32) -> i32 {
   return -1
 }
 
-fn mod_type_implements(m: &Module, type_id: i32, iface_id: i32) -> bool {
+fn mod_type_implements(m: &Module, type_id: i32, iface_id: i32) uses Process -> bool {
   let t = m.types.get(type_id as usize)
   let iface = m.interface_decls.get(iface_id as usize)
   if t.is_param {
@@ -1889,7 +1889,7 @@ fn mod_type_implements(m: &Module, type_id: i32, iface_id: i32) -> bool {
 
 // `Base<P1,P2>` for type params at [tp_start .. tp_start + tp_len).
 // Returns "" if the result would exceed 255 bytes.
-fn mod_identity_name(m: &Module, base: Slice<u8, Static>, tp_start: usize, tp_len: usize) -> Slice<u8, Static> {
+fn mod_identity_name(m: &Module, base: Slice<u8, Static>, tp_start: usize, tp_len: usize) uses Process -> Slice<u8, Static> {
   var out = StrBuf.make()
   out.push_str(base)
   var i: usize = 0

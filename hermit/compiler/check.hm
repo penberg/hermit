@@ -152,7 +152,7 @@ fn same_module(a: Slice<u8, Static>, b: Slice<u8, Static>) -> bool {
   return a.len() == 0 || b.len() == 0 || str_eq(a, b)
 }
 
-fn display_type_name(name: Slice<u8, Static>) -> out: Slice<u8, Static>
+fn display_type_name(name: Slice<u8, Static>) uses Process -> out: Slice<u8, Static>
   ensures out.len() <= name.len()
 {
   var sb = StrBuf.make()
@@ -498,7 +498,7 @@ struct Checker : Linear {
     return -1
   }
 
-  fn canonicalize_type_name(&self, name: Slice<u8, Static>) -> Slice<u8, Static> {
+  fn canonicalize_type_name(&self, name: Slice<u8, Static>) uses Process -> Slice<u8, Static> {
     let base = type_name_base(name)
     if base.len() == 0 {
       return name
@@ -539,7 +539,7 @@ struct Checker : Linear {
     return StrBuf.finish(out)
   }
 
-  fn canonicalize_type_ref(&self, ty: TypeRef) -> TypeRef {
+  fn canonicalize_type_ref(&self, ty: TypeRef) uses Process -> TypeRef {
     if ty.kind == TypeKind.Struct && text_has_byte(ty.name, '<') {
       return type_named(self.canonicalize_type_name(ty.name))
     }

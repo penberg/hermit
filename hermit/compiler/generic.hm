@@ -78,7 +78,7 @@ struct Lowerer : Linear {
     return -1
   }
 
-  fn erase_regions_name(&self, src: Slice<u8, Static>) -> Slice<u8, Static> {
+  fn erase_regions_name(&self, src: Slice<u8, Static>) uses Process -> Slice<u8, Static> {
     let base = type_name_base(src)
     if base.len() == 0 {
       return src
@@ -135,7 +135,7 @@ struct Lowerer : Linear {
     return ""
   }
 
-  fn add_rename(&!self, erased: Slice<u8, Static>, base: Slice<u8, Static>) -> Slice<u8, Static> {
+  fn add_rename(&!self, erased: Slice<u8, Static>, base: Slice<u8, Static>) uses Process -> Slice<u8, Static> {
     let idx = self.renames.len()
     let to_name = str_concat3(base, "__g", text_from_u64(idx as u64))
     assert(self.renames.push(RenameEntry { from_name: erased, to_name: to_name }))

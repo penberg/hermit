@@ -71,15 +71,15 @@ struct Emitter : Linear {
     }
   }
 
-  fn emit_str(&!self, s: Slice<u8, Static>) {
+  fn emit_str(&!self, s: Slice<u8, Static>) uses Process {
     self.out.push_str(s)
   }
 
-  fn emit_byte(&!self, b: u8) {
+  fn emit_byte(&!self, b: u8) uses Process {
     self.out.push_byte(b)
   }
 
-  fn emit_indent(&!self, indent: i32) {
+  fn emit_indent(&!self, indent: i32) uses Process {
     var i = 0
     while i < indent {
       self.emit_byte('\t')
@@ -469,7 +469,7 @@ struct Emitter : Linear {
 
   // ---- Handler parameters & arguments ----
 
-  fn emit_handler_params(&!self, fn_id: i32, first: bool) -> bool {
+  fn emit_handler_params(&!self, fn_id: i32, first: bool) uses Process -> bool {
     let f = self.mod.functions.get(fn_id as usize)
     var is_first = first
     var i: usize = 0
@@ -489,7 +489,7 @@ struct Emitter : Linear {
     return is_first
   }
 
-  fn emit_handler_args(&!self, fn_id: i32, first: bool) -> bool {
+  fn emit_handler_args(&!self, fn_id: i32, first: bool) uses Process -> bool {
     let f = self.mod.functions.get(fn_id as usize)
     var is_first = first
     var i: usize = 0

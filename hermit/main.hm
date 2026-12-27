@@ -3,7 +3,7 @@
 import compiler.text
 import cmd.build
 
-fn usage_text() -> Slice<u8, Static> {
+fn usage_text() uses Process -> Slice<u8, Static> {
   return str_concat(
     "usage: hermit <command> [arguments]\n\ncommands:\n",
     "  build <file.hm> [-o <output>] [-E|--emit-c] [--dump-ir]\n"

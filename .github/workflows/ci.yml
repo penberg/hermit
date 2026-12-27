@@ -45,7 +45,7 @@ jobs:
       - name: Run fuzz tests
         run: make fuzz
 
-      - name: Verify standard library contracts
+      - name: Verify contracts
         run: make verify
 
       - name: Verify make install

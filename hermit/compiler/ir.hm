@@ -27,23 +27,23 @@ struct IrDumper : Linear {
     return IrDumper { mod: mod, out: StrBuf.make() }
   }
 
-  fn push_str(&!self, s: Slice<u8, Static>) {
+  fn push_str(&!self, s: Slice<u8, Static>) uses Process {
     self.out.push_str(s)
   }
 
-  fn push_byte(&!self, b: u8) {
+  fn push_byte(&!self, b: u8) uses Process {
     self.out.push_byte(b)
   }
 
-  fn push_i32(&!self, n: i32) {
+  fn push_i32(&!self, n: i32) uses Process {
     self.out.push_str(text_from_int(n as i64))
   }
 
-  fn push_u64(&!self, n: u64) {
+  fn push_u64(&!self, n: u64) uses Process {
     self.out.push_str(text_from_u64(n))
   }
 
-  fn push_bool(&!self, v: bool) {
+  fn push_bool(&!self, v: bool) uses Process {
     if v {
       self.out.push_str("true")
     } else {
@@ -51,7 +51,7 @@ struct IrDumper : Linear {
     }
   }
 
-  fn json_string(&!self, s: Slice<u8, Static>) {
+  fn json_string(&!self, s: Slice<u8, Static>) uses Process {
     self.out.push_byte('"')
     var i: usize = 0
     while i < s.len()
@@ -84,7 +84,7 @@ struct IrDumper : Linear {
     self.out.push_byte('"')
   }
 
-  fn dump_expr_array(&!self, start: usize, len: usize) {
+  fn dump_expr_array(&!self, start: usize, len: usize) uses Process {
     self.push_byte('[')
     var i: usize = 0
     while i < len {
@@ -97,7 +97,7 @@ struct IrDumper : Linear {
     self.push_byte(']')
   }
 
-  fn dump_field_inits(&!self, start: usize, len: usize) {
+  fn dump_field_inits(&!self, start: usize, len: usize) uses Process {
     self.push_byte('[')
     var i: usize = 0
     while i < len {
@@ -115,7 +115,7 @@ struct IrDumper : Linear {
     self.push_byte(']')
   }
 
-  fn dump_expr(&!self, expr_id: i32) {
+  fn dump_expr(&!self, expr_id: i32) uses Process {
     if expr_id < 0 {
       self.push_str("null")
       return
@@ -219,7 +219,7 @@ struct IrDumper : Linear {
     self.push_byte('}')
   }
 
-  fn dump_stmt(&!self, stmt_id: i32) {
+  fn dump_stmt(&!self, stmt_id: i32) uses Process {
     let s = self.mod.stmts.get(stmt_id as usize)
     self.push_str("{\"line\":")
     self.push_i32(s.line)
@@ -368,7 +368,7 @@ struct IrDumper : Linear {
     self.push_byte('}')
   }
 
-  fn dump_stmt_list(&!self, start: usize, len: usize) {
+  fn dump_stmt_list(&!self, start: usize, len: usize) uses Process {
     self.push_byte('[')
     var i: usize = 0
     while i < len {
@@ -381,7 +381,7 @@ struct IrDumper : Linear {
     self.push_byte(']')
   }
 
-  fn dump_type_params(&!self, start: usize, len: usize) {
+  fn dump_type_params(&!self, start: usize, len: usize) uses Process {
     self.push_byte('[')
     var i: usize = 0
     while i < len {
@@ -410,7 +410,7 @@ struct IrDumper : Linear {
     self.push_byte(']')
   }
 
-  fn dump_function(&!self, fn_id: i32) {
+  fn dump_function(&!self, fn_id: i32) uses Process {
     let f = self.mod.functions.get(fn_id as usize)
     self.push_str("{\"name\":")
     self.json_string(f.name)
@@ -486,7 +486,7 @@ struct IrDumper : Linear {
     self.push_byte('}')
   }
 
-  fn dump_type(&!self, type_id: i32) {
+  fn dump_type(&!self, type_id: i32) uses Process {
     let t = self.mod.types.get(type_id as usize)
     self.push_str("{\"name\":")
     self.json_string(t.name)
@@ -569,7 +569,7 @@ struct IrDumper : Linear {
     self.push_str("]}")
   }
 
-  fn run(&!self) {
+  fn run(&!self) uses Process {
     self.push_str("{\"version\":1,\"entry\":")
     self.json_string(mod_get_path(self.mod))
 
@@ -687,7 +687,7 @@ struct IrDumper : Linear {
   }
 }
 
-fn dump_ir_module(mod: Module) -> Slice<u8, Static> {
+fn dump_ir_module(mod: Module) uses Process -> Slice<u8, Static> {
   var d = IrDumper.make(mod)
   d.run()
   match d {
