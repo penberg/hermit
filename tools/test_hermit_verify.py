@@ -774,6 +774,61 @@ fn shl_in_range(x: u8) -> r: u8
             "shl_in_range": "proved",
         })
 
+    def test_equality_calls_user_defined_eq(self):
+        res = self._statuses("""
+struct Never : Eq {
+  x: i32,
+
+  fn eq(&self, other: &Never) -> bool {
+    return false
+  }
+}
+
+struct Wrap : Eq { n: Never }
+
+struct Plain : Eq { x: i32, b: bool }
+
+enum Color : Eq { Red, Green }
+
+fn user_eq(a: Never) -> r: bool
+  ensures r == true
+{
+  return a == a
+}
+
+fn user_eq_ok(a: Never) -> r: bool
+  ensures r == true
+{
+  return a != a
+}
+
+fn derived_over_user_eq(a: Wrap) -> r: bool
+  ensures r == true
+{
+  return a == a
+}
+
+fn derived(a: Plain, c: Color) -> r: bool
+  ensures r == true
+{
+  return a == a && c == c && a.eq(a)
+}
+
+fn generic<T: Eq>(a: &T) -> r: bool
+  ensures r == true
+{
+  return a == a
+}
+""")
+        self.assertEqual(res, {
+            "Never.eq": "proved",
+            "user_eq": "failed",
+            "user_eq_ok": "proved",
+            "derived_over_user_eq": "failed",
+            "derived": "proved",
+            "generic": "failed",
+        })
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"

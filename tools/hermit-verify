@@ -530,6 +530,32 @@ class FunctionVerifier:
         decl = self.index.lookup_type(ty)
         return bool(decl and decl.get("intrinsic") in ("rawptr", "ptr"))
 
+    def is_structural_eq(self, ty: str, seen: frozenset[str] = frozenset()) -> bool:
+        """Whether `==` on `ty` is equality of the values in the model.
+
+        That holds for the primitive types and for a struct or enum whose
+        `eq` is synthesized, provided the same holds for every field: a
+        synthesized `eq` compares fields with their own `eq`, which may be
+        written by hand.
+        """
+        if ty == "integer literal" or ty == "bool" or is_int_type(ty) or self.is_ptr_type(ty):
+            return True
+        ty = self.index.normalize_type(ty)
+        if ty in seen:
+            return True
+        decl = self.index.lookup_type(ty)
+        if not decl or decl.get("intrinsic"):
+            return False
+        m, _ = self.index.lookup_method(ty, "eq")
+        if not m or m.get("intrinsic") != "derive_eq":
+            return False
+        seen = seen | {ty}
+        if decl["kind"] == "struct":
+            field_types = [ft for _, ft in self.index.struct_fields(ty)]
+        else:
+            field_types = [ft for _, vf in self.index.enum_variants(ty) for _, ft in vf]
+        return all(self.is_structural_eq(ft, seen) for ft in field_types)
+
     def ensure_sort(self, ty: str) -> str:
         if not ty or ty in ("void", "unknown", "integer literal"):
             return "Int"
@@ -915,6 +941,25 @@ class FunctionVerifier:
             l_s, l_ty, pc = self.encode_expr(
                 e["left"], env, pc, check_obligations, mutate_env=mutate_env
             )
+            if op in ("==", "!=") and not self.is_structural_eq(l_ty):
+                # `a == b` is `a.eq(b)`, and `eq` is not equality of the
+                # values in the model: call it like any other method.
+                m, mapping = self.index.lookup_method(l_ty, "eq")
+                if not m and l_ty in self.type_params:
+                    m = self._lookup_type_param_method(l_ty, "eq")
+                    mapping = {"Self": l_ty}
+                if m:
+                    eq_s, _, pc = self._apply_function_call(
+                        e, m, mapping, e["left"], (l_s, l_ty), [e["right"]], env, pc,
+                        check_obligations, mutate_env, f"{l_ty}.eq",
+                    )
+                else:
+                    _, _, pc = self.encode_expr(
+                        e["right"], env, pc, check_obligations, mutate_env=mutate_env
+                    )
+                    eq_s = self.fresh("eq", "bool")
+                return (eq_s if op == "==" else f"(not {eq_s})"), "bool", pc
+
             r_s, r_ty, pc = self.encode_expr(
                 e["right"], env, pc, check_obligations,
                 expected_ty=l_ty if is_int_type(l_ty) else None,
@@ -1174,7 +1219,7 @@ class FunctionVerifier:
                 return f"(= {recv_s} {other_s})", "bool", pc
             m, mapping = self.index.lookup_method(recv_ty, member)
             if m:
-                if m.get("intrinsic") == "derive_eq" and len(args) == 1:
+                if m.get("intrinsic") == "derive_eq" and len(args) == 1 and self.is_structural_eq(recv_ty):
                     other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, expected_ty=recv_ty, mutate_env=mutate_env)
                     return f"(= {recv_s} {other_s})", "bool", pc
                 return self._apply_function_call(
