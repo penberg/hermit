@@ -3594,7 +3594,24 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		           strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
 			rhs_expected = type_is_integer(&left) ? &left : NULL;
 		}
+		bool short_circuit = strcmp(op, "&&") == 0 || strcmp(op, "||") == 0;
+		struct snap before_rhs;
+		if (short_circuit) {
+			snap_take(c, &before_rhs);
+		}
 		struct type_ref right = check_expr_expecting(c, rhs, rhs_expected);
+		if (short_circuit) {
+			/* The right operand may not run, so a move in it would leave
+			 * the binding consumed on one path and live on the other. */
+			for (int i = 0; i < before_rhs.n; i++) {
+				struct binding *b = before_rhs.entries[i].b;
+				if (b->is_consumed != before_rhs.entries[i].consumed) {
+					check_error(c, rhs->line, rhs->column,
+					            "'%s' is consumed in the right operand of '%s', which is evaluated only if the left operand does not decide the result",
+					            b->name, op);
+				}
+			}
+		}
 		check_operand_not_param(c, &left, lhs, op);
 		check_operand_not_param(c, &right, rhs, op);
 		if (left.primitive == TYPE_STRUCT) {

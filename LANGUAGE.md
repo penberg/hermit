@@ -130,6 +130,7 @@ fn close(h: Handle) -> i32 {
 - `if c { A }` (no else) — `A` may not consume any such binding from the outer scope.
 - `while c { A }` — neither `c` nor `A` may consume any such binding, because `A` runs zero or more times. More precisely, at every point where control leaves `A` other than by `return` — the end of `A`, a `break`, or a `continue` — every such binding must be in the state it was in when the loop was entered.
 - `match e { arm₁ ... armₙ }` — every such binding must be consumed in every arm, or in none.
+- `a && b` and `a || b` — `b` may not consume any such binding, because `b` is evaluated only if `a` does not decide the result.
 
 A branch _terminates_ if its every execution path ends in `return`, `break`, or `continue`. A terminating branch does not participate in the consistency check on subsequent code. This includes a branch whose last statement is itself an `if` with an `else` whose then-arm and else-arm both terminate, or a `match` whose every arm terminates. A `while` statement never terminates in this sense, since its body may not run.
 
