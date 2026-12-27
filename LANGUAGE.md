@@ -59,6 +59,7 @@ for a particular construct.
 | **Lvalue** | An assignable storage location: a name bound to a mutable binding or a chain of field accesses rooted at one. |
 | **Module** | A collection of declarations in a single source file. |
 | **Moving type** | An `Affine` or `Linear` type. |
+| **Region** | A compile-time lexical lifetime tag tied to a `with` borrow block, or the built-in `Static` region that lasts for the entire program. A region is not a type; there are no values of a region. |
 | **Struct** | A user-defined aggregate type introduced by a struct declaration. A struct is a named set of fields. |
 | **Universe** | One of `Free`, `Affine`, or `Linear`. The universe is a property of a type, not of individual values, and it governs how values of that type may be moved, dropped, and copied. A `Free` value is copied freely and discarded silently. An `Affine` value is moved rather than copied and is dropped implicitly if nothing consumes it. A `Linear` value is moved rather than copied and must be consumed explicitly; it has no implicit drop. |
 | **Value** | The datum bound to a name or produced by an expression. |
@@ -417,15 +418,15 @@ parameter ::=
   identifier ':' param-type
 
 param-type ::=
-  '&' type-ref
-  '&!' type-ref
+  '&' type-ref ('in' identifier)?
+  '&!' type-ref ('in' identifier)?
   type-ref
 
 return-type ::=
   '->' type-ref
 ```
 
-A function takes zero or more parameters. Each parameter carries a parameter type: `name: T` takes a value by move (or copy for `Free` types), `name: &T` borrows a value immutably, and `name: &!T` borrows a value mutably. Borrowed parameters are non-escaping parameter modes rather than first-class types: `&T` and `&!T` may appear only in parameter lists (functions, methods, effects, and interfaces), not in fields, local annotations, return types, or type arguments. Passing an argument to a `&!T` parameter requires a mutable lvalue root (`var`, `&!self`, or `&!T`), under the same rules as [Assignment statement](#assignment-statement). The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
+A function takes zero or more parameters. Each parameter carries a parameter type: `name: T` takes a value by move (or copy for `Free` types), `name: &T` borrows a value immutably, and `name: &!T` borrows a value mutably. A borrowed parameter may also name a lexical [region](#regions) (`name: &T in R` or `name: &!T in R`), requiring the caller to pass a regional borrow from a `with` block or enclosing regional parameter. Borrowed parameters are non-escaping parameter modes rather than first-class types: `&T` and `&!T` (with or without `in R`) may appear only in parameter lists (functions, methods, effects, and interfaces), not in fields, local annotations, return types, or type arguments. Passing an argument to a `&!T` parameter requires a mutable lvalue root (`var`, `&!self`, or `&!T`), under the same rules as [Assignment statement](#assignment-statement). The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
 
 Prefixing a function with `unsafe` marks it as having unchecked preconditions that callers must uphold. Calling an `unsafe` function requires `import unsafe` and an `unsafe` call expression (see [Call expression](#call-expression)), even inside the body of another `unsafe` function. The `main` function may not be declared `unsafe`.
 
@@ -543,16 +544,19 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
 
 instance-method-decl ::=
-  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
 
-receiver ::= (one of)
-  '&self'  '&!self'
+receiver ::=
+  '&self' ('in' identifier)?
+  '&!self' ('in' identifier)?
 ```
 
 The receiver form determines what the method may do with `self`. A `&self` receiver is an _immutable borrow_: the method may read `self` and its fields but may not assign to them. A `&!self` receiver is a _mutable borrow_: the method may also assign to fields reachable from `self`. See [Assignment statement](#assignment-statement).
+
+A method may declare region parameters (`<R: Region>`) of its own — but not type parameters — and an instance method may bind its receiver's lexical region with `&self in R` or `&!self in R` so it can return a region-tagged view (such as `Vec.as_slice<R: Region>(&self in R) -> Slice<T, R>`). Calling such a method requires a regional borrow receiver introduced by a [`with` statement](#with-statement) or enclosing regional borrow parameter.
 
 A method may be declared `unsafe` and may carry an effect clause under the same rules as a function; see [Function declarations](#function-declarations) and [Effect clauses](#effect-clauses).
 
@@ -646,19 +650,20 @@ bound-list ::=
 bound ::=
   'Free'
   'Affine'
+  'Region'
   identifier
 ```
 
-A type parameter is a type name. Its scope is the declaration that introduces it: for a struct or an enum, the field types and the signatures and bodies of the methods; for a function, the parameter types, the return type, and the body. Within its scope it is used wherever a [type reference](#type-references) may appear.
+A type parameter is a type name unless bounded by `Region`, in which case it is a _region parameter_; see [Regions](#regions). Its scope is the declaration that introduces it: for a struct or an enum, the field types and the signatures and bodies of the methods; for a function, the parameter types, the return type, and the body. Within its scope a type parameter is used wherever a [type reference](#type-references) may appear, and a region parameter is used wherever a region argument is expected.
 
-A `bound-clause` lists one or more bounds separated by `+`: at most one universe bound (`Free` or `Affine`) and any number of distinct [interface](#interfaces) names, in any order. Naming two universe bounds, naming `Linear`, naming the same interface twice, or naming something that is not an interface is a compile error.
+A `bound-clause` is either `: Region` alone or one or more bounds separated by `+`: at most one universe bound (`Free` or `Affine`) and any number of distinct [interface](#interfaces) names, in any order. Combining `Region` with any other bound, naming two universe bounds, naming `Linear`, naming the same interface twice, or naming something that is not an interface is a compile error.
 
 The following are compile errors:
 
-- two type parameters of one declaration with the same name;
-- a type parameter with the name of a primitive type, or of a constant, a struct, an enum, an effect, or an interface declared in the program;
+- two type or region parameters of one declaration with the same name;
+- a parameter with the name of a primitive type, `Region`, `Static`, or of a constant, a struct, an enum, an effect, or an interface declared in the program;
 - type arguments applied to a type parameter, as in `T<i32>`;
-- a type parameter of a function that appears neither in a parameter type nor in the return type, since no call could determine it.
+- a type or region parameter of a function that appears neither in a parameter type, a parameter's region, nor the return type, since no call could determine it.
 
 A type parameter of a struct or an enum need not appear in any field. Such a parameter distinguishes instantiations without changing what they hold:
 
@@ -668,7 +673,26 @@ struct Id<T> {
 }
 ```
 
-A method uses the type parameters of its enclosing type and declares none of its own. The `main` function and the operations of an effect have no type parameters.
+A method uses the type parameters of its enclosing type and declares no type parameters of its own, though it may declare region parameters (`<R: Region>`). The `main` function and the operations of an effect have no type or region parameters.
+
+### Regions
+
+A _region_ is a compile-time lifetime tag. A region is not a value type: `Region`, `Static`, and active region names may not appear as standalone value types or in non-region type argument slots, and conversely a value type may not appear in a `Region` argument slot.
+
+There are three kinds of regions:
+
+- **`Static`** — the built-in region that lasts for the entire program (for example, string literals have type `Slice<u8, Static>`). Values parameterized by `Static` may be returned freely and stored in any struct.
+- **Lexical `with` regions** — introduced by `with r = &target { ... }` or `with m = &!target { ... }`; see [With statement](#with-statement). Each `with` borrow creates a distinct region valid only inside its block.
+- **Region parameters (`<R: Region>`)** — generic parameters on structs, enums, functions, and methods that range over any region.
+
+Two instantiations with different regions (such as `Slice<u8, Static>` and `Slice<u8, r>`) are distinct types at compile time. Because a `with` region `r` is not in scope outside its block, no value whose type mentions `r` (directly or inside a struct, enum, or `Vec`) can escape the block via `return` or assignment to an outer `var`. All region arguments are erased after checking, so distinct regions share one C representation and one C function with zero runtime overhead.
+
+**Region elision in function signatures.** In a top-level function signature, if a parameter type omits trailing `Region` arguments of a generic type (for example `Slice<u8>` for `Slice<T: Free, R: Region>`), the compiler synthesizes a fresh region parameter for each omitted region. If the return type omits trailing `Region` arguments and the function has exactly one input region parameter, that region is reused; otherwise omitting a region in the return type is a compile error.
+
+```hermit
+fn trim(s: Slice<u8>) -> Slice<u8> { ... }          // elides <R: Region>
+fn same(a: Slice<u8>, b: Slice<u8>) -> bool { ... } // elides <R1: Region, R2: Region>
+```
 
 ### Type arguments
 
@@ -1296,25 +1320,32 @@ fn area(s: Shape) -> i32 {
 
 ### With statement
 
-A `with` statement supplies handlers for one or more effects for the duration of a block:
+A `with` statement supplies effect handlers, introduces lexical regional borrows, or both, for the duration of a block:
 
 ```
 with-stmt ::=
-  'with' handler-list block
+  'with' with-item-list block
 
-handler-list ::=
+with-item-list ::=
+  with-item
+  with-item-list ',' with-item
+
+with-item ::=
   handler-binding
-  handler-list ',' handler-binding
+  borrow-binding
 
 handler-binding ::=
   identifier '=' identifier
+
+borrow-binding ::=
+  identifier '=' '&' '!'? lvalue
 ```
 
-In each `handler-binding` of the form `E = b`, the first identifier names a declared effect `E`, and the second names the _handler binding_: a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope. Borrowed bindings (`self`, `&T`, `&!T`) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+In each `handler-binding` of the form `E = b`, the first identifier names a declared effect `E`, and the second names the _handler binding_: a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope. Borrowed bindings (`self`, `&T`, `&!T`, and `with` borrows) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
 
 If any method that implements an operation of `E` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
 
-Naming the same effect twice in one `handler-list` is a compile error. The same handler binding may be named for several effects in one `handler-list`:
+Naming the same effect twice in one `with-item-list` is a compile error. The same handler binding may be named for several effects in one `with-item-list`:
 
 ```hermit
 with Fs = host, Net = host {
@@ -1322,17 +1353,34 @@ with Fs = host, Net = host {
 }
 ```
 
-The order of a `handler-list` is not significant. Apart from allowing one binding to handle several effects, a `with` statement that names several effects behaves as the same statements nested, one effect each.
+In each `borrow-binding` of the form `r = &target` (shared borrow) or `m = &!target` (mutable borrow), `target` is an lvalue rooted at a live binding in scope. A mutable borrow `&!target` requires a mutable root (`var`, `&!self`, or `&!T`), and no two borrows in the same `with` statement may overlap if either is mutable. Within the block:
 
-Within the block:
+- A fresh lexical [region](#regions) named `r` (or `m`) is in scope and ceases to exist when the block exits. Nested `with` blocks that reuse a name introduce distinct regions.
+- A borrow binding `r` (or `m`) is in scope with `target`'s type and region `r` (or `m`).
+- For a shared borrow `r = &target`, the root binding may not be moved, dropped, mutated, or mutably borrowed inside the block.
+- For a mutable borrow `m = &!target`, the root binding is completely inaccessible inside the block.
+- Passing a mutable regional borrow `m` to a regional receiver (`&!self in R` / `&self in R`) or regional parameter (`&!T in R` / `&T in R`) consumes `m` as an `Affine` borrow so that aliasing mutable slices or post-slice mutations cannot be created from `m`. Ordinary non-regional `&self` and `&!self` methods on `m` do not consume it.
+
+```hermit
+with m = &!buf {
+  var s = m.as_mut_slice()    // MutSlice<u8, m>; consumes `m`
+  s.set(0, 'H')
+}
+with r = &buf {
+  let s = r.as_slice()        // Slice<u8, r>; `buf` is locked until `}`
+  print(s)
+}
+```
+
+The order of items in a `with-item-list` is not significant. Within the block:
 
 - Each named effect `E` is available, so calls that require `E` are permitted regardless of the effect clause of the enclosing function.
 - Each handler binding is inaccessible by name. Any reference to it is a compile error. This includes naming it in a nested `with` statement.
 - A nested `with` statement for the same effect `E` replaces the handler for the duration of the nested block.
 
-After the block, each handler binding is accessible again, and observes every change that operations made to it.
+After the block, each handler and borrowed binding is accessible again, and observes every change made to it.
 
-A `with` statement borrows its handler bindings; it does not consume them. A handler binding of moving type remains live throughout the block and after it, and the rules of [Move semantics](#move-semantics) apply to it unchanged. In particular, a `return` inside the block is a compile error if a handler binding has `Linear` type, and so is a `break` or `continue` that leaves the block if the handler binding was declared inside the loop.
+A `with` statement borrows its handler and target bindings; it does not consume them. A binding of moving type remains live throughout the block and after it, and the rules of [Move semantics](#move-semantics) apply to it unchanged. In particular, a `return` inside the block is a compile error if a handler or borrowed root binding has `Linear` type, and so is a `break` or `continue` that leaves the block if that binding was declared inside the loop.
 
 The block is an ordinary block: it introduces a scope, it is executed exactly once, and a `return` inside it returns from the enclosing function. A `with` statement whose block terminates is itself terminating for the purposes of [branch consistency](#move-semantics).
 
@@ -1450,7 +1498,7 @@ fn is_digit(b: u8) -> bool {
 }
 ```
 
-A string literal is double-quoted text. The escape sequence `\n` denotes a newline.
+A string literal is double-quoted text and has type `Slice<u8, Static>`. The escape sequences `\n`, `\t`, `\r`, `\\`, and `\"` are supported.
 
 ### Operators
 
@@ -1603,7 +1651,7 @@ For a unit variant, no field initializer list is given (`Direction.North`). For 
 
 Every module is compiled with an implicit prelude in scope. The prelude provides the following functions:
 
-- `print(s)`: writes the string `s` to standard output.
+- `print(s)`: writes a byte slice `Slice<u8, R>` (for any region `R`, including string literals of type `Slice<u8, Static>`) to standard output.
 - `assert(cond)`: aborts execution if `cond` evaluates to zero.
 
 `print` and `assert` are ordinary functions, not language keywords, and use no effects.
@@ -1691,6 +1739,15 @@ interface Allocator {
 - `resize(&!self, mem, new_size, align)` allocates (from `Memory.nil()`), grows, or shrinks `mem` in place to `new_size` bytes with `align`-byte alignment, preserving `min(old_size, new_size)` bytes. Returns `true` on success; on `false` (OOM or invalid alignment), `mem` remains valid and untouched.
 - `free(&!self, mem)` consumes and releases `mem` (no-op when `mem.size() == 0`) and is infallible.
 
+### Slices (`prelude/slice.hm`)
+
+The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
+
+- `struct Slice<T: Free, R: Region> : Free` — an immutable contiguous view (`ptr`, `len`) valid for region `R`. Its fields are private; constructing one from raw pointers requires `unsafe Slice.from_raw_parts(ptr, len)`. Operations: `s.len()`, `s.is_empty()`, `s.get(index)` (aborts if out of bounds), and `s.slice(start, end) -> Slice<T, R>` (aborts if `start > end` or `end > s.len()`).
+- `struct MutSlice<T: Free, R: Region> : Affine` — an exclusive mutable contiguous view valid for region `R`. Being `Affine`, it cannot be copied. Operations: `unsafe MutSlice.from_raw_parts(ptr, len)`, `s.len()`, `s.is_empty()`, `s.get(index)`, `s.set(index, value)`, `MutSlice.slice(s, start, end) -> MutSlice<T, R>`, `MutSlice.into_slice(s) -> Slice<T, R>`, and `MutSlice.split_at(s, mid) -> SplitMut<T, R>` (consuming `s` and returning two disjoint halves `{ left, right }`).
+- `struct SplitMut<T: Free, R: Region>` — virally `Affine` pair of disjoint `MutSlice<T, R>` halves (`left`, `right`) returned by `MutSlice.split_at`.
+- `fn slice_eq<T: Free + Eq, R1: Region, R2: Region>(a: Slice<T, R1>, b: Slice<T, R2>) -> bool` — compares two slices element-wise across any two regions.
+
 ### Standard library modules
 
 - `std.alloc` — provides `SystemAllocator`, a stateless implementation of `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
@@ -1703,6 +1760,8 @@ interface Allocator {
   - `v.get(&self, index: usize) -> T` — returns a copy of the element at `index`; aborts if `index >= v.len()`.
   - `v.set(&!self, index: usize, value: T)` — overwrites the element at `index`; aborts if `index >= v.len()`.
   - `v.clear(&!self)` — resets the length to zero while keeping the allocated buffer.
+  - `v.as_slice<R: Region>(&self in R) -> Slice<T, R>` — returns an immutable view over `v`'s elements in region `R`.
+  - `v.as_mut_slice<R: Region>(&!self in R) -> MutSlice<T, R>` — returns an exclusive mutable view over `v`'s elements in region `R`.
   - `Vec.free(v: Vec<T, A>) -> A` — consumes the `Linear` vector, releases its backing buffer through the owned allocator if allocated, and returns `A` to the caller.
 
 ## Appendix: Grammar
@@ -1757,8 +1816,8 @@ parameter ::=
   identifier ':' param-type
 
 param-type ::=
-  '&' type-ref
-  '&!' type-ref
+  '&' type-ref ('in' identifier)?
+  '&!' type-ref ('in' identifier)?
   type-ref
 
 return-type ::=
@@ -1825,13 +1884,14 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
 
 instance-method-decl ::=
-  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
 
-receiver ::= (one of)
-  '&self'  '&!self'
+receiver ::=
+  '&self' ('in' identifier)?
+  '&!self' ('in' identifier)?
 
 type-params ::=
   '<' type-param-list ','? '>'
@@ -1853,6 +1913,7 @@ bound-list ::=
 bound ::=
   'Free'
   'Affine'
+  'Region'
   identifier
 
 type-ref ::=
@@ -1963,15 +2024,21 @@ field-binding ::=
   identifier 'as' identifier
 
 with-stmt ::=
-  'with' handler-list block
+  'with' with-item-list block
 
-handler-list ::=
+with-item-list ::=
+  with-item
+  with-item-list ',' with-item
+
+with-item ::=
   handler-binding
-  handler-list ',' handler-binding
+  borrow-binding
 
 handler-binding ::=
   identifier '=' identifier
-  identifier
+
+borrow-binding ::=
+  identifier '=' '&' '!'? lvalue
 
 return-stmt ::=
   'return' expression?
