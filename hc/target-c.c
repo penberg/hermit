@@ -32,8 +32,8 @@ struct symbol {
 #define MAX_SHIFT_HELPERS 64
 
 struct bitcast_pair {
-	char from[MAX_TYPE_NAME];
-	char to[MAX_TYPE_NAME];
+	char from[MAX_TYPE_NAME + 8];
+	char to[MAX_TYPE_NAME + 8];
 };
 
 struct bitcast_list {
@@ -235,7 +235,11 @@ static const char *primitive_type_c_name(enum primitive_type type)
 static const char *type_ref_c_name(const struct type_ref *type)
 {
 	if (type->primitive == TYPE_STRUCT) {
-		return type->struct_name;
+		static char bufs[4][MAX_TYPE_NAME + 8];
+		static int idx = 0;
+		char *buf = bufs[idx++ & 3];
+		snprintf(buf, MAX_TYPE_NAME + 8, "hm__%s", type->struct_name);
+		return buf;
 	}
 	return primitive_type_c_name(type->primitive);
 }
@@ -340,7 +344,7 @@ static void emit_handler_params(struct function_decl *func, struct module *mod,
 	(void)mod;
 	for (int i = 0; i < func->nr_effects; i++) {
 		const char *effect = func->effects[i].name;
-		fprintf(out, "%sconst %s__handler *%s__h", *first ? "" : ", ", effect, effect);
+		fprintf(out, "%sconst hm__%s__handler *hm__%s__h", *first ? "" : ", ", effect, effect);
 		*first = false;
 	}
 }
@@ -352,7 +356,7 @@ static void emit_handler_args(struct function_decl *callee, struct module *mod,
 	(void)mod;
 	for (int i = 0; i < callee->nr_effects; i++) {
 		const char *effect = callee->effects[i].name;
-		fprintf(out, "%s%s__h", *first ? "" : ", ", effect);
+		fprintf(out, "%shm__%s__h", *first ? "" : ", ", effect);
 		*first = false;
 	}
 }
@@ -378,15 +382,15 @@ static void emit_function_signature(struct function_decl *func, struct module *m
 
 	bool first = true;
 	if (function_is_method(func)) {
-		fprintf(out, "%s %s__%s(", type_ref_c_name(&func->return_type), func->self_type, func->name);
+		fprintf(out, "%s hm__%s__%s(", type_ref_c_name(&func->return_type), func->self_type, func->name);
 		if (func->has_self) {
 			/* `&self` lowers to `const T *self` so any future Hermit-side
 			 * mutation hole is caught a second time by the C compiler. */
-			fprintf(out, "%s%s *self", func->self_mut ? "" : "const ", func->self_type);
+			fprintf(out, "%shm__%s *self", func->self_mut ? "" : "const ", func->self_type);
 			first = false;
 		}
 	} else {
-		fprintf(out, "%s %s(", type_ref_c_name(&func->return_type), func->name);
+		fprintf(out, "%s hm__%s(", type_ref_c_name(&func->return_type), func->name);
 	}
 	emit_handler_params(func, mod, &first, out);
 	for (int i = 0; i < func->nr_params; i++) {
@@ -880,7 +884,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
 			/* Operation call: dispatch through the handler in effect. */
-			fprintf(out, "%s__h->%s(%s__h->__hc_self", e->name, method_name, e->name);
+			fprintf(out, "hm__%s__h->%s(hm__%s__h->__hc_self", e->name, method_name, e->name);
 			for (int i = 0; i < expr->call_expression.argc; i++) {
 				fprintf(out, ", ");
 				emit_call_arg(expr->call_expression.args[i], op, i, ctx, out);
@@ -893,7 +897,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 			struct function_decl *m = type_decl__lookup_method(t, method_name);
 			if (m && !m->has_self) {
 				bool first = true;
-				fprintf(out, "%s__%s(", t->name, method_name);
+				fprintf(out, "hm__%s__%s(", t->name, method_name);
 				emit_handler_args(m, ctx->mod, &first, out);
 				for (int i = 0; i < expr->call_expression.argc; i++) {
 					fprintf(out, "%s", first ? "" : ", ");
@@ -957,7 +961,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		}
 	}
 
-	fprintf(out, "%s__%s(", t->name, method_name);
+	fprintf(out, "hm__%s__%s(", t->name, method_name);
 	emit_borrow_arg(recv, &recv_type, ctx, out);
 	bool first = false;
 	emit_handler_args(m, ctx->mod, &first, out);
@@ -995,11 +999,15 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			fprintf(out, "hc_const__%s", cd->name);
 			break;
 		}
-		fprintf(out, "%s", name);
+		if (strcmp(name, "main") == 0) {
+			fprintf(out, "main");
+		} else {
+			fprintf(out, "hm__%s", name);
+		}
 		break;
 	}
 	case EXPR_STRING:
-		fprintf(out, "(%s){ .ptr = (void *)\"", ctx->mod->slice_u8_type);
+		fprintf(out, "(hm__%s){ .ptr = (void *)\"", ctx->mod->slice_u8_type);
 		for (int i = 0; expr->string_expression.value[i]; i++) {
 			switch (expr->string_expression.value[i]) {
 			case '\n':
@@ -1066,7 +1074,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 					if (is_ne) {
 						fprintf(out, "(!");
 					}
-					fprintf(out, "%s__eq(", td->name);
+					fprintf(out, "hm__%s__eq(", td->name);
 					emit_borrow_arg(left, &lt, ctx, out);
 					fprintf(out, ", ");
 					emit_borrow_arg(right, &lt, ctx, out);
@@ -1153,10 +1161,10 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 	case EXPR_STRUCT_LITERAL:
 		if (expr->struct_literal_expression.nr_fields == 0) {
 			/* Empty braces are a GNU extension / C23; use {0} for C17. */
-			fprintf(out, "((%s){0})", expr->struct_literal_expression.type_name);
+			fprintf(out, "((hm__%s){0})", expr->struct_literal_expression.type_name);
 			break;
 		}
-		fprintf(out, "((%s){", expr->struct_literal_expression.type_name);
+		fprintf(out, "((hm__%s){", expr->struct_literal_expression.type_name);
 		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
 			struct field_init *f = &expr->struct_literal_expression.fields[i];
 			fprintf(out, ".%s = ", f->name);
@@ -1181,7 +1189,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		if (idx < 0) {
 			error("unknown variant '%s' in enum '%s'", variant_name, enum_name);
 		}
-		fprintf(out, "((%s){.tag = %s__%s", enum_name, enum_name, variant_name);
+		fprintf(out, "((hm__%s){.tag = hm__%s__%s", enum_name, enum_name, variant_name);
 		if (expr->enum_constructor_expression.nr_fields > 0) {
 			fprintf(out, ", .payload.%s = {", variant_name);
 			for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
@@ -1215,7 +1223,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 					error("variant '%s' of enum '%s' requires payload fields",
 					      variant_name, e->name);
 				}
-				fprintf(out, "((%s){.tag = %s__%s})", e->name, e->name, variant_name);
+				fprintf(out, "((hm__%s){.tag = hm__%s__%s})", e->name, e->name, variant_name);
 				break;
 			}
 		}
@@ -1282,9 +1290,9 @@ static void emit_struct_match(struct statement *stmt, struct type_decl *s,
 	}
 	if (subject_is_pointer) {
 		struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
-		fprintf(out, "const %s *__hc_match = %s;\n", s->name, sym->c_name);
+		fprintf(out, "const hm__%s *__hc_match = %s;\n", s->name, sym->c_name);
 	} else {
-		fprintf(out, "%s __hc_match = ", s->name);
+		fprintf(out, "hm__%s __hc_match = ", s->name);
 		emit_expression(subject, ctx, out);
 		fprintf(out, ";\n");
 	}
@@ -1556,9 +1564,9 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		}
 		if (subject_is_pointer) {
 			struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
-			fprintf(out, "const %s *__hc_match = %s;\n", e->name, sym->c_name);
+			fprintf(out, "const hm__%s *__hc_match = %s;\n", e->name, sym->c_name);
 		} else {
-			fprintf(out, "%s __hc_match = ", e->name);
+			fprintf(out, "hm__%s __hc_match = ", e->name);
 			emit_expression(subject, ctx, out);
 			fprintf(out, ";\n");
 		}
@@ -1580,7 +1588,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			if (is_wildcard) {
 				fprintf(out, "default: {\n");
 			} else {
-				fprintf(out, "case %s__%s: {\n", e->name, v->name);
+				fprintf(out, "case hm__%s__%s: {\n", e->name, v->name);
 			}
 
 			int saved_locals = ctx->nr_locals;
@@ -1659,11 +1667,11 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			}
 			/* The compound literal lives as long as this block, and the new
 			 * `E__h` shadows any handler from the caller or an outer `with`. */
-			fprintf(out, "const %s__handler *%s__h = &(%s__handler){ .__hc_self = (void *)%s%s",
+			fprintf(out, "const hm__%s__handler *hm__%s__h = &(hm__%s__handler){ .__hc_self = (void *)%s%s",
 			        e->name, e->name, e->name, sym->is_pointer ? "" : "&", sym->c_name);
 			for (int j = 0; j < e->nr_operations; j++) {
 				const char *op = e->operations[j]->name;
-				fprintf(out, ", .%s = %s__%s__%s", op, e->name, t->name, op);
+				fprintf(out, ", .%s = hm__%s__%s__%s", op, e->name, t->name, op);
 			}
 			fprintf(out, " };\n");
 		}
@@ -1785,7 +1793,7 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 			for (int i = 0; i < body->nr_fields; i++) {
 				struct field_decl *fd = &body->fields[i];
 				if (fd->type.primitive == TYPE_STRUCT) {
-					fprintf(out, "\tif (!%s__eq(&self->%s, &other->%s)) return 0;\n",
+					fprintf(out, "\tif (!hm__%s__eq(&self->%s, &other->%s)) return 0;\n",
 					        fd->type.struct_name, fd->name, fd->name);
 				} else {
 					fprintf(out, "\tif (self->%s != other->%s) return 0;\n",
@@ -1799,11 +1807,11 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 				fprintf(out, "\tswitch (self->tag) {\n");
 				for (int v = 0; v < owner->nr_variants; v++) {
 					struct variant_decl *var = &owner->variants[v];
-					fprintf(out, "\tcase %s__%s:\n", owner->name, var->name);
+					fprintf(out, "\tcase hm__%s__%s:\n", owner->name, var->name);
 					for (int i = 0; i < var->nr_fields; i++) {
 						struct field_decl *fd = &var->fields[i];
 						if (fd->type.primitive == TYPE_STRUCT) {
-							fprintf(out, "\t\tif (!%s__eq(&self->payload.%s.%s, &other->payload.%s.%s)) return 0;\n",
+							fprintf(out, "\t\tif (!hm__%s__eq(&self->payload.%s.%s, &other->payload.%s.%s)) return 0;\n",
 							        fd->type.struct_name, var->name, fd->name, var->name, fd->name);
 						} else {
 							fprintf(out, "\t\tif (self->payload.%s.%s != other->payload.%s.%s) return 0;\n",
@@ -1864,7 +1872,7 @@ static void emit_function(struct function_decl *func, struct module *mod,
 	} else if (ctx.is_main || func->return_type.primitive != TYPE_STRUCT) {
 		fprintf(out, "\treturn 0;\n");
 	} else {
-		fprintf(out, "\treturn (%s){0};\n", func->return_type.struct_name);
+		fprintf(out, "\treturn (hm__%s){0};\n", func->return_type.struct_name);
 	}
 	fprintf(out, "}\n\n");
 }
@@ -1872,14 +1880,14 @@ static void emit_function(struct function_decl *func, struct module *mod,
 static void emit_struct_decl(struct type_decl *t, FILE *out)
 {
 	struct variant_decl *body = &t->variants[0];
-	fprintf(out, "typedef struct %s {\n", t->name);
+	fprintf(out, "typedef struct hm__%s {\n", t->name);
 	if (body->nr_fields == 0) {
 		fprintf(out, "\tchar _unused;\n");
 	}
 	for (int i = 0; i < body->nr_fields; i++) {
 		fprintf(out, "\t%s %s;\n", type_ref_c_name(&body->fields[i].type), body->fields[i].name);
 	}
-	fprintf(out, "} %s;\n\n", t->name);
+	fprintf(out, "} hm__%s;\n\n", t->name);
 }
 
 static void emit_enum_decl(struct type_decl *e, FILE *out)
@@ -1889,25 +1897,25 @@ static void emit_enum_decl(struct type_decl *e, FILE *out)
 		if (!v->has_payload) {
 			continue;
 		}
-		fprintf(out, "typedef struct %s__%s_payload {\n", e->name, v->name);
+		fprintf(out, "typedef struct hm__%s__%s_payload {\n", e->name, v->name);
 		if (v->nr_fields == 0) {
 			fprintf(out, "\tchar _unused;\n");
 		}
 		for (int j = 0; j < v->nr_fields; j++) {
 			fprintf(out, "\t%s %s;\n", type_ref_c_name(&v->fields[j].type), v->fields[j].name);
 		}
-		fprintf(out, "} %s__%s_payload;\n", e->name, v->name);
+		fprintf(out, "} hm__%s__%s_payload;\n", e->name, v->name);
 	}
 
-	/* Tag macros and method symbols share the `Type__name` namespace
-	 * (e.g. `Color__Red` here vs `Palette__Red` for a method). Safe only
+	/* Tag macros and method symbols share the `hm__Type__name` namespace
+	 * (e.g. `hm__Color__Red` here vs `hm__Palette__Red` for a method). Safe only
 	 * because parse-time rejects any struct/enum sharing a name; if that
 	 * invariant is ever relaxed, this scheme needs revisiting. */
 	for (int i = 0; i < e->nr_variants; i++) {
-		fprintf(out, "#define %s__%s %d\n", e->name, e->variants[i].name, i);
+		fprintf(out, "#define hm__%s__%s %d\n", e->name, e->variants[i].name, i);
 	}
 
-	fprintf(out, "typedef struct %s {\n", e->name);
+	fprintf(out, "typedef struct hm__%s {\n", e->name);
 	fprintf(out, "\tint tag;\n");
 	if (enum_decl__has_any_payload(e)) {
 		fprintf(out, "\tunion {\n");
@@ -1916,11 +1924,11 @@ static void emit_enum_decl(struct type_decl *e, FILE *out)
 			if (!v->has_payload) {
 				continue;
 			}
-			fprintf(out, "\t\t%s__%s_payload %s;\n", e->name, v->name, v->name);
+			fprintf(out, "\t\thm__%s__%s_payload %s;\n", e->name, v->name, v->name);
 		}
 		fprintf(out, "\t} payload;\n");
 	}
-	fprintf(out, "} %s;\n\n", e->name);
+	fprintf(out, "} hm__%s;\n\n", e->name);
 }
 
 /*
@@ -1929,7 +1937,7 @@ static void emit_enum_decl(struct type_decl *e, FILE *out)
  */
 static void emit_effect_decl(struct effect_decl *e, FILE *out)
 {
-	fprintf(out, "typedef struct %s__handler {\n", e->name);
+	fprintf(out, "typedef struct hm__%s__handler {\n", e->name);
 	fprintf(out, "\tvoid *__hc_self;\n");
 	for (int i = 0; i < e->nr_operations; i++) {
 		struct function_decl *op = e->operations[i];
@@ -1940,7 +1948,7 @@ static void emit_effect_decl(struct effect_decl *e, FILE *out)
 		}
 		fprintf(out, ");\n");
 	}
-	fprintf(out, "} %s__handler;\n\n", e->name);
+	fprintf(out, "} hm__%s__handler;\n\n", e->name);
 }
 
 /*
@@ -1954,13 +1962,13 @@ static void emit_handler_thunks(struct effect_decl *e, struct type_decl *t, FILE
 {
 	for (int i = 0; i < e->nr_operations; i++) {
 		struct function_decl *op = e->operations[i];
-		fprintf(out, "static %s %s__%s__%s(void *__hc_self", type_ref_c_name(&op->return_type),
+		fprintf(out, "static %s hm__%s__%s__%s(void *__hc_self", type_ref_c_name(&op->return_type),
 		        e->name, t->name, op->name);
 		for (int j = 0; j < op->nr_params; j++) {
 			fprintf(out, ", ");
 			emit_param_decl(&op->params[j], out);
 		}
-		fprintf(out, ")\n{\n\t%s%s__%s((%s *)__hc_self",
+		fprintf(out, ")\n{\n\t%shm__%s__%s((hm__%s *)__hc_self",
 		        op->return_type.primitive == TYPE_VOID ? "" : "return ",
 		        t->name, op->name, t->name);
 		for (int j = 0; j < op->nr_params; j++) {
@@ -2012,7 +2020,7 @@ static void emit_const_val(const struct const_val *val, const struct type_ref *t
 	case CONST_VAL_ENUM: {
 		struct type_decl *e = val->type_decl;
 		struct variant_decl *v = &e->variants[val->variant_idx];
-		fprintf(out, "{.tag = %s__%s", e->name, v->name);
+		fprintf(out, "{.tag = hm__%s__%s", e->name, v->name);
 		if (val->nr_fields > 0) {
 			fprintf(out, ", .payload.%s = {", v->name);
 			for (int i = 0; i < val->nr_fields; i++) {
@@ -2057,9 +2065,9 @@ void emit_module(struct module *mod, FILE *out)
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		if (strcmp(t->intrinsic, "rawptr") == 0 || strcmp(t->intrinsic, "ptr") == 0) {
-			fprintf(out, "typedef void *%s;\n", t->name);
+			fprintf(out, "typedef void *hm__%s;\n", t->name);
 		} else {
-			fprintf(out, "typedef struct %s %s;\n", t->name, t->name);
+			fprintf(out, "typedef struct hm__%s hm__%s;\n", t->name, t->name);
 		}
 	}
 	if (mod->nr_types > 0) {
@@ -2079,7 +2087,7 @@ void emit_module(struct module *mod, FILE *out)
 	}
 
 	if (mod->slice_u8_type[0]) {
-		fprintf(out, "static void hermit_print(%s s)\n", mod->slice_u8_type);
+		fprintf(out, "static void hermit_print(hm__%s s)\n", mod->slice_u8_type);
 		fprintf(out, "{\n");
 		fprintf(out, "\tif (s.len > 0) {\n");
 		fprintf(out, "\t\tfwrite(s.ptr, 1, s.len, stdout);\n");
