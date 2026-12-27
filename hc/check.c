@@ -3670,7 +3670,13 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		if (fd) {
 			return fd->type;
 		}
-		return free_type();
+		/* An enum has no fields, and neither does a primitive. The tag
+		 * and payload of the generated C representation are not fields. */
+		char tbuf[MAX_TYPE_NAME];
+		check_error(c, expr->line, expr->column,
+		            "a value of type '%s' has no field '%s'",
+		            display_type_name(tbuf, sizeof(tbuf), type_ref_name(&obj_type)),
+		            expr->field_access_expression.field_name);
 	}
 	case EXPR_CALL:
 		if (c->in_const) {

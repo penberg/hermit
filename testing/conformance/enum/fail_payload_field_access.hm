@@ -1,0 +1,17 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a value of type 'U' has no field 'payload'
+// CHECK: exit=1
+//
+// An enum is read only by 'match'. Its generated representation is not
+// reachable by field access, which would read one variant as another.
+
+enum U {
+  A { p: Slice<u8, Static> },
+  B { n: u64, m: u64 },
+}
+
+fn main() {
+  let u = U.B { n: 4096, m: 64 }
+  let s: Slice<u8, Static> = u.payload.A.p
+  print(s)
+}

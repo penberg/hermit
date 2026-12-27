@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a value of type 'Color' has no field 'tag'
+// CHECK: exit=1
+//
+// The tag of an enum is not an assignable field.
+
+enum Color {
+  Red,
+  Green,
+}
+
+fn main() {
+  var c = Color.Red
+  c.tag = 7
+}

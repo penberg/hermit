@@ -1686,7 +1686,7 @@ The `unsafe` prefix obeys these rules:
 
 ### Field access expression
 
-A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type. If `f` has `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics](#move-semantics).
+A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type and declare a field named `f`; otherwise the expression is a compile error. An enum has no fields: its payload is read only by `match`. If `f` has `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics](#move-semantics).
 
 ### Struct literal expression
 
