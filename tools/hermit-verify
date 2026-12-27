@@ -828,6 +828,41 @@ class FunctionVerifier:
         ctor = f"mk_{sname}"
         return f"({ctor} {' '.join(args)})" if args else ctor
 
+    def _check_enclosing_invariants(
+        self,
+        root: str,
+        chain: list[str],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        line: int,
+        column: int,
+    ) -> str:
+        """Check the invariants of every struct that encloses `root.chain`.
+
+        A struct invariant is assumed wherever a value of the type appears,
+        so it has to hold whenever a field has been written. The value at
+        the full chain is the one just stored and is not checked here.
+        """
+        if root not in env:
+            return pc
+        sym, ty = env[root]
+        for i in range(len(chain)):
+            decl = self.index.lookup_type(ty)
+            if decl and decl["kind"] == "struct" and decl.get("invariants"):
+                place = ".".join([root] + chain[:i])
+                for inv in decl["invariants"]:
+                    inv_smt, _, pc = self.encode_expr(
+                        inv, {"self": (sym, ty)}, pc, check_obligations=False
+                    )
+                    pc = self.check_assert(
+                        inv_smt, pc, env,
+                        f"struct invariant `{format_expr(inv)}` of `{decl['name']}` "
+                        f"after writing to `{place}`",
+                        line, column,
+                    )
+            sym, ty = self._field_access_smt(sym, ty, chain[i])
+        return pc
+
     def _extract_lvalue_chain(self, expr: dict[str, Any]) -> tuple[str, list[str]] | None:
         chain: list[str] = []
         cur = expr
@@ -1405,6 +1440,7 @@ class FunctionVerifier:
 
         # 3. Havoc mutated `&!self` and `&!T` arguments when in statement context.
         post_env = dict(pre_env)
+        written: list[tuple[str, list[str]]] = []
         if mutate_env:
             if callee_fn.get("self_mut") and recv_expr is not None and recv_val is not None:
                 lv = self._extract_lvalue_chain(recv_expr)
@@ -1416,6 +1452,7 @@ class FunctionVerifier:
                     updated_root = self._update_field_chain(root_s, root_ty, chain, new_self)
                     env[root] = (updated_root, root_ty)
                     post_env["self"] = (new_self, recv_val[1])
+                    written.append((root, chain))
             for i, p in enumerate(params):
                 if p.get("is_mut") and i < len(args):
                     lv = self._extract_lvalue_chain(args[i])
@@ -1428,6 +1465,7 @@ class FunctionVerifier:
                         updated_root = self._update_field_chain(root_s, root_ty, chain, new_arg)
                         env[root] = (updated_root, root_ty)
                         post_env[p["name"]] = (new_arg, pty)
+                        written.append((root, chain))
 
         # 4. Produce return value (uninterpreted if pure, fresh havoc if mutating/effectful).
         is_pure = (
@@ -1456,6 +1494,14 @@ class FunctionVerifier:
                 ens_smt, _, pc = self.encode_expr(ens, post_env, pc, check_obligations=False)
                 pc = assume_post(pc, ens_smt)
             self.old_env = saved_old
+
+        # 6. The callee keeps the invariant of what it was given, but knows
+        # nothing of the structs that enclose it.
+        if check_obligations:
+            for root, chain in written:
+                pc = self._check_enclosing_invariants(
+                    root, chain, env, pc, call_expr["line"], call_expr["column"]
+                )
 
         self.inline_guard = outer_inline_guard
         return ret_s, ret_ty, pc
@@ -1608,6 +1654,9 @@ class FunctionVerifier:
                     sym = self.fresh(f"{root}_post_borrow", root_ty)
                     self.z3.send(f"(assert (= {sym} {updated}))")
                     env[root] = (sym, root_ty)
+                    pc = self._check_enclosing_invariants(
+                        root, chain, env, pc, frame["line"], frame["column"]
+                    )
             # The handlers may have been mutated by any operation call.
             for bname in frame["handlers"]:
                 if bname in env:
@@ -1710,6 +1759,7 @@ class FunctionVerifier:
                 sym = self.fresh(root, root_ty)
                 self.z3.send(f"(assert (= {sym} {new_root}))")
                 env[root] = (sym, root_ty)
+                pc = self._check_enclosing_invariants(root, chain, env, pc, s["line"], s["column"])
             elif k == "expr":
                 expr = s["expr"]
                 _, _, pc = self.encode_expr(expr, env, pc, True, mutate_env=True)
@@ -1779,6 +1829,8 @@ class FunctionVerifier:
                     "saved": {bb["name"]: env.get(bb["name"]) for bb in borrows},
                     "mut_targets": mut_targets,
                     "handlers": [h["binding"] for h in s["handlers"]],
+                    "line": s["line"],
+                    "column": s["column"],
                 }
                 self.frames.append(frame)
                 env, pc = self.walk_block(s["body"], with_env, pc)

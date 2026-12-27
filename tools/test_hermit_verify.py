@@ -890,6 +890,116 @@ fn precondition_unknown(x: i32) -> r: i32
             "precondition_unknown": "failed",
         })
 
+    def test_struct_invariant_checked_on_field_write(self):
+        res = self._verify_source("""
+struct Counter {
+  value: i32,
+  other: i32,
+  invariant self.value >= 0
+
+  fn get(&self) -> r: i32
+    ensures r >= 0
+  {
+    return self.value
+  }
+
+  fn broken_during_call(&!self) -> r: i32
+    ensures r >= 0
+  {
+    self.value = -1
+    let g = self.get()
+    self.value = 0
+    return g
+  }
+
+  fn set_other(&!self, x: i32)
+    ensures self.value == old(self.value)
+  {
+    self.other = x
+  }
+
+  fn set_value(&!self, x: i32)
+    requires x >= 0
+  {
+    self.value = x
+  }
+}
+
+struct Outer {
+  c: Counter,
+  limit: i32,
+  invariant self.c.value <= self.limit
+}
+
+fn from_outside() -> r: i32
+  ensures r >= 0
+{
+  var c = Counter { value: 0, other: 0 }
+  c.value = -1
+  return c.get()
+}
+
+fn returned_broken() -> Counter {
+  var c = Counter { value: 0, other: 0 }
+  c.value = -1
+  return c
+}
+
+fn through_param(c: &!Counter) {
+  c.value = -5
+}
+
+fn through_borrow(c: &!Counter) {
+  with m = &!c.value {
+    m = -5
+  }
+}
+
+fn nested_ok(o: &!Outer)
+  requires o.limit >= 3
+{
+  o.c.value = 3
+}
+
+fn nested_inner(o: &!Outer) {
+  o.c.value = -1
+}
+
+fn nested_outer(o: &!Outer)
+  requires o.limit == 3
+{
+  o.c.value = 4
+}
+
+fn nested_call(o: &!Outer) {
+  o.c.set_value(1000)
+}
+
+fn nested_call_ok(o: &!Outer) {
+  o.c.set_other(1000)
+}
+""")
+        statuses = {r.name: r.status for r in res}
+        self.assertEqual(statuses, {
+            "Counter.get": "proved",
+            "Counter.broken_during_call": "failed",
+            "Counter.set_other": "proved",
+            "Counter.set_value": "proved",
+            "from_outside": "failed",
+            "returned_broken": "failed",
+            "through_param": "failed",
+            "through_borrow": "failed",
+            "nested_ok": "proved",
+            "nested_inner": "failed",
+            "nested_outer": "failed",
+            "nested_call": "failed",
+            "nested_call_ok": "proved",
+        })
+        by_name = {r.name: r for r in res}
+        failed = [o.message for o in by_name["from_outside"].obligations if o.status == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("after writing to `c`", failed[0])
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"
