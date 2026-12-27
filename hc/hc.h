@@ -2,6 +2,7 @@
 #define HC_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #define MAX_IDENT_LEN 64
@@ -504,6 +505,50 @@ struct interface_decl *interface_decl__new(void);
 void interface_decl__delete(struct interface_decl *iface);
 struct function_decl *interface_decl__lookup_method(struct interface_decl *iface, const char *name);
 
+enum const_val_kind {
+	CONST_VAL_NONE,
+	CONST_VAL_BOOL,
+	CONST_VAL_INT,
+	CONST_VAL_FLOAT,
+	CONST_VAL_STRUCT,
+	CONST_VAL_ENUM,
+};
+
+struct const_val {
+	enum const_val_kind kind;
+	bool bool_val;
+	enum primitive_type int_type;
+	uint64_t u64;
+	int64_t i64;
+	bool is_signed;
+	int bits;
+	double float_val;
+	struct type_decl *type_decl;
+	int variant_idx;
+	int nr_fields;
+	struct const_val *fields;
+};
+
+struct const_decl {
+	char name[MAX_IDENT_LEN];
+	char path[256];
+	int line;
+	int column;
+	struct type_ref type;
+	struct expression *initializer;
+	bool import_c;
+	bool import_unsafe;
+	bool exported;
+	/* 0 = unchecked, 1 = checking (cycle detection), 2 = checked. */
+	int check_state;
+	struct const_val val;
+};
+
+struct const_decl *const_decl__new(void);
+void const_decl__delete(struct const_decl *cd);
+void const_val__free(struct const_val *val);
+struct const_val const_val__clone(const struct const_val *val);
+
 /* `name` is the dotted module name as written, such as `compiler.parse`. */
 struct import_decl {
 	char name[MAX_IMPORT_LEN];
@@ -534,6 +579,8 @@ struct module {
 	int nr_effects;
 	struct interface_decl **interfaces;
 	int nr_interfaces;
+	struct const_decl **consts;
+	int nr_consts;
 };
 
 struct module *module__new(void);
@@ -548,6 +595,8 @@ void module__add_effect(struct module *mod, struct effect_decl *e);
 struct effect_decl *module__lookup_effect(struct module *mod, const char *name);
 void module__add_interface(struct module *mod, struct interface_decl *iface);
 struct interface_decl *module__lookup_interface(struct module *mod, const char *name);
+void module__add_const(struct module *mod, struct const_decl *cd);
+struct const_decl *module__lookup_const(struct module *mod, const char *name);
 
 bool type_ref__equal(const struct type_ref *a, const struct type_ref *b);
 /* Whether a primitive or C ABI type conforms to the prelude `Eq` interface. */

@@ -1,0 +1,8 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: const 'X' is annotated 'u32' but its initializer has type 'bool'
+// CHECK: exit=1
+
+const X: u32 = true
+
+fn main() {
+}

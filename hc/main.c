@@ -148,6 +148,12 @@ static void resolve_module_exports(struct module *mod)
 				found = true;
 			}
 		}
+		for (int j = 0; j < mod->nr_consts; j++) {
+			if (strcmp(mod->consts[j]->name, item->name) == 0) {
+				mod->consts[j]->exported = true;
+				found = true;
+			}
+		}
 		if (!found) {
 			error("%s:%d:%d: error: cannot export '%s': not declared in this module",
 			      mod->path, item->line, item->column, item->name);
@@ -166,6 +172,10 @@ static void resolve_module_exports(struct module *mod)
 		}
 		if (module__lookup_interface(mod, item->name)) {
 			error("%s:%d:%d: error: cannot export method '%s.%s': exporting interface '%s' exports all its methods",
+			      mod->path, item->line, item->column, item->name, item->member, item->name);
+		}
+		if (module__lookup_const(mod, item->name)) {
+			error("%s:%d:%d: error: cannot export '%s.%s': '%s' is a const, not a type",
 			      mod->path, item->line, item->column, item->name, item->member, item->name);
 		}
 		struct type_decl *t = NULL;
@@ -251,6 +261,13 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		strncpy(iface->path, mod->path, sizeof(iface->path) - 1);
 		iface->path[sizeof(iface->path) - 1] = '\0';
 		iface->import_unsafe = mod->import_unsafe;
+	}
+	for (int i = 0; i < mod->nr_consts; i++) {
+		struct const_decl *cd = mod->consts[i];
+		strncpy(cd->path, mod->path, sizeof(cd->path) - 1);
+		cd->path[sizeof(cd->path) - 1] = '\0';
+		cd->import_c = mod->import_c;
+		cd->import_unsafe = mod->import_unsafe;
 	}
 
 	resolve_module_exports(mod);
@@ -390,6 +407,18 @@ static void move_module_decls(struct module *dst, struct module *src)
 	free(src->interfaces);
 	src->interfaces = NULL;
 	src->nr_interfaces = 0;
+
+	for (int i = 0; i < src->nr_consts; i++) {
+		struct const_decl *cd = src->consts[i];
+		if (module__lookup_const(dst, cd->name)) {
+			error("duplicate const '%s' while importing %s", cd->name, src->path);
+		}
+		module__add_const(dst, cd);
+		src->consts[i] = NULL;
+	}
+	free(src->consts);
+	src->consts = NULL;
+	src->nr_consts = 0;
 }
 
 static void load_module_recursive(const char *path,

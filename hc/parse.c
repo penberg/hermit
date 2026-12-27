@@ -394,6 +394,7 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "continue") == 0 ||
 	       strcmp(name, "let") == 0 ||
 	       strcmp(name, "var") == 0 ||
+	       strcmp(name, "const") == 0 ||
 	       strcmp(name, "return") == 0 ||
 	       strcmp(name, "struct") == 0 ||
 	       strcmp(name, "enum") == 0 ||
@@ -1961,6 +1962,8 @@ static struct statement *parse_statement(struct parser *parser)
 		stmt = parse_binding(parser, STMT_LET, "let");
 	} else if (token_is_ident(&first, "var")) {
 		stmt = parse_binding(parser, STMT_VAR, "var");
+	} else if (token_is_ident(&first, "const")) {
+		parse_error(parser, &first, "const declarations are only allowed at module level");
 	} else if (token_is_ident(&first, "if")) {
 		stmt = parse_if_statement(parser);
 	} else if (token_is_ident(&first, "while")) {
@@ -3083,6 +3086,44 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	return t;
 }
 
+static struct const_decl *parse_const_decl(struct parser *parser)
+{
+	struct const_decl *cd = const_decl__new();
+
+	struct token name;
+	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT ||
+	    is_reserved_ident(name.value)) {
+		parse_error(parser, &name, "expected constant name");
+	}
+	strncpy(cd->name, name.value, MAX_IDENT_LEN - 1);
+	cd->name[MAX_IDENT_LEN - 1] = '\0';
+	cd->line = name.line;
+	cd->column = name.column;
+
+	struct token colon;
+	if (!parser_next(parser, &colon) || !token_is_op(&colon, ":")) {
+		parse_error(parser, &colon, "expected ':' and type annotation in const declaration");
+	}
+	cd->type = parse_type_annotation(parser);
+
+	struct token equals;
+	if (!parser_next(parser, &equals) || !token_is_op(&equals, "=")) {
+		parse_error(parser, &equals, "expected '=' in const declaration");
+	}
+
+	cd->initializer = parse_expression(parser);
+	if (!cd->initializer) {
+		parse_error(parser, NULL, "expected initializer expression in const declaration");
+	}
+
+	struct token maybe_semi;
+	if (parser_peek(parser, &maybe_semi) && token_is_op(&maybe_semi, ";")) {
+		parser_next(parser, &maybe_semi);
+	}
+
+	return cd;
+}
+
 static void parse_export_decl(struct parser *parser, struct module *mod, struct token *kw)
 {
 	if (mod->has_export) {
@@ -3203,6 +3244,15 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 				      stream->path, iface->line, iface->column, iface->name);
 			}
 			module__add_interface(mod, iface);
+			continue;
+		}
+		if (token_is_ident(&token, "const")) {
+			struct const_decl *cd = parse_const_decl(&parser);
+			if (module__lookup_const(mod, cd->name)) {
+				error("%s:%d:%d: error: duplicate const '%s'",
+				      stream->path, cd->line, cd->column, cd->name);
+			}
+			module__add_const(mod, cd);
 			continue;
 		}
 		if (token_is_ident(&token, "export")) {

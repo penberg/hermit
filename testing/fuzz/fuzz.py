@@ -4,6 +4,7 @@ fuzz: tiny Hermit random program generator for grammar fuzzing.
 
 This intentionally targets only the currently implemented Hermit subset:
   - top-level struct declarations with primitive fields
+  - top-level const declarations (i32 and struct constants)
   - top-level fn declarations with no params
   - block bodies
   - let and var declarations (with shadowing)
@@ -96,6 +97,14 @@ class StructSpec:
 
 
 @dataclass
+class ConstSpec:
+    name: str
+    ty: str
+    expr: str
+    struct_spec: StructSpec | None = None
+
+
+@dataclass
 class FuncScope:
     """Per-function name scope tracked while generating statements.
 
@@ -131,6 +140,9 @@ class ProgramGenerator:
         self.max_statements = max_statements
         self.max_structs = max_structs
         self.structs: list[StructSpec] = []
+        self.consts: list[ConstSpec] = []
+        self.int_const_names: list[str] = []
+        self.struct_consts: list[ConstSpec] = []
 
     def _gen_call_expr(self, available_callables: list[str]) -> str:
         # Keep output semantically valid for C codegen:
@@ -150,11 +162,16 @@ class ProgramGenerator:
         if scope is not None and scope.all_names():
             population.append("ident")
             weights.append(30)
+        if scope is not None and self.int_const_names:
+            population.append("const")
+            weights.append(20)
         kind = self.rng.choices(population=population, weights=weights, k=1)[0]
         if kind == "small":
             return str(self.rng.randint(0, 9))
         if kind == "literal":
             return random_integer_literal(self.rng)
+        if kind == "const":
+            return self.rng.choice(self.int_const_names)
         return self.rng.choice(scope.all_names())
 
     def _gen_arith_expr(self, depth: int = 0, scope: FuncScope | None = None) -> str:
@@ -253,6 +270,9 @@ class ProgramGenerator:
         if self.structs:
             population += ["struct_literal", "field_access"]
             weights += [8, 8]
+        if self.struct_consts:
+            population += ["const_struct_field"]
+            weights += [8]
         if self._structs_with_callable_methods():
             population += ["method_call"]
             weights += [10]
@@ -275,6 +295,11 @@ class ProgramGenerator:
             expr = self._gen_struct_literal()
         elif kind == "field_access":
             expr = self._gen_field_access()
+        elif kind == "const_struct_field":
+            cs = self.rng.choice(self.struct_consts)
+            assert cs.struct_spec is not None
+            field = self.rng.choice(cs.struct_spec.fields)
+            expr = f"{cs.name}.{field}"
         elif kind == "method_call":
             expr = self._gen_method_call()
         else:
@@ -327,6 +352,44 @@ class ProgramGenerator:
                 for _ in range(stmt_count)]
         return FunctionSpec(name=name, body=body)
 
+    def _gen_const_int_expr(self, earlier: list[str], depth: int = 0) -> str:
+        if depth >= 2:
+            if earlier and self.rng.random() < 0.4:
+                return self.rng.choice(earlier)
+            return str(self.rng.randint(0, 64))
+        kind = self.rng.choices(["atom", "unary", "binary"], weights=[35, 20, 45], k=1)[0]
+        if kind == "atom":
+            if earlier and self.rng.random() < 0.4:
+                return self.rng.choice(earlier)
+            return str(self.rng.randint(0, 64))
+        if kind == "unary":
+            op = self.rng.choice(["+", "-", "~"])
+            return f"{op}({self._gen_const_int_expr(earlier, depth + 1)})"
+        op = self.rng.choice(["+", "-", "*", "&", "|", "^", "<<", ">>"])
+        left = self._gen_const_int_expr(earlier, depth + 1)
+        if op in ["<<", ">>"]:
+            right = str(self.rng.randint(0, 12))
+        else:
+            right = self._gen_const_int_expr(earlier, depth + 1)
+        return f"({left} {op} {right})"
+
+    def _gen_consts(self) -> None:
+        count = self.rng.randint(0, 3)
+        for i in range(count):
+            name = f"C{i}"
+            if self.structs and self.rng.random() < 0.35:
+                spec = self.rng.choice(self.structs)
+                parts = [f"{f}: {self.rng.randint(0, 100)}" for f in spec.fields]
+                expr = f"{spec.name} {{ {', '.join(parts)} }}"
+                cs = ConstSpec(name=name, ty=spec.name, expr=expr, struct_spec=spec)
+                self.consts.append(cs)
+                self.struct_consts.append(cs)
+            else:
+                expr = self._gen_const_int_expr(self.int_const_names)
+                cs = ConstSpec(name=name, ty="i32", expr=expr)
+                self.consts.append(cs)
+                self.int_const_names.append(name)
+
     def _gen_structs(self) -> None:
         count = self.rng.randint(0, self.max_structs)
         for i in range(count):
@@ -342,6 +405,7 @@ class ProgramGenerator:
 
     def generate(self) -> str:
         self._gen_structs()
+        self._gen_consts()
 
         helper_count = self.rng.randint(0, self.max_functions)
         helper_names = [f"f{i}" for i in range(helper_count)]
@@ -387,6 +451,10 @@ class ProgramGenerator:
                     lines.append("    return 0")
                     lines.append("  }")
             lines.append("}")
+            lines.append("")
+        for c in self.consts:
+            lines.append(f"const {c.name}: {c.ty} = {c.expr}")
+        if self.consts:
             lines.append("")
         for fn in funcs:
             if fn.name == "main":

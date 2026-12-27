@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: const 'Point' has the same name as a type
+// CHECK: exit=1
+
+struct Point {
+  x: i32,
+}
+
+const Point: i32 = 1
+
+fn main() {
+}
