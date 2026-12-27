@@ -989,10 +989,21 @@ class FunctionVerifier:
                 }[op]
                 bv = f"({bv_op} {lbv} {rbv})"
                 if is_unsigned_type(ty):
-                    return f"(bv2nat {bv})", ty, pc
-                half = 1 << (bits - 1)
-                mod = 1 << bits
-                return f"(ite (>= (bv2nat {bv}) {half}) (- (bv2nat {bv}) {mod}) (bv2nat {bv}))", ty, pc
+                    val = f"(bv2nat {bv})"
+                else:
+                    half = 1 << (bits - 1)
+                    mod = 1 << bits
+                    val = f"(ite (>= (bv2nat {bv}) {half}) (- (bv2nat {bv}) {mod}) (bv2nat {bv}))"
+                if op in ("<<", ">>"):
+                    # The count has its own type and need not fit the width
+                    # of the left operand. A count that is negative or not
+                    # less than the width shifts every bit out.
+                    if op == ">>" and not is_unsigned_type(ty):
+                        shifted_out = f"(ite (< {l_s} 0) (- 1) 0)"
+                    else:
+                        shifted_out = "0"
+                    val = f"(ite (and (>= {r_s} 0) (< {r_s} {bits})) {val} {shifted_out})"
+                return val, ty, pc
             return self.fresh("bin", res_ty), res_ty, pc
         if k == "field_access":
             obj = e["object"]

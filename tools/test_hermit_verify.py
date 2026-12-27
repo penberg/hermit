@@ -729,6 +729,51 @@ fn div(x: i32, y: i32) -> r: i32
             self._statuses(src, check_overflow=True), {"inc": "failed", "div": "failed"}
         )
 
+    def test_shift_count_not_truncated_to_operand_width(self):
+        res = self._statuses("""
+fn shl_wide(x: u8, n: u64) -> r: u8
+  requires n == 256
+  ensures r == x
+{
+  return x << n
+}
+
+fn shl_wide_ok(x: u8, n: u64) -> r: u8
+  requires n >= 8
+  ensures r == 0
+{
+  return x << n
+}
+
+fn shr_neg_count(x: i32, n: i64) -> r: i32
+  requires n < 0 || n >= 32
+  ensures (x < 0 && r == -1) || (x >= 0 && r == 0)
+{
+  return x >> n
+}
+
+fn shr_unsigned(x: u16, n: i8) -> r: u16
+  requires n < 0
+  ensures r == 0
+{
+  return x >> n
+}
+
+fn shl_in_range(x: u8) -> r: u8
+  requires x < 64
+  ensures r == x * 4
+{
+  return x << 2
+}
+""")
+        self.assertEqual(res, {
+            "shl_wide": "failed",
+            "shl_wide_ok": "proved",
+            "shr_neg_count": "proved",
+            "shr_unsigned": "proved",
+            "shl_in_range": "proved",
+        })
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"
