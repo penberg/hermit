@@ -323,6 +323,39 @@ fn non_empty_fallback(s: Slice<u8, Static>) -> out: Slice<u8, Static>
 """)
         self.assertTrue(all(r.status == "proved" for r in ok), ok)
 
+    def test_process_exit_diverges_and_contracted_filter(self):
+        ok = self._verify_source("""
+fn require_ok(ok: bool) uses Process
+  ensures ok
+{
+  if !ok {
+    Process.exit(1)
+  }
+}
+
+fn uncontracted_skip(x: i32) -> i32 {
+  assert(x > 0)
+  return x
+}
+""", contracted_only=True)
+        self.assertEqual([r.name for r in ok], ["require_ok"])
+        self.assertEqual(ok[0].status, "proved")
+
+    def test_many_sequential_branches_stay_fast(self):
+        branches = "\n".join(
+            f"  if x == {i} {{ acc = acc + 1 }}" for i in range(25)
+        )
+        ok = self._verify_source(f"""
+fn count_matches(x: i32) -> r: i32
+  ensures r >= 0
+{{
+  var acc: i32 = 0
+{branches}
+  return acc
+}}
+""")
+        self.assertEqual(ok[0].status, "proved")
+
         bad = self._verify_source("""
 import std.alloc
 import std.vec

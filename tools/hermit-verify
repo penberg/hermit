@@ -623,6 +623,13 @@ class FunctionVerifier:
             return "true"
         return f"(or {a} {b})"
 
+    def share_bool(self, expr: str) -> str:
+        if expr in ("true", "false") or (len(expr) < 40 and " " not in expr):
+            return expr
+        sym = self.fresh("pc", "bool")
+        self.z3.send(f"(assert (= {sym} {expr}))")
+        return sym
+
     def check_assert(
         self,
         goal: str,
@@ -654,7 +661,7 @@ class FunctionVerifier:
             )
             self.z3.send("(pop 1)")
         # Assume goal after checking so downstream checks don't cascade.
-        return self.and_bool(pc, goal)
+        return self.share_bool(self.and_bool(pc, goal))
 
     def _extract_counterexample(self, env: dict[str, tuple[str, str]]) -> dict[str, str]:
         queries: list[tuple[str, str]] = []
@@ -1104,6 +1111,8 @@ class FunctionVerifier:
                     return self.fresh(f"proc_{member}", "Slice<u8,Static>"), "Slice<u8,Static>", pc
                 if member == "run":
                     return self.fresh("proc_run", "Int"), "i32", pc
+                if member == "exit":
+                    return "0", "void", "false"
                 return "0", "void", pc
 
             # Effect operation: `Effect.op(...)`
@@ -1470,7 +1479,7 @@ class FunctionVerifier:
                 j = self.fresh(f"{k}_phi", ty)
                 self.z3.send(f"(assert (= {j} (ite {cond} {st} {se})))")
                 merged[k] = (j, ty)
-        return merged, self.or_bool(pc_t, pc_e)
+        return merged, self.share_bool(self.or_bool(pc_t, pc_e))
 
     def _check_exit_contracts(
         self,
@@ -1567,6 +1576,8 @@ class FunctionVerifier:
                 pc = "false"
             elif k == "if":
                 cond_s, _, pc = self.encode_expr(s["condition"], env, pc, True, "bool", mutate_env=True)
+                pc = self.share_bool(pc)
+                cond_s = self.share_bool(cond_s)
                 pc_t_in = self.and_bool(pc, cond_s)
                 pc_e_in = self.and_bool(pc, f"(not {cond_s})")
                 env_t, pc_t = self.walk_block(s["then"], dict(env), pc_t_in)
@@ -1672,6 +1683,8 @@ class FunctionVerifier:
             loop_pc = self.and_bool(loop_pc, inv_smt)
 
         cond_s, _, loop_pc = self.encode_expr(s["condition"], loop_env, loop_pc, True, "bool")
+        loop_pc = self.share_bool(loop_pc)
+        cond_s = self.share_bool(cond_s)
 
         # 4. Verify the loop body preserves invariants.
         linfo: dict[str, Any] = {"invariants": invs, "breaks": []}
@@ -1705,6 +1718,7 @@ class FunctionVerifier:
     ) -> tuple[dict[str, tuple[str, str]], str]:
         subj_expr = s["subject"]
         subj_s, subj_ty, pc = self.encode_expr(subj_expr, env, pc, True, mutate_env=True)
+        pc = self.share_bool(pc)
 
         decl = self.index.lookup_type(subj_ty)
         sname = self.ensure_sort(subj_ty)
@@ -1827,6 +1841,26 @@ def find_z3(explicit: str | None) -> str:
     raise FileNotFoundError("could not locate 'z3' SMT solver on PATH; install z3 or pass --z3 PATH")
 
 
+def _block_has_invariants(stmts: list[dict[str, Any]] | None) -> bool:
+    if not stmts:
+        return False
+    for s in stmts:
+        if s.get("invariants"):
+            return True
+        if _block_has_invariants(s.get("then")) or _block_has_invariants(s.get("else")):
+            return True
+        if _block_has_invariants(s.get("body")):
+            return True
+        for arm in s.get("arms", []):
+            if _block_has_invariants(arm.get("body")):
+                return True
+    return False
+
+
+def function_has_contract(fn: dict[str, Any]) -> bool:
+    return bool(fn.get("requires") or fn.get("ensures") or _block_has_invariants(fn.get("body")))
+
+
 def verify_file(
     input_file: str,
     hc_path: str | None = None,
@@ -1834,6 +1868,7 @@ def verify_file(
     timeout_ms: int = 5000,
     fn_filter: str | None = None,
     verify_all: bool = False,
+    contracted_only: bool = False,
     check_overflow: bool = False,
     dump_smt_dir: str | None = None,
 ) -> list[FunctionResult]:
@@ -1862,6 +1897,8 @@ def verify_file(
             continue
         if fn_filter and f["name"] != fn_filter:
             continue
+        if contracted_only and not function_has_contract(f):
+            continue
         targets.append((f, None))
 
     for t in ir["types"]:
@@ -1875,6 +1912,8 @@ def verify_file(
                 continue
             qname = f"{t['name']}.{m['name']}"
             if fn_filter and fn_filter not in (qname, m["name"]):
+                continue
+            if contracted_only and not function_has_contract(m):
                 continue
             targets.append((m, t))
 
@@ -1907,6 +1946,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=5000, help="Z3 timeout per check in ms")
     parser.add_argument("--fn", dest="fn_filter", default=None, help="Verify only this function or Type.method")
     parser.add_argument("--all", dest="verify_all", action="store_true", help="Also verify imported modules")
+    parser.add_argument("--contracted", dest="contracted_only", action="store_true", help="Only verify functions/methods with requires, ensures, or loop invariants")
     parser.add_argument("--check-overflow", action="store_true", help="Assert no integer overflow on +, -, *")
     parser.add_argument("--dump-smt", dest="dump_smt_dir", default=None, help="Write .smt2 queries to directory")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
@@ -1923,6 +1963,7 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_ms=args.timeout,
                     fn_filter=args.fn_filter,
                     verify_all=args.verify_all,
+                    contracted_only=args.contracted_only,
                     check_overflow=args.check_overflow,
                     dump_smt_dir=args.dump_smt_dir,
                 )
