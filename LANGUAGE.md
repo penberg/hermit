@@ -165,7 +165,7 @@ Within a single call, if any borrowed receiver or argument is mutable (`&!self` 
 
 ### Type references
 
-A type annotation appears in a parameter declaration, a return type, a struct field declaration, or a `let` or `var` declaration. A type reference denotes a primitive type, a C ABI type, a user-defined struct or enum type, or a type parameter:
+A type annotation appears in a constant declaration, a parameter declaration, a return type, a struct field declaration, or a `let` or `var` declaration. A type reference denotes a primitive type, a C ABI type, a user-defined struct or enum type, or a type parameter:
 
 ```
 type-ref ::=
@@ -229,6 +229,7 @@ module ::=
 module-decl ::=
   import-decl
   export-decl
+  const-decl
   function-decl
   struct-decl
   enum-decl
@@ -277,7 +278,7 @@ export-item ::=
 
 A module path names a source file relative to the _root directory_ of the program, which is the directory that holds the entry module. Each identifier but the last names a directory, and the last names the file: `import geometry` resolves to `geometry.hm` in the root directory, and `import compiler.parser` resolves to `compiler/parser.hm`. Every module of a program resolves its imports against the same root directory, whatever directory the importing module is in.
 
-Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit. The declarations of all modules share one namespace, so two modules of a program may not declare a function, a type, an effect, or an interface with the same name. A module is merged after the modules it imports, and a module that is imported more than once is merged once. A cycle of imports is a compile error.
+Compilation uses an amalgamation strategy: all imported modules are merged into a single generated C translation unit. The declarations of all modules share one namespace, so two modules of a program may not declare a constant, a function, a type, an effect, or an interface with the same name. A module is merged after the modules it imports, and a module that is imported more than once is merged once. A cycle of imports is a compile error.
 
 **Not yet specified.** Namespaces and importing from outside the root directory are not yet specified.
 
@@ -309,8 +310,8 @@ Everything declared in a module is always accessible within that same module. Ac
 
 Each `export-item` must name a declaration defined in the current module (re-exporting an imported declaration is a compile error), and each item may appear at most once in the `export` block:
 
-- A bare `identifier` exports a function, struct, enum, effect, or interface declared in the current module. Exporting an `enum` exports all of its variants; exporting an `effect` exports all of its operations; exporting an `interface` exports all of its methods.
-- A dotted `Type.method` exports a type method or instance method declared on the struct or enum `Type` in the current module. `Type` must also be exported in the same `export` block, and `Type` must declare a method named `method`; otherwise it is a compile error. Using `Name.member` for an effect or interface is a compile error.
+- A bare `identifier` exports a constant, function, struct, enum, effect, or interface declared in the current module. Exporting an `enum` exports all of its variants; exporting an `effect` exports all of its operations; exporting an `interface` exports all of its methods.
+- A dotted `Type.method` exports a type method or instance method declared on the struct or enum `Type` in the current module. `Type` must also be exported in the same `export` block, and `Type` must declare a method named `method`; otherwise it is a compile error. Using `Name.member` for a constant, effect, or interface is a compile error.
 
 **Struct field privacy.** Whether a struct's fields are accessible outside its defining module is determined by whether the struct declares any methods:
 
@@ -349,6 +350,55 @@ struct Handle : Linear {
     }
   }
 }
+```
+
+### Constant declarations
+
+A constant declaration introduces a named, immutable compile-time constant at module scope. It has the form:
+
+```
+const-decl ::=
+  'const' identifier ':' type-ref '=' expression
+```
+
+Constant declarations are permitted only at module scope; writing `const` inside a block is a compile error. The type annotation is required, and the declared type must belong to the `Free` universe (a primitive type, a C ABI type, or a `Free` struct or enum, including concrete generic instantiations). Declaring a constant of an `Affine` or `Linear` type is a compile error.
+
+Constants share the module-level namespace with functions, types, effects, and interfaces: a constant may not have the same name as another module-level declaration, a built-in function, `C`, or a primitive type. Across module boundaries, a constant is private by default and is exported by naming it in the module's [`export` declaration](#export-declarations). Inside a function or method body, a local binding (`let`, `var`, parameter, or `match` binding) may shadow a constant.
+
+The initializer must be a compile-time constant expression whose type matches the declared type. A constant expression may consist of:
+
+- integer, byte, and boolean literals;
+- references to other visible module-level constants (in any declaration order, provided there is no cycle of references);
+- unary operators (`!`, `+`, `-`, `~`) and binary operators (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`) on primitive and C ABI values, evaluated under the same width, shift, and short-circuit rules as runtime expressions;
+- integer casts (`e as T`), with the same wrapping semantics as runtime casts;
+- struct literals, enum constructors (unit and record variants), and field access on constant structs.
+
+Function calls, method calls (including `==` and `!=` on struct or enum types, which invoke `eq`), string literals, local bindings, and non-constant identifiers are not allowed in constant initializers. Division or modulo by zero, signed division or modulo overflow (`MIN / -1`), out-of-range untyped integer values, missing or duplicate struct/enum fields, and cyclic constant definitions are compile errors.
+
+A constant is immutable: assigning to a constant or any field reachable from it, calling a `&!self` method on it, or passing it to a `&!T` parameter is a compile error. A constant may be read, copied, borrowed immutably (`&T` and `&self`), compared with `==`/`!=`, or destructured with `match`. A constant cannot be named directly as a `with` handler; bind it to a local variable first.
+
+For example:
+
+```hermit
+export {
+  FRACUNIT,
+  MF_SOLID,
+  MF_SHOOTABLE,
+  ORIGIN,
+}
+
+const FRACBITS: u32 = 16
+const FRACUNIT: i32 = 1 << FRACBITS
+const MF_SOLID: u32 = 1 << 1
+const MF_SHOOTABLE: u32 = 1 << 2
+const MF_DEFAULT: u32 = MF_SOLID | MF_SHOOTABLE
+
+struct Point : Eq {
+  x: i32,
+  y: i32,
+}
+
+const ORIGIN: Point = Point { x: 0, y: 0 }
 ```
 
 ### Function declarations
@@ -606,7 +656,7 @@ A `bound-clause` lists one or more bounds separated by `+`: at most one universe
 The following are compile errors:
 
 - two type parameters of one declaration with the same name;
-- a type parameter with the name of a primitive type, or of a struct, an enum, an effect, or an interface declared in the program;
+- a type parameter with the name of a primitive type, or of a constant, a struct, an enum, an effect, or an interface declared in the program;
 - type arguments applied to a type parameter, as in `T<i32>`;
 - a type parameter of a function that appears neither in a parameter type nor in the return type, since no call could determine it.
 
@@ -1075,7 +1125,7 @@ The left-hand side is an _lvalue_: an identifier, or a chain of field accesses r
 - the `&!self` receiver of an instance method,
 - a mutable borrow parameter (`&!T`).
 
-`let` bindings, value parameters, `&self` receivers, and immutable borrow parameters (`&T`) are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
+`let` bindings, module-level constants, value parameters, `&self` receivers, and immutable borrow parameters (`&T`) are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
 
 The bare receiver name `self` is not itself assignable, even with a `&!self` receiver; only fields reachable from it.
 
@@ -1662,6 +1712,7 @@ module ::=
 module-decl ::=
   import-decl
   export-decl
+  const-decl
   function-decl
   struct-decl
   enum-decl
@@ -1687,6 +1738,9 @@ export-list ::=
 export-item ::=
   identifier
   identifier '.' identifier
+
+const-decl ::=
+  'const' identifier ':' type-ref '=' expression
 
 function-decl ::=
   'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
