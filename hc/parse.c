@@ -20,10 +20,22 @@ struct token {
 	char value[MAX_STRING_LEN];
 };
 
+/*
+ * The checker and the backend walk an expression recursively, so a tree
+ * deeper than this would overflow the compiler's stack.
+ */
+#define MAX_EXPR_DEPTH 256
+#define MAX_NESTING 128
+
 struct parser {
 	struct stream *stream;
 	int nr_lookahead;
 	struct token lookahead[2];
+	/* How many expressions and blocks enclose the one being parsed. */
+	/* 1 after the token `C`, 2 after `C` `.`, else 0. */
+	int c_member_state;
+	int expr_nesting;
+	int block_nesting;
 	bool import_c;
 	bool has_c_headers;
 	bool is_prelude;
@@ -131,9 +143,10 @@ static bool lex_integer_token(struct parser *parser, struct token *token, int fi
 				if (ch != '_') {
 					saw_digit = true;
 				}
-				if (i < MAX_STRING_LEN - 1) {
-					token->value[i++] = (char)ch;
+				if (i >= MAX_STRING_LEN - 1) {
+					parse_error(parser, token, "integer literal is too long");
 				}
+				token->value[i++] = (char)ch;
 			}
 
 			token->value[i] = '\0';
@@ -155,9 +168,10 @@ static bool lex_integer_token(struct parser *parser, struct token *token, int fi
 
 	/* Decimal literal. */
 	while ((ch = stream__getc(parser->stream)) != EOF && (is_digit(ch) || ch == '_')) {
-		if (i < MAX_STRING_LEN - 1) {
-			token->value[i++] = (char)ch;
+		if (i >= MAX_STRING_LEN - 1) {
+			parse_error(parser, token, "integer literal is too long");
 		}
+		token->value[i++] = (char)ch;
 	}
 	if (ch != EOF) {
 		stream__ungetc(parser->stream, ch);
@@ -228,13 +242,13 @@ restart:
 					ch = '"';
 					break;
 				default:
-					ch = next;
-					break;
+					parse_error(parser, token, "unknown escape in string literal");
 				}
 			}
-			if (i < MAX_STRING_LEN - 1) {
-				token->value[i++] = (char)ch;
+			if (i >= MAX_STRING_LEN - 1) {
+				parse_error(parser, token, "string literal is too long");
 			}
+			token->value[i++] = (char)ch;
 		}
 		if (ch != '"') {
 			parse_error(parser, token, "unterminated string literal");
@@ -360,11 +374,21 @@ restart:
 		int i = 0;
 		token->value[i++] = (char)ch;
 		while ((ch = stream__getc(parser->stream)) != EOF && is_ident_continue(ch)) {
-			if (i < MAX_IDENT_LEN - 1) {
-				token->value[i++] = (char)ch;
+			if (i >= MAX_IDENT_LEN - 1) {
+				/* Cutting the name short would make two long names
+				 * with a common prefix the same identifier. */
+				parse_error(parser, token, "identifier is too long");
 			}
+			token->value[i++] = (char)ch;
 		}
 		token->value[i] = '\0';
+		if (strstr(token->value, "__") && parser->c_member_state != 2) {
+			/* Generated names are built with `__`: `hm__Type__method`,
+			 * `name__lN`. A name after `C.` is looked up in the C
+			 * headers and may be spelled any way C allows. */
+			parse_error(parser, token,
+			            "an identifier may not contain '__'; such names are reserved for generated code");
+		}
 		if (ch != EOF) {
 			stream__ungetc(parser->stream, ch);
 		}
@@ -829,19 +853,35 @@ static struct type_ref parse_type_annotation(struct parser *parser)
 	return parse_type(parser, true);
 }
 
+/* Lex one token, tracking `C` `.` so the lexer knows when a C name follows. */
+static bool lex_token(struct parser *parser, struct token *out)
+{
+	if (!lex_next_token(parser, out)) {
+		return false;
+	}
+	if (out->type == TOKEN_IDENT && strcmp(out->value, "C") == 0) {
+		parser->c_member_state = 1;
+	} else if (parser->c_member_state == 1 && token_is_op(out, ".")) {
+		parser->c_member_state = 2;
+	} else {
+		parser->c_member_state = 0;
+	}
+	return true;
+}
+
 static bool parser_next(struct parser *parser, struct token *out)
 {
 	if (parser->nr_lookahead > 0) {
 		*out = parser->lookahead[--parser->nr_lookahead];
 		return true;
 	}
-	return lex_next_token(parser, out);
+	return lex_token(parser, out);
 }
 
 static bool parser_peek(struct parser *parser, struct token *out)
 {
 	if (parser->nr_lookahead == 0) {
-		if (!lex_next_token(parser, &parser->lookahead[0])) {
+		if (!lex_token(parser, &parser->lookahead[0])) {
 			return false;
 		}
 		parser->nr_lookahead = 1;
@@ -1266,7 +1306,12 @@ static struct expression *parse_unary(struct parser *parser)
 		expr->column = token.column;
 		strncpy(expr->unary_expression.op, token.value, sizeof(expr->unary_expression.op) - 1);
 		expr->unary_expression.op[sizeof(expr->unary_expression.op) - 1] = '\0';
+		if (parser->expr_nesting >= MAX_NESTING) {
+			parse_error(parser, &token, "expression is nested too deeply");
+		}
+		parser->expr_nesting++;
 		expr->unary_expression.operand = parse_unary(parser);
+		parser->expr_nesting--;
 		return expr;
 	}
 
@@ -1601,9 +1646,99 @@ static struct expression *parse_logical_or(struct parser *parser)
 	return left;
 }
 
+/*
+ * Whether the tree under `root` is deeper than MAX_EXPR_DEPTH. The walk is
+ * iterative, since the tree may be too deep to recurse over: a chain such as
+ * `a + a + ...` or `x.f().f()...` is built by a loop, not by recursion.
+ */
+static bool expression_too_deep(struct expression *root)
+{
+	struct frame {
+		struct expression *expr;
+		int depth;
+	};
+	int cap = 64;
+	int n = 0;
+	struct frame *stack = malloc(sizeof(*stack) * cap);
+	bool too_deep = false;
+	if (!stack) {
+		error("out of memory");
+	}
+	stack[n++] = (struct frame){ root, 1 };
+	while (n > 0 && !too_deep) {
+		struct frame f = stack[--n];
+		struct expression *kids[MAX_FIELDS + MAX_ARGS + 1];
+		int nr_kids = 0;
+		if (!f.expr) {
+			continue;
+		}
+		if (f.depth > MAX_EXPR_DEPTH) {
+			too_deep = true;
+			break;
+		}
+		switch (f.expr->type) {
+		case EXPR_UNARY:
+			kids[nr_kids++] = f.expr->unary_expression.operand;
+			break;
+		case EXPR_CAST:
+			kids[nr_kids++] = f.expr->cast_expression.operand;
+			break;
+		case EXPR_BINARY:
+			kids[nr_kids++] = f.expr->binary_expression.left;
+			kids[nr_kids++] = f.expr->binary_expression.right;
+			break;
+		case EXPR_FIELD_ACCESS:
+			kids[nr_kids++] = f.expr->field_access_expression.object;
+			break;
+		case EXPR_CALL:
+			kids[nr_kids++] = f.expr->call_expression.callee;
+			for (int i = 0; i < f.expr->call_expression.argc; i++) {
+				kids[nr_kids++] = f.expr->call_expression.args[i];
+			}
+			break;
+		case EXPR_STRUCT_LITERAL:
+			for (int i = 0; i < f.expr->struct_literal_expression.nr_fields; i++) {
+				kids[nr_kids++] = f.expr->struct_literal_expression.fields[i].value;
+			}
+			break;
+		case EXPR_ENUM_CONSTRUCTOR:
+			for (int i = 0; i < f.expr->enum_constructor_expression.nr_fields; i++) {
+				kids[nr_kids++] = f.expr->enum_constructor_expression.fields[i].value;
+			}
+			break;
+		case EXPR_OLD:
+			kids[nr_kids++] = f.expr->old_expression.operand;
+			break;
+		default:
+			break;
+		}
+		if (n + nr_kids > cap) {
+			cap = (n + nr_kids) * 2;
+			stack = realloc(stack, sizeof(*stack) * cap);
+			if (!stack) {
+				error("out of memory");
+			}
+		}
+		for (int i = 0; i < nr_kids; i++) {
+			stack[n++] = (struct frame){ kids[i], f.depth + 1 };
+		}
+	}
+	free(stack);
+	return too_deep;
+}
+
 static struct expression *parse_expression(struct parser *parser)
 {
-	return parse_logical_or(parser);
+	if (parser->expr_nesting >= MAX_NESTING) {
+		parse_error(parser, NULL, "expression is nested too deeply");
+	}
+	parser->expr_nesting++;
+	struct expression *expr = parse_logical_or(parser);
+	parser->expr_nesting--;
+	if (parser->expr_nesting == 0 && expr && expression_too_deep(expr)) {
+		parse_error(parser, NULL, "expression is nested too deeply");
+	}
+	return expr;
 }
 
 /*
@@ -1745,7 +1880,13 @@ static struct statement *parse_if_statement(struct parser *parser)
 		struct token maybe_if;
 		if (parser_peek(parser, &maybe_if) && token_is_ident(&maybe_if, "if")) {
 			parser_next(parser, &maybe_if);
+			/* Each `else if` nests one statement deeper. */
+			if (parser->block_nesting >= MAX_NESTING) {
+				parse_error(parser, &maybe_if, "blocks are nested too deeply");
+			}
+			parser->block_nesting++;
 			struct statement *nested = parse_if_statement(parser);
+			parser->block_nesting--;
 			nested->line = maybe_if.line;
 			nested->column = maybe_if.column;
 			stmt->if_statement.else_body = nested;
@@ -2219,6 +2360,10 @@ static struct statement *parse_block(struct parser *parser)
 	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
 		parse_error(parser, &open, "expected '{'");
 	}
+	if (parser->block_nesting >= MAX_NESTING) {
+		parse_error(parser, &open, "blocks are nested too deeply");
+	}
+	parser->block_nesting++;
 
 	struct statement *first = NULL;
 	struct statement *current = NULL;
@@ -2247,6 +2392,7 @@ static struct statement *parse_block(struct parser *parser)
 		current = stmt;
 	}
 
+	parser->block_nesting--;
 	return first;
 }
 

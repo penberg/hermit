@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot apply operator '+' to values of different types 'i32' and 'u64'
+// CHECK: exit=1
+//
+// Arithmetic takes two operands of one type. The sum of an 'i32' and a
+// 'u64' has no type, so it cannot be given one by an annotation.
+
+fn main() {
+  let a: i32 = 5
+  let b: u64 = 7
+  let z: bool = a + b
+}

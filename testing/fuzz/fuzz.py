@@ -303,10 +303,11 @@ class ProgramGenerator:
         elif kind == "method_call":
             expr = self._gen_method_call()
         else:
-            # Bare identifier expression statement. Prefer in-scope let/var
-            # names if any; otherwise fall back to known function names.
-            pool = scope.all_names() or available_idents
-            expr = self.rng.choice(pool)
+            # Bare identifier expression statement over an in-scope let/var
+            # name. A function name is not a value, so with no binding in
+            # scope fall back to an integer literal.
+            pool = scope.all_names()
+            expr = self.rng.choice(pool) if pool else self._gen_nonzero_small_int()
 
         # Always terminate with ';' so randomized statement boundaries do not
         # accidentally merge into a postfix call on the next line.
@@ -463,6 +464,9 @@ class ProgramGenerator:
                 lines.append(f"fn {fn.name}() -> u64 {{")
             for stmt in fn.body:
                 lines.append(f"  {stmt}")
+            if fn.name != "main":
+                # A function with a return type returns on every path.
+                lines.append("  return 0")
             lines.append("}")
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"

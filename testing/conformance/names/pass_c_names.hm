@@ -1,0 +1,79 @@
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stdout %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: c names pass
+// CHECK: assertion failed
+// CHECK: exit=1
+//
+// A Hermit name has no meaning in the language the program is compiled
+// to. Functions, parameters, fields, variants, and operations may be named
+// like C keywords, C library functions, and C library macros. A function
+// named 'exit' does not replace the one a failed 'assert' ends the program
+// with.
+
+effect Io {
+  fn switch(register: i32) -> i32
+}
+
+struct Handler {
+  errno: i32,
+
+  fn switch(&self, register: i32) -> i32 {
+    return register + self.errno
+  }
+}
+
+struct double {
+  x: i32,
+}
+
+struct Record {
+  int: i32,
+  default: i32,
+  stdout: i32,
+  NULL: i32,
+}
+
+enum Kind {
+  union { long: i32 },
+  static,
+}
+
+fn div(double: i32, float: i32) -> i32 {
+  return double / float
+}
+
+fn malloc(size: i32) -> i32 {
+  return size
+}
+
+fn exit(status: i32) {
+}
+
+fn printf(k: Kind) -> i32 {
+  match k {
+    union { long } => { return long }
+    static => { return 0 }
+  }
+}
+
+fn use_effect() uses Io -> i32 {
+  return Io.switch(40)
+}
+
+fn main() {
+  let r = Record { int: 1, default: 2, stdout: 3, NULL: 4 }
+  assert(r.int + r.default + r.stdout + r.NULL == 10)
+  assert(div(84, 2) == 42)
+  assert(malloc(7) == 7)
+  assert(printf(Kind.union { long: 5 }) == 5)
+  assert(printf(Kind.static) == 0)
+  let h = Handler { errno: 2 }
+  with h: Io {
+    assert(use_effect() == 42)
+  }
+  let d = double { x: 3 }
+  assert(d.x == 3)
+  exit(0)
+  print("c names pass\n")
+  assert(false)
+  print("never reached\n")
+}

@@ -130,6 +130,7 @@ fn close(h: Handle) -> i32 {
 - `if c { A }` (no else) — `A` may not consume any such binding from the outer scope.
 - `while c { A }` — neither `c` nor `A` may consume any such binding, because `A` runs zero or more times. More precisely, at every point where control leaves `A` other than by `return` — the end of `A`, a `break`, or a `continue` — every such binding must be in the state it was in when the loop was entered.
 - `match e { arm₁ ... armₙ }` — every such binding must be consumed in every arm, or in none.
+- `a && b` and `a || b` — `b` may not consume any such binding, because `b` is evaluated only if `a` does not decide the result.
 
 A branch _terminates_ if its every execution path ends in `return`, `break`, or `continue`. A terminating branch does not participate in the consistency check on subsequent code. This includes a branch whose last statement is itself an `if` with an `else` whose then-arm and else-arm both terminate, or a `match` whose every arm terminates. A `while` statement never terminates in this sense, since its body may not run.
 
@@ -163,7 +164,7 @@ type-ref ::=
   identifier type-args
 ```
 
-The third alternative, `Self`, is permitted only inside a struct, enum, or interface declaration: inside a struct or enum it denotes the enclosing type (applied to its own type parameters if generic), and inside an interface it stands for the implementing type. `Self` is reserved and takes no type arguments. The fourth alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The fifth alternative names a generic struct or enum together with its [type arguments](#type-arguments). The compiler does not yet perform full static type checking; the C backend's diagnostics remain the final line of defense.
+The third alternative, `Self`, is permitted only inside a struct, enum, or interface declaration: inside a struct or enum it denotes the enclosing type (applied to its own type parameters if generic), and inside an interface it stands for the implementing type. `Self` is reserved and takes no type arguments. The fourth alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The fifth alternative names a generic struct or enum together with its [type arguments](#type-arguments).
 
 ### Primitive types
 
@@ -479,7 +480,7 @@ The optional `conformance-clause` lists at most one universe (`Free` or `Linear`
 
 The optional `type-params` makes the struct generic; see [Generics](#generics).
 
-A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field should be initialized exactly once; partial initialization and duplicate field names are not currently checked by the compiler and are left to the C backend's diagnostics. Struct literals are not permitted as the condition expression of an `if` or a `while`; parenthesize the expression when one is required there.
+A struct value is constructed with a struct literal of the form `T { f: e, ... }`, where the fields may appear in any order and a trailing comma is permitted. Every field must be initialized exactly once: a literal that leaves a field out, names a field twice, or names a field the struct does not declare is a compile error. The same holds for the payload fields of an [enum constructor](#enum-constructor). Struct literals are not permitted as the condition expression of an `if` or a `while`; parenthesize the expression when one is required there.
 
 Fields are accessed with `receiver.field-name`, where `receiver` has struct type. Struct values are passed to functions, returned from functions, and assigned through `let` by value. A struct value is destructured into its fields by a [`match` statement](#match-statement). Outside the struct's defining module, field access, struct literal construction, and `match` destructuring are permitted only when the struct is exported and declares no methods; see [Export declarations](#export-declarations).
 
@@ -1178,7 +1179,7 @@ let b: u8 = 256     // ERROR: 256 does not fit 'u8'
 let c: u8 = -1      // ERROR: 'u8' is unsigned
 ```
 
-An arithmetic expression has the type of its operands, where an integer literal operand takes the type of the other operand. Comparisons and the logical operators have type `bool`. So `let next: u8 = count + 1` is accepted when `count` is a `u8`. The compiler does not yet check every expression; where it cannot determine the initializer's type, as for arithmetic on operands of two different types, the annotation is taken as given and the C backend remains the final check.
+An arithmetic expression has the type of its operands, where an integer literal operand takes the type of the other operand. Comparisons and the logical operators have type `bool`. So `let next: u8 = count + 1` is accepted when `count` is a `u8`. Arithmetic or an ordering comparison on operands of two different types is a compile error; convert one operand with a [cast](#cast-expression).
 
 Without an annotation, the binding takes the type of its initializer. An integer literal initializer gives the binding type `i32`, so a binding that must hold another integer type needs an annotation:
 
@@ -1269,8 +1270,8 @@ For example:
 
 ```hermit
 fn sum_to(n: u64) -> u64 {
-  var total = 0
-  var i = 1
+  var total: u64 = 0
+  var i: u64 = 1
   while i <= n {
     total = total + i
     i = i + 1
@@ -1471,7 +1472,7 @@ Whether the expression is present is determined by the enclosing function:
 
 The second rule exists because statements are not separated by a terminator: an expression after `return` belongs to the `return`. Requiring a `return` without an expression to end its block keeps `return` followed by an expression from being read two ways, and rules out code that could never run.
 
-A function without a return type also returns when control reaches the end of its body.
+A function without a return type also returns when control reaches the end of its body. In a function with a return type, control must not be able to reach the end of the body; otherwise the function is a compile error. Control cannot reach the end of a body whose last statement is a `return`; an `if` with an `else` whose blocks both end this way; a `match` whose every arm does; a `with` statement whose block does; or a `while true` loop that contains no `break` of its own.
 
 ### Expression statement
 
@@ -1555,6 +1556,8 @@ primary-expr ::=
 
 All binary operators are left-associative.
 
+**Evaluation order.** The operands of an expression are evaluated in the order they are written: the receiver of a method call and then its arguments from left to right, the left operand of a binary operator before the right, and the field initializers of a struct literal or an enum constructor in source order, whatever order the fields are declared in. The right operand of `&&` or `||` is evaluated only if the left operand does not decide the result. The [move rules](#move-semantics) are applied in the same order.
+
 ### Literals
 
 An integer literal is a non-negative integer, written in decimal or with a lowercase base prefix `0x` (hexadecimal), `0o` (octal), or `0b` (binary). Uppercase prefixes are not supported. An underscore `_` may appear between digits as a visual separator.
@@ -1569,7 +1572,11 @@ fn is_digit(b: u8) -> bool {
 }
 ```
 
-A string literal is double-quoted text and has type `Slice<u8, Static>`. The escape sequences `\n`, `\t`, `\r`, `\\`, and `\"` are supported.
+A string literal is double-quoted text and has type `Slice<u8, Static>`. The escape sequences `\n`, `\t`, `\r`, `\\`, and `\"` are supported. Any other escape sequence is a compile error.
+
+An implementation may limit the length of an identifier or a literal and the depth to which expressions and blocks nest. A program that exceeds such a limit is rejected; it is never accepted with a name or a literal cut short.
+
+An identifier may not contain two consecutive underscores (`__`); such names are reserved for the implementation. The exception is a name written after `C.`, which is looked up in the imported C headers. Apart from that, the meaning of a name is given by this document alone: a type, function, parameter, field, variant, or operation may have any name, whatever that name means to the tools an implementation is built on.
 
 ### Operators
 
@@ -1604,6 +1611,13 @@ comparison-op ::= (one of)
 
 Below comparison sit `&&` (logical and) and `||` (logical or), which appear directly in the expression grammar.
 
+The arithmetic operators on integer types are defined for every operand value:
+
+- `+`, `-`, `*`, and unary `-` _wrap_: the result is the mathematical result modulo 2ᴺ, where N is the width of the operand type in bits, read as a two's-complement number when the type is signed. This holds for every integer type, including those narrower than 32 bits: the sum of two `u8` values is a `u8`.
+- `/` truncates toward zero, and `%` yields the remainder with the sign of the left operand. A zero right operand ends the program with a diagnostic, as a failed `assert` does. Dividing the least value of a signed type by `-1` wraps to that least value, and the corresponding remainder is `0`.
+
+No arithmetic operation has undefined behavior.
+
 The bitwise operators (`&`, `^`, `|`, `~`) and shift operators (`<<`, `>>`) apply only to integer types (primitive integer types, C ABI integer types, and integer literals). Applying them to `bool`, `C.Float`, `C.Double`, structs, enums, or type parameters is a compile error:
 
 - For `&`, `^`, and `|`, both operands must have the same integer type `T`, and the result has type `T`. Applying `&`, `^`, or `|` to values of different integer types is a compile error. An integer literal takes the type of the other operand, or the expected integer type from context (defaulting to `i32`).
@@ -1619,7 +1633,7 @@ The equality operators `==` and `!=` desugar through the prelude [`Eq`](#equalit
 - `a != b` is always the exact negation `!(a == b)` and cannot be overridden independently.
 - If one operand is a generic constructor or call needing an expected type and the other has a known type, that known type serves as the expected type for inference (for example, `o == Option.None` and `Option.None == o`).
 
-The ordering operators (`<`, `<=`, `>`, `>=`) and arithmetic operators apply to numeric types and are compile errors on structs and enums.
+The ordering operators (`<`, `<=`, `>`, `>=`) and arithmetic operators apply to numeric types and are compile errors on `bool`, structs, and enums. Both operands must have the same numeric type, where an integer literal takes the type of the other operand; operands of two different types are a compile error, and nothing converts implicitly.
 
 ```hermit
 enum Color : Eq { Red, Green, Blue }
@@ -1671,6 +1685,8 @@ argument-list ::=
   argument-list ',' expression
 ```
 
+The callee must name a declared function, a method of the receiver's type, an operation of a declared effect, one of the C functions listed under [C ABI types](#c-abi-types), or a prelude function. A call to any other name is a compile error, and so is an identifier in an expression that names neither a binding nor a constant. No name is resolved outside the program.
+
 A call to an `unsafe` function, method, effect operation, or C function is written by prefixing the call with `unsafe`:
 
 ```hermit
@@ -1686,7 +1702,7 @@ The `unsafe` prefix obeys these rules:
 
 ### Field access expression
 
-A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type. If `f` has `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics](#move-semantics).
+A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type and declare a field named `f`; otherwise the expression is a compile error. An enum has no fields: its payload is read only by `match`. If `f` has `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics](#move-semantics).
 
 ### Struct literal expression
 
@@ -1821,6 +1837,7 @@ The prelude also brings the safe fallible memory allocation interface and its li
 struct Memory : Linear {
   fn nil() -> Memory
   fn size(&self) -> usize
+  fn swap(&!self, other: &!Memory)
 
   unsafe fn as_raw(&self) -> RawPtr
   unsafe fn into_raw(m: Memory) -> RawPtr
@@ -1833,7 +1850,9 @@ interface Allocator {
 }
 ```
 
-`Memory` is an opaque `Linear` struct whose private fields hold `(ptr, size)`. Because `Memory` is `Linear` and cannot be constructed or destructured outside `prelude/allocator.hm`, safe code cannot leak, double-free, use after free, or forge the size of an allocation. Only raw allocator and container implementations with `import unsafe` cross between `Memory` and `RawPtr` using `as_raw`, `into_raw`, and `replace_raw`.
+`Memory` is an opaque `Linear` struct whose private fields hold `(ptr, size)`. Because `Memory` is `Linear` and cannot be constructed or destructured outside `prelude/allocator.hm`, safe code cannot leak, double-free, use after free, or forge the size of an allocation. Only raw allocator and container implementations with `import unsafe` cross between `Memory` and `RawPtr` using `as_raw`, `into_raw`, and `replace_raw`. `a.swap(b)` exchanges the allocations of two handles in safe code; each handle still owns exactly one allocation of the size it reports.
+
+An allocator may be written entirely in safe code, so a container must not rely on an allocator for memory safety beyond what `Memory` itself guarantees: that a handle owns a live allocation of `size()` bytes. In particular, a container that reads elements back after `resize` checks the new size and alignment itself and does not assume that `resize` preserved the old contents. `Vec` grows by resizing a fresh `Memory.nil()` handle, copying its elements into it, and exchanging it with its own handle by `swap`.
 
 `Allocator` is a safe structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations. Because `&self` satisfies `&!self` in interface conformance, both stateless allocators (`SystemAllocator` with `&self` methods) and stateful allocators (with `&!self` methods) implement `Allocator`, and composable wrapper allocators (such as counting or quota allocators) require no `unsafe`.
 

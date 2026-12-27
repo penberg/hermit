@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'Point' has no field 'z'
+// CHECK: exit=1
+//
+// A struct literal names only fields the struct declares.
+
+struct Point {
+  x: i32,
+}
+
+fn main() {
+  let p = Point { x: 1, z: 2 }
+}

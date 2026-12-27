@@ -464,6 +464,10 @@ class FunctionVerifier:
         self.declared_datatypes: set[str] = set()
         self.declared_funs: set[str] = set()
         self.pure_inlining_stack: set[str] = set()
+        # Set while encoding the body of an inlined callee: the condition
+        # under which that callee's precondition holds, and with it the
+        # preconditions of the calls its verified body makes.
+        self.inline_guard: str | None = None
 
         # Type parameters in scope of this function/method.
         self.type_params: set[str] = set()
@@ -484,6 +488,10 @@ class FunctionVerifier:
         self.obligations: list[ObligationResult] = []
         self.old_env: dict[str, tuple[str, str]] = {}
         self.loop_stack: list[dict[str, Any]] = []
+        # Scopes that are open at the current statement, innermost last.
+        # A `return`, `break` or `continue` leaves them without reaching
+        # their end, so `_unwind` replays what each one does on exit.
+        self.frames: list[dict[str, Any]] = []
 
         # Base uninterpreted sorts & pointer axioms.
         self._init_preamble()
@@ -525,6 +533,56 @@ class FunctionVerifier:
             return True
         decl = self.index.lookup_type(ty)
         return bool(decl and decl.get("intrinsic") in ("rawptr", "ptr"))
+
+    def is_structural_eq(self, ty: str, seen: frozenset[str] = frozenset()) -> bool:
+        """Whether `==` on `ty` is equality of the values in the model.
+
+        That holds for the primitive types and for a struct or enum whose
+        `eq` is synthesized, provided the same holds for every field: a
+        synthesized `eq` compares fields with their own `eq`, which may be
+        written by hand.
+        """
+        if ty == "integer literal" or ty == "bool" or is_int_type(ty) or self.is_ptr_type(ty):
+            return True
+        ty = self.index.normalize_type(ty)
+        if ty in seen:
+            return True
+        decl = self.index.lookup_type(ty)
+        if not decl or decl.get("intrinsic"):
+            return False
+        m, _ = self.index.lookup_method(ty, "eq")
+        if not m or m.get("intrinsic") != "derive_eq":
+            return False
+        seen = seen | {ty}
+        if decl["kind"] == "struct":
+            field_types = [ft for _, ft in self.index.struct_fields(ty)]
+        else:
+            field_types = [ft for _, vf in self.index.enum_variants(ty) for _, ft in vf]
+        return all(self.is_structural_eq(ft, seen) for ft in field_types)
+
+    def may_reach_memory(self, ty: str, seen: frozenset[str] = frozenset()) -> bool:
+        """Whether a value of type `ty` may hold a pointer.
+
+        A function given such a value can read memory through it, so its
+        result depends on more than its arguments. Type parameters and
+        types the verifier does not model are assumed to hold one.
+        """
+        if ty in ("bool", "integer literal") or is_int_type(ty):
+            return False
+        if self.is_ptr_type(ty) or ty in self.type_params:
+            return True
+        ty = self.index.normalize_type(ty)
+        if ty in seen:
+            return False
+        decl = self.index.lookup_type(ty)
+        if not decl or decl.get("intrinsic"):
+            return True
+        seen = seen | {ty}
+        if decl["kind"] == "struct":
+            field_types = [ft for _, ft in self.index.struct_fields(ty)]
+        else:
+            field_types = [ft for _, vf in self.index.enum_variants(ty) for _, ft in vf]
+        return any(self.may_reach_memory(ft, seen) for ft in field_types)
 
     def ensure_sort(self, ty: str) -> str:
         if not ty or ty in ("void", "unknown", "integer literal"):
@@ -703,6 +761,50 @@ class FunctionVerifier:
         half = 1 << (bits - 1)
         return f"(- (mod (+ {val_s} {half}) {modulus}) {half})"
 
+    def _wrap(self, val_s: str, ty: str, near: bool = False) -> str:
+        """Reduce the mathematical integer `val_s` to the fixed-width type `ty`.
+
+        With `near`, the caller guarantees that the value is less than one
+        modulus outside the range of `ty`, as the sum or difference of two
+        values of `ty` is. That form has no `mod` and is easier on the solver.
+        """
+        if ty not in INT_BITS:
+            return val_s
+        if not near:
+            return self._substitute_cast(val_s, ty)
+        lo, hi = INT_RANGES[ty]
+        modulus = 1 << INT_BITS[ty]
+        return (
+            f"(let ((w {val_s})) (ite (> w {smt_int(hi)}) (- w {modulus}) "
+            f"(ite (< w {smt_int(lo)}) (+ w {modulus}) w)))"
+        )
+
+    def _check_overflow(
+        self,
+        raw: str,
+        ty: str,
+        e: dict[str, Any],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool,
+    ) -> str:
+        """With `--check-overflow`, require that `raw` fits `ty` without wrapping."""
+        if check_obligations and self.check_overflow and ty in INT_RANGES:
+            lo, hi = INT_RANGES[ty]
+            pc = self.check_assert(
+                f"(and (>= {raw} {smt_int(lo)}) (<= {raw} {smt_int(hi)}))",
+                pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
+            )
+        return pc
+
+    def unsupported(self, what: str, e: dict[str, Any]) -> None:
+        """Fail the function: the verifier cannot model `what` soundly."""
+        self.obligations.append(
+            ObligationResult(
+                "failed", f"unsupported: {what}", self.path, e.get("line", 0), e.get("column", 0)
+            )
+        )
+
     def _call_uninterpreted(
         self,
         key: str,
@@ -749,6 +851,41 @@ class FunctionVerifier:
                 args.append(cur)
         ctor = f"mk_{sname}"
         return f"({ctor} {' '.join(args)})" if args else ctor
+
+    def _check_enclosing_invariants(
+        self,
+        root: str,
+        chain: list[str],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        line: int,
+        column: int,
+    ) -> str:
+        """Check the invariants of every struct that encloses `root.chain`.
+
+        A struct invariant is assumed wherever a value of the type appears,
+        so it has to hold whenever a field has been written. The value at
+        the full chain is the one just stored and is not checked here.
+        """
+        if root not in env:
+            return pc
+        sym, ty = env[root]
+        for i in range(len(chain)):
+            decl = self.index.lookup_type(ty)
+            if decl and decl["kind"] == "struct" and decl.get("invariants"):
+                place = ".".join([root] + chain[:i])
+                for inv in decl["invariants"]:
+                    inv_smt, _, pc = self.encode_expr(
+                        inv, {"self": (sym, ty)}, pc, check_obligations=False
+                    )
+                    pc = self.check_assert(
+                        inv_smt, pc, env,
+                        f"struct invariant `{format_expr(inv)}` of `{decl['name']}` "
+                        f"after writing to `{place}`",
+                        line, column,
+                    )
+            sym, ty = self._field_access_smt(sym, ty, chain[i])
+        return pc
 
     def _extract_lvalue_chain(self, expr: dict[str, Any]) -> tuple[str, list[str]] | None:
         chain: list[str] = []
@@ -825,13 +962,11 @@ class FunctionVerifier:
                 if e["operand"]["kind"] == "integer":
                     return smt_int(-e["operand"]["value"]), sub_ty, pc
                 res = f"(- {sub_s})"
-                if check_obligations and self.check_overflow and sub_ty in INT_RANGES:
-                    lo, hi = INT_RANGES[sub_ty]
-                    pc = self.check_assert(
-                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
-                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"]
-                    )
-                return res, sub_ty, pc
+                if sub_ty not in INT_RANGES:
+                    # An untyped literal expression; whatever gives it a type wraps it.
+                    return res, sub_ty, pc
+                pc = self._check_overflow(res, sub_ty, e, env, pc, check_obligations)
+                return self._wrap(res, sub_ty, near=True), sub_ty, pc
             return sub_s, sub_ty, pc
         if k == "cast":
             sub_s, _, pc = self.encode_expr(
@@ -869,16 +1004,54 @@ class FunctionVerifier:
             l_s, l_ty, pc = self.encode_expr(
                 e["left"], env, pc, check_obligations, mutate_env=mutate_env
             )
+            if op in ("==", "!=") and not self.is_structural_eq(l_ty):
+                # `a == b` is `a.eq(b)`, and `eq` is not equality of the
+                # values in the model: call it like any other method.
+                m, mapping = self.index.lookup_method(l_ty, "eq")
+                if not m and l_ty in self.type_params:
+                    m = self._lookup_type_param_method(l_ty, "eq")
+                    mapping = {"Self": l_ty}
+                if m:
+                    eq_s, _, pc = self._apply_function_call(
+                        e, m, mapping, e["left"], (l_s, l_ty), [e["right"]], env, pc,
+                        check_obligations, mutate_env, f"{l_ty}.eq",
+                    )
+                else:
+                    _, _, pc = self.encode_expr(
+                        e["right"], env, pc, check_obligations, mutate_env=mutate_env
+                    )
+                    eq_s = self.fresh("eq", "bool")
+                return (eq_s if op == "==" else f"(not {eq_s})"), "bool", pc
+
             r_s, r_ty, pc = self.encode_expr(
                 e["right"], env, pc, check_obligations,
                 expected_ty=l_ty if is_int_type(l_ty) else None,
                 mutate_env=mutate_env,
             )
+            # A sum or difference of two values of the type is within one
+            # modulus of its range. A literal expression may not be.
+            near = all(
+                is_int_type(t) or sub["kind"] == "integer"
+                for t, sub in ((l_ty, e["left"]), (r_ty, e["right"]))
+            )
+            both_literal = l_ty == "integer literal" and r_ty == "integer literal"
             if l_ty == "integer literal" and is_int_type(r_ty):
                 l_ty = r_ty
             elif r_ty == "integer literal" and is_int_type(l_ty):
                 r_ty = l_ty
-            res_ty = l_ty if is_int_type(l_ty) else (r_ty if is_int_type(r_ty) else (expected_ty or "i32"))
+            if is_int_type(l_ty):
+                res_ty = l_ty
+            elif is_int_type(r_ty):
+                res_ty = r_ty
+            elif both_literal:
+                # Takes its type from the context; without one it stays an
+                # untyped literal expression, which is not wrapped here.
+                res_ty = expected_ty if expected_ty and is_int_type(expected_ty) else "integer literal"
+            else:
+                res_ty = expected_ty or "i32"
+                arith = op in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>")
+                if arith and not is_int_type(e.get("op_type") or ""):
+                    self.unsupported(f"cannot determine the integer type of `{format_expr(e)}`", e)
 
             if op == "==":
                 return f"(= {l_s} {r_s})", "bool", pc
@@ -886,36 +1059,10 @@ class FunctionVerifier:
                 return f"(not (= {l_s} {r_s}))", "bool", pc
             if op in ("<", "<=", ">", ">="):
                 return f"({op} {l_s} {r_s})", "bool", pc
-            if op == "+":
-                res = f"(+ {l_s} {r_s})"
-                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
-                    lo, hi = INT_RANGES[res_ty]
-                    pc = self.check_assert(
-                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
-                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
-                    )
-                return res, res_ty, pc
-            if op == "-":
-                if is_unsigned_type(res_ty) and not self.check_overflow:
-                    modulus = 1 << INT_BITS[res_ty]
-                    return f"(ite (>= {l_s} {r_s}) (- {l_s} {r_s}) (+ (- {l_s} {r_s}) {modulus}))", res_ty, pc
-                res = f"(- {l_s} {r_s})"
-                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
-                    lo, hi = INT_RANGES[res_ty]
-                    pc = self.check_assert(
-                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
-                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
-                    )
-                return res, res_ty, pc
-            if op == "*":
-                res = f"(* {l_s} {r_s})"
-                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
-                    lo, hi = INT_RANGES[res_ty]
-                    pc = self.check_assert(
-                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
-                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
-                    )
-                return res, res_ty, pc
+            if op in ("+", "-", "*"):
+                res = f"({op} {l_s} {r_s})"
+                pc = self._check_overflow(res, res_ty, e, env, pc, check_obligations)
+                return self._wrap(res, res_ty, near=near and op != "*"), res_ty, pc
             if op in ("/", "%"):
                 if check_obligations:
                     pc = self.check_assert(
@@ -927,12 +1074,17 @@ class FunctionVerifier:
                 if op == "/":
                     if is_unsigned_type(res_ty):
                         return f"(div {l_s} {r_s})", res_ty, pc
-                    return f"(ite (>= {l_s} 0) (div {l_s} {r_s}) (- (div (- {l_s}) {r_s})))", res_ty, pc
+                    # Truncating division. `MIN / -1` does not fit and wraps to `MIN`.
+                    res = f"(ite (>= {l_s} 0) (div {l_s} {r_s}) (- (div (- {l_s}) {r_s})))"
+                    pc = self._check_overflow(res, res_ty, e, env, pc, check_obligations)
+                    return self._wrap(res, res_ty), res_ty, pc
                 if is_unsigned_type(res_ty):
                     return f"(mod {l_s} {r_s})", res_ty, pc
                 return f"(ite (>= {l_s} 0) (mod {l_s} {r_s}) (- (mod (- {l_s}) {r_s})))", res_ty, pc
             if op in ("&", "|", "^", "<<", ">>"):
                 ty = e.get("op_type") or res_ty
+                if ty == "integer literal":
+                    ty = "i32"
                 bits = INT_BITS.get(ty, 64)
                 lbv = f"((_ int2bv {bits}) {l_s})"
                 rbv = f"((_ int2bv {bits}) {r_s})"
@@ -945,10 +1097,21 @@ class FunctionVerifier:
                 }[op]
                 bv = f"({bv_op} {lbv} {rbv})"
                 if is_unsigned_type(ty):
-                    return f"(bv2nat {bv})", ty, pc
-                half = 1 << (bits - 1)
-                mod = 1 << bits
-                return f"(ite (>= (bv2nat {bv}) {half}) (- (bv2nat {bv}) {mod}) (bv2nat {bv}))", ty, pc
+                    val = f"(bv2nat {bv})"
+                else:
+                    half = 1 << (bits - 1)
+                    mod = 1 << bits
+                    val = f"(ite (>= (bv2nat {bv}) {half}) (- (bv2nat {bv}) {mod}) (bv2nat {bv}))"
+                if op in ("<<", ">>"):
+                    # The count has its own type and need not fit the width
+                    # of the left operand. A count that is negative or not
+                    # less than the width shifts every bit out.
+                    if op == ">>" and not is_unsigned_type(ty):
+                        shifted_out = f"(ite (< {l_s} 0) (- 1) 0)"
+                    else:
+                        shifted_out = "0"
+                    val = f"(ite (and (>= {r_s} 0) (< {r_s} {bits})) {val} {shifted_out})"
+                return val, ty, pc
             return self.fresh("bin", res_ty), res_ty, pc
         if k == "field_access":
             obj = e["object"]
@@ -1098,7 +1261,9 @@ class FunctionVerifier:
                 tdecl = self.index.lookup_type(tname)
                 if tdecl:
                     if tdecl.get("intrinsic") in ("rawptr", "ptr"):
-                        return self._encode_ptr_type_method(tname, member, args, env, pc, check_obligations)
+                        return self._encode_ptr_type_method(
+                            tname, member, args, env, pc, check_obligations, mutate_env
+                        )
                     m, mapping = self.index.lookup_method(tname, member)
                     if m:
                         return self._apply_function_call(
@@ -1109,13 +1274,15 @@ class FunctionVerifier:
             # Instance method: `recv.method(...)`
             recv_s, recv_ty, pc = self.encode_expr(recv, env, pc, check_obligations, mutate_env=mutate_env)
             if self.is_ptr_type(recv_ty):
-                return self._encode_ptr_instance_method(recv_s, recv_ty, member, args, env, pc, check_obligations)
+                return self._encode_ptr_instance_method(
+                    recv_s, recv_ty, member, args, env, pc, check_obligations, mutate_env
+                )
             if member == "eq" and (is_int_type(recv_ty) or recv_ty == "bool") and len(args) == 1:
                 other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, expected_ty=recv_ty, mutate_env=mutate_env)
                 return f"(= {recv_s} {other_s})", "bool", pc
             m, mapping = self.index.lookup_method(recv_ty, member)
             if m:
-                if m.get("intrinsic") == "derive_eq" and len(args) == 1:
+                if m.get("intrinsic") == "derive_eq" and len(args) == 1 and self.is_structural_eq(recv_ty):
                     other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, expected_ty=recv_ty, mutate_env=mutate_env)
                     return f"(= {recv_s} {other_s})", "bool", pc
                 return self._apply_function_call(
@@ -1161,14 +1328,15 @@ class FunctionVerifier:
         env: dict[str, tuple[str, str]],
         pc: str,
         check_obligations: bool,
+        mutate_env: bool = False,
     ) -> tuple[str, str, str]:
         if member == "null":
             return "Ptr__null", tname, pc
         if member == "from_raw" and len(args) == 1:
-            a_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations)
+            a_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, mutate_env=mutate_env)
             return a_s, tname, pc
         for a in args:
-            _, _, pc = self.encode_expr(a, env, pc, check_obligations)
+            _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
         if member == "from_addr":
             return self.fresh("ptr_addr", tname), tname, pc
         return "0", "void", pc
@@ -1182,13 +1350,14 @@ class FunctionVerifier:
         env: dict[str, tuple[str, str]],
         pc: str,
         check_obligations: bool,
+        mutate_env: bool = False,
     ) -> tuple[str, str, str]:
         if member == "is_null":
             return f"(Ptr__is_null {recv_s})", "bool", pc
         if member == "to_raw":
             return recv_s, "RawPtr", pc
         if member == "eq" and len(args) == 1:
-            other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations)
+            other_s, _, pc = self.encode_expr(args[0], env, pc, check_obligations, mutate_env=mutate_env)
             return f"(= {recv_s} {other_s})", "bool", pc
         if member == "addr":
             return f"(Ptr__addr {recv_s})", "usize", pc
@@ -1197,7 +1366,7 @@ class FunctionVerifier:
         if member == "elem_align":
             return f"(Ptr__elem_align {recv_s})", "usize", pc
         for a in args:
-            _, _, pc = self.encode_expr(a, env, pc, check_obligations)
+            _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
         if member == "read":
             _, targs = split_generic_type(recv_ty)
             elem_ty = targs[0] if targs else "Int"
@@ -1243,7 +1412,13 @@ class FunctionVerifier:
             if i < len(arg_vals):
                 pre_env[p["name"]] = arg_vals[i]
 
-        # 1. Check callee's `requires`.
+        # 1. Check callee's `requires`. Where no obligation can be raised,
+        # as in a contract expression, the precondition is not known to hold:
+        # `guard` is the condition under which it does, and the callee's
+        # postconditions are assumed only under it.
+        guard = "true"
+        outer_inline_guard = self.inline_guard
+        self.inline_guard = None
         if check_obligations:
             for req in callee_fn.get("requires", []):
                 req_smt, _, pc = self.encode_expr(req, pre_env, pc, check_obligations=False)
@@ -1252,6 +1427,15 @@ class FunctionVerifier:
                     f"precondition `{format_expr(req)}` of `{display_name}`",
                     call_expr["line"], call_expr["column"],
                 )
+        elif outer_inline_guard is not None:
+            guard = outer_inline_guard
+        else:
+            for req in callee_fn.get("requires", []):
+                req_smt, _, pc = self.encode_expr(req, pre_env, pc, check_obligations=False)
+                guard = self.and_bool(guard, req_smt)
+
+        def assume_post(pc: str, ens_smt: str) -> str:
+            return self.and_bool(pc, ens_smt if guard == "true" else f"(=> {guard} {ens_smt})")
 
         ret_ty = self.index.normalize_type(subst_type_name(callee_fn.get("return_type", "void"), mapping))
 
@@ -1260,7 +1444,9 @@ class FunctionVerifier:
         inline_key = f"{display_name}#{callee_fn.get('line', 0)}"
         if single_ret is not None and inline_key not in self.pure_inlining_stack:
             self.pure_inlining_stack.add(inline_key)
+            self.inline_guard = guard
             val_s, _, pc = self.encode_expr(single_ret, pre_env, pc, check_obligations=False, expected_ty=ret_ty)
+            self.inline_guard = None
             self.pure_inlining_stack.remove(inline_key)
             if ret_ty != "void":
                 # Also assume any declared `ensures` on the inlined result.
@@ -1271,12 +1457,14 @@ class FunctionVerifier:
                 self.old_env = pre_env
                 for ens in callee_fn.get("ensures", []):
                     ens_smt, _, pc = self.encode_expr(ens, post_env, pc, check_obligations=False)
-                    pc = self.and_bool(pc, ens_smt)
+                    pc = assume_post(pc, ens_smt)
                 self.old_env = saved_old
+            self.inline_guard = outer_inline_guard
             return val_s, ret_ty, pc
 
         # 3. Havoc mutated `&!self` and `&!T` arguments when in statement context.
         post_env = dict(pre_env)
+        written: list[tuple[str, list[str]]] = []
         if mutate_env:
             if callee_fn.get("self_mut") and recv_expr is not None and recv_val is not None:
                 lv = self._extract_lvalue_chain(recv_expr)
@@ -1288,6 +1476,7 @@ class FunctionVerifier:
                     updated_root = self._update_field_chain(root_s, root_ty, chain, new_self)
                     env[root] = (updated_root, root_ty)
                     post_env["self"] = (new_self, recv_val[1])
+                    written.append((root, chain))
             for i, p in enumerate(params):
                 if p.get("is_mut") and i < len(args):
                     lv = self._extract_lvalue_chain(args[i])
@@ -1300,18 +1489,23 @@ class FunctionVerifier:
                         updated_root = self._update_field_chain(root_s, root_ty, chain, new_arg)
                         env[root] = (updated_root, root_ty)
                         post_env[p["name"]] = (new_arg, pty)
+                        written.append((root, chain))
 
-        # 4. Produce return value (uninterpreted if pure, fresh havoc if mutating/effectful).
+        # 4. Produce return value: an uninterpreted function of the arguments
+        # if the callee can depend on nothing else, a fresh havoc otherwise.
+        # A callee that is handed a pointer may read memory that has changed
+        # since an earlier call with the same arguments.
+        all_args = ([recv_val] if recv_val is not None else []) + arg_vals
         is_pure = (
             not callee_fn.get("self_mut")
             and not any(p.get("is_mut") for p in params)
             and not callee_fn.get("effects")
             and not callee_fn.get("is_unsafe")
+            and not any(self.may_reach_memory(a_ty) for _, a_ty in all_args)
         )
         if ret_ty == "void":
             ret_s = "0"
         elif is_pure:
-            all_args = ([recv_val] if recv_val is not None else []) + arg_vals
             ret_s = self._call_uninterpreted(display_name, all_args, ret_ty)
             pc = self.assume_type_constraints(ret_s, ret_ty, pc, assume_inv=True)
         else:
@@ -1326,9 +1520,18 @@ class FunctionVerifier:
             self.old_env = pre_env
             for ens in callee_fn["ensures"]:
                 ens_smt, _, pc = self.encode_expr(ens, post_env, pc, check_obligations=False)
-                pc = self.and_bool(pc, ens_smt)
+                pc = assume_post(pc, ens_smt)
             self.old_env = saved_old
 
+        # 6. The callee keeps the invariant of what it was given, but knows
+        # nothing of the structs that enclose it.
+        if check_obligations:
+            for root, chain in written:
+                pc = self._check_enclosing_invariants(
+                    root, chain, env, pc, call_expr["line"], call_expr["column"]
+                )
+
+        self.inline_guard = outer_inline_guard
         return ret_s, ret_ty, pc
 
     def _collect_mutated_roots(
@@ -1448,6 +1651,61 @@ class FunctionVerifier:
                 merged[k] = (j, ty)
         return merged, self.or_bool(pc_t, pc_e)
 
+    def _exit_frame(self, frame: dict[str, Any], env: dict[str, tuple[str, str]], pc: str) -> str:
+        """Apply to `env` what leaving the scope `frame` does. Returns the new pc."""
+        if frame["kind"] in ("block", "match"):
+            # Bindings declared in the scope end; the bindings they shadowed
+            # become visible again.
+            for name in frame["locals"]:
+                saved = frame["saved"].get(name)
+                if saved is None:
+                    env.pop(name, None)
+                else:
+                    env[name] = saved
+            return pc
+        if frame["kind"] == "with":
+            alias_vals = {
+                bname: env[bname][0] for bname, _, _ in frame["mut_targets"] if bname in env
+            }
+            # The borrow names go out of scope; an outer binding of the same
+            # name becomes visible again.
+            for name, saved in frame["saved"].items():
+                if saved is None:
+                    env.pop(name, None)
+                else:
+                    env[name] = saved
+            # Write the mutable borrows back into their target lvalues.
+            for bname, root, chain in frame["mut_targets"]:
+                if bname in alias_vals and root in env:
+                    root_s, root_ty = env[root]
+                    updated = self._update_field_chain(root_s, root_ty, chain, alias_vals[bname])
+                    sym = self.fresh(f"{root}_post_borrow", root_ty)
+                    self.z3.send(f"(assert (= {sym} {updated}))")
+                    env[root] = (sym, root_ty)
+                    pc = self._check_enclosing_invariants(
+                        root, chain, env, pc, frame["line"], frame["column"]
+                    )
+            # The handlers may have been mutated by any operation call.
+            for bname in frame["handlers"]:
+                if bname in env:
+                    _, bty = env[bname]
+                    fresh_h = self.fresh(f"{bname}_post_with", bty)
+                    pc = self.assume_type_constraints(fresh_h, bty, pc, assume_inv=True)
+                    env[bname] = (fresh_h, bty)
+        return pc
+
+    def _unwind(
+        self,
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        depth: int,
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        """The state after leaving every scope opened since `self.frames[depth]`."""
+        out = dict(env)
+        for frame in reversed(self.frames[depth:]):
+            pc = self._exit_frame(frame, out, pc)
+        return out, pc
+
     def _check_exit_contracts(
         self,
         ret_val: tuple[str, str] | None,
@@ -1489,6 +1747,9 @@ class FunctionVerifier:
         outer_keys = set(env.keys())
         saved_shadowed: dict[str, tuple[str, str]] = {}
         local_defined: set[str] = set()
+        # The frame shares these two, so it always describes the bindings
+        # declared so far.
+        self.frames.append({"kind": "block", "saved": saved_shadowed, "locals": local_defined})
 
         for s in stmts:
             if pc == "false":
@@ -1502,6 +1763,8 @@ class FunctionVerifier:
                     init, env, pc, True, expected_ty=ann_ty, mutate_env=True
                 )
                 final_ty = ann_ty or (val_ty if val_ty != "integer literal" else "i32")
+                if val_ty == "integer literal" and init["kind"] != "integer":
+                    val_s = self._wrap(val_s, final_ty)
                 sym = self.fresh(name, final_ty)
                 self.z3.send(f"(assert (= {sym} {val_s}))")
                 if name in outer_keys and name not in local_defined:
@@ -1524,6 +1787,7 @@ class FunctionVerifier:
                 sym = self.fresh(root, root_ty)
                 self.z3.send(f"(assert (= {sym} {new_root}))")
                 env[root] = (sym, root_ty)
+                pc = self._check_enclosing_invariants(root, chain, env, pc, s["line"], s["column"])
             elif k == "expr":
                 expr = s["expr"]
                 _, _, pc = self.encode_expr(expr, env, pc, True, mutate_env=True)
@@ -1539,7 +1803,8 @@ class FunctionVerifier:
                     rsym = self.fresh("ret", final_rty)
                     self.z3.send(f"(assert (= {rsym} {val_s}))")
                     ret_val = (rsym, final_rty)
-                self._check_exit_contracts(ret_val, env, pc, s["line"], s["column"])
+                exit_env, exit_pc = self._unwind(env, pc, 0)
+                self._check_exit_contracts(ret_val, exit_env, exit_pc, s["line"], s["column"])
                 pc = "false"
             elif k == "if":
                 cond_s, _, pc = self.encode_expr(s["condition"], env, pc, True, "bool", mutate_env=True)
@@ -1553,17 +1818,20 @@ class FunctionVerifier:
             elif k == "continue":
                 if self.loop_stack:
                     linfo = self.loop_stack[-1]
+                    exit_env, pc = self._unwind(env, pc, linfo["depth"])
                     for inv in linfo["invariants"]:
-                        inv_smt, _, pc = self.encode_expr(inv, env, pc, check_obligations=False)
+                        inv_smt, _, pc = self.encode_expr(inv, exit_env, pc, check_obligations=False)
                         pc = self.check_assert(
-                            inv_smt, pc, env,
+                            inv_smt, pc, exit_env,
                             f"loop invariant `{format_expr(inv)}` preserved at continue",
                             s["line"], s["column"],
                         )
                 pc = "false"
             elif k == "break":
                 if self.loop_stack:
-                    self.loop_stack[-1]["breaks"].append((pc, dict(env)))
+                    linfo = self.loop_stack[-1]
+                    exit_env, exit_pc = self._unwind(env, pc, linfo["depth"])
+                    linfo["breaks"].append((exit_pc, exit_env))
                 pc = "false"
             elif k == "match":
                 env, pc = self._walk_match(s, env, pc)
@@ -1584,28 +1852,20 @@ class FunctionVerifier:
                         lv = self._extract_lvalue_chain(bb["target"])
                         if lv is not None and lv[0] in env:
                             mut_targets.append((bname, lv[0], lv[1]))
-                post_env, pc = self.walk_block(s["body"], with_env, pc)
-                # Write back any mutated `with` borrows into their target lvalues.
-                for bname, root, chain in mut_targets:
-                    if bname in post_env and root in env:
-                        new_val, _ = post_env[bname]
-                        root_s, root_ty = env[root]
-                        updated = self._update_field_chain(root_s, root_ty, chain, new_val)
-                        sym = self.fresh(f"{root}_post_borrow", root_ty)
-                        self.z3.send(f"(assert (= {sym} {updated}))")
-                        env[root] = (sym, root_ty)
-                # Propagate outer mutations and conservatively havoc any handlers on exit.
-                for k_out in list(env.keys()):
-                    if k_out in post_env and all(k_out != b["name"] for b in borrows):
-                        env[k_out] = post_env[k_out]
-                for h in s["handlers"]:
-                    bname = h["binding"]
-                    if bname in env:
-                        _, bty = env[bname]
-                        fresh_h = self.fresh(f"{bname}_post_with", bty)
-                        pc = self.assume_type_constraints(fresh_h, bty, pc, assume_inv=True)
-                        env[bname] = (fresh_h, bty)
+                frame = {
+                    "kind": "with",
+                    "saved": {bb["name"]: env.get(bb["name"]) for bb in borrows},
+                    "mut_targets": mut_targets,
+                    "handlers": [h["binding"] for h in s["handlers"]],
+                    "line": s["line"],
+                    "column": s["column"],
+                }
+                self.frames.append(frame)
+                env, pc = self.walk_block(s["body"], with_env, pc)
+                self.frames.pop()
+                pc = self._exit_frame(frame, env, pc)
 
+        self.frames.pop()
         # Restore outer scope: drop locals created in this block and restore shadowed outer bindings.
         out_env: dict[str, tuple[str, str]] = {}
         for k in outer_keys:
@@ -1633,6 +1893,7 @@ class FunctionVerifier:
 
         # 2. Havoc all variables mutated in the loop (except pure locals created inside).
         mutated = self._collect_mutated_roots(s["body"], env)
+        self._collect_mutated_in_expr(s["condition"], env, mutated)
         loop_env = dict(env)
         for name in sorted(mutated):
             if name in loop_env:
@@ -1647,12 +1908,17 @@ class FunctionVerifier:
             inv_smt, _, loop_pc = self.encode_expr(inv, loop_env, loop_pc, check_obligations=False)
             loop_pc = self.and_bool(loop_pc, inv_smt)
 
-        cond_s, _, loop_pc = self.encode_expr(s["condition"], loop_env, loop_pc, True, "bool")
+        # The condition may itself mutate state through `&!` calls: the body
+        # and the exit both start from the state after evaluating it.
+        cond_env = dict(loop_env)
+        cond_s, _, loop_pc = self.encode_expr(
+            s["condition"], cond_env, loop_pc, True, "bool", mutate_env=True
+        )
 
         # 4. Verify the loop body preserves invariants.
-        linfo: dict[str, Any] = {"invariants": invs, "breaks": []}
+        linfo: dict[str, Any] = {"invariants": invs, "breaks": [], "depth": len(self.frames)}
         self.loop_stack.append(linfo)
-        body_env, body_pc = self.walk_block(s["body"], dict(loop_env), self.and_bool(loop_pc, cond_s))
+        body_env, body_pc = self.walk_block(s["body"], dict(cond_env), self.and_bool(loop_pc, cond_s))
         self.loop_stack.pop()
 
         if body_pc != "false":
@@ -1666,12 +1932,32 @@ class FunctionVerifier:
 
         # 5. Exit state: loop condition false, merged with any `break` states.
         exit_pc = self.and_bool(loop_pc, f"(not {cond_s})")
-        exit_env = dict(loop_env)
+        exit_env = dict(cond_env)
         for brk_pc, brk_env in linfo["breaks"]:
             exit_env, exit_pc = self._merge_envs(
                 brk_pc, brk_env, brk_pc, exit_env, exit_pc, set(env.keys())
             )
         return exit_env, exit_pc
+
+    def _walk_arm(
+        self,
+        arm: dict[str, Any],
+        env: dict[str, tuple[str, str]],
+        arm_env: dict[str, tuple[str, str]],
+        pc: str,
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        """Walk a match arm whose bindings are in `arm_env` but not in `env`."""
+        names = {b["binding"] or b["field"] for b in arm["bindings"]}
+        frame = {
+            "kind": "match",
+            "saved": {n: env[n] for n in names if n in env},
+            "locals": names,
+        }
+        self.frames.append(frame)
+        out_env, out_pc = self.walk_block(arm["body"], arm_env, pc)
+        self.frames.pop()
+        self._exit_frame(frame, out_env, out_pc)
+        return out_env, out_pc
 
     def _walk_match(
         self,
@@ -1697,7 +1983,7 @@ class FunctionVerifier:
                 ft = fields.get(fn, "Int")
                 acc = f"({sname}__{smt_ident(fn)} {subj_s})"
                 arm_env[bn] = (acc, ft)
-            out_env, out_pc = self.walk_block(arm["body"], arm_env, pc)
+            out_env, out_pc = self._walk_arm(arm, env, arm_env, pc)
             return {k: out_env[k] for k in outer_keys if k in out_env}, out_pc
 
         # Enum match.
@@ -1725,7 +2011,7 @@ class FunctionVerifier:
                     ft = vfields.get(fn, "Int")
                     acc = f"({vc}__{smt_ident(fn)} {subj_s})"
                     arm_env[bn] = (acc, ft)
-            res_env, res_pc = self.walk_block(arm["body"], arm_env, arm_guard)
+            res_env, res_pc = self._walk_arm(arm, env, arm_env, arm_guard)
             arm_results.append((arm_guard, res_env, res_pc))
 
         if not arm_results:
@@ -1779,6 +2065,110 @@ class FunctionVerifier:
 
         display = f"{self.owner_type['name']}.{self.func['name']}" if self.owner_type else self.func["name"]
         return FunctionResult(display, self.path, self.func["line"], status, self.obligations), smt_dump
+
+
+def rename_idents(node: Any, mapping: dict[str, str]) -> Any:
+    """A copy of the IR expression `node` with identifiers renamed by `mapping`."""
+    if isinstance(node, list):
+        return [rename_idents(n, mapping) for n in node]
+    if isinstance(node, dict):
+        out = {k: rename_idents(v, mapping) for k, v in node.items()}
+        if node.get("kind") == "ident" and node.get("name") in mapping:
+            out["name"] = mapping[node["name"]]
+        return out
+    return node
+
+
+def self_type_name(t: dict[str, Any]) -> str:
+    tparams = t.get("type_params", [])
+    if tparams:
+        return f"{t['name']}<{','.join(tp['name'] for tp in tparams)}>"
+    return t["name"]
+
+
+def implements(m: dict[str, Any], decl: dict[str, Any], self_ty: str, as_handler: bool) -> bool:
+    """Whether the method `m` has the signature that `decl` asks for.
+
+    `decl` is an interface method, or an effect operation when `as_handler`
+    is set; an operation has no receiver and is handled by an instance method.
+    """
+    if m.get("intrinsic") or m.get("body") is None:
+        return False
+    if bool(m.get("has_self")) != (True if as_handler else bool(decl.get("has_self"))):
+        return False
+
+    def norm(ty: str) -> str:
+        return subst_type_name(ty.replace(" ", ""), {"Self": self_ty})
+
+    mp, dp = m.get("params", []), decl.get("params", [])
+    if len(mp) != len(dp) or any(norm(a["type"]) != norm(b["type"]) for a, b in zip(mp, dp)):
+        return False
+    return norm(m.get("return_type", "void")) == norm(decl.get("return_type", "void"))
+
+
+RESULT_NAME = "$result"
+
+
+def conformance_target(
+    m: dict[str, Any], decl: dict[str, Any], contract_name: str
+) -> dict[str, Any] | None:
+    """The method `m` with the contract of `decl` in place of its own.
+
+    Callers that reach `m` through an interface or an effect check the
+    preconditions of `decl` and assume its postconditions, so the body of
+    `m` has to satisfy that contract and not only the one written on `m`.
+    Returns None when `decl` promises nothing and `m` demands nothing.
+    """
+    if not decl.get("requires") and not decl.get("ensures") and not m.get("requires"):
+        return None
+    mapping = {
+        dp["name"]: mp["name"]
+        for dp, mp in zip(decl.get("params", []), m.get("params", []))
+    }
+    if decl.get("return_name"):
+        mapping[decl["return_name"]] = RESULT_NAME
+    target = dict(m)
+    target["name"] = f"{m['name']} as {contract_name}"
+    target["requires"] = rename_idents(decl.get("requires", []), mapping)
+    target["ensures"] = rename_idents(decl.get("ensures", []), mapping)
+    target["return_name"] = RESULT_NAME if decl.get("return_name") else ""
+    return target
+
+
+def conformance_targets(index: ProgramIndex) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Every method that implements an interface method or handles an effect
+    operation, paired with its type, carrying the contract it must meet.
+
+    Conformance is structural, so a type is matched against every interface
+    and effect of the program by the names and signatures of its methods.
+    """
+    contracts: list[tuple[str, list[dict[str, Any]], bool]] = []
+    for iface in index.ir["interfaces"]:
+        contracts.append((iface["name"], iface["methods"], False))
+    for eff in index.ir["effects"]:
+        contracts.append((eff["name"], eff["operations"], True))
+
+    out: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    matched: set[tuple[str, str]] = set()
+    # Generic declarations come before their instances in the IR; an
+    # instance is checked only when its generic declaration did not match.
+    for t in sorted(index.ir["types"], key=lambda t: bool(t.get("generic"))):
+        if t.get("intrinsic"):
+            continue
+        self_ty = self_type_name(t)
+        methods = {m["name"]: m for m in t["methods"]}
+        for cname, decls, as_handler in contracts:
+            if not decls or (t.get("generic"), cname) in matched:
+                continue
+            pairs = [(methods.get(d["name"]), d) for d in decls]
+            if not all(m and implements(m, d, self_ty, as_handler) for m, d in pairs):
+                continue
+            matched.add((t["name"], cname))
+            for m, d in pairs:
+                target = conformance_target(m, d, f"{cname}.{d['name']}")
+                if target:
+                    out.append((target, t))
+    return out
 
 
 def find_hc(explicit: str | None) -> str:
@@ -1853,6 +2243,12 @@ def verify_file(
             if fn_filter and fn_filter not in (qname, m["name"]):
                 continue
             targets.append((m, t))
+
+    for m, t in conformance_targets(index):
+        base = m["name"].split(" as ")[0]
+        if fn_filter and fn_filter not in (f"{t['name']}.{base}", base):
+            continue
+        targets.append((m, t))
 
     if dump_smt_dir:
         os.makedirs(dump_smt_dir, exist_ok=True)

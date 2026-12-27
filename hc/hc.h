@@ -221,6 +221,9 @@ struct field_access_expression {
 	/* Set by the checker on C header constants and global variables (`C.NAME`). */
 	bool is_c_value;
 	struct type_ref c_value_type;
+	/* Set by the checker when the object is a C struct or union, whose
+	 * fields keep their C names in the generated code. */
+	bool is_c_field;
 };
 
 struct expression {

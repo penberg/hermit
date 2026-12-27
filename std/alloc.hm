@@ -53,7 +53,10 @@ struct SystemAllocator : Allocator {
       return true
     }
 
-    if align <= 8 {
+    // `align` is a power of two here, so this is `align <= 8`. Naming the
+    // values lets the verifier see that each divides the 8-byte alignment
+    // of `malloc` and `realloc`.
+    if align == 1 || align == 2 || align == 4 || align == 8 {
       var next = RawPtr.null()
       if old_ptr.is_null() {
         next = unsafe C.malloc(new_size as C.SizeT)

@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: an identifier may not contain '__'
+// CHECK: exit=1
+//
+// The generated name of an unsafe intrinsic is not a Hermit function, so
+// it cannot be called to get around 'import unsafe'.
+
+fn main() {
+  let p = RawPtr__from_addr(4096)
+}

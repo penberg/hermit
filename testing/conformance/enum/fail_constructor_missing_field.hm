@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: missing field 'height' in 'Shape'
+// CHECK: exit=1
+//
+// An enum constructor initializes every payload field of its variant.
+
+enum Shape {
+  Rect { width: i32, height: i32 },
+}
+
+fn main() {
+  let s = Shape.Rect { width: 1 }
+}

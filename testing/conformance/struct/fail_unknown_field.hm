@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: a value of type 'Point' has no field 'z'
+// CHECK: exit=1
+//
+// A field access names a field the struct declares.
+
+struct Point {
+  x: i32,
+}
+
+fn main() {
+  let p = Point { x: 1 }
+  let z = p.z
+}

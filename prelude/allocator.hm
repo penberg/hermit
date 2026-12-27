@@ -19,6 +19,7 @@ export {
   Memory,
   Memory.nil,
   Memory.size,
+  Memory.swap,
   Memory.as_raw,
   Memory.into_raw,
   Memory.replace_raw,
@@ -54,6 +55,31 @@ struct Memory : Linear {
     return self.size
   }
 
+  /// Exchange the allocations held by `self` and `other`.
+  ///
+  /// Safe: each handle still owns exactly one allocation of the size it
+  /// reports, so nothing is leaked, freed twice, or resized. A container
+  /// uses it to adopt a new allocation and hand back the old one.
+  fn swap(&!self, other: &!Memory)
+    ensures self.ptr == old(other.ptr)
+    ensures self.size == old(other.size)
+    ensures other.ptr == old(self.ptr)
+    ensures other.size == old(self.size)
+  {
+    let self_ptr = self.ptr
+    let self_size = self.size
+    let other_ptr = other.ptr
+    let other_size = other.size
+    // The size goes to zero before the pointer changes, so the invariant
+    // holds between the writes.
+    self.size = 0
+    self.ptr = other_ptr
+    self.size = other_size
+    other.size = 0
+    other.ptr = self_ptr
+    other.size = self_size
+  }
+
   /// Borrow the underlying `RawPtr` without consuming `self`.
   unsafe fn as_raw(&self) -> p: RawPtr
     ensures p == self.ptr
@@ -83,6 +109,9 @@ struct Memory : Linear {
     ensures self.size == size
   {
     assert(size == 0 || !ptr.is_null())
+    // Keep the invariant after each write: a null `ptr` must never be
+    // paired with the old non-zero `size`.
+    self.size = 0
     self.ptr = ptr
     self.size = size
   }

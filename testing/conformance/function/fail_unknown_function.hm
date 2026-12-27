@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: unknown function 'malloc'
+// CHECK: exit=1
+//
+// A call names a declared function. A name the program does not declare
+// must not reach the C library through the generated code.
+
+fn main() {
+  let p = malloc(16)
+}

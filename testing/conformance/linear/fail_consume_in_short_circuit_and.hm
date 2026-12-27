@@ -1,0 +1,24 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'h' is consumed in the right operand of '&&'
+// CHECK: exit=1
+//
+// The right operand of '&&' may not be evaluated, so it cannot consume
+// a Linear binding: on the path that skips it the value would leak.
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn eat(h: Handle) -> bool {
+  match h {
+    Handle { fd } => { return fd == 1 }
+  }
+}
+
+fn main() {
+  let h = Handle { fd: 1 }
+  let c = true
+  if c && eat(h) {
+    print("done\n")
+  }
+}

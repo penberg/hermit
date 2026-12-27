@@ -316,6 +316,849 @@ fn oob_read() {
         self.assertIn("precondition", failed[0].message)
         self.assertEqual(failed[0].counterexample.get("xs.len"), "1")
 
+    def _statuses(self, src: str, **kwargs):
+        return {r.name: r.status for r in self._verify_source(src, **kwargs)}
+
+    def test_with_mut_borrow_writes_back(self):
+        src = """
+struct B { v: i32 }
+
+fn f() -> r: i32
+  ensures r == %d
+{
+  var b = B { v: 0 }
+  with m = &!b {
+    m.v = 5
+  }
+  return b.v
+}
+"""
+        self.assertEqual(self._statuses(src % 0)["f"], "failed")
+        self.assertEqual(self._statuses(src % 5)["f"], "proved")
+
+    def test_with_mut_borrow_written_back_on_return_break_continue(self):
+        prelude = """
+struct B { v: i32 }
+
+fn set(b: &!B)
+  ensures b.v == 5
+{
+  b.v = 5
+}
+"""
+        ret = prelude + """
+fn g(b: &!B)
+  ensures b.v == %s
+{
+  with m = &!b {
+    set(m)
+    return
+  }
+}
+"""
+        self.assertEqual(self._statuses(ret % "old(b.v)")["g"], "failed")
+        self.assertEqual(self._statuses(ret % "5")["g"], "proved")
+
+        brk = prelude + """
+fn f() -> r: i32
+  ensures r == %d
+{
+  var b = B { v: 0 }
+  while true {
+    with m = &!b {
+      set(m)
+      break
+    }
+  }
+  return b.v
+}
+"""
+        self.assertEqual(self._statuses(brk % 0)["f"], "failed")
+        self.assertEqual(self._statuses(brk % 5)["f"], "proved")
+
+        cont = self._verify_source("""
+struct B { v: i32 }
+
+fn f() {
+  var b = B { v: 0 }
+  var i = 0
+  while i < 1
+    invariant b.v == 0
+  {
+    i = i + 1
+    with m = &!b {
+      m.v = 5
+      continue
+    }
+  }
+}
+""")
+        failed = [o.message for o in cont[0].obligations if o.status == "failed"]
+        self.assertEqual(len(failed), 1, cont)
+        self.assertIn("preserved at continue", failed[0])
+
+    def test_handler_havoced_when_break_leaves_with(self):
+        res = self._statuses("""
+effect Log {
+  fn put(x: i32)
+}
+
+struct H {
+  n: i32,
+
+  fn put(&!self, x: i32)
+    ensures self.n == x
+  {
+    self.n = x
+  }
+}
+
+fn f() -> r: i32
+  ensures r == 0
+{
+  var h = H { n: 0 }
+  while true
+    invariant h.n == 0
+  {
+    with h: Log {
+      Log.put(5)
+      break
+    }
+  }
+  return h.n
+}
+""")
+        self.assertEqual(res["f"], "failed")
+
+    def test_shadowed_binding_restored_on_exit(self):
+        # The postcondition names the parameter, not the local that shadows it.
+        res = self._statuses("""
+struct P { x: i32 }
+
+fn same(x: i32) -> r: i32
+  ensures r == x
+{
+  let x = 5
+  return 5
+}
+
+fn bump(p: P) -> r: i32
+  ensures r == p.x
+{
+  var p = p
+  p.x = 7
+  return p.x
+}
+
+fn bump_ok(p: P) -> r: i32
+  ensures r == 7
+{
+  var p = p
+  p.x = 7
+  return p.x
+}
+
+fn brk() -> r: i32
+  ensures r == 5
+{
+  var x = 0
+  while true {
+    let x = 5
+    break
+  }
+  return x
+}
+
+fn brk_ok() -> r: i32
+  ensures r == 0
+{
+  var x = 0
+  while true {
+    let x = 5
+    break
+  }
+  return x
+}
+
+fn cont(n: i32) {
+  var x = 0
+  var i = 0
+  while i < n
+    invariant x == 5
+  {
+    i = i + 1
+    let x = 5
+    continue
+  }
+}
+""")
+        self.assertEqual(res["same"], "failed")
+        self.assertEqual(res["bump"], "failed")
+        self.assertEqual(res["bump_ok"], "proved")
+        self.assertEqual(res["brk"], "failed")
+        self.assertEqual(res["brk_ok"], "proved")
+        self.assertEqual(res["cont"], "failed")
+
+    def test_match_binding_does_not_leak(self):
+        res = self._statuses("""
+struct P { x: i32, y: i32 }
+enum E { A { x: i32 }, B }
+
+fn f(p: P) -> r: i32
+  requires p.x == 7
+  ensures r == 7
+{
+  let x = 1
+  match p {
+    P { x, y } => { }
+  }
+  return x
+}
+
+fn f_ok(p: P) -> r: i32
+  requires p.x == 7
+  ensures r == 1
+{
+  let x = 1
+  match p {
+    P { x, y } => { }
+  }
+  return x
+}
+
+fn g(e: E) -> r: i32
+  ensures r == 1
+{
+  let x = 1
+  match e {
+    A { x } => { }
+    B => { }
+  }
+  return x
+}
+
+fn h(e: E, x: i32) -> r: i32
+  ensures r == x
+{
+  match e {
+    A { x } => { return x }
+    B => { return x }
+  }
+}
+""")
+        self.assertEqual(res["f"], "failed")
+        self.assertEqual(res["f_ok"], "proved")
+        self.assertEqual(res["g"], "proved")
+        self.assertEqual(res["h"], "failed")
+
+    def test_loop_condition_side_effects(self):
+        src = """
+struct Cnt { n: i32 }
+
+fn bump(c: &!Cnt) -> r: i32
+  requires c.n < 100
+  ensures c.n == old(c.n) + 1
+  ensures r == c.n
+{
+  c.n = c.n + 1
+  return c.n
+}
+
+fn f() -> r: i32
+  ensures r == %d
+{
+  var c = Cnt { n: 0 }
+  while bump(c) < 3
+    invariant c.n >= 0 && c.n < 3
+  {
+  }
+  return c.n
+}
+"""
+        self.assertEqual(self._statuses(src % 12345)["f"], "failed")
+        self.assertEqual(self._statuses(src % 0)["f"], "failed")
+        self.assertEqual(self._statuses(src % 3)["f"], "proved")
+
+    def test_mut_call_in_pointer_method_argument(self):
+        src = """
+import unsafe
+
+struct Cnt { n: i32 }
+
+fn bump(c: &!Cnt) -> r: i32
+  ensures c.n == 7
+  ensures r == 1
+{
+  c.n = 7
+  return 1
+}
+
+fn f(p: Ptr<i32>) -> r: i32
+  ensures r == %d
+{
+  var c = Cnt { n: 0 }
+  unsafe p.write(0, bump(c))
+  return c.n
+}
+"""
+        self.assertEqual(self._statuses(src % 0)["f"], "failed")
+        self.assertEqual(self._statuses(src % 7)["f"], "proved")
+
+    def test_arithmetic_wraps(self):
+        res = self._statuses("""
+fn inc(x: i32) -> r: i32
+  ensures r > x
+{
+  return x + 1
+}
+
+fn inc_ok(x: i32) -> r: i32
+  requires x < 2147483647
+  ensures r > x
+{
+  return x + 1
+}
+
+fn inc_max() -> r: i32
+  ensures r == -2147483647 - 1
+{
+  let x: i32 = 2147483647
+  return x + 1
+}
+
+fn add_u8(x: u8, y: u8) -> r: u8
+  ensures r >= x
+{
+  return x + y
+}
+
+fn add_u8_wrapped() -> r: u8
+  ensures r == 44
+{
+  let x: u8 = 200
+  let y: u8 = 100
+  return x + y
+}
+
+fn mul(x: u32) -> r: u32
+  ensures r >= x
+{
+  return x * 3
+}
+
+fn mul_wrapped() -> r: u32
+  ensures r == 1410065408
+{
+  let x: u32 = 100000
+  return x * x
+}
+
+fn sub_min(x: i32) -> r: i32
+  ensures r < x
+{
+  return x - 1
+}
+
+fn neg_unsigned(x: u32) -> r: bool
+  ensures r == false
+{
+  return -x > 0
+}
+
+fn neg_min() -> r: i32
+  ensures r == -2147483647 - 1
+{
+  let x: i32 = -2147483647 - 1
+  return -x
+}
+
+fn div_min() -> r: i32
+  ensures r == -2147483647 - 1
+{
+  let x: i32 = -2147483647 - 1
+  let y: i32 = -1
+  return x / y
+}
+
+fn div_pos(x: i32, y: i32) -> r: i32
+  requires y == -1
+  requires x < -10
+  ensures r > 10
+{
+  return x / y
+}
+
+fn mod_min() -> r: i32
+  ensures r == 0
+{
+  let x: i32 = -2147483647 - 1
+  let y: i32 = -1
+  return x % y
+}
+""")
+        self.assertEqual(res, {
+            "inc": "failed",
+            "inc_ok": "proved",
+            "inc_max": "proved",
+            "add_u8": "failed",
+            "add_u8_wrapped": "proved",
+            "mul": "failed",
+            "mul_wrapped": "proved",
+            "sub_min": "failed",
+            "neg_unsigned": "failed",
+            "neg_min": "proved",
+            "div_min": "proved",
+            "div_pos": "failed",
+            "mod_min": "proved",
+        })
+
+    def test_check_overflow_still_rejects_wrapping(self):
+        src = """
+fn inc(x: i32) -> r: i32 {
+  return x + 1
+}
+
+fn div(x: i32, y: i32) -> r: i32
+  requires y != 0
+{
+  return x / y
+}
+"""
+        self.assertEqual(self._statuses(src), {"inc": "proved", "div": "proved"})
+        self.assertEqual(
+            self._statuses(src, check_overflow=True), {"inc": "failed", "div": "failed"}
+        )
+
+    def test_shift_count_not_truncated_to_operand_width(self):
+        res = self._statuses("""
+fn shl_wide(x: u8, n: u64) -> r: u8
+  requires n == 256
+  ensures r == x
+{
+  return x << n
+}
+
+fn shl_wide_ok(x: u8, n: u64) -> r: u8
+  requires n >= 8
+  ensures r == 0
+{
+  return x << n
+}
+
+fn shr_neg_count(x: i32, n: i64) -> r: i32
+  requires n < 0 || n >= 32
+  ensures (x < 0 && r == -1) || (x >= 0 && r == 0)
+{
+  return x >> n
+}
+
+fn shr_unsigned(x: u16, n: i8) -> r: u16
+  requires n < 0
+  ensures r == 0
+{
+  return x >> n
+}
+
+fn shl_in_range(x: u8) -> r: u8
+  requires x < 64
+  ensures r == x * 4
+{
+  return x << 2
+}
+""")
+        self.assertEqual(res, {
+            "shl_wide": "failed",
+            "shl_wide_ok": "proved",
+            "shr_neg_count": "proved",
+            "shr_unsigned": "proved",
+            "shl_in_range": "proved",
+        })
+
+    def test_equality_calls_user_defined_eq(self):
+        res = self._statuses("""
+struct Never : Eq {
+  x: i32,
+
+  fn eq(&self, other: &Never) -> bool {
+    return false
+  }
+}
+
+struct Wrap : Eq { n: Never }
+
+struct Plain : Eq { x: i32, b: bool }
+
+enum Color : Eq { Red, Green }
+
+fn user_eq(a: Never) -> r: bool
+  ensures r == true
+{
+  return a == a
+}
+
+fn user_eq_ok(a: Never) -> r: bool
+  ensures r == true
+{
+  return a != a
+}
+
+fn derived_over_user_eq(a: Wrap) -> r: bool
+  ensures r == true
+{
+  return a == a
+}
+
+fn derived(a: Plain, c: Color) -> r: bool
+  ensures r == true
+{
+  return a == a && c == c && a.eq(a)
+}
+
+fn generic<T: Eq>(a: &T) -> r: bool
+  ensures r == true
+{
+  return a == a
+}
+""")
+        self.assertEqual(res, {
+            "Never.eq": "proved",
+            "user_eq": "failed",
+            "user_eq_ok": "proved",
+            "derived_over_user_eq": "failed",
+            "derived": "proved",
+            "generic": "failed",
+        })
+
+    def test_call_in_contract_does_not_assume_unchecked_postcondition(self):
+        res = self._statuses("""
+fn pos(x: i32) -> r: i32
+  requires x > 0
+  ensures r > 0
+{
+  return x
+}
+
+fn half(x: i32) -> r: i32
+  requires x >= 0
+  ensures r >= 0
+  ensures r <= x
+{
+  var y = x
+  y = y / 2
+  return y
+}
+
+fn in_ensures() -> r: i32
+  ensures pos(r) > 0
+  ensures r == 1000
+{
+  return -5
+}
+
+fn in_loop_invariant() -> r: i32
+  ensures r == 7
+{
+  var i = -5
+  while i < 0
+    invariant pos(i) > 0
+  {
+    i = i + 1
+  }
+  return i
+}
+
+fn precondition_holds(x: i32) -> r: i32
+  requires x >= 0
+  ensures half(x) >= 0
+  ensures r <= x
+{
+  return half(x)
+}
+
+fn precondition_unknown(x: i32) -> r: i32
+  ensures half(x) >= 0
+{
+  return 0
+}
+""")
+        self.assertEqual(res, {
+            "pos": "proved",
+            "half": "proved",
+            "in_ensures": "failed",
+            "in_loop_invariant": "failed",
+            "precondition_holds": "proved",
+            "precondition_unknown": "failed",
+        })
+
+    def test_struct_invariant_checked_on_field_write(self):
+        res = self._verify_source("""
+struct Counter {
+  value: i32,
+  other: i32,
+  invariant self.value >= 0
+
+  fn get(&self) -> r: i32
+    ensures r >= 0
+  {
+    return self.value
+  }
+
+  fn broken_during_call(&!self) -> r: i32
+    ensures r >= 0
+  {
+    self.value = -1
+    let g = self.get()
+    self.value = 0
+    return g
+  }
+
+  fn set_other(&!self, x: i32)
+    ensures self.value == old(self.value)
+  {
+    self.other = x
+  }
+
+  fn set_value(&!self, x: i32)
+    requires x >= 0
+  {
+    self.value = x
+  }
+}
+
+struct Outer {
+  c: Counter,
+  limit: i32,
+  invariant self.c.value <= self.limit
+}
+
+fn from_outside() -> r: i32
+  ensures r >= 0
+{
+  var c = Counter { value: 0, other: 0 }
+  c.value = -1
+  return c.get()
+}
+
+fn returned_broken() -> Counter {
+  var c = Counter { value: 0, other: 0 }
+  c.value = -1
+  return c
+}
+
+fn through_param(c: &!Counter) {
+  c.value = -5
+}
+
+fn through_borrow(c: &!Counter) {
+  with m = &!c.value {
+    m = -5
+  }
+}
+
+fn nested_ok(o: &!Outer)
+  requires o.limit >= 3
+{
+  o.c.value = 3
+}
+
+fn nested_inner(o: &!Outer) {
+  o.c.value = -1
+}
+
+fn nested_outer(o: &!Outer)
+  requires o.limit == 3
+{
+  o.c.value = 4
+}
+
+fn nested_call(o: &!Outer) {
+  o.c.set_value(1000)
+}
+
+fn nested_call_ok(o: &!Outer) {
+  o.c.set_other(1000)
+}
+""")
+        statuses = {r.name: r.status for r in res}
+        self.assertEqual(statuses, {
+            "Counter.get": "proved",
+            "Counter.broken_during_call": "failed",
+            "Counter.set_other": "proved",
+            "Counter.set_value": "proved",
+            "from_outside": "failed",
+            "returned_broken": "failed",
+            "through_param": "failed",
+            "through_borrow": "failed",
+            "nested_ok": "proved",
+            "nested_inner": "failed",
+            "nested_outer": "failed",
+            "nested_call": "failed",
+            "nested_call_ok": "proved",
+        })
+        by_name = {r.name: r for r in res}
+        failed = [o.message for o in by_name["from_outside"].obligations if o.status == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("after writing to `c`", failed[0])
+
+    def test_interface_implementation_checked_against_interface_contract(self):
+        res = self._statuses("""
+interface Bounded {
+  fn limit(&self, floor: i32) -> n: i32
+    requires floor >= 0
+    ensures n >= floor
+}
+
+struct Good {
+  n: i32,
+
+  fn limit(&self, lo: i32) -> r: i32
+    ensures r >= lo
+  {
+    if self.n < lo {
+      return lo
+    }
+    return self.n
+  }
+}
+
+struct WeakEnsures {
+  fn limit(&self, lo: i32) -> r: i32 {
+    return -1
+  }
+}
+
+struct StrongRequires {
+  fn limit(&self, lo: i32) -> r: i32
+    requires lo > 0
+    ensures r >= lo
+  {
+    assert(lo > 0)
+    return lo
+  }
+}
+
+struct Unrelated {
+  fn limit(&self) -> r: i32 {
+    return -1
+  }
+}
+
+fn read_bound<T: Bounded>(b: &T) -> r: i32
+  ensures r >= 0
+{
+  return b.limit(0)
+}
+""")
+        self.assertEqual(res, {
+            "read_bound": "proved",
+            "Good.limit": "proved",
+            "Good.limit as Bounded.limit": "proved",
+            "WeakEnsures.limit": "proved",
+            "WeakEnsures.limit as Bounded.limit": "failed",
+            "StrongRequires.limit": "proved",
+            "StrongRequires.limit as Bounded.limit": "failed",
+            "Unrelated.limit": "proved",
+        })
+
+    def test_effect_handler_checked_against_operation_contract(self):
+        res = self._statuses("""
+effect Store {
+  fn get(idx: i32) -> v: i32
+    requires idx >= 0
+    ensures v >= 0
+}
+
+struct Good {
+  n: i32,
+  invariant self.n >= 0
+
+  fn get(&self, i: i32) -> r: i32 {
+    return self.n
+  }
+}
+
+struct Bad {
+  fn get(&self, idx: i32) -> v: i32 {
+    return -1
+  }
+}
+
+fn query() uses Store -> r: i32
+  ensures r >= 0
+{
+  return Store.get(0)
+}
+""")
+        self.assertEqual(res, {
+            "query": "proved",
+            "Good.get": "proved",
+            "Good.get as Store.get": "proved",
+            "Bad.get": "proved",
+            "Bad.get as Store.get": "failed",
+        })
+
+    def test_allocator_implementations_checked_against_interface(self):
+        res = self._statuses("""
+import std.alloc
+
+struct BadAlloc {
+  inner: SystemAllocator,
+
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    return true
+  }
+
+  fn free(&!self, mem: Memory) {
+    self.inner.free(mem)
+  }
+}
+""")
+        self.assertEqual(res["BadAlloc.resize as Allocator.resize"], "failed")
+        self.assertEqual(res["SystemAllocator.resize as Allocator.resize"], "proved")
+
+    def test_function_reading_through_pointer_is_not_pure(self):
+        res = self._statuses("""
+import unsafe
+
+interface Reader {
+  fn read(&self) -> i32
+}
+
+fn get(p: Ptr<i32>) -> i32 {
+  let v = unsafe p.read(0)
+  return v
+}
+
+fn twice(x: i32) -> i32 {
+  let y = x
+  return y
+}
+
+fn reread(p: Ptr<i32>) -> r: bool
+  ensures r == true
+{
+  let a = get(p)
+  unsafe p.write(0, a + 1)
+  let b = get(p)
+  return a == b
+}
+
+fn reread_generic<T: Reader>(x: &T) -> r: bool
+  ensures r == true
+{
+  return x.read() == x.read()
+}
+
+fn pure_call(x: i32) -> r: bool
+  ensures r == true
+{
+  return twice(x) == twice(x)
+}
+""")
+        self.assertEqual(res["reread"], "failed")
+        self.assertEqual(res["reread_generic"], "failed")
+        self.assertEqual(res["pure_call"], "proved")
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"

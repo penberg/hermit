@@ -2,8 +2,8 @@
 // CHECK: while pass
 
 fn sum_to(n: u64) -> u64 {
-  var total = 0
-  var i = 1
+  var total: u64 = 0
+  var i: u64 = 1
   while i <= n {
     total = total + i
     i = i + 1

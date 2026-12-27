@@ -375,13 +375,30 @@ static void emit_handler_args(struct function_decl *callee, struct module *mod,
 	}
 }
 
-static void emit_param_decl(const struct function_param *p, FILE *out)
+/*
+ * C names.
+ *
+ * A Hermit name must not mean something else in the generated C, where
+ * `default` is a keyword and `stdout` is a macro. Top-level names carry
+ * an `hm__` prefix. A parameter `x` is emitted as `x__p`, a field, variant
+ * payload, or effect operation `v` as `v__f`, and a local `x` as `x__lN`.
+ * The lexer reserves `__`, so no program name equals a generated one. The
+ * parameters of an intrinsic keep their names, because the intrinsic
+ * bodies are written against them, and so do the fields of a C struct.
+ */
+static const char *field_suffix(const struct type_decl *t)
 {
+	return t && t->is_c_type ? "" : "__f";
+}
+
+static void emit_param_decl(const struct function_param *p, bool raw, FILE *out)
+{
+	const char *suffix = raw ? "" : "__p";
 	if (p->is_borrow) {
-		fprintf(out, "%s%s *%s", p->is_mut ? "" : "const ",
-		        type_ref_c_name(&p->type), p->name);
+		fprintf(out, "%s%s *%s%s", p->is_mut ? "" : "const ",
+		        type_ref_c_name(&p->type), p->name, suffix);
 	} else {
-		fprintf(out, "%s %s", type_ref_c_name(&p->type), p->name);
+		fprintf(out, "%s %s%s", type_ref_c_name(&p->type), p->name, suffix);
 	}
 }
 
@@ -415,7 +432,7 @@ static void emit_function_signature(struct function_decl *func, struct module *m
 	emit_handler_params(func, mod, &first, out);
 	for (int i = 0; i < func->nr_params; i++) {
 		fprintf(out, "%s", first ? "" : ", ");
-		emit_param_decl(&func->params[i], out);
+		emit_param_decl(&func->params[i], func->intrinsic[0] != '\0', out);
 		first = false;
 	}
 	if (first) {
@@ -904,8 +921,141 @@ static void emit_call_arg(struct expression *arg, struct function_decl *fn, int 
 	}
 }
 
+/*
+ * Operand sequencing.
+ *
+ * Hermit evaluates the operands of a call, a binary operator, a struct
+ * literal, and an enum constructor in source order, and the checker tracks
+ * moves in that order. C leaves the order unspecified, so `f(v.get(0),
+ * Vec.free(v))` could free `v` before reading it. When operand order can be
+ * observed, the operands are evaluated into temporaries, in source order,
+ * inside a statement expression that then performs the operation.
+ */
+struct operand {
+	struct expression *expr;
+	/* The declaration that says which operands are borrowed, if any. */
+	struct function_decl *fn;
+	int param;
+	/* A borrowed receiver or `==` operand, with the type it borrows. */
+	const struct type_ref *borrow_type;
+};
+
+static bool expression_has_call(struct expression *expr)
+{
+	switch (expr->type) {
+	case EXPR_CALL:
+		return true;
+	case EXPR_UNARY:
+		return expression_has_call(expr->unary_expression.operand);
+	case EXPR_CAST:
+		return expression_has_call(expr->cast_expression.operand);
+	case EXPR_BINARY:
+		return expression_has_call(expr->binary_expression.left) ||
+		       expression_has_call(expr->binary_expression.right);
+	case EXPR_FIELD_ACCESS:
+		return expression_has_call(expr->field_access_expression.object);
+	case EXPR_STRUCT_LITERAL:
+		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
+			if (expression_has_call(expr->struct_literal_expression.fields[i].value)) {
+				return true;
+			}
+		}
+		return false;
+	case EXPR_ENUM_CONSTRUCTOR:
+		for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+			if (expression_has_call(expr->enum_constructor_expression.fields[i].value)) {
+				return true;
+			}
+		}
+		return false;
+	case EXPR_OLD:
+		return expression_has_call(expr->old_expression.operand);
+	default:
+		return false;
+	}
+}
+
+/* A literal has the same value whenever it is evaluated. */
+static bool operand_is_literal(const struct operand *op)
+{
+	return op->expr->type == EXPR_INTEGER || op->expr->type == EXPR_BOOL ||
+	       op->expr->type == EXPR_STRING;
+}
+
+static void emit_operand_value(const struct operand *op, struct emit_ctx *ctx, FILE *out)
+{
+	if (op->borrow_type) {
+		emit_borrow_arg(op->expr, op->borrow_type, ctx, out);
+	} else {
+		emit_call_arg(op->expr, op->fn, op->param, ctx, out);
+	}
+}
+
+/*
+ * Opens a sequenced operation over `ops` and returns its id, or -1 if the
+ * order of the operands cannot be observed and they are emitted in place.
+ */
+static int seq_open(const struct operand *ops, int n, struct emit_ctx *ctx, FILE *out)
+{
+	static int next_id;
+	int movable = 0;
+	bool has_call = false;
+	for (int i = 0; i < n; i++) {
+		if (!operand_is_literal(&ops[i])) {
+			movable++;
+		}
+		has_call = has_call || expression_has_call(ops[i].expr);
+	}
+	if (movable < 2 || !has_call) {
+		return -1;
+	}
+	int id = next_id++;
+	fprintf(out, "({ ");
+	for (int i = 0; i < n; i++) {
+		if (operand_is_literal(&ops[i])) {
+			continue;
+		}
+		fprintf(out, "__auto_type __hc_s%d_%d = ", id, i);
+		emit_operand_value(&ops[i], ctx, out);
+		fprintf(out, "; ");
+	}
+	return id;
+}
+
+static void seq_operand(const struct operand *ops, int i, int id,
+                        struct emit_ctx *ctx, FILE *out)
+{
+	if (id >= 0 && !operand_is_literal(&ops[i])) {
+		fprintf(out, "__hc_s%d_%d", id, i);
+	} else {
+		emit_operand_value(&ops[i], ctx, out);
+	}
+}
+
+static void seq_close(int id, FILE *out)
+{
+	if (id >= 0) {
+		fprintf(out, "; })");
+	}
+}
+
+/* The arguments of `call` as operands, after `first` operands already set. */
+static int call_operands(struct operand *ops, int first, struct expression *call,
+                         struct function_decl *fn)
+{
+	for (int i = 0; i < call->call_expression.argc; i++) {
+		ops[first + i] = (struct operand){
+			.expr = call->call_expression.args[i], .fn = fn, .param = i,
+		};
+	}
+	return first + call->call_expression.argc;
+}
+
 static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE *out)
 {
+	struct operand ops[MAX_ARGS + 1];
+	int nr_ops;
+	int seq;
 	struct expression *callee = expr->call_expression.callee;
 	struct expression *recv = callee->field_access_expression.object;
 	const char *method_name = callee->field_access_expression.field_name;
@@ -915,14 +1065,15 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		return;
 	}
 	if (expr->call_expression.is_c_call) {
+		nr_ops = call_operands(ops, 0, expr, NULL);
+		seq = seq_open(ops, nr_ops, ctx, out);
 		fprintf(out, "%s(", method_name);
-		for (int i = 0; i < expr->call_expression.argc; i++) {
-			if (i > 0) {
-				fprintf(out, ", ");
-			}
-			emit_expression(expr->call_expression.args[i], ctx, out);
+		for (int i = 0; i < nr_ops; i++) {
+			fprintf(out, "%s", i ? ", " : "");
+			seq_operand(ops, i, seq, ctx, out);
 		}
 		fprintf(out, ")");
+		seq_close(seq, out);
 		return;
 	}
 
@@ -951,12 +1102,15 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
 			/* Operation call: dispatch through the handler in effect. */
-			fprintf(out, "hm__%s__h->%s(hm__%s__h->__hc_self", e->name, method_name, e->name);
-			for (int i = 0; i < expr->call_expression.argc; i++) {
+			nr_ops = call_operands(ops, 0, expr, op);
+			seq = seq_open(ops, nr_ops, ctx, out);
+			fprintf(out, "hm__%s__h->%s__f(hm__%s__h->__hc_self", e->name, method_name, e->name);
+			for (int i = 0; i < nr_ops; i++) {
 				fprintf(out, ", ");
-				emit_call_arg(expr->call_expression.args[i], op, i, ctx, out);
+				seq_operand(ops, i, seq, ctx, out);
 			}
 			fprintf(out, ")");
+			seq_close(seq, out);
 			return;
 		}
 		struct type_decl *t = sym ? NULL : module__lookup_type(ctx->mod, recv->ident_expression.name);
@@ -964,14 +1118,17 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 			struct function_decl *m = type_decl__lookup_method(t, method_name);
 			if (m && !m->has_self) {
 				bool first = true;
+				nr_ops = call_operands(ops, 0, expr, m);
+				seq = seq_open(ops, nr_ops, ctx, out);
 				fprintf(out, "hm__%s__%s(", t->name, method_name);
 				emit_handler_args(m, ctx->mod, &first, out);
-				for (int i = 0; i < expr->call_expression.argc; i++) {
+				for (int i = 0; i < nr_ops; i++) {
 					fprintf(out, "%s", first ? "" : ", ");
-					emit_call_arg(expr->call_expression.args[i], m, i, ctx, out);
+					seq_operand(ops, i, seq, ctx, out);
 					first = false;
 				}
 				fprintf(out, ")");
+				seq_close(seq, out);
 				return;
 			}
 		}
@@ -1000,11 +1157,15 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	}
 	if (recv_type.primitive != TYPE_STRUCT &&
 	    strcmp(method_name, "eq") == 0 && type_ref__is_primitive_eq(&recv_type)) {
+		ops[0] = (struct operand){ .expr = recv };
+		nr_ops = call_operands(ops, 1, expr, NULL);
+		seq = seq_open(ops, nr_ops, ctx, out);
 		fprintf(out, "((");
-		emit_expression(recv, ctx, out);
+		seq_operand(ops, 0, seq, ctx, out);
 		fprintf(out, ") == (");
-		emit_expression(expr->call_expression.args[0], ctx, out);
+		seq_operand(ops, 1, seq, ctx, out);
 		fprintf(out, "))");
+		seq_close(seq, out);
 		return;
 	}
 	if (recv_type.primitive != TYPE_STRUCT) {
@@ -1048,15 +1209,19 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		}
 	}
 
+	ops[0] = (struct operand){ .expr = recv, .borrow_type = &recv_type };
+	nr_ops = call_operands(ops, 1, expr, m);
+	seq = seq_open(ops, nr_ops, ctx, out);
 	fprintf(out, "hm__%s__%s(", t->name, method_name);
-	emit_borrow_arg(recv, &recv_type, ctx, out);
+	seq_operand(ops, 0, seq, ctx, out);
 	bool first = false;
 	emit_handler_args(m, ctx->mod, &first, out);
-	for (int i = 0; i < expr->call_expression.argc; i++) {
+	for (int i = 1; i < nr_ops; i++) {
 		fprintf(out, ", ");
-		emit_call_arg(expr->call_expression.args[i], m, i, ctx, out);
+		seq_operand(ops, i, seq, ctx, out);
 	}
 	fprintf(out, ")");
+	seq_close(seq, out);
 }
 
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out)
@@ -1097,7 +1262,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		if (expr->string_expression.is_c_str) {
 			fprintf(out, "\"");
 		} else {
-			fprintf(out, "(hm__%s){ .ptr = (void *)\"", ctx->mod->slice_u8_type);
+			fprintf(out, "(hm__%s){ .ptr__f = (void *)\"", ctx->mod->slice_u8_type);
 		}
 		for (int i = 0; expr->string_expression.value[i]; i++) {
 			switch (expr->string_expression.value[i]) {
@@ -1124,7 +1289,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		if (expr->string_expression.is_c_str) {
 			fprintf(out, "\"");
 		} else {
-			fprintf(out, "\", .len = %zuULL }", strlen(expr->string_expression.value));
+			fprintf(out, "\", .len__f = %zuULL }", strlen(expr->string_expression.value));
 		}
 		break;
 	case EXPR_INTEGER:
@@ -1145,6 +1310,15 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			fprintf(out, ")))");
 			break;
 		}
+		if (strcmp(expr->unary_expression.op, "-") == 0 &&
+		    expr->unary_expression.has_op_type) {
+			/* Negate in unsigned arithmetic, where overflow wraps. */
+			const char *ty = type_ref_c_name(&expr->unary_expression.op_type);
+			fprintf(out, "((%s)(0 - (uint64_t)(", ty);
+			emit_expression(expr->unary_expression.operand, ctx, out);
+			fprintf(out, ")))");
+			break;
+		}
 		fprintf(out, "(%s", expr->unary_expression.op);
 		emit_expression(expr->unary_expression.operand, ctx, out);
 		fprintf(out, ")");
@@ -1160,35 +1334,45 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		const char *op = expr->binary_expression.op;
 		struct expression *left = expr->binary_expression.left;
 		struct expression *right = expr->binary_expression.right;
+		/* `&&` and `||` evaluate their right operand conditionally, and C
+		 * already sequences them. */
+		bool short_circuit = strcmp(op, "&&") == 0 || strcmp(op, "||") == 0;
+		struct operand ops[2] = { { .expr = left }, { .expr = right } };
+		struct type_ref lt = infer_type(left, ctx);
 		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
-			struct type_ref lt = infer_type(left, ctx);
 			if (lt.primitive == TYPE_STRUCT) {
 				struct type_decl *td = module__lookup_type(ctx->mod, lt.struct_name);
 				if (td) {
 					bool is_ne = strcmp(op, "!=") == 0;
+					ops[0].borrow_type = &lt;
+					ops[1].borrow_type = &lt;
+					int seq = seq_open(ops, 2, ctx, out);
 					if (is_ne) {
 						fprintf(out, "(!");
 					}
 					fprintf(out, "hm__%s__eq(", td->name);
-					emit_borrow_arg(left, &lt, ctx, out);
+					seq_operand(ops, 0, seq, ctx, out);
 					fprintf(out, ", ");
-					emit_borrow_arg(right, &lt, ctx, out);
+					seq_operand(ops, 1, seq, ctx, out);
 					fprintf(out, ")");
 					if (is_ne) {
 						fprintf(out, ")");
 					}
+					seq_close(seq, out);
 					break;
 				}
 			}
 		}
+		int seq = short_circuit ? -1 : seq_open(ops, 2, ctx, out);
 		if ((strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0) &&
 		    expr->binary_expression.has_op_type) {
 			const char *ty = type_ref_c_name(&expr->binary_expression.op_type);
 			fprintf(out, "((%s)((%s)(", ty, ty);
-			emit_expression(left, ctx, out);
+			seq_operand(ops, 0, seq, ctx, out);
 			fprintf(out, ") %s (%s)(", op, ty);
-			emit_expression(right, ctx, out);
+			seq_operand(ops, 1, seq, ctx, out);
 			fprintf(out, ")))");
+			seq_close(seq, out);
 			break;
 		}
 		if ((strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) &&
@@ -1197,17 +1381,48 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			const char *suffix =
 				primitive_type_helper_suffix(expr->binary_expression.op_type.primitive);
 			fprintf(out, "hermit_%s_%s((", is_right ? "shr" : "shl", suffix);
-			emit_expression(left, ctx, out);
+			seq_operand(ops, 0, seq, ctx, out);
 			fprintf(out, "), (uint64_t)(");
-			emit_expression(right, ctx, out);
+			seq_operand(ops, 1, seq, ctx, out);
 			fprintf(out, "))");
+			seq_close(seq, out);
+			break;
+		}
+		bool is_wrapping = strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+		                   strcmp(op, "*") == 0;
+		bool is_division = strcmp(op, "/") == 0 || strcmp(op, "%") == 0;
+		if (is_wrapping && expr->binary_expression.has_op_type) {
+			/*
+			 * Signed overflow is undefined in C, and operands narrower
+			 * than int are promoted. Compute in 64-bit unsigned
+			 * arithmetic and truncate to the operand type, which is the
+			 * result modulo 2^N for every width.
+			 */
+			const char *ty = type_ref_c_name(&expr->binary_expression.op_type);
+			fprintf(out, "((%s)((uint64_t)(", ty);
+			seq_operand(ops, 0, seq, ctx, out);
+			fprintf(out, ") %s (uint64_t)(", op);
+			seq_operand(ops, 1, seq, ctx, out);
+			fprintf(out, ")))");
+			seq_close(seq, out);
+			break;
+		}
+		if (is_division && expr->binary_expression.has_op_type) {
+			const char *ty = type_ref_c_name(&expr->binary_expression.op_type);
+			fprintf(out, "HERMIT_%s(%s, ", op[0] == '/' ? "DIV" : "REM", ty);
+			seq_operand(ops, 0, seq, ctx, out);
+			fprintf(out, ", ");
+			seq_operand(ops, 1, seq, ctx, out);
+			fprintf(out, ")");
+			seq_close(seq, out);
 			break;
 		}
 		fprintf(out, "(");
-		emit_expression(left, ctx, out);
+		seq_operand(ops, 0, seq, ctx, out);
 		fprintf(out, " %s ", op);
-		emit_expression(right, ctx, out);
+		seq_operand(ops, 1, seq, ctx, out);
 		fprintf(out, ")");
+		seq_close(seq, out);
 		break;
 	}
 	case EXPR_CALL:
@@ -1233,8 +1448,6 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			emit_method_call(expr, ctx, out);
 			break;
 		}
-		emit_expression(expr->call_expression.callee, ctx, out);
-		fprintf(out, "(");
 		{
 			bool first = true;
 			struct expression *callee = expr->call_expression.callee;
@@ -1242,16 +1455,22 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			if (callee->type == EXPR_IDENT && !ctx__lookup(ctx, callee->ident_expression.name)) {
 				f = module__lookup_function(ctx->mod, callee->ident_expression.name);
 			}
+			struct operand ops[MAX_ARGS];
+			int nr_ops = call_operands(ops, 0, expr, f);
+			int seq = seq_open(ops, nr_ops, ctx, out);
+			emit_expression(callee, ctx, out);
+			fprintf(out, "(");
 			if (f) {
 				emit_handler_args(f, ctx->mod, &first, out);
 			}
-			for (int i = 0; i < expr->call_expression.argc; i++) {
+			for (int i = 0; i < nr_ops; i++) {
 				fprintf(out, "%s", first ? "" : ", ");
-				emit_call_arg(expr->call_expression.args[i], f, i, ctx, out);
+				seq_operand(ops, i, seq, ctx, out);
 				first = false;
 			}
+			fprintf(out, ")");
+			seq_close(seq, out);
 		}
-		fprintf(out, ")");
 		break;
 	case EXPR_STRUCT_LITERAL:
 		if (expr->struct_literal_expression.nr_fields == 0) {
@@ -1259,16 +1478,27 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			fprintf(out, "((hm__%s){0})", expr->struct_literal_expression.type_name);
 			break;
 		}
-		fprintf(out, "((hm__%s){", expr->struct_literal_expression.type_name);
-		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
-			struct field_init *f = &expr->struct_literal_expression.fields[i];
-			fprintf(out, ".%s = ", f->name);
-			emit_expression(f->value, ctx, out);
-			if (i < expr->struct_literal_expression.nr_fields - 1) {
-				fprintf(out, ", ");
+		{
+			int n = expr->struct_literal_expression.nr_fields;
+			struct operand ops[MAX_FIELDS];
+			for (int i = 0; i < n; i++) {
+				ops[i] = (struct operand){
+					.expr = expr->struct_literal_expression.fields[i].value,
+				};
 			}
+			int seq = seq_open(ops, n, ctx, out);
+			fprintf(out, "((hm__%s){", expr->struct_literal_expression.type_name);
+			for (int i = 0; i < n; i++) {
+				struct field_init *f = &expr->struct_literal_expression.fields[i];
+				fprintf(out, ".%s__f = ", f->name);
+				seq_operand(ops, i, seq, ctx, out);
+				if (i < n - 1) {
+					fprintf(out, ", ");
+				}
+			}
+			fprintf(out, "})");
+			seq_close(seq, out);
 		}
-		fprintf(out, "})");
 		break;
 	case EXPR_ENUM_CONSTRUCTOR: {
 		const char *enum_name = expr->enum_constructor_expression.enum_name;
@@ -1284,16 +1514,25 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				fprintf(out, "((%s){0})", ct->c_spelling);
 				break;
 			}
+			int nc = expr->enum_constructor_expression.nr_fields;
+			struct operand cops[MAX_FIELDS];
+			for (int i = 0; i < nc; i++) {
+				cops[i] = (struct operand){
+					.expr = expr->enum_constructor_expression.fields[i].value,
+				};
+			}
+			int cseq = seq_open(cops, nc, ctx, out);
 			fprintf(out, "((%s){", ct->c_spelling);
-			for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+			for (int i = 0; i < nc; i++) {
 				struct field_init *f = &expr->enum_constructor_expression.fields[i];
 				fprintf(out, ".%s = ", f->name);
-				emit_expression(f->value, ctx, out);
-				if (i < expr->enum_constructor_expression.nr_fields - 1) {
+				seq_operand(cops, i, cseq, ctx, out);
+				if (i < nc - 1) {
 					fprintf(out, ", ");
 				}
 			}
 			fprintf(out, "})");
+			seq_close(cseq, out);
 			break;
 		}
 		if (ctx__lookup(ctx, enum_name)) {
@@ -1307,20 +1546,29 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		if (idx < 0) {
 			error("unknown variant '%s' in enum '%s'", variant_name, enum_name);
 		}
+		int n = expr->enum_constructor_expression.nr_fields;
+		struct operand ops[MAX_FIELDS];
+		for (int i = 0; i < n; i++) {
+			ops[i] = (struct operand){
+				.expr = expr->enum_constructor_expression.fields[i].value,
+			};
+		}
+		int seq = seq_open(ops, n, ctx, out);
 		fprintf(out, "((hm__%s){.tag = hm__%s__%s", enum_name, enum_name, variant_name);
-		if (expr->enum_constructor_expression.nr_fields > 0) {
-			fprintf(out, ", .payload.%s = {", variant_name);
-			for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+		if (n > 0) {
+			fprintf(out, ", .payload.%s__f = {", variant_name);
+			for (int i = 0; i < n; i++) {
 				struct field_init *f = &expr->enum_constructor_expression.fields[i];
-				fprintf(out, ".%s = ", f->name);
-				emit_expression(f->value, ctx, out);
-				if (i < expr->enum_constructor_expression.nr_fields - 1) {
+				fprintf(out, ".%s__f = ", f->name);
+				seq_operand(ops, i, seq, ctx, out);
+				if (i < n - 1) {
 					fprintf(out, ", ");
 				}
 			}
 			fprintf(out, "}");
 		}
 		fprintf(out, "})");
+		seq_close(seq, out);
 		break;
 	}
 	case EXPR_FIELD_ACCESS: {
@@ -1351,11 +1599,13 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		}
 		if (ident_is_pointer(obj, ctx)) {
 			struct symbol *sym = ctx__lookup(ctx, obj->ident_expression.name);
-			fprintf(out, "%s->%s", sym->c_name, expr->field_access_expression.field_name);
+			fprintf(out, "%s->%s%s", sym->c_name, expr->field_access_expression.field_name,
+			        expr->field_access_expression.is_c_field ? "" : "__f");
 			break;
 		}
 		emit_expression(obj, ctx, out);
-		fprintf(out, ".%s", expr->field_access_expression.field_name);
+		fprintf(out, ".%s%s", expr->field_access_expression.field_name,
+		        expr->field_access_expression.is_c_field ? "" : "__f");
 		break;
 	}
 	}
@@ -1443,8 +1693,8 @@ static void emit_struct_match(struct statement *stmt, struct type_decl *s,
 		char binding_c_name[MAX_C_NAME_LEN];
 		snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
 		         b->binding_name, ctx__next_local_id(ctx));
-		fprintf(out, "__auto_type %s = __hc_match%s%s;\n",
-		        binding_c_name, deref, b->field_name);
+		fprintf(out, "__auto_type %s = __hc_match%s%s%s;\n",
+		        binding_c_name, deref, b->field_name, field_suffix(s));
 		ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
 	}
 
@@ -1738,7 +1988,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 				char binding_c_name[MAX_C_NAME_LEN];
 				snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
 				         b->binding_name, ctx__next_local_id(ctx));
-				fprintf(out, "__auto_type %s = __hc_match%spayload.%s.%s;\n",
+				fprintf(out, "__auto_type %s = __hc_match%spayload.%s__f.%s__f;\n",
 				        binding_c_name, deref, v->name, b->field_name);
 				ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
 			}
@@ -1796,7 +2046,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			        e->name, e->name, e->name, sym->is_pointer ? "" : "&", sym->c_name);
 			for (int j = 0; j < e->nr_operations; j++) {
 				const char *op = e->operations[j]->name;
-				fprintf(out, ", .%s = hm__%s__%s__%s", op, e->name, t->name, op);
+				fprintf(out, ", .%s__f = hm__%s__%s__%s", op, e->name, t->name, op);
 			}
 			fprintf(out, " };\n");
 		}
@@ -1956,10 +2206,10 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 			for (int i = 0; i < body->nr_fields; i++) {
 				struct field_decl *fd = &body->fields[i];
 				if (fd->type.primitive == TYPE_STRUCT) {
-					fprintf(out, "\tif (!hm__%s__eq(&self->%s, &other->%s)) return 0;\n",
+					fprintf(out, "\tif (!hm__%s__eq(&self->%s__f, &other->%s__f)) return 0;\n",
 					        fd->type.struct_name, fd->name, fd->name);
 				} else {
-					fprintf(out, "\tif (self->%s != other->%s) return 0;\n",
+					fprintf(out, "\tif (self->%s__f != other->%s__f) return 0;\n",
 					        fd->name, fd->name);
 				}
 			}
@@ -1974,10 +2224,10 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 					for (int i = 0; i < var->nr_fields; i++) {
 						struct field_decl *fd = &var->fields[i];
 						if (fd->type.primitive == TYPE_STRUCT) {
-							fprintf(out, "\t\tif (!hm__%s__eq(&self->payload.%s.%s, &other->payload.%s.%s)) return 0;\n",
+							fprintf(out, "\t\tif (!hm__%s__eq(&self->payload.%s__f.%s__f, &other->payload.%s__f.%s__f)) return 0;\n",
 							        fd->type.struct_name, var->name, fd->name, var->name, fd->name);
 						} else {
-							fprintf(out, "\t\tif (self->payload.%s.%s != other->payload.%s.%s) return 0;\n",
+							fprintf(out, "\t\tif (self->payload.%s__f.%s__f != other->payload.%s__f.%s__f) return 0;\n",
 							        var->name, fd->name, var->name, fd->name);
 						}
 					}
@@ -2075,7 +2325,7 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\tchar **cargv = calloc((size_t)argv_len + 1, sizeof(char *));\n");
 		fprintf(out, "\tif (!cargv) return 127;\n");
 		fprintf(out, "\tfor (size_t i = 0; i < (size_t)argv_len; i++) {\n");
-		fprintf(out, "\t\tcargv[i] = hermit_cstr(items[i].ptr, items[i].len);\n");
+		fprintf(out, "\t\tcargv[i] = hermit_cstr(items[i].ptr__f, items[i].len__f);\n");
 		fprintf(out, "\t\tif (!cargv[i]) {\n");
 		fprintf(out, "\t\t\tfor (size_t j = 0; j < i; j++) free(cargv[j]);\n");
 		fprintf(out, "\t\t\tfree(cargv);\n");
@@ -2162,7 +2412,10 @@ static void emit_function(struct function_decl *func, struct module *mod,
 		if (func->params[i].is_borrow) {
 			kind = func->params[i].is_mut ? BINDING_BORROW_MUT : BINDING_BORROW_IMMUT;
 		}
-		ctx__push(&ctx, func->params[i].name, func->params[i].name,
+		char param_c_name[MAX_C_NAME_LEN];
+		snprintf(param_c_name, sizeof(param_c_name), "%s%s", func->params[i].name,
+		         func->intrinsic[0] ? "" : "__p");
+		ctx__push(&ctx, func->params[i].name, param_c_name,
 		          func->params[i].type, func->params[i].is_borrow, kind);
 	}
 
@@ -2190,7 +2443,7 @@ static void emit_struct_decl(struct type_decl *t, FILE *out)
 		fprintf(out, "\tchar _unused;\n");
 	}
 	for (int i = 0; i < body->nr_fields; i++) {
-		fprintf(out, "\t%s %s;\n", type_ref_c_name(&body->fields[i].type), body->fields[i].name);
+		fprintf(out, "\t%s %s__f;\n", type_ref_c_name(&body->fields[i].type), body->fields[i].name);
 	}
 	fprintf(out, "} hm__%s;\n\n", t->name);
 }
@@ -2207,7 +2460,7 @@ static void emit_enum_decl(struct type_decl *e, FILE *out)
 			fprintf(out, "\tchar _unused;\n");
 		}
 		for (int j = 0; j < v->nr_fields; j++) {
-			fprintf(out, "\t%s %s;\n", type_ref_c_name(&v->fields[j].type), v->fields[j].name);
+			fprintf(out, "\t%s %s__f;\n", type_ref_c_name(&v->fields[j].type), v->fields[j].name);
 		}
 		fprintf(out, "} hm__%s__%s_payload;\n", e->name, v->name);
 	}
@@ -2229,7 +2482,7 @@ static void emit_enum_decl(struct type_decl *e, FILE *out)
 			if (!v->has_payload) {
 				continue;
 			}
-			fprintf(out, "\t\thm__%s__%s_payload %s;\n", e->name, v->name, v->name);
+			fprintf(out, "\t\thm__%s__%s_payload %s__f;\n", e->name, v->name, v->name);
 		}
 		fprintf(out, "\t} payload;\n");
 	}
@@ -2246,10 +2499,10 @@ static void emit_effect_decl(struct effect_decl *e, FILE *out)
 	fprintf(out, "\tvoid *__hc_self;\n");
 	for (int i = 0; i < e->nr_operations; i++) {
 		struct function_decl *op = e->operations[i];
-		fprintf(out, "\t%s (*%s)(void *__hc_self", type_ref_c_name(&op->return_type), op->name);
+		fprintf(out, "\t%s (*%s__f)(void *__hc_self", type_ref_c_name(&op->return_type), op->name);
 		for (int j = 0; j < op->nr_params; j++) {
 			fprintf(out, ", ");
-			emit_param_decl(&op->params[j], out);
+			emit_param_decl(&op->params[j], false, out);
 		}
 		fprintf(out, ");\n");
 	}
@@ -2271,13 +2524,13 @@ static void emit_handler_thunks(struct effect_decl *e, struct type_decl *t, FILE
 		        e->name, t->name, op->name);
 		for (int j = 0; j < op->nr_params; j++) {
 			fprintf(out, ", ");
-			emit_param_decl(&op->params[j], out);
+			emit_param_decl(&op->params[j], false, out);
 		}
 		fprintf(out, ")\n{\n\t%shm__%s__%s((hm__%s *)__hc_self",
 		        op->return_type.primitive == TYPE_VOID ? "" : "return ",
 		        t->name, op->name, t->name);
 		for (int j = 0; j < op->nr_params; j++) {
-			fprintf(out, ", %s", op->params[j].name);
+			fprintf(out, ", %s__p", op->params[j].name);
 		}
 		fprintf(out, ");\n}\n\n");
 	}
@@ -2316,7 +2569,7 @@ static void emit_const_val(const struct const_val *val, const struct type_ref *t
 			if (i > 0) {
 				fprintf(out, ", ");
 			}
-			fprintf(out, ".%s = ", body->fields[i].name);
+			fprintf(out, ".%s__f = ", body->fields[i].name);
 			emit_const_val(&val->fields[i], &body->fields[i].type, out);
 		}
 		fprintf(out, "}");
@@ -2327,12 +2580,12 @@ static void emit_const_val(const struct const_val *val, const struct type_ref *t
 		struct variant_decl *v = &e->variants[val->variant_idx];
 		fprintf(out, "{.tag = hm__%s__%s", e->name, v->name);
 		if (val->nr_fields > 0) {
-			fprintf(out, ", .payload.%s = {", v->name);
+			fprintf(out, ", .payload.%s__f = {", v->name);
 			for (int i = 0; i < val->nr_fields; i++) {
 				if (i > 0) {
 					fprintf(out, ", ");
 				}
-				fprintf(out, ".%s = ", v->fields[i].name);
+				fprintf(out, ".%s__f = ", v->fields[i].name);
 				emit_const_val(&val->fields[i], &v->fields[i].type, out);
 			}
 			fprintf(out, "}");
@@ -2469,6 +2722,22 @@ void emit_module(struct module *mod, FILE *out)
 		fprintf(out, "\treturn buf;\n");
 		fprintf(out, "}\n\n");
 	}
+	/*
+	 * Division and remainder. A zero divisor ends the program instead of
+	 * being undefined, and MIN / -1, which overflows and traps in C,
+	 * wraps to MIN with remainder 0.
+	 */
+	fprintf(out, "static _Noreturn void hermit_div_zero(void)\n");
+	fprintf(out, "{\n");
+	fprintf(out, "\tfputs(\"division by zero\\n\", stderr);\n");
+	fprintf(out, "\texit(1);\n");
+	fprintf(out, "}\n\n");
+	fprintf(out, "#define HERMIT_DIV(T, a, b) ({ T __hc_a = (a); T __hc_b = (b); \\\n");
+	fprintf(out, "\tif (__hc_b == 0) hermit_div_zero(); \\\n");
+	fprintf(out, "\t((T)-1 < 0 && __hc_b == (T)-1) ? (T)(0 - (uint64_t)__hc_a) : (T)(__hc_a / __hc_b); })\n");
+	fprintf(out, "#define HERMIT_REM(T, a, b) ({ T __hc_a = (a); T __hc_b = (b); \\\n");
+	fprintf(out, "\tif (__hc_b == 0) hermit_div_zero(); \\\n");
+	fprintf(out, "\t((T)-1 < 0 && __hc_b == (T)-1) ? (T)0 : (T)(__hc_a %% __hc_b); })\n\n");
 
 	/* Emit non-pointer type forward declarations first, then typed Ptr/ConstPtr
 	 * typedefs in dependency order so nested pointers like Ptr<Ptr<T>> resolve. */
@@ -2541,8 +2810,8 @@ void emit_module(struct module *mod, FILE *out)
 	if (mod->slice_u8_type[0]) {
 		fprintf(out, "static void hermit_print(hm__%s s)\n", mod->slice_u8_type);
 		fprintf(out, "{\n");
-		fprintf(out, "\tif (s.len > 0) {\n");
-		fprintf(out, "\t\tfwrite(s.ptr, 1, s.len, stdout);\n");
+		fprintf(out, "\tif (s.len__f > 0) {\n");
+		fprintf(out, "\t\tfwrite(s.ptr__f, 1, s.len__f, stdout);\n");
 		fprintf(out, "\t}\n");
 		fprintf(out, "}\n\n");
 	}

@@ -215,6 +215,12 @@ static bool type_is_integer(const struct type_ref *ty)
 	}
 }
 
+static bool type_is_numeric(const struct type_ref *ty)
+{
+	return type_is_integer(ty) || ty->primitive == TYPE_C_FLOAT ||
+	       ty->primitive == TYPE_C_DOUBLE;
+}
+
 /*
  * The largest value of a fixed-width integer type, and whether it is
  * unsigned. False for types whose range the checker does not know: `bool`,
@@ -1253,6 +1259,82 @@ static bool body_terminates(struct statement *stmt)
 	return stmt_terminates(last);
 }
 
+/* Whether `stmt` or a statement nested in it, outside any inner loop, is a `break`. */
+static bool body_breaks(struct statement *stmt)
+{
+	for (; stmt; stmt = stmt->next) {
+		switch (stmt->type) {
+		case STMT_BREAK:
+			return true;
+		case STMT_IF:
+			if (body_breaks(stmt->if_statement.then_body) ||
+			    body_breaks(stmt->if_statement.else_body)) {
+				return true;
+			}
+			break;
+		case STMT_WITH:
+			if (body_breaks(stmt->with_statement.body)) {
+				return true;
+			}
+			break;
+		case STMT_MATCH:
+			for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
+				if (body_breaks(stmt->match_statement.arms[i].body)) {
+					return true;
+				}
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether control can reach the end of a function body, where a function
+ * with a return type would have no value to return. Unlike
+ * body_terminates(), which is about what the next statement sees, this
+ * knows that `while true` without a `break` never falls through.
+ */
+static bool body_falls_through(struct statement *stmt)
+{
+	struct statement *last = NULL;
+	while (stmt) {
+		last = stmt;
+		stmt = stmt->next;
+	}
+	if (!last) {
+		return true;
+	}
+	switch (last->type) {
+	case STMT_RETURN:
+		return false;
+	case STMT_WHILE: {
+		struct expression *cond = last->while_statement.condition;
+		bool forever = cond->type == EXPR_BOOL && cond->bool_expression.value;
+		return !forever || body_breaks(last->while_statement.body);
+	}
+	case STMT_IF:
+		return !last->if_statement.else_body ||
+		       body_falls_through(last->if_statement.then_body) ||
+		       body_falls_through(last->if_statement.else_body);
+	case STMT_WITH:
+		return body_falls_through(last->with_statement.body);
+	case STMT_MATCH: {
+		struct match_statement *m = &last->match_statement;
+		for (int i = 0; i < m->nr_arms; i++) {
+			if (body_falls_through(m->arms[i].body)) {
+				return true;
+			}
+		}
+		return m->nr_arms == 0;
+	}
+	default:
+		return true;
+	}
+}
+
 static struct type_ref check_expr(struct checker *c, struct expression *expr);
 static struct type_ref check_expr_any(struct checker *c, struct expression *expr);
 static void check_block(struct checker *c, struct statement *stmt);
@@ -1955,6 +2037,19 @@ static struct field_decl *find_field(struct variant_decl *shape, const char *nam
 static void check_field_inits(struct checker *c, struct inference *inf, struct variant_decl *shape,
                               struct field_init *inits, int nr_inits, const char *owner)
 {
+	/* Every field is initialized: C would zero a field the literal leaves
+	 * out, which makes a value of the field's type from nothing. */
+	for (int k = 0; shape && k < shape->nr_fields; k++) {
+		bool found = false;
+		for (int i = 0; i < nr_inits; i++) {
+			found = found || strcmp(inits[i].name, shape->fields[k].name) == 0;
+		}
+		if (!found) {
+			check_error(c, c->line, c->column,
+			            "missing field '%s' in '%s'",
+			            shape->fields[k].name, owner);
+		}
+	}
 	struct operands ops;
 	operands_begin(c, &ops, nr_inits);
 	for (int pass = 0; pass < 2; pass++) {
@@ -1964,7 +2059,7 @@ static void check_field_inits(struct checker *c, struct inference *inf, struct v
 				continue;
 			}
 			struct field_decl *fd = find_field(shape, inits[i].name);
-			if (inf && !fd) {
+			if (!fd) {
 				check_error(c, v->line, v->column, "'%s' has no field '%s'", owner, inits[i].name);
 			}
 			struct type_ref expected;
@@ -2332,6 +2427,7 @@ static struct type_ref check_borrow_expr_expecting(struct checker *c, struct exp
 			if (fd && obj_type.primitive == TYPE_STRUCT) {
 				struct type_decl *ot = lookup_type(c, obj_type.struct_name);
 				if (ot && ot->is_c_type) {
+					recv->field_access_expression.is_c_field = true;
 					resolve_c_type_ref(c, &fd->type, recv->line, recv->column);
 					check_type_ref(c, &fd->type, recv->line, recv->column);
 				}
@@ -2883,6 +2979,13 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 		}
 		check_function_visible(c, fn, expr->line, expr->column);
+		if (!fn && strcmp(callee->ident_expression.name, "assert") == 0 &&
+		    !lookup_binding(c, "assert")) {
+			check_unsafe_call(c, expr, false, "call to", "assert");
+			struct type_ref p = primitive_type_ref(TYPE_BOOL);
+			return check_builtin_call(c, expr, "assert", &p, 1,
+			                          primitive_type_ref(TYPE_VOID));
+		}
 		if (fn && strcmp(fn->intrinsic, "unsafe_forget") == 0) {
 			check_unsafe_call(c, expr, fn->is_unsafe, "call to", fn->name);
 			if (expr->call_expression.argc != 1) {
@@ -3057,11 +3160,20 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		}
 		return fn->return_type;
 	}
-	if (expr->call_expression.is_unsafe) {
-		check_unsafe_call(c, expr, false, "call to",
-		                  call_name[0] ? call_name : "function");
+	/* The callee did not resolve. Emitting the call anyway would let it
+	 * bind to any C function in scope of the generated translation unit. */
+	if (callee->type == EXPR_FIELD_ACCESS) {
+		check_error(c, expr->line, expr->column,
+		            "unknown method '%s'",
+		            callee->field_access_expression.field_name);
 	}
-	return free_type();
+	if (callee->type == EXPR_IDENT) {
+		check_error(c, expr->line, expr->column,
+		            "unknown function '%s'",
+		            callee->ident_expression.name);
+	}
+	check_error(c, expr->line, expr->column,
+	            "this expression is not a function and cannot be called");
 }
 
 static struct type_ref struct_type_ref(const char *name)
@@ -3100,14 +3212,18 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 		            "cannot construct struct '%s' outside its defining module because it has methods and its fields are private",
 		            t->name);
 	}
-	if (!t || t->nr_type_params == 0) {
-		check_field_inits(c, NULL, t && t->kind == TYPE_KIND_STRUCT ? &t->variants[0] : NULL,
-		                  lit->fields, lit->nr_fields, lit->type_name);
-		return struct_type_ref(lit->type_name);
+	if (!t) {
+		check_error(c, expr->line, expr->column,
+		            "unknown struct '%s' in struct literal", lit->type_name);
 	}
 	if (t->kind != TYPE_KIND_STRUCT) {
 		check_error(c, expr->line, expr->column,
 		            "'%s' is an enum; construct it with '%s.Variant'", t->name, t->name);
+	}
+	if (t->nr_type_params == 0) {
+		check_field_inits(c, NULL, &t->variants[0],
+		                  lit->fields, lit->nr_fields, lit->type_name);
+		return struct_type_ref(lit->type_name);
 	}
 
 	struct inference inf;
@@ -3141,7 +3257,20 @@ static struct type_ref check_enum_value(struct checker *c, struct expression *ex
 	struct variant_decl *v = find_variant(t, variant_name);
 	check_type_visible(c, t, expr->line, expr->column);
 
-	if (!t || t->nr_type_params == 0) {
+	if (!t || t->kind != TYPE_KIND_ENUM) {
+		check_error(c, expr->line, expr->column,
+		            "unknown enum '%s' in constructor", enum_name);
+	}
+	if (!v) {
+		check_error(c, expr->line, expr->column,
+		            "'%s' has no variant '%s'", enum_name, variant_name);
+	}
+	if (nr_inits == 0 && v->nr_fields > 0) {
+		check_error(c, expr->line, expr->column,
+		            "variant '%s' of enum '%s' requires payload fields",
+		            variant_name, enum_name);
+	}
+	if (t->nr_type_params == 0) {
 		check_field_inits(c, NULL, v, inits, nr_inits, enum_name);
 		return struct_type_ref(enum_name);
 	}
@@ -3289,6 +3418,31 @@ static void check_operand_not_param(struct checker *c, const struct type_ref *ty
  * return type has no value, so it is rejected here; only an expression
  * statement may hold one, and it goes through check_expr_any.
  */
+/*
+ * The operands of an arithmetic or ordering operator are numbers of one
+ * type; an integer literal takes the type of the other operand. Nothing
+ * converts between two types, so the C backend never sees operands that
+ * it would promote or convert on its own.
+ */
+static void check_numeric_operands(struct checker *c, struct expression *expr,
+                                   const char *op, const struct type_ref *left,
+                                   const struct type_ref *right)
+{
+	bool left_lit = left->primitive == TYPE_INT_LITERAL;
+	bool right_lit = right->primitive == TYPE_INT_LITERAL;
+	if ((!left_lit && !type_is_numeric(left)) ||
+	    (!right_lit && !type_is_numeric(right))) {
+		check_error(c, expr->line, expr->column,
+		            "operator '%s' cannot be applied to values of type '%s' and '%s'",
+		            op, type_ref_name(left), type_ref_name(right));
+	}
+	if (!left_lit && !right_lit && !type_ref__equal(left, right)) {
+		check_error(c, expr->line, expr->column,
+		            "cannot apply operator '%s' to values of different types '%s' and '%s'; convert one with 'as'",
+		            op, type_ref_name(left), type_ref_name(right));
+	}
+}
+
 static struct type_ref check_expr(struct checker *c, struct expression *expr)
 {
 	struct type_ref t = check_expr_any(c, expr);
@@ -3330,9 +3484,12 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 				            "identifier '%s' is not a const; only compile-time constant expressions are allowed in const initializers",
 				            expr->ident_expression.name);
 			}
-			/* Unknown identifier — could be a type or function name.
-			 * Defer to the C backend. */
-			return free_type();
+			/* Nothing is deferred to the C backend: a name the checker
+			 * does not know would otherwise resolve against whatever
+			 * the generated C happens to declare. */
+			check_error(c, expr->line, expr->column,
+			            "unknown identifier '%s'",
+			            expr->ident_expression.name);
 		}
 		if (b->handling > 0) {
 			check_error(c, expr->line, expr->column,
@@ -3385,6 +3542,16 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		check_operand_not_param(c, &operand, expr->unary_expression.operand, op);
 		if (strcmp(op, "!") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
+		}
+		if (operand.primitive != TYPE_INT_LITERAL && !type_is_numeric(&operand)) {
+			check_error(c, expr->line, expr->column,
+			            "operator '%s' cannot be applied to a value of type '%s'",
+			            op, type_ref_name(&operand));
+		}
+		if (strcmp(op, "-") == 0 && type_is_integer(&operand)) {
+			/* Negation wraps at the operand's width. */
+			expr->unary_expression.has_op_type = true;
+			expr->unary_expression.op_type = operand;
 		}
 		if (strcmp(op, "~") == 0) {
 			if (operand.primitive != TYPE_UNKNOWN && operand.primitive != TYPE_INT_LITERAL &&
@@ -3458,7 +3625,24 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		           strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
 			rhs_expected = type_is_integer(&left) ? &left : NULL;
 		}
+		bool short_circuit = strcmp(op, "&&") == 0 || strcmp(op, "||") == 0;
+		struct snap before_rhs;
+		if (short_circuit) {
+			snap_take(c, &before_rhs);
+		}
 		struct type_ref right = check_expr_expecting(c, rhs, rhs_expected);
+		if (short_circuit) {
+			/* The right operand may not run, so a move in it would leave
+			 * the binding consumed on one path and live on the other. */
+			for (int i = 0; i < before_rhs.n; i++) {
+				struct binding *b = before_rhs.entries[i].b;
+				if (b->is_consumed != before_rhs.entries[i].consumed) {
+					check_error(c, rhs->line, rhs->column,
+					            "'%s' is consumed in the right operand of '%s', which is evaluated only if the left operand does not decide the result",
+					            b->name, op);
+				}
+			}
+		}
 		check_operand_not_param(c, &left, lhs, op);
 		check_operand_not_param(c, &right, rhs, op);
 		if (left.primitive == TYPE_STRUCT) {
@@ -3545,6 +3729,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		}
 		if (strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
 		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+			check_numeric_operands(c, expr, op, &left, &right);
 			if (left.primitive == TYPE_INT_LITERAL && type_is_integer(&right)) {
 				resolve_int_literal_expr(lhs, right);
 			} else if (right.primitive == TYPE_INT_LITERAL && type_is_integer(&left)) {
@@ -3555,22 +3740,34 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
 		}
+		check_numeric_operands(c, expr, op, &left, &right);
 		/* Arithmetic has the type of its operands; an integer literal
-		 * takes the type of the other operand. Operands of two different
-		 * types are left to the C backend. */
+		 * takes the type of the other operand. The backend wraps the
+		 * result at the width of `op_type`. */
+		if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
+			struct type_ref resolved =
+				int_expected ? *int_expected : primitive_type_ref(TYPE_I32);
+			expr->binary_expression.has_op_type = true;
+			expr->binary_expression.op_type = resolved;
+			return right;
+		}
 		if (left.primitive == TYPE_INT_LITERAL) {
 			if (type_is_integer(&right)) {
 				resolve_int_literal_expr(lhs, right);
+				expr->binary_expression.has_op_type = true;
+				expr->binary_expression.op_type = right;
 			}
 			return right;
 		}
-		if (right.primitive == TYPE_INT_LITERAL || type_ref__equal(&left, &right)) {
-			if (right.primitive == TYPE_INT_LITERAL && type_is_integer(&left)) {
-				resolve_int_literal_expr(rhs, left);
-			}
-			return left;
+		if (right.primitive == TYPE_INT_LITERAL && type_is_integer(&left)) {
+			resolve_int_literal_expr(rhs, left);
 		}
-		return free_type();
+		if (type_is_integer(&left)) {
+			expr->binary_expression.has_op_type = true;
+			expr->binary_expression.op_type = left;
+		}
+		/* check_numeric_operands() rejected operands of two types. */
+		return left;
 	}
 	case EXPR_FIELD_ACCESS: {
 		struct expression *obj = expr->field_access_expression.object;
@@ -3638,6 +3835,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		if (fd && obj_type.primitive == TYPE_STRUCT) {
 			struct type_decl *ot = lookup_type(c, obj_type.struct_name);
 			if (ot && ot->is_c_type) {
+				expr->field_access_expression.is_c_field = true;
 				resolve_c_type_ref(c, &fd->type, expr->line, expr->column);
 				check_type_ref(c, &fd->type, expr->line, expr->column);
 			}
@@ -3651,7 +3849,13 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		if (fd) {
 			return fd->type;
 		}
-		return free_type();
+		/* An enum has no fields, and neither does a primitive. The tag
+		 * and payload of the generated C representation are not fields. */
+		char tbuf[MAX_TYPE_NAME];
+		check_error(c, expr->line, expr->column,
+		            "a value of type '%s' has no field '%s'",
+		            display_type_name(tbuf, sizeof(tbuf), type_ref_name(&obj_type)),
+		            expr->field_access_expression.field_name);
 	}
 	case EXPR_CALL:
 		if (c->in_const) {
@@ -3950,6 +4154,22 @@ static void check_match(struct checker *c, struct match_statement *m)
 		}
 
 		struct variant_decl *v = find_pattern_shape(subject_decl, arm->variant_name);
+		if (!v && strcmp(arm->variant_name, "_") != 0) {
+			/* Without a shape the pattern binds nothing, and the arm
+			 * body could not be checked against its bindings. */
+			if (!subject_decl) {
+				check_error(c, m->subject->line, m->subject->column,
+				            "match subject is not an enum or struct type");
+			}
+			if (subject_decl->kind == TYPE_KIND_STRUCT) {
+				check_error(c, m->subject->line, m->subject->column,
+				            "match on struct '%s' takes exactly one arm, with pattern '%s { ... }'",
+				            subject_decl->name, subject_decl->name);
+			}
+			check_error(c, m->subject->line, m->subject->column,
+			            "unknown variant '%s' in match on enum '%s'",
+			            arm->variant_name, subject_decl->name);
+		}
 		if (v && subject_decl->kind == TYPE_KIND_STRUCT) {
 			/* From here on the pattern names the instantiation itself. */
 			snprintf(arm->variant_name, sizeof(arm->variant_name), "%s", subject_decl->name);
@@ -3972,12 +4192,29 @@ static void check_match(struct checker *c, struct match_statement *m)
 				const char *bname = arm->bindings[j].binding_name[0]
 				                        ? arm->bindings[j].binding_name
 				                        : fname;
+				bool bound = false;
 				for (int k = 0; k < v->nr_fields; k++) {
 					if (strcmp(v->fields[k].name, fname) == 0) {
 						add_binding(c, bname, v->fields[k].type, false,
 						            m->subject->line, m->subject->column);
+						bound = true;
 						break;
 					}
+				}
+				if (!bound && subject_decl->kind == TYPE_KIND_STRUCT) {
+					check_error(c, m->subject->line, m->subject->column,
+					            "unknown field '%s' in struct '%s'",
+					            fname, subject_decl->name);
+				}
+				if (!bound && v->nr_fields == 0) {
+					check_error(c, m->subject->line, m->subject->column,
+					            "unit variant '%s' of enum '%s' takes no pattern braces — write '%s' instead",
+					            arm->variant_name, subject_decl->name, arm->variant_name);
+				}
+				if (!bound) {
+					check_error(c, m->subject->line, m->subject->column,
+					            "unknown field '%s' in variant '%s' of enum '%s'",
+					            fname, arm->variant_name, subject_decl->name);
 				}
 			}
 		}
@@ -4680,6 +4917,11 @@ static void check_function(struct checker *c, struct function_decl *func,
 		snprintf(b->region, sizeof(b->region), "%s", param_reg_canon[i]);
 	}
 	check_block(c, func->body);
+	if (func->return_type.primitive != TYPE_VOID && body_falls_through(func->body)) {
+		check_error(c, func->line, func->column,
+		            "function '%s' can reach the end of its body without returning a value of type '%s'",
+		            func->name, type_ref_name(&func->return_type));
+	}
 	if (!body_terminates(func->body)) {
 		check_scope_exit(c);
 	}
