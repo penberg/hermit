@@ -2421,6 +2421,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	bool strict_args = false;
 	bool is_drop = callee->type == EXPR_IDENT &&
 	               strcmp(callee->ident_expression.name, "drop") == 0;
+	bool is_print = callee->type == EXPR_IDENT &&
+	                strcmp(callee->ident_expression.name, "print") == 0 &&
+	                !lookup_binding(c, "print") && !lookup_function(c, "print");
 	char call_name[2 * MAX_TYPE_NAME + 2] = "";
 
 	if (callee->type == EXPR_FIELD_ACCESS) {
@@ -2555,7 +2558,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 			snprintf(call_name, sizeof(call_name), "%s.%s", recv_name, member);
 		}
-	} else if (callee->type == EXPR_IDENT && !is_drop) {
+	} else if (callee->type == EXPR_IDENT && !is_drop && !is_print) {
 		fn = lookup_function(c, callee->ident_expression.name);
 		if (!fn && !lookup_binding(c, callee->ident_expression.name)) {
 			struct const_decl *cd = module__lookup_const(c->mod, callee->ident_expression.name);
@@ -2624,8 +2627,33 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			args_done = true;
 		}
 		snprintf(call_name, sizeof(call_name), "%s", callee->ident_expression.name);
-	} else if (!is_drop) {
+	} else if (!is_drop && !is_print) {
 		check_expr(c, callee);
+	}
+
+	if (is_print) {
+		check_unsafe_call(c, expr, false, "call to", "print");
+		if (expr->call_expression.argc != 1) {
+			check_error(c, expr->line, expr->column,
+			            "print() takes 1 argument(s), but %d given",
+			            expr->call_expression.argc);
+		}
+		struct expression *arg = expr->call_expression.args[0];
+		struct type_ref arg_type = check_expr(c, arg);
+		char base[MAX_TYPE_NAME];
+		char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+		int nr_args = 0;
+		bool is_u8_slice = arg_type.primitive == TYPE_STRUCT &&
+		                   type_name__split(arg_type.struct_name, base, arg_names, &nr_args) &&
+		                   strcmp(base, "Slice") == 0 && nr_args == 2 &&
+		                   strcmp(arg_names[0], "u8") == 0;
+		if (!is_u8_slice) {
+			char abuf[MAX_TYPE_NAME];
+			check_error(c, arg->line, arg->column,
+			            "print() expects a 'Slice<u8, ...>', found '%s'",
+			            display_type_name(abuf, sizeof(abuf), type_ref_name(&arg_type)));
+		}
+		return primitive_type_ref(TYPE_VOID);
 	}
 
 	if (is_drop) {
@@ -3022,12 +3050,15 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		}
 		return b->type;
 	}
-	case EXPR_STRING:
+	case EXPR_STRING: {
 		if (c->in_const) {
 			check_error(c, expr->line, expr->column,
 			            "string literals are not supported in const initializers");
 		}
-		return free_type();
+		struct type_ref st = struct_type_ref("Slice<u8,Static>");
+		lookup_type(c, st.struct_name);
+		return st;
+	}
 	case EXPR_INTEGER:
 		return primitive_type_ref(TYPE_INT_LITERAL);
 	case EXPR_BOOL:
@@ -4043,7 +4074,11 @@ static void check_function(struct checker *c, struct function_decl *func,
 	c->path = func->path[0] ? func->path : c->mod->path;
 	c->import_unsafe = func->import_unsafe;
 	int saved_regions = c->nr_regions;
+	const void *saved_tscope = c->tscope;
 	if (self_type_name && func->nr_type_params > 0) {
+		if (!c->tscope) {
+			c->tscope = func;
+		}
 		for (int i = 0; i < func->nr_type_params; i++) {
 			if (func->type_params[i].is_region) {
 				push_region(c, func->type_params[i].name,
@@ -4093,6 +4128,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 	}
 	if (func->intrinsic[0]) {
 		c->nr_regions = saved_regions;
+		c->tscope = saved_tscope;
 		return;
 	}
 	push_scope(c);
@@ -4118,6 +4154,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 	}
 	pop_scope(c);
 	c->nr_regions = saved_regions;
+	c->tscope = saved_tscope;
 
 	/* An effect clause is exact: it may not name an effect no call requires.
 	 * Concrete instantiations are exempt because an interface method's effect

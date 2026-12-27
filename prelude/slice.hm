@@ -1,0 +1,153 @@
+import unsafe
+
+export {
+  Slice,
+  Slice.from_raw_parts,
+  Slice.len,
+  Slice.is_empty,
+  Slice.get,
+  Slice.slice,
+  MutSlice,
+  MutSlice.from_raw_parts,
+  MutSlice.len,
+  MutSlice.is_empty,
+  MutSlice.get,
+  MutSlice.set,
+  MutSlice.slice,
+  MutSlice.into_slice,
+  MutSlice.split_at,
+  SplitMut,
+  slice_eq,
+}
+
+// Immutable contiguous view into elements valid for region `R`.
+// `Slice<T, R>` is `Free`: it can be copied and discarded freely within `R`,
+// and cannot outlive `R`.
+struct Slice<T: Free, R: Region> : Free {
+  ptr: Ptr<T>,
+  len: usize,
+
+  unsafe fn from_raw_parts(ptr: Ptr<T>, len: usize) -> Slice<T, R> {
+    return Slice { ptr: ptr, len: len }
+  }
+
+  fn len(&self) -> usize {
+    return self.len
+  }
+
+  fn is_empty(&self) -> bool {
+    return self.len == 0
+  }
+
+  fn get(&self, index: usize) -> T {
+    assert(index < self.len)
+    return unsafe self.ptr.read(index)
+  }
+
+  fn slice(&self, start: usize, end: usize) -> Slice<T, R> {
+    assert(start <= end && end <= self.len)
+    if start == 0 {
+      return Slice { ptr: self.ptr, len: end }
+    }
+    let elem_size = self.ptr.elem_size()
+    let base = unsafe self.ptr.to_raw().add(start * elem_size)
+    return Slice { ptr: Ptr.from_raw(base), len: end - start }
+  }
+}
+
+// Exclusive mutable contiguous view into elements valid for region `R`.
+// `MutSlice<T, R>` is `Affine`: it cannot be copied (preventing mutable
+// aliasing) and drops silently at scope exit.
+struct MutSlice<T: Free, R: Region> : Affine {
+  ptr: Ptr<T>,
+  len: usize,
+
+  unsafe fn from_raw_parts(ptr: Ptr<T>, len: usize) -> MutSlice<T, R> {
+    return MutSlice { ptr: ptr, len: len }
+  }
+
+  fn len(&self) -> usize {
+    return self.len
+  }
+
+  fn is_empty(&self) -> bool {
+    return self.len == 0
+  }
+
+  fn get(&self, index: usize) -> T {
+    assert(index < self.len)
+    return unsafe self.ptr.read(index)
+  }
+
+  fn set(&!self, index: usize, value: T) {
+    assert(index < self.len)
+    unsafe self.ptr.write(index, value)
+  }
+
+  fn slice(s: MutSlice<T, R>, start: usize, end: usize) -> MutSlice<T, R> {
+    match s {
+      MutSlice { ptr, len } => {
+        assert(start <= end && end <= len)
+        if start == 0 {
+          return MutSlice { ptr: ptr, len: end }
+        }
+        let elem_size = ptr.elem_size()
+        let base = unsafe ptr.to_raw().add(start * elem_size)
+        return MutSlice { ptr: Ptr.from_raw(base), len: end - start }
+      }
+    }
+  }
+
+  fn into_slice(s: MutSlice<T, R>) -> Slice<T, R> {
+    match s {
+      MutSlice { ptr, len } => {
+        return Slice { ptr: ptr, len: len }
+      }
+    }
+  }
+
+  fn split_at(s: MutSlice<T, R>, mid: usize) -> SplitMut<T, R> {
+    match s {
+      MutSlice { ptr, len } => {
+        assert(mid <= len)
+        if mid == 0 {
+          return SplitMut {
+            left: MutSlice { ptr: ptr, len: 0 },
+            right: MutSlice { ptr: ptr, len: len },
+          }
+        }
+        let elem_size = ptr.elem_size()
+        let right_raw = unsafe ptr.to_raw().add(mid * elem_size)
+        return SplitMut {
+          left: MutSlice { ptr: ptr, len: mid },
+          right: MutSlice { ptr: Ptr.from_raw(right_raw), len: len - mid },
+        }
+      }
+    }
+  }
+}
+
+// Two disjoint mutable halves returned by `MutSlice.split_at`.
+// Virally `Affine` from its `MutSlice` fields.
+struct SplitMut<T: Free, R: Region> {
+  left: MutSlice<T, R>,
+  right: MutSlice<T, R>,
+}
+
+// Element-wise equality across any two regions `R1` and `R2`.
+fn slice_eq<T: Free + Eq, R1: Region, R2: Region>(
+  a: Slice<T, R1>,
+  b: Slice<T, R2>
+) -> bool {
+  if a.len() != b.len() {
+    return false
+  }
+  var i: usize = 0
+  while i < a.len() {
+    if a.get(i) != b.get(i) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}

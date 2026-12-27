@@ -599,6 +599,8 @@ struct module {
 	int nr_interfaces;
 	struct const_decl **consts;
 	int nr_consts;
+	/* Lowered C struct name for `Slice<u8, ...>`, if instantiated. */
+	char slice_u8_type[MAX_TYPE_NAME];
 };
 
 struct module *module__new(void);

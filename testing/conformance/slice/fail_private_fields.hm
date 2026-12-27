@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot construct struct 'Slice' outside its defining module because it has methods and its fields are private
+// CHECK: exit=1
+
+import unsafe
+
+fn main() {
+  let s: Slice<u8, Static> = Slice { ptr: Ptr.null(), len: 10 }
+}

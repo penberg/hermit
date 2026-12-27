@@ -571,7 +571,7 @@ int main(int argc, char *argv[])
 	strncpy(root_dir, dirname(resolved_input), sizeof(root_dir) - 1);
 	root_dir[sizeof(root_dir) - 1] = '\0';
 
-	const char *prelude_modules[] = { "unsafe", "allocator", "eq" };
+	const char *prelude_modules[] = { "unsafe", "allocator", "eq", "slice" };
 	for (size_t i = 0; i < sizeof(prelude_modules) / sizeof(prelude_modules[0]); i++) {
 		char prelude_path[PATH_MAX];
 		if (!resolve_bundled_dir("HERMIT_PRELUDE", "prelude", prelude_modules[i],
