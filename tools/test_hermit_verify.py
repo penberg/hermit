@@ -1116,6 +1116,49 @@ struct BadAlloc {
         self.assertEqual(res["BadAlloc.resize as Allocator.resize"], "failed")
         self.assertEqual(res["SystemAllocator.resize as Allocator.resize"], "proved")
 
+    def test_function_reading_through_pointer_is_not_pure(self):
+        res = self._statuses("""
+import unsafe
+
+interface Reader {
+  fn read(&self) -> i32
+}
+
+fn get(p: Ptr<i32>) -> i32 {
+  let v = unsafe p.read(0)
+  return v
+}
+
+fn twice(x: i32) -> i32 {
+  let y = x
+  return y
+}
+
+fn reread(p: Ptr<i32>) -> r: bool
+  ensures r == true
+{
+  let a = get(p)
+  unsafe p.write(0, a + 1)
+  let b = get(p)
+  return a == b
+}
+
+fn reread_generic<T: Reader>(x: &T) -> r: bool
+  ensures r == true
+{
+  return x.read() == x.read()
+}
+
+fn pure_call(x: i32) -> r: bool
+  ensures r == true
+{
+  return twice(x) == twice(x)
+}
+""")
+        self.assertEqual(res["reread"], "failed")
+        self.assertEqual(res["reread_generic"], "failed")
+        self.assertEqual(res["pure_call"], "proved")
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"

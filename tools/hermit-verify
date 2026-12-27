@@ -560,6 +560,30 @@ class FunctionVerifier:
             field_types = [ft for _, vf in self.index.enum_variants(ty) for _, ft in vf]
         return all(self.is_structural_eq(ft, seen) for ft in field_types)
 
+    def may_reach_memory(self, ty: str, seen: frozenset[str] = frozenset()) -> bool:
+        """Whether a value of type `ty` may hold a pointer.
+
+        A function given such a value can read memory through it, so its
+        result depends on more than its arguments. Type parameters and
+        types the verifier does not model are assumed to hold one.
+        """
+        if ty in ("bool", "integer literal") or is_int_type(ty):
+            return False
+        if self.is_ptr_type(ty) or ty in self.type_params:
+            return True
+        ty = self.index.normalize_type(ty)
+        if ty in seen:
+            return False
+        decl = self.index.lookup_type(ty)
+        if not decl or decl.get("intrinsic"):
+            return True
+        seen = seen | {ty}
+        if decl["kind"] == "struct":
+            field_types = [ft for _, ft in self.index.struct_fields(ty)]
+        else:
+            field_types = [ft for _, vf in self.index.enum_variants(ty) for _, ft in vf]
+        return any(self.may_reach_memory(ft, seen) for ft in field_types)
+
     def ensure_sort(self, ty: str) -> str:
         if not ty or ty in ("void", "unknown", "integer literal"):
             return "Int"
@@ -1467,17 +1491,21 @@ class FunctionVerifier:
                         post_env[p["name"]] = (new_arg, pty)
                         written.append((root, chain))
 
-        # 4. Produce return value (uninterpreted if pure, fresh havoc if mutating/effectful).
+        # 4. Produce return value: an uninterpreted function of the arguments
+        # if the callee can depend on nothing else, a fresh havoc otherwise.
+        # A callee that is handed a pointer may read memory that has changed
+        # since an earlier call with the same arguments.
+        all_args = ([recv_val] if recv_val is not None else []) + arg_vals
         is_pure = (
             not callee_fn.get("self_mut")
             and not any(p.get("is_mut") for p in params)
             and not callee_fn.get("effects")
             and not callee_fn.get("is_unsafe")
+            and not any(self.may_reach_memory(a_ty) for _, a_ty in all_args)
         )
         if ret_ty == "void":
             ret_s = "0"
         elif is_pure:
-            all_args = ([recv_val] if recv_val is not None else []) + arg_vals
             ret_s = self._call_uninterpreted(display_name, all_args, ret_ty)
             pc = self.assume_type_constraints(ret_s, ret_ty, pc, assume_inv=True)
         else:
