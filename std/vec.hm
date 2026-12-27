@@ -15,22 +15,23 @@ export {
   Vec.free,
 }
 
-// Growable contiguous array owning its `A: Allocator` instance.
+// Growable contiguous array owning its `A: Allocator` and `Memory`.
 //
 // `Vec<T, A>` is `Linear`, so every vector must be released explicitly with
-// `Vec.free(v)`, which frees the backing buffer back into the owned
-// allocator and returns `A` to the caller. Elements must be `Free` because
-// `get` returns a copy and `set` / `free` overwrite or discard elements.
+// `Vec.free(v)`, which frees the backing memory back into the owned allocator
+// and returns `A` to the caller. Allocation, reallocation, and freeing are
+// safe through `Allocator` and `Memory`; `unsafe` is used only for typed
+// element reads and writes on initialized slots `0..len`.
 struct Vec<T: Free, A: Allocator> : Linear {
   alloc: A,
-  ptr: Ptr<T>,
+  mem: Memory,
   len: usize,
   cap: usize,
 
   fn new(alloc: A) -> Vec<T, A> {
     return Vec {
       alloc: alloc,
-      ptr: Ptr.null(),
+      mem: Memory.nil(),
       len: 0,
       cap: 0,
     }
@@ -70,37 +71,22 @@ struct Vec<T: Free, A: Allocator> : Linear {
       new_cap = needed
     }
 
-    let elem_size = self.ptr.elem_size()
-    let elem_align = self.ptr.elem_align()
+    let null_ptr: Ptr<T> = Ptr.null()
+    let elem_size = null_ptr.elem_size()
+    let elem_align = null_ptr.elem_align()
     if elem_size > 0 && new_cap > max_usize / elem_size {
       return false
     }
     let new_bytes = new_cap * elem_size
 
-    if self.cap == 0 {
-      match unsafe self.alloc.alloc(new_bytes, elem_align) {
-        Ok { ptr } => {
-          self.ptr = Ptr.from_raw(ptr)
-          self.cap = new_cap
-          return true
-        }
-        OutOfMemory => {
-          return false
-        }
-      }
-    } else {
-      let old_bytes = self.cap * elem_size
-      match unsafe self.alloc.realloc(self.ptr.to_raw(), old_bytes, new_bytes, elem_align) {
-        Ok { ptr } => {
-          self.ptr = Ptr.from_raw(ptr)
-          self.cap = new_cap
-          return true
-        }
-        OutOfMemory => {
-          return false
-        }
-      }
+    if !self.alloc.resize(self.mem, new_bytes, elem_align) {
+      return false
     }
+    assert(self.mem.size() >= new_bytes)
+    let raw = unsafe self.mem.as_raw()
+    assert(raw.addr() % elem_align == 0)
+    self.cap = new_cap
+    return true
   }
 
   fn push(&!self, value: T) -> bool {
@@ -109,7 +95,8 @@ struct Vec<T: Free, A: Allocator> : Linear {
         return false
       }
     }
-    unsafe self.ptr.write(self.len, value)
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
+    unsafe p.write(self.len, value)
     self.len = self.len + 1
     return true
   }
@@ -117,17 +104,20 @@ struct Vec<T: Free, A: Allocator> : Linear {
   fn pop(&!self) -> T {
     assert(self.len > 0)
     self.len = self.len - 1
-    return unsafe self.ptr.read(self.len)
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
+    return unsafe p.read(self.len)
   }
 
   fn get(&self, index: usize) -> T {
     assert(index < self.len)
-    return unsafe self.ptr.read(index)
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
+    return unsafe p.read(index)
   }
 
   fn set(&!self, index: usize, value: T) {
     assert(index < self.len)
-    unsafe self.ptr.write(index, value)
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
+    unsafe p.write(index, value)
   }
 
   fn clear(&!self) {
@@ -136,13 +126,9 @@ struct Vec<T: Free, A: Allocator> : Linear {
 
   fn free(v: Vec<T, A>) -> A {
     match v {
-      Vec { alloc, ptr, cap, .. } => {
+      Vec { alloc, mem, .. } => {
         var a = alloc
-        if cap > 0 {
-          let bytes = cap * ptr.elem_size()
-          let align = ptr.elem_align()
-          unsafe a.free(ptr.to_raw(), bytes, align)
-        }
+        a.free(mem)
         return a
       }
     }

@@ -1,0 +1,31 @@
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: assertion failed
+// CHECK: exit=1
+//
+// A buggy safe allocator returning a smaller `Memory` than requested is caught
+// by `Vec.reserve` before any typed read or write can overflow the allocation.
+
+import std.alloc
+import std.vec
+
+struct UndersizedAllocator : Allocator {
+  inner: SystemAllocator,
+
+  fn new() -> UndersizedAllocator {
+    return UndersizedAllocator { inner: SystemAllocator.new() }
+  }
+
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    return self.inner.resize(mem, 1, align)
+  }
+
+  fn free(&!self, mem: Memory) {
+    self.inner.free(mem)
+  }
+}
+
+fn main() {
+  var v: Vec<i32, UndersizedAllocator> = Vec.new(UndersizedAllocator.new())
+  assert(v.push(1))
+  Vec.free(v)
+}

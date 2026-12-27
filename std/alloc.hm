@@ -4,8 +4,7 @@ import unsafe
 export {
   SystemAllocator,
   SystemAllocator.new,
-  SystemAllocator.alloc,
-  SystemAllocator.realloc,
+  SystemAllocator.resize,
   SystemAllocator.free,
 }
 
@@ -32,71 +31,66 @@ struct SystemAllocator : Allocator {
     return SystemAllocator {}
   }
 
-  unsafe fn alloc(&self, size: usize, align: usize) -> AllocResult {
+  fn resize(&self, mem: &!Memory, new_size: usize, align: usize) -> bool {
     if !SystemAllocator.is_power_of_two(align) {
-      return AllocResult.OutOfMemory
+      return false
     }
-    var eff_size = size
-    if eff_size == 0 {
-      eff_size = 1
-    }
-    var ptr = RawPtr.null()
-    if align <= 8 {
-      ptr = unsafe C.malloc(eff_size as C.SizeT)
-    } else {
-      // C17 aligned_alloc requires size to be a multiple of align.
-      let rem = eff_size % align
-      if rem != 0 {
-        let pad = align - rem
-        let max_usize: usize = -1 as usize
-        if eff_size > max_usize - pad {
-          return AllocResult.OutOfMemory
-        }
-        eff_size = eff_size + pad
-      }
-      ptr = unsafe C.aligned_alloc(align as C.SizeT, eff_size as C.SizeT)
-    }
-    if ptr.is_null() {
-      return AllocResult.OutOfMemory
-    }
-    return AllocResult.Ok { ptr: ptr }
-  }
+    let old_ptr = unsafe mem.as_raw()
+    let old_size = mem.size()
 
-  unsafe fn realloc(&self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
-    if !SystemAllocator.is_power_of_two(align) {
-      return AllocResult.OutOfMemory
+    if new_size == 0 {
+      if !old_ptr.is_null() {
+        unsafe C.free(old_ptr)
+      }
+      unsafe mem.replace_raw(RawPtr.null(), 0)
+      return true
     }
-    if ptr.is_null() {
-      return unsafe self.alloc(new_size, align)
-    }
-    var eff_size = new_size
-    if eff_size == 0 {
-      eff_size = 1
-    }
+
     if align <= 8 {
-      let next = unsafe C.realloc(ptr, eff_size as C.SizeT)
+      var next = RawPtr.null()
+      if old_ptr.is_null() {
+        next = unsafe C.malloc(new_size as C.SizeT)
+      } else {
+        next = unsafe C.realloc(old_ptr, new_size as C.SizeT)
+      }
       if next.is_null() {
-        return AllocResult.OutOfMemory
+        return false
       }
-      return AllocResult.Ok { ptr: next }
+      unsafe mem.replace_raw(next, new_size)
+      return true
     }
-    match unsafe self.alloc(new_size, align) {
-      Ok { ptr as next } => {
-        var copy_len = old_size
-        if new_size < copy_len {
-          copy_len = new_size
-        }
-        unsafe RawPtr.copy(next, ptr, copy_len)
-        unsafe C.free(ptr)
-        return AllocResult.Ok { ptr: next }
+
+    // C17 aligned_alloc requires size to be a multiple of align.
+    var eff_size = new_size
+    let rem = eff_size % align
+    if rem != 0 {
+      let pad = align - rem
+      let max_usize: usize = -1 as usize
+      if eff_size > max_usize - pad {
+        return false
       }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
+      eff_size = eff_size + pad
     }
+    let next = unsafe C.aligned_alloc(align as C.SizeT, eff_size as C.SizeT)
+    if next.is_null() {
+      return false
+    }
+    if !old_ptr.is_null() {
+      var copy_len = old_size
+      if new_size < copy_len {
+        copy_len = new_size
+      }
+      unsafe RawPtr.copy(next, old_ptr, copy_len)
+      unsafe C.free(old_ptr)
+    }
+    unsafe mem.replace_raw(next, new_size)
+    return true
   }
 
-  unsafe fn free(&self, ptr: RawPtr, size: usize, align: usize) {
-    unsafe C.free(ptr)
+  fn free(&self, mem: Memory) {
+    let ptr = unsafe Memory.into_raw(mem)
+    if !ptr.is_null() {
+      unsafe C.free(ptr)
+    }
   }
 }

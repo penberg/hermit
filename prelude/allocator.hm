@@ -1,42 +1,88 @@
-//! The low-level memory allocator interface.
+//! The memory allocator interface and linear allocation handle.
 //!
-//! `Allocator` is the interface for allocating, reallocating, and freeing
-//! memory blocks. It works with the unsafe `RawPtr` type.
+//! `Allocator` is a safe two-method structural interface (`resize` and `free`)
+//! operating on the opaque `Linear` handle `Memory`.
 //!
-//! Heap-owning data structures (such as `Vec<T, A>`) own their allocator and
-//! use it for every allocation, so each block is freed by the allocator that
-//! created it.
+//! Because `Memory` is `Linear` and its fields are private:
+//! - every `Memory` must be consumed by `free` (no leaks);
+//! - a `Memory` cannot be freed twice or used after free;
+//! - `size` travels with the allocation and cannot be forged or mismatched by
+//!   safe code.
 //!
-//! Allocation can fail. `alloc` and `realloc` return `AllocResult.OutOfMemory`
-//! rather than aborting; callers must handle the failure.
+//! `Memory.nil()` creates the zero-cost nil handle (`size() == 0`, no heap
+//! allocation) handled naturally by `resize` (which allocates, grows, or
+//! shrinks in place) and `free` (which is a no-op on nil memory).
 
 import unsafe
 
 export {
-  AllocResult,
+  Memory,
+  Memory.nil,
+  Memory.size,
+  Memory.as_raw,
+  Memory.into_raw,
+  Memory.replace_raw,
   Allocator,
 }
 
-/// Outcome of an allocation.
-enum AllocResult {
-  /// The allocation succeeded; `ptr` is live.
-  Ok { ptr: RawPtr },
+/// Opaque `Linear` handle owning a heap allocation `(ptr, size)`.
+///
+/// Safe code may create a nil handle (`Memory.nil()`) and inspect `size`.
+/// Accessing or replacing the underlying `RawPtr` requires `import unsafe` and
+/// `unsafe` calls.
+struct Memory : Linear {
+  ptr: RawPtr,
+  size: usize,
 
-  /// The request could not be satisfied.
-  OutOfMemory,
+  /// Create the zero-cost nil `Memory` handle (`size() == 0`).
+  fn nil() -> Memory {
+    return Memory {
+      ptr: RawPtr.null(),
+      size: 0,
+    }
+  }
+
+  /// Byte length of the allocation (`0` when nil).
+  fn size(&self) -> usize {
+    return self.size
+  }
+
+  /// Borrow the underlying `RawPtr` without consuming `self`.
+  unsafe fn as_raw(&self) -> RawPtr {
+    return self.ptr
+  }
+
+  /// Consume `m` and return its underlying `RawPtr`.
+  unsafe fn into_raw(m: Memory) -> RawPtr {
+    match m {
+      Memory { ptr, .. } => {
+        return ptr
+      }
+    }
+  }
+
+  /// Replace `(ptr, size)` in place inside an `Allocator.resize`
+  /// implementation.
+  ///
+  /// Caller must guarantee `ptr` is null when `size == 0`, or non-null, live,
+  /// exclusively owned, properly aligned, and valid for `size` bytes.
+  unsafe fn replace_raw(&!self, ptr: RawPtr, size: usize) {
+    assert(size == 0 || !ptr.is_null())
+    self.ptr = ptr
+    self.size = size
+  }
 }
 
-/// Memory allocation interface.
+/// Safe memory allocation interface.
 ///
 /// Sizes and alignments are byte counts.
 interface Allocator {
-  /// Allocate `size` bytes with `align`-byte alignment.
-  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult
+  /// Allocate (from `Memory.nil()`), grow, or shrink `mem` in place to
+  /// `new_size` bytes with `align`-byte alignment, preserving
+  /// `min(old_size, new_size)` bytes. Returns `true` on success; on `false`
+  /// (OOM or invalid alignment), `mem` remains valid and untouched.
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool
 
-  /// Resize a live allocation, preserving `min(old_size, new_size)` bytes.
-  /// On failure `ptr` remains valid and untouched.
-  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult
-
-  /// Release a live allocation. Always succeeds.
-  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize)
+  /// Release `mem` (no-op when `mem.size() == 0`). Always succeeds.
+  fn free(&!self, mem: Memory)
 }

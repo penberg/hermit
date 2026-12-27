@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot construct struct 'Memory' outside its defining module because it has methods and its fields are private
+// CHECK: exit=1
+
+import unsafe
+import std.alloc
+
+fn main() {
+  let a = SystemAllocator.new()
+  let m = Memory {
+    ptr: RawPtr.null(),
+    size: 0,
+  }
+  a.free(m)
+}
