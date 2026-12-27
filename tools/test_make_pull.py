@@ -339,6 +339,81 @@ class TestCLIEndToEnd(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("--no-build is only allowed with --check", proc.stderr)
 
+    def _add_feature_branch_commit(self) -> None:
+        git(self.tmpdir, "checkout", "-b", "feat/notes")
+        (self.tmpdir / "notes.md").write_text("hi\n", encoding="utf-8")
+        git(self.tmpdir, "add", "notes.md")
+        git(
+            self.tmpdir,
+            "commit",
+            "-m",
+            "docs: Add notes\n\nExplain why notes exist.\n\nVerified: checked file.",
+        )
+
+    def test_stdin_body_passes_check(self) -> None:
+        self._add_feature_branch_commit()
+        body = (
+            "## Background\nDocs exist.\n\n"
+            "## Problem\nNotes were missing.\n\n"
+            "## Solution\nAdd notes.md.\n\n"
+            "## Results\nVerified file exists.\n"
+        )
+        proc = subprocess.run(
+            [
+                str(TOOL_PATH),
+                "--check",
+                "--base",
+                "main",
+                "--title",
+                "Add notes",
+                "--body-file",
+                "-",
+            ],
+            cwd=str(self.tmpdir),
+            input=body,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("[OK]   PR description", proc.stdout)
+
+    def test_stdin_body_empty_fails_validation(self) -> None:
+        self._add_feature_branch_commit()
+        proc = subprocess.run(
+            [
+                str(TOOL_PATH),
+                "--check",
+                "--base",
+                "main",
+                "--title",
+                "Add notes",
+                "--body-file",
+                "-",
+            ],
+            cwd=str(self.tmpdir),
+            input="",
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("PR description is empty", proc.stderr)
+
+
+class TestPrivateBodyFile(unittest.TestCase):
+    def test_materialize_body_file_is_private_unique_and_0600(self) -> None:
+        body = "## Background\nA\n\n## Problem\nB\n\n## Solution\nC\n\n## Results\nD\n"
+        first = make_pull.materialize_body_file(body)
+        second = make_pull.materialize_body_file(body)
+        try:
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.read_text(encoding="utf-8"), body)
+            self.assertEqual(second.read_text(encoding="utf-8"), body)
+            for path in (first, second):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        finally:
+            first.unlink(missing_ok=True)
+            second.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()
