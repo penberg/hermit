@@ -1293,6 +1293,15 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			fprintf(out, ")))");
 			break;
 		}
+		if (strcmp(expr->unary_expression.op, "-") == 0 &&
+		    expr->unary_expression.has_op_type) {
+			/* Negate in unsigned arithmetic, where overflow wraps. */
+			const char *ty = type_ref_c_name(&expr->unary_expression.op_type);
+			fprintf(out, "((%s)(0 - (uint64_t)(", ty);
+			emit_expression(expr->unary_expression.operand, ctx, out);
+			fprintf(out, ")))");
+			break;
+		}
 		fprintf(out, "(%s", expr->unary_expression.op);
 		emit_expression(expr->unary_expression.operand, ctx, out);
 		fprintf(out, ")");
@@ -1359,6 +1368,35 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			fprintf(out, "), (uint64_t)(");
 			seq_operand(ops, 1, seq, ctx, out);
 			fprintf(out, "))");
+			seq_close(seq, out);
+			break;
+		}
+		bool is_wrapping = strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+		                   strcmp(op, "*") == 0;
+		bool is_division = strcmp(op, "/") == 0 || strcmp(op, "%") == 0;
+		if (is_wrapping && expr->binary_expression.has_op_type) {
+			/*
+			 * Signed overflow is undefined in C, and operands narrower
+			 * than int are promoted. Compute in 64-bit unsigned
+			 * arithmetic and truncate to the operand type, which is the
+			 * result modulo 2^N for every width.
+			 */
+			const char *ty = type_ref_c_name(&expr->binary_expression.op_type);
+			fprintf(out, "((%s)((uint64_t)(", ty);
+			seq_operand(ops, 0, seq, ctx, out);
+			fprintf(out, ") %s (uint64_t)(", op);
+			seq_operand(ops, 1, seq, ctx, out);
+			fprintf(out, ")))");
+			seq_close(seq, out);
+			break;
+		}
+		if (is_division && expr->binary_expression.has_op_type) {
+			const char *ty = type_ref_c_name(&expr->binary_expression.op_type);
+			fprintf(out, "HERMIT_%s(%s, ", op[0] == '/' ? "DIV" : "REM", ty);
+			seq_operand(ops, 0, seq, ctx, out);
+			fprintf(out, ", ");
+			seq_operand(ops, 1, seq, ctx, out);
+			fprintf(out, ")");
 			seq_close(seq, out);
 			break;
 		}
@@ -2662,6 +2700,22 @@ void emit_module(struct module *mod, FILE *out)
 		fprintf(out, "\treturn buf;\n");
 		fprintf(out, "}\n\n");
 	}
+	/*
+	 * Division and remainder. A zero divisor ends the program instead of
+	 * being undefined, and MIN / -1, which overflows and traps in C,
+	 * wraps to MIN with remainder 0.
+	 */
+	fprintf(out, "static _Noreturn void hermit_div_zero(void)\n");
+	fprintf(out, "{\n");
+	fprintf(out, "\tfputs(\"division by zero\\n\", stderr);\n");
+	fprintf(out, "\texit(1);\n");
+	fprintf(out, "}\n\n");
+	fprintf(out, "#define HERMIT_DIV(T, a, b) ({ T __hc_a = (a); T __hc_b = (b); \\\n");
+	fprintf(out, "\tif (__hc_b == 0) hermit_div_zero(); \\\n");
+	fprintf(out, "\t((T)-1 < 0 && __hc_b == (T)-1) ? (T)(0 - (uint64_t)__hc_a) : (T)(__hc_a / __hc_b); })\n");
+	fprintf(out, "#define HERMIT_REM(T, a, b) ({ T __hc_a = (a); T __hc_b = (b); \\\n");
+	fprintf(out, "\tif (__hc_b == 0) hermit_div_zero(); \\\n");
+	fprintf(out, "\t((T)-1 < 0 && __hc_b == (T)-1) ? (T)0 : (T)(__hc_a %% __hc_b); })\n\n");
 
 	/* Emit non-pointer type forward declarations first, then typed Ptr/ConstPtr
 	 * typedefs in dependency order so nested pointers like Ptr<Ptr<T>> resolve. */

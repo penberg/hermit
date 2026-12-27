@@ -1604,6 +1604,13 @@ comparison-op ::= (one of)
 
 Below comparison sit `&&` (logical and) and `||` (logical or), which appear directly in the expression grammar.
 
+The arithmetic operators on integer types are defined for every operand value:
+
+- `+`, `-`, `*`, and unary `-` _wrap_: the result is the mathematical result modulo 2ᴺ, where N is the width of the operand type in bits, read as a two's-complement number when the type is signed. This holds for every integer type, including those narrower than 32 bits: the sum of two `u8` values is a `u8`.
+- `/` truncates toward zero, and `%` yields the remainder with the sign of the left operand. A zero right operand ends the program with a diagnostic, as a failed `assert` does. Dividing the least value of a signed type by `-1` wraps to that least value, and the corresponding remainder is `0`.
+
+No arithmetic operation has undefined behavior.
+
 The bitwise operators (`&`, `^`, `|`, `~`) and shift operators (`<<`, `>>`) apply only to integer types (primitive integer types, C ABI integer types, and integer literals). Applying them to `bool`, `C.Float`, `C.Double`, structs, enums, or type parameters is a compile error:
 
 - For `&`, `^`, and `|`, both operands must have the same integer type `T`, and the result has type `T`. Applying `&`, `^`, or `|` to values of different integer types is a compile error. An integer literal takes the type of the other operand, or the expected integer type from context (defaulting to `i32`).

@@ -3517,6 +3517,11 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			            "operator '%s' cannot be applied to a value of type '%s'",
 			            op, type_ref_name(&operand));
 		}
+		if (strcmp(op, "-") == 0 && type_is_integer(&operand)) {
+			/* Negation wraps at the operand's width. */
+			expr->unary_expression.has_op_type = true;
+			expr->unary_expression.op_type = operand;
+		}
 		if (strcmp(op, "~") == 0) {
 			if (operand.primitive != TYPE_UNKNOWN && operand.primitive != TYPE_INT_LITERAL &&
 			    !type_is_integer(&operand)) {
@@ -3689,19 +3694,29 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		}
 		check_numeric_operands(c, expr, op, &left, &right);
 		/* Arithmetic has the type of its operands; an integer literal
-		 * takes the type of the other operand. Operands of two different
-		 * types are left to the C backend. */
+		 * takes the type of the other operand. The backend wraps the
+		 * result at the width of `op_type`. */
+		if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
+			struct type_ref resolved =
+				int_expected ? *int_expected : primitive_type_ref(TYPE_I32);
+			expr->binary_expression.has_op_type = true;
+			expr->binary_expression.op_type = resolved;
+			return right;
+		}
 		if (left.primitive == TYPE_INT_LITERAL) {
 			if (type_is_integer(&right)) {
 				resolve_int_literal_expr(lhs, right);
+				expr->binary_expression.has_op_type = true;
+				expr->binary_expression.op_type = right;
 			}
 			return right;
 		}
-		if (right.primitive == TYPE_INT_LITERAL || type_ref__equal(&left, &right)) {
-			if (right.primitive == TYPE_INT_LITERAL && type_is_integer(&left)) {
-				resolve_int_literal_expr(rhs, left);
-			}
-			return left;
+		if (right.primitive == TYPE_INT_LITERAL && type_is_integer(&left)) {
+			resolve_int_literal_expr(rhs, left);
+		}
+		if (type_is_integer(&left)) {
+			expr->binary_expression.has_op_type = true;
+			expr->binary_expression.op_type = left;
 		}
 		/* check_numeric_operands() rejected operands of two types. */
 		return left;
