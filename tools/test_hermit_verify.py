@@ -604,6 +604,131 @@ fn f(p: Ptr<i32>) -> r: i32
         self.assertEqual(self._statuses(src % 0)["f"], "failed")
         self.assertEqual(self._statuses(src % 7)["f"], "proved")
 
+    def test_arithmetic_wraps(self):
+        res = self._statuses("""
+fn inc(x: i32) -> r: i32
+  ensures r > x
+{
+  return x + 1
+}
+
+fn inc_ok(x: i32) -> r: i32
+  requires x < 2147483647
+  ensures r > x
+{
+  return x + 1
+}
+
+fn inc_max() -> r: i32
+  ensures r == -2147483647 - 1
+{
+  let x: i32 = 2147483647
+  return x + 1
+}
+
+fn add_u8(x: u8, y: u8) -> r: u8
+  ensures r >= x
+{
+  return x + y
+}
+
+fn add_u8_wrapped() -> r: u8
+  ensures r == 44
+{
+  let x: u8 = 200
+  let y: u8 = 100
+  return x + y
+}
+
+fn mul(x: u32) -> r: u32
+  ensures r >= x
+{
+  return x * 3
+}
+
+fn mul_wrapped() -> r: u32
+  ensures r == 1410065408
+{
+  let x: u32 = 100000
+  return x * x
+}
+
+fn sub_min(x: i32) -> r: i32
+  ensures r < x
+{
+  return x - 1
+}
+
+fn neg_unsigned(x: u32) -> r: bool
+  ensures r == false
+{
+  return -x > 0
+}
+
+fn neg_min() -> r: i32
+  ensures r == -2147483647 - 1
+{
+  let x: i32 = -2147483647 - 1
+  return -x
+}
+
+fn div_min() -> r: i32
+  ensures r == -2147483647 - 1
+{
+  let x: i32 = -2147483647 - 1
+  let y: i32 = -1
+  return x / y
+}
+
+fn div_pos(x: i32, y: i32) -> r: i32
+  requires y == -1
+  requires x < -10
+  ensures r > 10
+{
+  return x / y
+}
+
+fn mod_min() -> r: i32
+  ensures r == 0
+{
+  let x: i32 = -2147483647 - 1
+  let y: i32 = -1
+  return x % y
+}
+""")
+        self.assertEqual(res, {
+            "inc": "failed",
+            "inc_ok": "proved",
+            "inc_max": "proved",
+            "add_u8": "failed",
+            "add_u8_wrapped": "proved",
+            "mul": "failed",
+            "mul_wrapped": "proved",
+            "sub_min": "failed",
+            "neg_unsigned": "failed",
+            "neg_min": "proved",
+            "div_min": "proved",
+            "div_pos": "failed",
+            "mod_min": "proved",
+        })
+
+    def test_check_overflow_still_rejects_wrapping(self):
+        src = """
+fn inc(x: i32) -> r: i32 {
+  return x + 1
+}
+
+fn div(x: i32, y: i32) -> r: i32
+  requires y != 0
+{
+  return x / y
+}
+"""
+        self.assertEqual(self._statuses(src), {"inc": "proved", "div": "proved"})
+        self.assertEqual(
+            self._statuses(src, check_overflow=True), {"inc": "failed", "div": "failed"}
+        )
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"

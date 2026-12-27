@@ -707,6 +707,50 @@ class FunctionVerifier:
         half = 1 << (bits - 1)
         return f"(- (mod (+ {val_s} {half}) {modulus}) {half})"
 
+    def _wrap(self, val_s: str, ty: str, near: bool = False) -> str:
+        """Reduce the mathematical integer `val_s` to the fixed-width type `ty`.
+
+        With `near`, the caller guarantees that the value is less than one
+        modulus outside the range of `ty`, as the sum or difference of two
+        values of `ty` is. That form has no `mod` and is easier on the solver.
+        """
+        if ty not in INT_BITS:
+            return val_s
+        if not near:
+            return self._substitute_cast(val_s, ty)
+        lo, hi = INT_RANGES[ty]
+        modulus = 1 << INT_BITS[ty]
+        return (
+            f"(let ((w {val_s})) (ite (> w {smt_int(hi)}) (- w {modulus}) "
+            f"(ite (< w {smt_int(lo)}) (+ w {modulus}) w)))"
+        )
+
+    def _check_overflow(
+        self,
+        raw: str,
+        ty: str,
+        e: dict[str, Any],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool,
+    ) -> str:
+        """With `--check-overflow`, require that `raw` fits `ty` without wrapping."""
+        if check_obligations and self.check_overflow and ty in INT_RANGES:
+            lo, hi = INT_RANGES[ty]
+            pc = self.check_assert(
+                f"(and (>= {raw} {smt_int(lo)}) (<= {raw} {smt_int(hi)}))",
+                pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
+            )
+        return pc
+
+    def unsupported(self, what: str, e: dict[str, Any]) -> None:
+        """Fail the function: the verifier cannot model `what` soundly."""
+        self.obligations.append(
+            ObligationResult(
+                "failed", f"unsupported: {what}", self.path, e.get("line", 0), e.get("column", 0)
+            )
+        )
+
     def _call_uninterpreted(
         self,
         key: str,
@@ -829,13 +873,11 @@ class FunctionVerifier:
                 if e["operand"]["kind"] == "integer":
                     return smt_int(-e["operand"]["value"]), sub_ty, pc
                 res = f"(- {sub_s})"
-                if check_obligations and self.check_overflow and sub_ty in INT_RANGES:
-                    lo, hi = INT_RANGES[sub_ty]
-                    pc = self.check_assert(
-                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
-                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"]
-                    )
-                return res, sub_ty, pc
+                if sub_ty not in INT_RANGES:
+                    # An untyped literal expression; whatever gives it a type wraps it.
+                    return res, sub_ty, pc
+                pc = self._check_overflow(res, sub_ty, e, env, pc, check_obligations)
+                return self._wrap(res, sub_ty, near=True), sub_ty, pc
             return sub_s, sub_ty, pc
         if k == "cast":
             sub_s, _, pc = self.encode_expr(
@@ -878,11 +920,30 @@ class FunctionVerifier:
                 expected_ty=l_ty if is_int_type(l_ty) else None,
                 mutate_env=mutate_env,
             )
+            # A sum or difference of two values of the type is within one
+            # modulus of its range. A literal expression may not be.
+            near = all(
+                is_int_type(t) or sub["kind"] == "integer"
+                for t, sub in ((l_ty, e["left"]), (r_ty, e["right"]))
+            )
+            both_literal = l_ty == "integer literal" and r_ty == "integer literal"
             if l_ty == "integer literal" and is_int_type(r_ty):
                 l_ty = r_ty
             elif r_ty == "integer literal" and is_int_type(l_ty):
                 r_ty = l_ty
-            res_ty = l_ty if is_int_type(l_ty) else (r_ty if is_int_type(r_ty) else (expected_ty or "i32"))
+            if is_int_type(l_ty):
+                res_ty = l_ty
+            elif is_int_type(r_ty):
+                res_ty = r_ty
+            elif both_literal:
+                # Takes its type from the context; without one it stays an
+                # untyped literal expression, which is not wrapped here.
+                res_ty = expected_ty if expected_ty and is_int_type(expected_ty) else "integer literal"
+            else:
+                res_ty = expected_ty or "i32"
+                arith = op in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>")
+                if arith and not is_int_type(e.get("op_type") or ""):
+                    self.unsupported(f"cannot determine the integer type of `{format_expr(e)}`", e)
 
             if op == "==":
                 return f"(= {l_s} {r_s})", "bool", pc
@@ -890,36 +951,10 @@ class FunctionVerifier:
                 return f"(not (= {l_s} {r_s}))", "bool", pc
             if op in ("<", "<=", ">", ">="):
                 return f"({op} {l_s} {r_s})", "bool", pc
-            if op == "+":
-                res = f"(+ {l_s} {r_s})"
-                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
-                    lo, hi = INT_RANGES[res_ty]
-                    pc = self.check_assert(
-                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
-                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
-                    )
-                return res, res_ty, pc
-            if op == "-":
-                if is_unsigned_type(res_ty) and not self.check_overflow:
-                    modulus = 1 << INT_BITS[res_ty]
-                    return f"(ite (>= {l_s} {r_s}) (- {l_s} {r_s}) (+ (- {l_s} {r_s}) {modulus}))", res_ty, pc
-                res = f"(- {l_s} {r_s})"
-                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
-                    lo, hi = INT_RANGES[res_ty]
-                    pc = self.check_assert(
-                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
-                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
-                    )
-                return res, res_ty, pc
-            if op == "*":
-                res = f"(* {l_s} {r_s})"
-                if check_obligations and self.check_overflow and res_ty in INT_RANGES:
-                    lo, hi = INT_RANGES[res_ty]
-                    pc = self.check_assert(
-                        f"(and (>= {res} {smt_int(lo)}) (<= {res} {smt_int(hi)}))",
-                        pc, env, f"integer overflow in `{format_expr(e)}`", e["line"], e["column"],
-                    )
-                return res, res_ty, pc
+            if op in ("+", "-", "*"):
+                res = f"({op} {l_s} {r_s})"
+                pc = self._check_overflow(res, res_ty, e, env, pc, check_obligations)
+                return self._wrap(res, res_ty, near=near and op != "*"), res_ty, pc
             if op in ("/", "%"):
                 if check_obligations:
                     pc = self.check_assert(
@@ -931,12 +966,17 @@ class FunctionVerifier:
                 if op == "/":
                     if is_unsigned_type(res_ty):
                         return f"(div {l_s} {r_s})", res_ty, pc
-                    return f"(ite (>= {l_s} 0) (div {l_s} {r_s}) (- (div (- {l_s}) {r_s})))", res_ty, pc
+                    # Truncating division. `MIN / -1` does not fit and wraps to `MIN`.
+                    res = f"(ite (>= {l_s} 0) (div {l_s} {r_s}) (- (div (- {l_s}) {r_s})))"
+                    pc = self._check_overflow(res, res_ty, e, env, pc, check_obligations)
+                    return self._wrap(res, res_ty), res_ty, pc
                 if is_unsigned_type(res_ty):
                     return f"(mod {l_s} {r_s})", res_ty, pc
                 return f"(ite (>= {l_s} 0) (mod {l_s} {r_s}) (- (mod (- {l_s}) {r_s})))", res_ty, pc
             if op in ("&", "|", "^", "<<", ">>"):
                 ty = e.get("op_type") or res_ty
+                if ty == "integer literal":
+                    ty = "i32"
                 bits = INT_BITS.get(ty, 64)
                 lbv = f"((_ int2bv {bits}) {l_s})"
                 rbv = f"((_ int2bv {bits}) {r_s})"
@@ -1567,6 +1607,8 @@ class FunctionVerifier:
                     init, env, pc, True, expected_ty=ann_ty, mutate_env=True
                 )
                 final_ty = ann_ty or (val_ty if val_ty != "integer literal" else "i32")
+                if val_ty == "integer literal" and init["kind"] != "integer":
+                    val_s = self._wrap(val_s, final_ty)
                 sym = self.fresh(name, final_ty)
                 self.z3.send(f"(assert (= {sym} {val_s}))")
                 if name in outer_keys and name not in local_defined:
