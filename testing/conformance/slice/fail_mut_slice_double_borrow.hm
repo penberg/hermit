@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: use of moved value 'm'
+// CHECK: exit=1
+
+import std.alloc
+import std.vec
+
+fn main() {
+  var v: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(v.push('a'))
+  with m = &!v {
+    let s1 = m.as_mut_slice()
+    let s2 = m.as_mut_slice()
+  }
+  let _ = Vec.free(v)
+}

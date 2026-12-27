@@ -1,0 +1,49 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: hi!
+// CHECK: vec slice pass
+
+import std.alloc
+import std.vec
+
+fn main() {
+  var bytes: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  with empty_r = &bytes {
+    let es = empty_r.as_slice()
+    assert(es.is_empty())
+    assert(es.len() == 0)
+    assert(es.slice(0, 0).is_empty())
+  }
+
+  assert(bytes.push('h'))
+  assert(bytes.push('i'))
+  assert(bytes.push('!'))
+  assert(bytes.push('\n'))
+
+  with r = &bytes {
+    let s: Slice<u8, r> = r.as_slice()
+    assert(s.len() == 4)
+    assert(s.get(0) == 'h')
+    assert(slice_eq(s.slice(0, 3), "hi!"))
+    // Free: multiple copies of read-only slice in the same region.
+    let copy = s
+    assert(slice_eq(copy, s))
+    print(s)
+  }
+
+  var nums: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(nums.push(10))
+  assert(nums.push(20))
+  assert(nums.push(30))
+  with rn = &nums {
+    let sn = rn.as_slice()
+    assert(sn.len() == 3)
+    let mid = sn.slice(1, 3)
+    assert(mid.len() == 2)
+    assert(mid.get(0) == 20)
+    assert(mid.get(1) == 30)
+  }
+
+  let _ = Vec.free(bytes)
+  let _ = Vec.free(nums)
+  print("vec slice pass\n")
+}

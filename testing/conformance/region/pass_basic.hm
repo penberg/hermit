@@ -1,0 +1,82 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: region basic pass
+
+struct View<T: Free, R: Region> : Free {
+  val: T,
+
+  fn get(&self) -> T {
+    return self.val
+  }
+}
+
+struct MutView<T: Free, R: Region> : Affine {
+  val: T,
+
+  fn get(&self) -> T {
+    return self.val
+  }
+}
+
+struct Cell : Linear {
+  v: i32,
+
+  fn view<R: Region>(&self in R) -> View<i32, R> {
+    return View { val: self.v }
+  }
+
+  fn mut_view<R: Region>(&!self in R) -> MutView<i32, R> {
+    return MutView { val: self.v }
+  }
+
+  fn set(&!self, v: i32) {
+    self.v = v
+  }
+
+  fn close(c: Cell) -> i32 {
+    match c {
+      Cell { v } => { return v }
+    }
+  }
+}
+
+fn read_cell<R: Region>(c: &Cell in R) -> View<i32, R> {
+  return c.view()
+}
+
+fn read_mut_cell<R: Region>(c: &!Cell in R) -> MutView<i32, R> {
+  return c.mut_view()
+}
+
+fn static_view() -> View<i32, Static> {
+  return View { val: 99 }
+}
+
+fn main() {
+  let sv: View<i32, Static> = static_view()
+  assert(sv.get() == 99)
+
+  var c = Cell { v: 10 }
+  with r = &c {
+    let v1: View<i32, r> = r.view()
+    let v2 = read_cell(r)
+    assert(v1.get() == 10)
+    assert(v2.get() == 10)
+  }
+
+  with m = &!c {
+    m.set(42)
+    let mv: MutView<i32, m> = read_mut_cell(m)
+    assert(mv.get() == 42)
+  }
+
+  var a = Cell { v: 3 }
+  var b = Cell { v: 4 }
+  with ra = &a, rb = &b {
+    assert(ra.view().get() + rb.view().get() == 7)
+  }
+
+  assert(Cell.close(c) == 42)
+  assert(Cell.close(a) == 3)
+  assert(Cell.close(b) == 4)
+  print("region basic pass\n")
+}

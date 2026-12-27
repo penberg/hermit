@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: is unsafe
+// CHECK: exit=1
+
+import unsafe
+
+fn main() {
+  let s: Slice<u8, Static> = Slice.from_raw_parts(Ptr.null(), 0)
+}

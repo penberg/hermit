@@ -85,6 +85,7 @@ enum universe {
  */
 struct type_param {
 	char name[MAX_IDENT_LEN];
+	bool is_region;
 	enum universe bound;
 	int nr_interfaces;
 	char interfaces[MAX_INTERFACE_BOUNDS][MAX_IDENT_LEN];
@@ -304,9 +305,22 @@ struct handler_binding {
 	int column;
 };
 
+/* One `name = &target` or `name = &!target` borrow of a `with` statement. */
+struct borrow_binding {
+	char name[MAX_IDENT_LEN];
+	bool is_mut;
+	struct expression *target;
+	/* Set by the checker to the resolved type of `target`. */
+	struct type_ref type;
+	int line;
+	int column;
+};
+
 struct with_statement {
 	int nr_handlers;
 	struct handler_binding handlers[MAX_EFFECTS];
+	int nr_borrows;
+	struct borrow_binding borrows[MAX_EFFECTS];
 	struct statement *body;
 };
 
@@ -315,6 +329,8 @@ struct function_param {
 	struct type_ref type;
 	bool is_borrow;
 	bool is_mut;
+	/* Non-empty for `&T in R` / `&!T in R`. */
+	char region[MAX_IDENT_LEN];
 	int line;
 	int column;
 };
@@ -359,6 +375,7 @@ struct function_decl {
 	struct statement *body;
 	bool has_self;
 	bool self_mut;
+	char self_region[MAX_IDENT_LEN];
 	char self_type[MAX_TYPE_NAME];
 	/* Whether the module declaring this function imported `C`. */
 	bool import_c;
@@ -440,8 +457,9 @@ struct type_decl {
 	struct type_ref type_args[MAX_TYPE_PARAMS];
 	/* The generic declaration this type instantiates, if it is an instantiation. */
 	struct type_decl *generic;
-	/* Stands for a type parameter while its generic declaration is checked. */
+	/* Stands for a type or region parameter while its generic declaration is checked. */
 	bool is_param;
+	bool is_region;
 	/* Interface bounds of a type parameter, or interfaces declared on a struct/enum. */
 	int nr_interfaces;
 	char interfaces[MAX_INTERFACE_BOUNDS][MAX_IDENT_LEN];
@@ -581,6 +599,8 @@ struct module {
 	int nr_interfaces;
 	struct const_decl **consts;
 	int nr_consts;
+	/* Lowered C struct name for `Slice<u8, ...>`, if instantiated. */
+	char slice_u8_type[MAX_TYPE_NAME];
 };
 
 struct module *module__new(void);

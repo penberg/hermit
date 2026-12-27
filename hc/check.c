@@ -42,8 +42,13 @@ struct binding {
 	bool is_param;
 	bool is_consumed;
 	bool is_borrow;
+	/* Canonical region name if this binding is a regional borrow (`with r = &x` or `&T in R`). */
+	char region[MAX_C_NAME_LEN];
 	/* Number of enclosing `with` statements using this binding as a handler. */
 	int handling;
+	/* Number of enclosing `with` statements borrowing this binding (shared / exclusive). */
+	int borrow_shared;
+	int borrow_mut;
 	int line;
 	int column;
 };
@@ -55,6 +60,13 @@ struct scope {
 };
 
 #define MAX_HANDLED 64
+#define MAX_REGIONS 64
+
+struct active_region {
+	char name[MAX_IDENT_LEN];
+	char canon[MAX_C_NAME_LEN];
+	bool is_param;
+};
 
 struct snap;
 
@@ -95,6 +107,10 @@ struct checker {
 	/* Effects handled by the `with` statements enclosing the current point. */
 	const char *handled[MAX_HANDLED];
 	int nr_handled;
+	/* Active lexical regions (from generic `<R: Region>` params and `with r = &x`). */
+	struct active_region regions[MAX_REGIONS];
+	int nr_regions;
+	int next_region_id;
 	/* The generic declaration being checked, if any. Its type parameters,
 	 * and the types that mention them, are visible only meanwhile. */
 	const void *tscope;
@@ -214,6 +230,179 @@ static bool integer_type_range(enum primitive_type primitive,
 	default:
 		return false;
 	}
+}
+
+/*
+ * Formats a type name for diagnostics, stripping internal `__r<digits>`
+ * region disambiguators so `Slice<u8,h__r1>` prints as `Slice<u8,h>`.
+ */
+static const char *display_type_name(char *buf, size_t size, const char *name)
+{
+	size_t out = 0;
+	for (const char *p = name; *p && out + 1 < size;) {
+		if (p[0] == '_' && p[1] == '_' && p[2] == 'r' &&
+		    p[3] >= '0' && p[3] <= '9') {
+			const char *q = p + 3;
+			while (*q >= '0' && *q <= '9') {
+				q++;
+			}
+			if (*q == '\0' || *q == ',' || *q == '>') {
+				p = q;
+				continue;
+			}
+		}
+		buf[out++] = *p++;
+	}
+	buf[out] = '\0';
+	return buf;
+}
+
+static bool is_canonical_region_name(const char *name)
+{
+	const char *p = strstr(name, "__r");
+	if (!p || p == name || p[3] < '0' || p[3] > '9') {
+		return false;
+	}
+	for (const char *q = p + 3; *q; q++) {
+		if (*q < '0' || *q > '9') {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool lookup_region(struct checker *c, const char *name,
+                          char *out_canon, size_t out_size, bool *out_is_param)
+{
+	if (strcmp(name, "Static") == 0) {
+		if (out_canon) {
+			snprintf(out_canon, out_size, "Static");
+		}
+		if (out_is_param) {
+			*out_is_param = false;
+		}
+		return true;
+	}
+	for (int i = c->nr_regions - 1; i >= 0; i--) {
+		if (strcmp(c->regions[i].name, name) == 0 ||
+		    strcmp(c->regions[i].canon, name) == 0) {
+			if (out_canon) {
+				snprintf(out_canon, out_size, "%s", c->regions[i].canon);
+			}
+			if (out_is_param) {
+				*out_is_param = c->regions[i].is_param;
+			}
+			return true;
+		}
+	}
+	if (c->in_instance && is_canonical_region_name(name)) {
+		if (out_canon) {
+			snprintf(out_canon, out_size, "%s", name);
+		}
+		if (out_is_param) {
+			*out_is_param = false;
+		}
+		return true;
+	}
+	return false;
+}
+
+static void push_region(struct checker *c, const char *name, const char *canon, bool is_param)
+{
+	if (c->nr_regions >= MAX_REGIONS) {
+		error("too many nested regions");
+	}
+	struct active_region *r = &c->regions[c->nr_regions++];
+	snprintf(r->name, sizeof(r->name), "%s", name);
+	snprintf(r->canon, sizeof(r->canon), "%s", canon);
+	r->is_param = is_param;
+}
+
+static struct type_decl *lookup_generic_type_template(struct checker *c, const char *base)
+{
+	for (int i = 0; i < c->mod->nr_types; i++) {
+		struct type_decl *t = c->mod->types[i];
+		if (strcmp(t->name, base) == 0 && t->nr_type_params > 0 &&
+		    (!t->scope || t->scope == c->tscope)) {
+			return t;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Canonicalizes active lexical region names inside a generic type name so
+ * nested `with` blocks that shadow a region name stay distinct (`h__r1` vs
+ * `h__r2`). Leaves non-region arguments untouched.
+ */
+static void canonicalize_type_name(struct checker *c, char *name, size_t size)
+{
+	char base[MAX_TYPE_NAME];
+	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(name, base, args, &nr_args)) {
+		return;
+	}
+	struct type_decl *g = lookup_generic_type_template(c, base);
+	if (!g || g->nr_type_params != nr_args) {
+		return;
+	}
+	char out[MAX_TYPE_NAME];
+	size_t len = (size_t)snprintf(out, sizeof(out), "%s<", base);
+	for (int i = 0; i < nr_args; i++) {
+		char arg_buf[MAX_TYPE_NAME];
+		snprintf(arg_buf, sizeof(arg_buf), "%s", args[i]);
+		if (g->type_params[i].is_region) {
+			char canon[MAX_IDENT_LEN];
+			if (lookup_region(c, arg_buf, canon, sizeof(canon), NULL)) {
+				snprintf(arg_buf, sizeof(arg_buf), "%s", canon);
+			}
+		} else {
+			canonicalize_type_name(c, arg_buf, sizeof(arg_buf));
+		}
+		len += (size_t)snprintf(out + len, sizeof(out) - len, "%s%s", i ? "," : "", arg_buf);
+	}
+	snprintf(out + len, sizeof(out) - len, ">");
+	snprintf(name, size, "%s", out);
+}
+
+static void canonicalize_type_ref(struct checker *c, struct type_ref *ty)
+{
+	if (ty->primitive == TYPE_STRUCT && strchr(ty->struct_name, '<')) {
+		canonicalize_type_name(c, ty->struct_name, sizeof(ty->struct_name));
+	}
+}
+
+/* Whether a type carries any region argument (directly or in a nested type arg). */
+static bool type_name_has_region(struct checker *c, const char *name)
+{
+	char base[MAX_TYPE_NAME];
+	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(name, base, args, &nr_args)) {
+		return false;
+	}
+	struct type_decl *g = lookup_generic_type_template(c, base);
+	if (!g) {
+		return false;
+	}
+	for (int i = 0; i < nr_args && i < g->nr_type_params; i++) {
+		if (g->type_params[i].is_region) {
+			return true;
+		}
+		if (type_name_has_region(c, args[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool type_has_region(struct checker *c, const struct type_ref *ty)
+{
+	if (ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	return type_name_has_region(c, ty->struct_name);
 }
 
 static struct type_ref struct_type_ref(const char *name);
@@ -517,10 +706,35 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 	}
 	*abstract = false;
 	for (int i = 0; i < nr_args; i++) {
+		if (params[i].is_region) {
+			char canon[MAX_IDENT_LEN];
+			bool is_param = false;
+			if (!lookup_region(c, arg_names[i], canon, sizeof(canon), &is_param)) {
+				struct type_ref probe = type_ref__from_name(arg_names[i]);
+				if (probe.primitive != TYPE_STRUCT || lookup_type(c, arg_names[i])) {
+					check_error(c, c->line, c->column,
+					            "type '%s' is not a region (required by region parameter '%s' of '%s')",
+					            arg_names[i], params[i].name, base);
+				}
+				check_error(c, c->line, c->column,
+				            "unknown region '%s' in the type arguments of '%s'",
+				            arg_names[i], name);
+			}
+			args[i] = struct_type_ref(canon);
+			if (is_param) {
+				*abstract = true;
+			}
+			continue;
+		}
 		enum universe u = UNIV_FREE;
 		struct type_decl *d = NULL;
 		args[i] = type_ref__from_name(arg_names[i]);
 		if (args[i].primitive == TYPE_STRUCT) {
+			if (strcmp(arg_names[i], "Region") == 0 ||
+			    lookup_region(c, arg_names[i], NULL, 0, NULL)) {
+				check_error(c, c->line, c->column,
+				            "region '%s' is not a type", arg_names[i]);
+			}
 			d = lookup_type(c, arg_names[i]);
 			if (!d && module__lookup_effect(c->mod, arg_names[i])) {
 				check_error(c, c->line, c->column, "effect '%s' is not a type", arg_names[i]);
@@ -767,10 +981,23 @@ static struct binding *add_binding(struct checker *c, const char *name,
 	b->is_param = false;
 	b->is_consumed = false;
 	b->is_borrow = false;
+	b->region[0] = '\0';
 	b->handling = 0;
+	b->borrow_shared = 0;
+	b->borrow_mut = 0;
 	b->line = line;
 	b->column = column;
 	return b;
+}
+
+/*
+ * Whether a binding's consumption state is tracked across statements, branches,
+ * and loops: moving values (`Affine`/`Linear`) and mutable regional borrows
+ * (`with m = &!x` / `&!T in R`), which are Affine when passed to regional calls.
+ */
+static bool binding_is_tracked(struct checker *c, const struct binding *b)
+{
+	return type_moves(c, &b->type) || (b->is_borrow && b->is_var && b->region[0]);
 }
 
 static struct field_decl *lookup_struct_field(struct checker *c,
@@ -799,7 +1026,7 @@ static void snap_take(struct checker *c, struct snap *s)
 	for (struct scope *sc = c->scope; sc; sc = sc->parent) {
 		for (int i = 0; i < sc->nr_bindings; i++) {
 			struct binding *b = &sc->bindings[i];
-			if (!type_moves(c, &b->type)) {
+			if (!binding_is_tracked(c, b)) {
 				continue;
 			}
 			if (s->n >= MAX_TRACKED_BINDINGS) {
@@ -972,8 +1199,65 @@ static void consume_if_ident(struct checker *c, struct expression *expr)
 		check_error(c, expr->line, expr->column,
 		            "cannot move out of borrowed '%s'", b->name);
 	}
+	if (b->borrow_mut > 0) {
+		check_error(c, expr->line, expr->column,
+		            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
+		            b->name);
+	}
+	if (b->borrow_shared > 0) {
+		check_error(c, expr->line, expr->column,
+		            "cannot move '%s' while it is borrowed by 'with'", b->name);
+	}
 	b->is_consumed = true;
 	log_event(c, b, true, expr->line, expr->column);
+}
+
+/*
+ * Consumes a mutable regional borrow when it is passed to a `&!T in R` or `&T in R`
+ * receiver or parameter, preventing two aliasing mutable slices or mutating a
+ * container after taking a slice in the same region.
+ */
+static void consume_mut_regional_borrow(struct checker *c, struct expression *expr)
+{
+	if (!expr) {
+		return;
+	}
+	struct expression *root_expr = expr;
+	while (root_expr->type == EXPR_FIELD_ACCESS) {
+		root_expr = root_expr->field_access_expression.object;
+	}
+	if (root_expr->type != EXPR_IDENT) {
+		return;
+	}
+	struct binding *root = lookup_binding(c, root_expr->ident_expression.name);
+	if (!root || !root->is_borrow || !root->is_var || !root->region[0]) {
+		return;
+	}
+	if (root->is_consumed) {
+		check_error(c, expr->line, expr->column,
+		            "use of moved value '%s'", root->name);
+	}
+	root->is_consumed = true;
+	log_event(c, root, true, expr->line, expr->column);
+}
+
+static const char *extract_expr_region(struct checker *c, struct expression *expr)
+{
+	if (!expr) {
+		return NULL;
+	}
+	struct expression *root_expr = expr;
+	while (root_expr->type == EXPR_FIELD_ACCESS) {
+		root_expr = root_expr->field_access_expression.object;
+	}
+	if (root_expr->type != EXPR_IDENT) {
+		return NULL;
+	}
+	struct binding *root = lookup_binding(c, root_expr->ident_expression.name);
+	if (!root || !root->is_borrow || !root->region[0]) {
+		return NULL;
+	}
+	return root->region;
 }
 
 /*
@@ -1412,6 +1696,14 @@ static void check_param_slot(struct checker *c, const struct type_ref *slot,
 		            "expected a value of type '%s', found a value of type parameter '%s'",
 		            type_ref_name(slot), actual->struct_name);
 	}
+	if (type_has_region(c, slot) || type_has_region(c, actual)) {
+		char sbuf[MAX_TYPE_NAME];
+		char abuf[MAX_TYPE_NAME];
+		check_error(c, at->line, at->column,
+		            "expected a value of type '%s', found '%s'",
+		            display_type_name(sbuf, sizeof(sbuf), type_ref_name(slot)),
+		            display_type_name(abuf, sizeof(abuf), type_ref_name(actual)));
+	}
 }
 
 /*
@@ -1642,6 +1934,41 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 					check_mut_borrow_arg(c, arg, fn->name, param->name,
 					                     arg->line, arg->column);
 				}
+				if (param->region[0]) {
+					const char *arg_reg = extract_expr_region(c, arg);
+					if (!arg_reg) {
+						check_error(c, arg->line, arg->column,
+						            "argument for regional borrow parameter '%s' of '%s' must be borrowed in a 'with' block",
+						            param->name, fn->name);
+					}
+					if (inf) {
+						struct type_ref p_reg = struct_type_ref(param->region);
+						struct type_ref a_reg = struct_type_ref(arg_reg);
+						if (!infer_unify(c, inf, &p_reg, &a_reg, arg)) {
+							char pbuf[MAX_TYPE_NAME];
+							char abuf[MAX_TYPE_NAME];
+							check_error(c, arg->line, arg->column,
+							            "expected regional borrow in region '%s', found region '%s'",
+							            display_type_name(pbuf, sizeof(pbuf), param->region),
+							            display_type_name(abuf, sizeof(abuf), arg_reg));
+						}
+					} else {
+						char expected_reg[MAX_IDENT_LEN];
+						if (!lookup_region(c, param->region, expected_reg,
+						                   sizeof(expected_reg), NULL)) {
+							snprintf(expected_reg, sizeof(expected_reg), "%s", param->region);
+						}
+						if (strcmp(arg_reg, expected_reg) != 0) {
+							char pbuf[MAX_TYPE_NAME];
+							char abuf[MAX_TYPE_NAME];
+							check_error(c, arg->line, arg->column,
+							            "expected regional borrow in region '%s', found region '%s'",
+							            display_type_name(pbuf, sizeof(pbuf), expected_reg),
+							            display_type_name(abuf, sizeof(abuf), arg_reg));
+						}
+					}
+					consume_mut_regional_borrow(c, arg);
+				}
 			} else {
 				arg_type = check_expr_expecting(
 					c, arg, has_expected ? &expected : NULL);
@@ -1801,16 +2128,26 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
 		            "cannot call mutating method '%s.%s' on a non-lvalue receiver",
 		            type_name, method_name);
 	}
+	if (root->borrow_mut > 0) {
+		check_error(c, line, column,
+		            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
+		            root->name);
+	}
+	if (root->borrow_shared > 0) {
+		check_error(c, line, column,
+		            "cannot mutate '%s' while it is borrowed by 'with'",
+		            root->name);
+	}
 	if (!root->is_var) {
 		if (root->is_borrow) {
-			if (root->is_param) {
+			if (strcmp(root->name, "self") == 0) {
 				check_error(c, line, column,
-				            "cannot call mutating method '%s.%s' through immutable borrow '%s'",
-				            type_name, method_name, root->name);
+				            "cannot call mutating method '%s.%s' through immutable '&self' receiver",
+				            type_name, method_name);
 			}
 			check_error(c, line, column,
-			            "cannot call mutating method '%s.%s' through immutable '&self' receiver",
-			            type_name, method_name);
+			            "cannot call mutating method '%s.%s' through immutable borrow '%s'",
+			            type_name, method_name, root->name);
 		}
 		if (root->is_param) {
 			check_error(c, line, column,
@@ -1845,16 +2182,26 @@ static void check_mut_borrow_arg(struct checker *c, struct expression *arg,
 		            "cannot pass non-lvalue as mutable borrow parameter '%s' of '%s'",
 		            param_name, callee_name);
 	}
+	if (root->borrow_mut > 0) {
+		check_error(c, line, column,
+		            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
+		            root->name);
+	}
+	if (root->borrow_shared > 0) {
+		check_error(c, line, column,
+		            "cannot mutate '%s' while it is borrowed by 'with'",
+		            root->name);
+	}
 	if (!root->is_var) {
 		if (root->is_borrow) {
-			if (root->is_param) {
+			if (strcmp(root->name, "self") == 0) {
 				check_error(c, line, column,
-				            "cannot pass immutable borrow '%s' as mutable borrow parameter '%s' of '%s'",
-				            root->name, param_name, callee_name);
+				            "cannot pass immutable '&self' as mutable borrow parameter '%s' of '%s'",
+				            param_name, callee_name);
 			}
 			check_error(c, line, column,
-			            "cannot pass immutable '&self' as mutable borrow parameter '%s' of '%s'",
-			            param_name, callee_name);
+			            "cannot pass immutable borrow '%s' as mutable borrow parameter '%s' of '%s'",
+			            root->name, param_name, callee_name);
 		}
 		if (root->is_param) {
 			check_error(c, line, column,
@@ -2074,6 +2421,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	bool strict_args = false;
 	bool is_drop = callee->type == EXPR_IDENT &&
 	               strcmp(callee->ident_expression.name, "drop") == 0;
+	bool is_print = callee->type == EXPR_IDENT &&
+	                strcmp(callee->ident_expression.name, "print") == 0 &&
+	                !lookup_binding(c, "print") && !lookup_function(c, "print");
 	char call_name[2 * MAX_TYPE_NAME + 2] = "";
 
 	if (callee->type == EXPR_FIELD_ACCESS) {
@@ -2208,7 +2558,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 			snprintf(call_name, sizeof(call_name), "%s.%s", recv_name, member);
 		}
-	} else if (callee->type == EXPR_IDENT && !is_drop) {
+	} else if (callee->type == EXPR_IDENT && !is_drop && !is_print) {
 		fn = lookup_function(c, callee->ident_expression.name);
 		if (!fn && !lookup_binding(c, callee->ident_expression.name)) {
 			struct const_decl *cd = module__lookup_const(c->mod, callee->ident_expression.name);
@@ -2277,8 +2627,33 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			args_done = true;
 		}
 		snprintf(call_name, sizeof(call_name), "%s", callee->ident_expression.name);
-	} else if (!is_drop) {
+	} else if (!is_drop && !is_print) {
 		check_expr(c, callee);
+	}
+
+	if (is_print) {
+		check_unsafe_call(c, expr, false, "call to", "print");
+		if (expr->call_expression.argc != 1) {
+			check_error(c, expr->line, expr->column,
+			            "print() takes 1 argument(s), but %d given",
+			            expr->call_expression.argc);
+		}
+		struct expression *arg = expr->call_expression.args[0];
+		struct type_ref arg_type = check_expr(c, arg);
+		char base[MAX_TYPE_NAME];
+		char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+		int nr_args = 0;
+		bool is_u8_slice = arg_type.primitive == TYPE_STRUCT &&
+		                   type_name__split(arg_type.struct_name, base, arg_names, &nr_args) &&
+		                   strcmp(base, "Slice") == 0 && nr_args == 2 &&
+		                   strcmp(arg_names[0], "u8") == 0;
+		if (!is_u8_slice) {
+			char abuf[MAX_TYPE_NAME];
+			check_error(c, arg->line, arg->column,
+			            "print() expects a 'Slice<u8, ...>', found '%s'",
+			            display_type_name(abuf, sizeof(abuf), type_ref_name(&arg_type)));
+		}
+		return primitive_type_ref(TYPE_VOID);
 	}
 
 	if (is_drop) {
@@ -2308,11 +2683,79 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		return free_type();
 	}
 
+	if (!args_done && method_recv && fn && fn->nr_type_params > 0) {
+		/* Instance method with region parameters (such as `as_slice<R: Region>`). */
+		struct inference inf;
+		infer_init(&inf, call_name, fn->type_params, fn->nr_type_params);
+		if (expr->call_expression.argc != fn->nr_params) {
+			check_error(c, expr->line, expr->column,
+			            "method '%s' takes %d argument(s), but %d given",
+			            call_name, fn->nr_params, expr->call_expression.argc);
+		}
+		if (fn->self_region[0]) {
+			const char *recv_reg = extract_expr_region(c, method_recv);
+			if (!recv_reg) {
+				check_error(c, expr->line, expr->column,
+				            "method '%s' requires a regional borrow receiver; wrap it in 'with r = &... { ... }'",
+				            call_name);
+			}
+			struct type_ref p_reg = struct_type_ref(fn->self_region);
+			struct type_ref a_reg = struct_type_ref(recv_reg);
+			infer_unify(c, &inf, &p_reg, &a_reg, method_recv);
+		}
+		if (expected && fn->return_type.primitive != TYPE_VOID) {
+			infer_unify(c, &inf, &fn->return_type, expected, NULL);
+		}
+		check_args(c, &inf, fn, expr, false);
+		for (int i = 0; i < inf.n; i++) {
+			if (!inf.bound[i]) {
+				check_error(c, expr->line, expr->column,
+				            "cannot infer region parameter '%s' of '%s'",
+				            inf.params[i].name, call_name);
+			}
+		}
+		check_call_borrow_aliasing(c, method_recv, fn->has_self, fn->self_mut, fn, expr);
+		if (fn->self_region[0]) {
+			consume_mut_regional_borrow(c, method_recv);
+		}
+		check_unsafe_call(c, expr, fn->is_unsafe, "call to", call_name);
+		for (int i = 0; i < fn->nr_effects; i++) {
+			require_effect(c, fn->effects[i].name, expr->line, expr->column,
+			               "call to", call_name);
+		}
+		struct type_ref ret = type_ref__subst(&fn->return_type, inf.params, inf.args, inf.n);
+		check_type_ref(c, &ret, expr->line, expr->column);
+		return ret;
+	}
+
 	if (!args_done) {
 		check_args(c, NULL, fn, expr, strict_args);
 	}
 	if (fn) {
 		check_call_borrow_aliasing(c, method_recv, fn->has_self, fn->self_mut, fn, expr);
+		if (method_recv && fn->self_region[0]) {
+			const char *recv_reg = extract_expr_region(c, method_recv);
+			if (!recv_reg) {
+				check_error(c, expr->line, expr->column,
+				            "method '%s' requires a regional borrow receiver; wrap it in 'with r = &... { ... }'",
+				            call_name);
+			}
+			char expected_reg[MAX_IDENT_LEN];
+			if (!lookup_region(c, fn->self_region, expected_reg,
+			                   sizeof(expected_reg), NULL)) {
+				snprintf(expected_reg, sizeof(expected_reg), "%s", fn->self_region);
+			}
+			if (strcmp(recv_reg, expected_reg) != 0) {
+				char pbuf[MAX_TYPE_NAME];
+				char abuf[MAX_TYPE_NAME];
+				check_error(c, expr->line, expr->column,
+				            "method '%s' expects receiver in region '%s', found region '%s'",
+				            call_name,
+				            display_type_name(pbuf, sizeof(pbuf), expected_reg),
+				            display_type_name(abuf, sizeof(abuf), recv_reg));
+			}
+			consume_mut_regional_borrow(c, method_recv);
+		}
 	}
 
 	if (fn) {
@@ -2592,22 +3035,30 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			            "'%s' is in use as a handler and cannot be accessed inside the 'with' block",
 			            expr->ident_expression.name);
 		}
-		if (type_moves(c, &b->type) && b->is_consumed) {
+		if (b->borrow_mut > 0) {
+			check_error(c, expr->line, expr->column,
+			            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
+			            expr->ident_expression.name);
+		}
+		if (binding_is_tracked(c, b) && b->is_consumed) {
 			check_error(c, expr->line, expr->column,
 			            "use of moved value '%s'",
 			            expr->ident_expression.name);
 		}
-		if (type_moves(c, &b->type)) {
+		if (binding_is_tracked(c, b)) {
 			log_event(c, b, false, expr->line, expr->column);
 		}
 		return b->type;
 	}
-	case EXPR_STRING:
+	case EXPR_STRING: {
 		if (c->in_const) {
 			check_error(c, expr->line, expr->column,
 			            "string literals are not supported in const initializers");
 		}
-		return free_type();
+		struct type_ref st = struct_type_ref("Slice<u8,Static>");
+		lookup_type(c, st.struct_name);
+		return st;
+	}
 	case EXPR_INTEGER:
 		return primitive_type_ref(TYPE_INT_LITERAL);
 	case EXPR_BOOL:
@@ -3154,6 +3605,8 @@ static void check_while(struct checker *c, struct statement *stmt)
 static void check_with(struct checker *c, struct with_statement *w)
 {
 	struct binding *bindings[MAX_EFFECTS];
+	struct borrow_place borrow_places[MAX_EFFECTS];
+	int nr_borrow_places = 0;
 
 	for (int i = 0; i < w->nr_handlers; i++) {
 		struct handler_binding *h = &w->handlers[i];
@@ -3195,7 +3648,12 @@ static void check_with(struct checker *c, struct with_statement *w)
 			            "'%s' is in use as a handler and cannot be accessed inside the 'with' block",
 			            h->binding);
 		}
-		if (type_moves(c, &b->type) && b->is_consumed) {
+		if (b->borrow_mut > 0) {
+			check_error(c, h->line, h->column,
+			            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
+			            h->binding);
+		}
+		if (binding_is_tracked(c, b) && b->is_consumed) {
 			check_error(c, h->line, h->column, "use of moved value '%s'", h->binding);
 		}
 
@@ -3235,7 +3693,91 @@ static void check_with(struct checker *c, struct with_statement *w)
 			            "handler '%s' must be a 'var' binding: operation '%s.%s' is implemented by a '&!self' method",
 			            h->binding, effect->name, mut_op);
 		}
+		if (mut_op && b->borrow_shared > 0) {
+			check_error(c, h->line, h->column,
+			            "cannot use '%s' as a mutable handler while it is borrowed by 'with'",
+			            h->binding);
+		}
 		bindings[i] = b;
+	}
+
+	/* Check regional borrow items: `r = &target` / `m = &!target`. */
+	struct binding *borrow_roots[MAX_EFFECTS];
+	for (int i = 0; i < w->nr_borrows; i++) {
+		struct borrow_binding *bb = &w->borrows[i];
+		struct expression *root_expr = bb->target;
+		while (root_expr->type == EXPR_FIELD_ACCESS) {
+			root_expr = root_expr->field_access_expression.object;
+		}
+		struct binding *root = root_expr->type == EXPR_IDENT
+			? lookup_binding(c, root_expr->ident_expression.name) : NULL;
+		if (!root) {
+			check_error(c, bb->target->line, bb->target->column,
+			            "unknown binding '%s' in 'with' borrow",
+			            root_expr->type == EXPR_IDENT ? root_expr->ident_expression.name : "");
+		}
+		if (root->handling > 0) {
+			check_error(c, bb->target->line, bb->target->column,
+			            "'%s' is in use as a handler and cannot be accessed inside the 'with' block",
+			            root->name);
+		}
+		if (root->borrow_mut > 0) {
+			check_error(c, bb->target->line, bb->target->column,
+			            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
+			            root->name);
+		}
+		if (binding_is_tracked(c, root) && root->is_consumed) {
+			check_error(c, bb->target->line, bb->target->column,
+			            "use of moved value '%s'", root->name);
+		}
+		if (bb->is_mut) {
+			if (root->borrow_shared > 0) {
+				check_error(c, bb->target->line, bb->target->column,
+				            "cannot mutably borrow '%s' while it is borrowed by 'with'",
+				            root->name);
+			}
+			if (!root->is_var) {
+				if (root->is_borrow) {
+					if (strcmp(root->name, "self") == 0) {
+						check_error(c, bb->target->line, bb->target->column,
+						            "cannot mutably borrow immutable '&self' in 'with'");
+					}
+					check_error(c, bb->target->line, bb->target->column,
+					            "cannot mutably borrow immutable borrow '%s' in 'with'",
+					            root->name);
+				}
+				if (root->is_param) {
+					check_error(c, bb->target->line, bb->target->column,
+					            "cannot mutably borrow value parameter '%s' in 'with'",
+					            root->name);
+				}
+				check_error(c, bb->target->line, bb->target->column,
+				            "cannot mutably borrow let binding '%s' in 'with'",
+				            root->name);
+			}
+		}
+		for (int j = 0; j < w->nr_handlers; j++) {
+			if (bindings[j] == root) {
+				check_error(c, bb->target->line, bb->target->column,
+				            "cannot both handle an effect with and borrow '%s' in the same 'with' statement",
+				            root->name);
+			}
+		}
+		struct borrow_place p = {0};
+		if (extract_borrow_place(c, bb->target, &p)) {
+			p.is_mut = bb->is_mut;
+			for (int j = 0; j < nr_borrow_places; j++) {
+				if ((p.is_mut || borrow_places[j].is_mut) &&
+				    borrow_places_overlap(&p, &borrow_places[j])) {
+					check_error(c, bb->target->line, bb->target->column,
+					            "cannot borrow '%s' mutably while it is also borrowed in the same 'with' statement",
+					            root->name);
+				}
+			}
+			borrow_places[nr_borrow_places++] = p;
+		}
+		bb->type = check_borrow_expr_expecting(c, bb->target, NULL);
+		borrow_roots[i] = root;
 	}
 
 	if (c->nr_handled + w->nr_handlers > MAX_HANDLED) {
@@ -3245,14 +3787,40 @@ static void check_with(struct checker *c, struct with_statement *w)
 		bindings[i]->handling++;
 		c->handled[c->nr_handled++] = w->handlers[i].effect;
 	}
+	for (int i = 0; i < w->nr_borrows; i++) {
+		if (w->borrows[i].is_mut) {
+			borrow_roots[i]->borrow_mut++;
+		} else {
+			borrow_roots[i]->borrow_shared++;
+		}
+	}
 
+	int saved_regions = c->nr_regions;
 	push_scope(c);
+	for (int i = 0; i < w->nr_borrows; i++) {
+		struct borrow_binding *bb = &w->borrows[i];
+		char canon[MAX_C_NAME_LEN];
+		snprintf(canon, sizeof(canon), "%s__r%d", bb->name, c->next_region_id++);
+		push_region(c, bb->name, canon, false);
+		struct binding *rb = add_binding(c, bb->name, bb->type, bb->is_mut,
+		                                 bb->line, bb->column);
+		rb->is_borrow = true;
+		snprintf(rb->region, sizeof(rb->region), "%s", canon);
+	}
 	check_block(c, w->body);
 	if (!body_terminates(w->body)) {
 		check_scope_exit(c);
 	}
 	pop_scope(c);
+	c->nr_regions = saved_regions;
 
+	for (int i = 0; i < w->nr_borrows; i++) {
+		if (w->borrows[i].is_mut) {
+			borrow_roots[i]->borrow_mut--;
+		} else {
+			borrow_roots[i]->borrow_shared--;
+		}
+	}
 	for (int i = 0; i < w->nr_handlers; i++) {
 		bindings[i]->handling--;
 	}
@@ -3320,9 +3888,13 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 	}
 
 	if (!type_ref__equal(ann, init_type)) {
+		char abuf[MAX_TYPE_NAME];
+		char ibuf[MAX_TYPE_NAME];
 		check_error(c, init->line, init->column,
 		            "%s binding '%s' is annotated '%s' but its initializer has type '%s'",
-		            keyword, name, type_ref_name(ann), type_ref_name(init_type));
+		            keyword, name,
+		            display_type_name(abuf, sizeof(abuf), type_ref_name(ann)),
+		            display_type_name(ibuf, sizeof(ibuf), type_ref_name(init_type)));
 	}
 }
 
@@ -3337,6 +3909,7 @@ static void check_statement(struct checker *c, struct statement *stmt)
 	case STMT_VAR: {
 		bool annotated = stmt->binding_statement.has_type;
 		if (annotated) {
+			canonicalize_type_ref(c, &stmt->binding_statement.type);
 			check_type_ref(c, &stmt->binding_statement.type, stmt->line, stmt->column);
 		}
 		struct type_ref rt = check_expr_expecting(c, stmt->binding_statement.initializer,
@@ -3375,7 +3948,17 @@ static void check_statement(struct checker *c, struct statement *stmt)
 					            "cannot assign to const '%s'", cd->name);
 				}
 			}
-			if (root && !root->is_var && root->is_borrow && root->is_param) {
+			if (root && root->borrow_mut > 0) {
+				check_error(c, lhs->line, lhs->column,
+				            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
+				            root->name);
+			}
+			if (root && root->borrow_shared > 0) {
+				check_error(c, lhs->line, lhs->column,
+				            "cannot mutate '%s' while it is borrowed by 'with'",
+				            root->name);
+			}
+			if (root && !root->is_var && root->is_borrow && strcmp(root->name, "self") != 0) {
 				check_error(c, lhs->line, lhs->column,
 				            "cannot assign through immutable borrow '%s'", root->name);
 			}
@@ -3460,6 +4043,7 @@ static void check_type_ref(struct checker *c, const struct type_ref *ty, int lin
 	}
 	c->line = line;
 	c->column = column;
+	check_not_effect_type(c, c->path, ty, line, column);
 	struct type_decl *t = lookup_type(c, ty->struct_name);
 	if (!t && strchr(ty->struct_name, '<')) {
 		char base[MAX_TYPE_NAME];
@@ -3473,6 +4057,9 @@ static void check_type_ref(struct checker *c, const struct type_ref *ty, int lin
 	check_type_visible(c, t, line, column);
 	if (!c->in_instance && t && t->generic) {
 		for (int i = 0; i < t->nr_type_args && i < t->generic->nr_type_params; i++) {
+			if (t->generic->type_params[i].is_region) {
+				continue;
+			}
 			struct type_decl *arg_decl = t->type_args[i].primitive == TYPE_STRUCT
 			                                 ? lookup_type(c, t->type_args[i].struct_name) : NULL;
 			check_interface_bounds(c, type_ref_name(&t->type_args[i]), &t->type_args[i],
@@ -3486,7 +4073,39 @@ static void check_function(struct checker *c, struct function_decl *func,
 {
 	c->path = func->path[0] ? func->path : c->mod->path;
 	c->import_unsafe = func->import_unsafe;
+	int saved_regions = c->nr_regions;
+	const void *saved_tscope = c->tscope;
+	if (self_type_name && func->nr_type_params > 0) {
+		if (!c->tscope) {
+			c->tscope = func;
+		}
+		for (int i = 0; i < func->nr_type_params; i++) {
+			if (func->type_params[i].is_region) {
+				push_region(c, func->type_params[i].name,
+				            func->type_params[i].name, true);
+			}
+		}
+	}
+	char self_reg_canon[MAX_IDENT_LEN] = "";
+	if (func->self_region[0]) {
+		if (!lookup_region(c, func->self_region, self_reg_canon,
+		                   sizeof(self_reg_canon), NULL)) {
+			check_error(c, func->line, func->column,
+			            "unknown region '%s' on receiver of '%s'",
+			            func->self_region, func->name);
+		}
+	}
+	char param_reg_canon[MAX_ARGS][MAX_IDENT_LEN];
 	for (int i = 0; i < func->nr_params; i++) {
+		param_reg_canon[i][0] = '\0';
+		if (func->params[i].region[0]) {
+			if (!lookup_region(c, func->params[i].region, param_reg_canon[i],
+			                   sizeof(param_reg_canon[i]), NULL)) {
+				check_error(c, func->params[i].line, func->params[i].column,
+				            "unknown region '%s' on parameter '%s' of '%s'",
+				            func->params[i].region, func->params[i].name, func->name);
+			}
+		}
 		check_type_ref(c, &func->params[i].type, func->params[i].line, func->params[i].column);
 	}
 	check_type_ref(c, &func->return_type, func->line, func->column);
@@ -3508,6 +4127,8 @@ static void check_function(struct checker *c, struct function_decl *func,
 		check_effect_visible(c, eff, ref->line, ref->column);
 	}
 	if (func->intrinsic[0]) {
+		c->nr_regions = saved_regions;
+		c->tscope = saved_tscope;
 		return;
 	}
 	push_scope(c);
@@ -3516,6 +4137,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 		                                struct_type_ref(self_type_name),
 		                                func->self_mut, 0, 0);
 		b->is_borrow = true;
+		snprintf(b->region, sizeof(b->region), "%s", self_reg_canon);
 	}
 	for (int i = 0; i < func->nr_params; i++) {
 		bool is_mut_borrow = func->params[i].is_borrow && func->params[i].is_mut;
@@ -3524,12 +4146,15 @@ static void check_function(struct checker *c, struct function_decl *func,
 		                                func->params[i].line, func->params[i].column);
 		b->is_param = true;
 		b->is_borrow = func->params[i].is_borrow;
+		snprintf(b->region, sizeof(b->region), "%s", param_reg_canon[i]);
 	}
 	check_block(c, func->body);
 	if (!body_terminates(func->body)) {
 		check_scope_exit(c);
 	}
 	pop_scope(c);
+	c->nr_regions = saved_regions;
+	c->tscope = saved_tscope;
 
 	/* An effect clause is exact: it may not name an effect no call requires.
 	 * Concrete instantiations are exempt because an interface method's effect
@@ -3546,7 +4171,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 	}
 }
 
-/* Neither an effect nor an interface is a type. */
+/* Neither an effect, an interface, nor a region is a type. */
 static void check_not_effect_type(struct checker *c, const char *path,
                                   const struct type_ref *ty, int line, int column)
 {
@@ -3560,6 +4185,9 @@ static void check_not_effect_type(struct checker *c, const char *path,
 		kind = "interface";
 	} else if (module__lookup_const(c->mod, ty->struct_name)) {
 		kind = "const";
+	} else if (strcmp(ty->struct_name, "Region") == 0 ||
+	           lookup_region(c, ty->struct_name, NULL, 0, NULL)) {
+		kind = "region";
 	}
 	if (kind) {
 		if (line == 0) {
@@ -3753,11 +4381,16 @@ static void check_type_params(struct checker *c, const struct type_param *params
  * for an unknown type of the universe of its bound. While it is checked,
  * its type parameters are types.
  */
-static void enter_generic(struct checker *c, const void *decl, const char *path,
-                          const struct type_param *params, int n)
+static int enter_generic(struct checker *c, const void *decl, const char *path,
+                         const struct type_param *params, int n)
 {
+	int saved_regions = c->nr_regions;
 	c->tscope = decl;
 	for (int i = 0; i < n; i++) {
+		if (params[i].is_region) {
+			push_region(c, params[i].name, params[i].name, true);
+			continue;
+		}
 		struct type_decl *t = type_decl__new();
 		snprintf(t->name, sizeof(t->name), "%s", params[i].name);
 		snprintf(t->path, sizeof(t->path), "%s", path);
@@ -3773,6 +4406,7 @@ static void enter_generic(struct checker *c, const void *decl, const char *path,
 		t->scope = decl;
 		module__add_type(c->mod, t);
 	}
+	return saved_regions;
 }
 
 static void check_synthesized_eq(struct checker *c, struct type_decl *t)
@@ -3852,7 +4486,7 @@ static void check_generic_type(struct checker *c, struct type_decl *t)
 {
 	c->path = t->path[0] ? t->path : c->mod->path;
 	c->import_unsafe = t->import_unsafe;
-	enter_generic(c, t, t->path, t->type_params, t->nr_type_params);
+	int saved_regions = enter_generic(c, t, t->path, t->type_params, t->nr_type_params);
 
 	for (int v = 0; v < t->nr_variants; v++) {
 		for (int f = 0; f < t->variants[v].nr_fields; f++) {
@@ -3884,6 +4518,7 @@ static void check_generic_type(struct checker *c, struct type_decl *t)
 	for (int j = 0; j < t->nr_methods; j++) {
 		check_function(c, t->methods[j], self_name);
 	}
+	c->nr_regions = saved_regions;
 	c->tscope = NULL;
 }
 
@@ -3896,8 +4531,9 @@ static void check_generic_function(struct checker *c, struct function_decl *f)
 		bool used = f->return_type.primitive == TYPE_STRUCT &&
 		            type_name__mentions(f->return_type.struct_name, p->name);
 		for (int j = 0; j < f->nr_params && !used; j++) {
-			used = f->params[j].type.primitive == TYPE_STRUCT &&
-			       type_name__mentions(f->params[j].type.struct_name, p->name);
+			used = (f->params[j].type.primitive == TYPE_STRUCT &&
+			        type_name__mentions(f->params[j].type.struct_name, p->name)) ||
+			       (f->params[j].region[0] && strcmp(f->params[j].region, p->name) == 0);
 		}
 		if (!used) {
 			check_error(c, p->line, p->column,
@@ -3905,8 +4541,9 @@ static void check_generic_function(struct checker *c, struct function_decl *f)
 			            p->name, f->name);
 		}
 	}
-	enter_generic(c, f, f->path, f->type_params, f->nr_type_params);
+	int saved_regions = enter_generic(c, f, f->path, f->type_params, f->nr_type_params);
 	check_function(c, f, NULL);
+	c->nr_regions = saved_regions;
 	c->tscope = NULL;
 }
 
@@ -3929,6 +4566,9 @@ static void check_final_bounds(struct checker *c, const char *name)
 		return;
 	}
 	for (int i = 0; i < nr_args && i < t->generic->nr_type_params; i++) {
+		if (t->generic->type_params[i].is_region) {
+			continue;
+		}
 		struct type_ref arg = type_ref__from_name(arg_names[i]);
 		check_final_bounds(c, arg_names[i]);
 		check_bound(c, arg_names[i], type_universe(c, &arg), &t->generic->type_params[i],
@@ -4761,9 +5401,127 @@ static void check_all_consts(struct checker *c)
 	}
 }
 
+/*
+ * Region elision in function signatures:
+ * - Each omitted trailing Region argument on a parameter type (such as
+ *   `Slice<u8>` for `Slice<T: Free, R: Region>`) synthesizes a fresh
+ *   region parameter on the function.
+ * - An omitted trailing Region argument on the return type reuses the single
+ *   input region parameter, or is a compile error if there are zero or two+.
+ */
+static bool elide_type_name(struct checker *c, struct function_decl *f,
+                            char *name, size_t size, bool is_return,
+                            const char *single_input_region, int nr_input_regions,
+                            int *next_synth, int line, int column)
+{
+	char base[MAX_TYPE_NAME];
+	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	bool has_args = type_name__split(name, base, args, &nr_args);
+	if (!has_args) {
+		snprintf(base, sizeof(base), "%s", name);
+	}
+	struct type_decl *g = lookup_generic_type_template(c, base);
+	if (!g) {
+		return false;
+	}
+
+	bool changed = false;
+	for (int i = 0; i < nr_args; i++) {
+		if (elide_type_name(c, f, args[i], sizeof(args[i]), is_return,
+		                    single_input_region, nr_input_regions,
+		                    next_synth, line, column)) {
+			changed = true;
+		}
+	}
+
+	int non_region = 0;
+	while (non_region < g->nr_type_params && !g->type_params[non_region].is_region) {
+		non_region++;
+	}
+	bool trailing_all_regions = non_region < g->nr_type_params;
+	for (int i = non_region; i < g->nr_type_params; i++) {
+		if (!g->type_params[i].is_region) {
+			trailing_all_regions = false;
+			break;
+		}
+	}
+
+	if (trailing_all_regions && nr_args == non_region) {
+		int missing = g->nr_type_params - nr_args;
+		for (int k = 0; k < missing; k++) {
+			if (is_return) {
+				if (nr_input_regions != 1) {
+					check_error(c, line, column,
+					            "cannot elide region in return type of '%s'; specify the region explicitly (for example 'Static' or '<R: Region>')",
+					            f->name);
+				}
+				snprintf(args[nr_args++], MAX_TYPE_NAME, "%s", single_input_region);
+			} else {
+				if (f->nr_type_params >= MAX_TYPE_PARAMS) {
+					check_error(c, line, column,
+					            "too many type and region parameters on '%s'", f->name);
+				}
+				struct type_param *p = &f->type_params[f->nr_type_params++];
+				memset(p, 0, sizeof(*p));
+				snprintf(p->name, sizeof(p->name), "__R%d", (*next_synth)++);
+				p->is_region = true;
+				p->bound = UNIV_FREE;
+				p->line = line;
+				p->column = column;
+				snprintf(args[nr_args++], MAX_TYPE_NAME, "%s", p->name);
+			}
+		}
+		changed = true;
+	}
+
+	if (!changed) {
+		return false;
+	}
+	size_t len = (size_t)snprintf(name, size, "%s<", base);
+	for (int i = 0; i < nr_args; i++) {
+		len += (size_t)snprintf(name + len, size - len, "%s%s", i ? "," : "", args[i]);
+	}
+	snprintf(name + len, size - len, ">");
+	return true;
+}
+
+static void elide_function_regions(struct checker *c, struct function_decl *f)
+{
+	c->path = f->path[0] ? f->path : c->mod->path;
+	int next_synth = 0;
+	for (int i = 0; i < f->nr_params; i++) {
+		if (f->params[i].type.primitive == TYPE_STRUCT) {
+			elide_type_name(c, f, f->params[i].type.struct_name,
+			                sizeof(f->params[i].type.struct_name),
+			                false, NULL, 0, &next_synth,
+			                f->params[i].line, f->params[i].column);
+		}
+	}
+	int nr_input_regions = 0;
+	const char *single_input_region = NULL;
+	for (int i = 0; i < f->nr_type_params; i++) {
+		if (f->type_params[i].is_region) {
+			nr_input_regions++;
+			single_input_region = f->type_params[i].name;
+		}
+	}
+	if (f->return_type.primitive == TYPE_STRUCT) {
+		elide_type_name(c, f, f->return_type.struct_name,
+		                sizeof(f->return_type.struct_name),
+		                true, single_input_region, nr_input_regions,
+		                &next_synth, f->line, f->column);
+	}
+}
+
 void check_module(struct module *mod)
 {
 	struct checker c = { .mod = mod, .scope = NULL, .path = mod->path };
+	for (int i = 0; i < mod->nr_functions; i++) {
+		if (!mod->functions[i]->intrinsic[0]) {
+			elide_function_regions(&c, mod->functions[i]);
+		}
+	}
 	/* Before anything reads a type name, which a type parameter may be. */
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
@@ -4772,6 +5530,12 @@ void check_module(struct module *mod)
 		}
 		c.path = t->path[0] ? t->path : mod->path;
 		check_type_params(&c, t->type_params, t->nr_type_params);
+		for (int j = 0; j < t->nr_methods; j++) {
+			if (t->methods[j]->nr_type_params > 0) {
+				check_type_params(&c, t->methods[j]->type_params,
+				                  t->methods[j]->nr_type_params);
+			}
+		}
 	}
 	for (int i = 0; i < mod->nr_functions; i++) {
 		struct function_decl *f = mod->functions[i];
@@ -4827,12 +5591,35 @@ void check_module(struct module *mod)
 				continue;
 			}
 			for (int j = 0; j < t->nr_methods; j++) {
-				if (t->methods[j]->checked) {
+				struct function_decl *m = t->methods[j];
+				if (m->checked) {
 					continue;
 				}
-				t->methods[j]->checked = true;
+				m->checked = true;
 				c.in_instance = t->generic != NULL;
-				check_function(&c, t->methods[j], t->name);
+				if (m->nr_type_params > 0) {
+					/* Check abstractly with the method's region params, then
+					 * materialize a concrete body with Static so C codegen has
+					 * every referenced generic instantiation. */
+					check_function(&c, m, t->name);
+					if (m->body) {
+						struct type_ref static_args[MAX_TYPE_PARAMS];
+						for (int k = 0; k < m->nr_type_params; k++) {
+							static_args[k] = struct_type_ref("Static");
+						}
+						struct function_decl *inst = function_decl__instantiate(
+							m, m->type_params, static_args,
+							m->nr_type_params, true);
+						c.in_instance = true;
+						check_function(&c, inst, t->name);
+						struct statement *old_body = m->body;
+						m->body = inst->body;
+						inst->body = old_body;
+						function_decl__delete(inst);
+					}
+				} else {
+					check_function(&c, m, t->name);
+				}
 				progress = true;
 			}
 		}

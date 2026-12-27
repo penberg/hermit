@@ -1,12 +1,12 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: type 'Static' is not a handler for effect 'Clock': no matching method for operation 'now'
+// CHECK: type 'StaticClock' is not a handler for effect 'Clock': no matching method for operation 'now'
 // CHECK: exit=1
 
 effect Clock {
   fn now() -> u64
 }
 
-struct Static {
+struct StaticClock {
   t: u64,
 
   // An operation is implemented by an instance method, not a type method.
@@ -16,7 +16,7 @@ struct Static {
 }
 
 fn main() {
-  let s = Static { t: 0 }
+  let s = StaticClock { t: 0 }
   with Clock = s {
     assert(Clock.now() == 0)
   }

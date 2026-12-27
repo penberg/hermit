@@ -327,7 +327,8 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 		if (strcmp(m->name, op->name) != 0) {
 			continue;
 		}
-		if (!m->has_self || m->nr_params != op->nr_params ||
+		if (!m->has_self || m->self_region[0] || m->nr_type_params > 0 ||
+		    m->nr_params != op->nr_params ||
 		    !type_ref__equal(&m->return_type, &op->return_type)) {
 			return NULL;
 		}
@@ -340,6 +341,7 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 		for (int j = 0; j < m->nr_params; j++) {
 			if (m->params[j].is_borrow != op->params[j].is_borrow ||
 			    (op->params[j].is_borrow && !op->params[j].is_mut && m->params[j].is_mut) ||
+			    strcmp(m->params[j].region, op->params[j].region) != 0 ||
 			    !type_ref__equal(&m->params[j].type, &op->params[j].type)) {
 				return NULL;
 			}
@@ -373,7 +375,9 @@ struct function_decl *type_decl__interface_method(struct type_decl *t, struct fu
 		if (strcmp(m->name, im->name) != 0) {
 			continue;
 		}
-		if (m->has_self != im->has_self) {
+		if (m->has_self != im->has_self ||
+		    strcmp(m->self_region, im->self_region) != 0 ||
+		    m->nr_type_params != im->nr_type_params) {
 			return NULL;
 		}
 		if (im->has_self && !im->self_mut && m->self_mut) {
@@ -396,6 +400,7 @@ struct function_decl *type_decl__interface_method(struct type_decl *t, struct fu
 				type_ref__subst(&im->params[j].type, &self_param, &self_arg, 1);
 			if (m->params[j].is_borrow != im->params[j].is_borrow ||
 			    (im->params[j].is_borrow && !im->params[j].is_mut && m->params[j].is_mut) ||
+			    strcmp(m->params[j].region, im->params[j].region) != 0 ||
 			    !type_ref__equal(&m->params[j].type, &expected_param)) {
 				return NULL;
 			}
@@ -506,6 +511,9 @@ void statement__delete(struct statement *stmt)
 		}
 		break;
 	case STMT_WITH:
+		for (int i = 0; i < stmt->with_statement.nr_borrows; i++) {
+			expression__delete(stmt->with_statement.borrows[i].target);
+		}
 		statement_list__delete(stmt->with_statement.body);
 		break;
 	case STMT_RETURN:

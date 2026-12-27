@@ -476,7 +476,13 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		out.primitive = TYPE_BOOL;
 		return out;
 	case EXPR_STRING:
-		out.primitive = TYPE_C_CHAR;
+		if (ctx->mod->slice_u8_type[0]) {
+			out.primitive = TYPE_STRUCT;
+			snprintf(out.struct_name, sizeof(out.struct_name), "%s",
+			         ctx->mod->slice_u8_type);
+		} else {
+			out.primitive = TYPE_C_CHAR;
+		}
 		return out;
 	case EXPR_IDENT: {
 		struct symbol *sym = ctx__lookup(ctx, expr->ident_expression.name);
@@ -993,7 +999,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		break;
 	}
 	case EXPR_STRING:
-		fprintf(out, "\"");
+		fprintf(out, "(%s){ .ptr = (void *)\"", ctx->mod->slice_u8_type);
 		for (int i = 0; expr->string_expression.value[i]; i++) {
 			switch (expr->string_expression.value[i]) {
 			case '\n':
@@ -1016,7 +1022,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				break;
 			}
 		}
-		fprintf(out, "\"");
+		fprintf(out, "\", .len = %zuULL }", strlen(expr->string_expression.value));
 		break;
 	case EXPR_INTEGER:
 		/* A value above the signed 64-bit range has no signed C type;
@@ -1671,6 +1677,28 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			fprintf(out, " };\n");
 		}
 		int saved = ctx->nr_locals;
+		char borrow_c_names[MAX_EFFECTS][MAX_C_NAME_LEN];
+		struct type_ref borrow_types[MAX_EFFECTS];
+		for (int i = 0; i < w->nr_borrows; i++) {
+			struct borrow_binding *bb = &w->borrows[i];
+			borrow_types[i] = bb->type.primitive != TYPE_UNKNOWN
+			                      ? bb->type
+			                      : infer_type(bb->target, ctx);
+			snprintf(borrow_c_names[i], sizeof(borrow_c_names[i]), "%s__l%d",
+			         bb->name, ctx__next_local_id(ctx));
+			for (int k = 0; k < indent + 1; k++) {
+				fprintf(out, "\t");
+			}
+			fprintf(out, "%s%s *%s = ", bb->is_mut ? "" : "const ",
+			        type_ref_c_name(&borrow_types[i]), borrow_c_names[i]);
+			emit_borrow_arg(bb->target, &borrow_types[i], ctx, out);
+			fprintf(out, ";\n");
+		}
+		for (int i = 0; i < w->nr_borrows; i++) {
+			struct borrow_binding *bb = &w->borrows[i];
+			ctx__push(ctx, bb->name, borrow_c_names[i], borrow_types[i], true,
+			          bb->is_mut ? BINDING_BORROW_MUT : BINDING_BORROW_IMMUT);
+		}
 		for (struct statement *body = w->body; body; body = body->next) {
 			emit_statement(body, ctx, indent + 1, out);
 		}
@@ -2027,10 +2055,6 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "#include <stdint.h>\n\n");
 	fprintf(out, "#include <stddef.h>\n\n");
 	fprintf(out, "#include <string.h>\n\n");
-	fprintf(out, "static void hermit_print(const char *s)\n");
-	fprintf(out, "{\n");
-	fprintf(out, "\tfputs(s, stdout);\n");
-	fprintf(out, "}\n\n");
 	fprintf(out, "static void hermit_assert(int cond)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tif (!cond) {\n");
@@ -2061,6 +2085,15 @@ void emit_module(struct module *mod, FILE *out)
 		} else {
 			emit_struct_decl(t, out);
 		}
+	}
+
+	if (mod->slice_u8_type[0]) {
+		fprintf(out, "static void hermit_print(%s s)\n", mod->slice_u8_type);
+		fprintf(out, "{\n");
+		fprintf(out, "\tif (s.len > 0) {\n");
+		fprintf(out, "\t\tfwrite(s.ptr, 1, s.len, stdout);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "}\n\n");
 	}
 
 	for (int i = 0; i < mod->nr_effects; i++) {

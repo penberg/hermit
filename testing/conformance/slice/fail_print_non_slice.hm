@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: print() expects a 'Slice<u8, ...>'
+// CHECK: exit=1
+
+fn main() {
+  print(42)
+}

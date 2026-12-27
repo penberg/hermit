@@ -1,0 +1,7 @@
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -ne 0 )
+// CHECK: assertion failed
+
+fn main() {
+  let s = "abc"
+  let _ = s.get(3)
+}

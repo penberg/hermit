@@ -588,9 +588,15 @@ static void parse_type_args(struct parser *parser, struct token *base, struct ty
 	snprintf(out->struct_name, sizeof(out->struct_name), "%s", name);
 }
 
+static bool is_builtin_region_name(const char *name)
+{
+	return strcmp(name, "Region") == 0 || strcmp(name, "Static") == 0;
+}
+
 /*
- * `<T, U: Affine>` after the name of a struct, an enum, or a function.
- * A parameter without a bound accepts a type of any universe.
+ * `<T, U: Affine, R: Region>` after the name of a struct, an enum, a function,
+ * or a method (region parameters only). A type parameter without a bound
+ * accepts a type of any universe.
  */
 static int parse_type_params(struct parser *parser, struct type_param *out)
 {
@@ -613,7 +619,8 @@ static int parse_type_params(struct parser *parser, struct type_param *out)
 		if (name.type != TOKEN_IDENT || is_reserved_ident(name.value)) {
 			parse_error(parser, &name, "expected type parameter name");
 		}
-		if (token_to_primitive_type(&name, &prim) || strcmp(name.value, "C") == 0) {
+		if (token_to_primitive_type(&name, &prim) || strcmp(name.value, "C") == 0 ||
+		    is_builtin_region_name(name.value)) {
 			parse_error(parser, &name, "a type parameter cannot have the name of a built-in type");
 		}
 		if (n >= MAX_TYPE_PARAMS) {
@@ -643,14 +650,29 @@ static int parse_type_params(struct parser *parser, struct type_param *out)
 				if (!parser_next(parser, &bound) || bound.type != TOKEN_IDENT ||
 				    is_reserved_ident(bound.value)) {
 					parse_error(parser, &bound,
-					            "expected 'Free', 'Affine', or interface name in bound");
+					            "expected 'Free', 'Affine', 'Region', or interface name in bound");
 				}
 				if (token_to_primitive_type(&bound, &bprim) ||
-				    strcmp(bound.value, "C") == 0) {
+				    strcmp(bound.value, "C") == 0 ||
+				    strcmp(bound.value, "Static") == 0) {
 					parse_error(parser, &bound,
 					            "a built-in type cannot be used as a bound");
 				}
-				if (strcmp(bound.value, "Free") == 0) {
+				if (strcmp(bound.value, "Region") == 0) {
+					if (p->is_region) {
+						parse_error(parser, &bound,
+						            "duplicate 'Region' bound on parameter");
+					}
+					if (saw_universe || p->nr_interfaces > 0) {
+						parse_error(parser, &bound,
+						            "'Region' cannot be combined with universe or interface bounds");
+					}
+					p->is_region = true;
+					p->bound = UNIV_FREE;
+				} else if (p->is_region) {
+					parse_error(parser, &bound,
+					            "'Region' cannot be combined with universe or interface bounds");
+				} else if (strcmp(bound.value, "Free") == 0) {
 					if (saw_universe) {
 						parse_error(parser, &bound,
 						            "duplicate universe bound on type parameter");
@@ -1892,10 +1914,12 @@ static struct statement *parse_match_statement(struct parser *parser)
 static struct statement *parse_block(struct parser *parser);
 
 /*
- * with-stmt ::= 'with' handler-list block
+ * with-stmt ::= 'with' with-item-list block
+ * with-item ::= identifier '=' identifier
+ *             | identifier '=' '&' '!'? lvalue
  *
- * A handler is always a plain binding name, never an expression, so the
- * `{` after the last pair can only open the block.
+ * Each item either supplies a handler for an effect or introduces a lexical
+ * regional borrow (`r = &x` or `m = &!x`).
  */
 static struct statement *parse_with_statement(struct parser *parser)
 {
@@ -1905,38 +1929,102 @@ static struct statement *parse_with_statement(struct parser *parser)
 	struct with_statement *w = &stmt->with_statement;
 
 	while (1) {
-		struct token effect;
-		if (!parser_next(parser, &effect) || effect.type != TOKEN_IDENT ||
-		    is_reserved_ident(effect.value)) {
-			parse_error(parser, &effect, "expected effect name after 'with'");
+		struct token lhs;
+		if (!parser_next(parser, &lhs) || lhs.type != TOKEN_IDENT ||
+		    is_reserved_ident(lhs.value)) {
+			parse_error(parser, &lhs, "expected effect or borrow name after 'with'");
 		}
 		struct token eq;
 		if (!parser_next(parser, &eq) || !token_is_op(&eq, "=")) {
-			parse_error(parser, &eq, "expected '=' after effect name");
+			parse_error(parser, &eq, "expected '=' after effect name or borrow name");
 		}
-		struct token binding;
-		if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
-		    is_reserved_ident(binding.value)) {
-			parse_error(parser, &binding, "expected handler binding name after '='");
-		}
-		char binding_name[MAX_IDENT_LEN] = "";
-		strncpy(binding_name, binding.value, MAX_IDENT_LEN - 1);
-		binding_name[MAX_IDENT_LEN - 1] = '\0';
-		if (w->nr_handlers >= MAX_EFFECTS) {
-			parse_error(parser, &effect, "too many effects in 'with' statement");
-		}
-		for (int i = 0; i < w->nr_handlers; i++) {
-			if (strcmp(w->handlers[i].effect, effect.value) == 0) {
-				parse_error(parser, &effect, "effect is named twice in 'with' statement");
+
+		struct token rhs_peek;
+		if (parser_peek(parser, &rhs_peek) && token_is_op(&rhs_peek, "&")) {
+			parser_next(parser, &rhs_peek);
+			if (is_builtin_region_name(lhs.value) || strcmp(lhs.value, "self") == 0) {
+				parse_error(parser, &lhs, "invalid borrow name in 'with' statement");
 			}
+			bool is_mut = false;
+			struct token maybe_bang;
+			if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
+				parser_next(parser, &maybe_bang);
+				is_mut = true;
+			}
+			struct token root;
+			if (!parser_next(parser, &root) || root.type != TOKEN_IDENT ||
+			    is_reserved_ident(root.value)) {
+				parse_error(parser, &root, "expected binding name after '&' in 'with' statement");
+			}
+			struct expression *target = expression__new();
+			target->type = EXPR_IDENT;
+			target->line = root.line;
+			target->column = root.column;
+			strncpy(target->ident_expression.name, root.value,
+			        sizeof(target->ident_expression.name) - 1);
+			target->ident_expression.name[sizeof(target->ident_expression.name) - 1] = '\0';
+
+			struct token dot_peek;
+			while (parser_peek(parser, &dot_peek) && token_is_op(&dot_peek, ".")) {
+				parser_next(parser, &dot_peek);
+				struct token field;
+				if (!parser_next(parser, &field) || field.type != TOKEN_IDENT ||
+				    is_reserved_ident(field.value)) {
+					parse_error(parser, &field, "expected field name after '.'");
+				}
+				struct expression *fa = expression__new();
+				fa->type = EXPR_FIELD_ACCESS;
+				fa->line = field.line;
+				fa->column = field.column;
+				fa->field_access_expression.object = target;
+				strncpy(fa->field_access_expression.field_name, field.value,
+				        sizeof(fa->field_access_expression.field_name) - 1);
+				fa->field_access_expression.field_name[sizeof(fa->field_access_expression.field_name) - 1] = '\0';
+				target = fa;
+			}
+
+			if (w->nr_borrows >= MAX_EFFECTS) {
+				parse_error(parser, &lhs, "too many borrows in 'with' statement");
+			}
+			for (int i = 0; i < w->nr_borrows; i++) {
+				if (strcmp(w->borrows[i].name, lhs.value) == 0) {
+					parse_error(parser, &lhs,
+					            "borrow name is named twice in 'with' statement");
+				}
+			}
+			struct borrow_binding *bb = &w->borrows[w->nr_borrows++];
+			strncpy(bb->name, lhs.value, MAX_IDENT_LEN - 1);
+			bb->name[MAX_IDENT_LEN - 1] = '\0';
+			bb->is_mut = is_mut;
+			bb->target = target;
+			bb->line = lhs.line;
+			bb->column = lhs.column;
+		} else {
+			struct token binding;
+			if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
+			    is_reserved_ident(binding.value)) {
+				parse_error(parser, &binding, "expected handler binding name after '='");
+			}
+			char binding_name[MAX_IDENT_LEN] = "";
+			strncpy(binding_name, binding.value, MAX_IDENT_LEN - 1);
+			binding_name[MAX_IDENT_LEN - 1] = '\0';
+			if (w->nr_handlers >= MAX_EFFECTS) {
+				parse_error(parser, &lhs, "too many effects in 'with' statement");
+			}
+			for (int i = 0; i < w->nr_handlers; i++) {
+				if (strcmp(w->handlers[i].effect, lhs.value) == 0) {
+					parse_error(parser, &lhs,
+					            "effect is named twice in 'with' statement");
+				}
+			}
+			struct handler_binding *h = &w->handlers[w->nr_handlers++];
+			strncpy(h->effect, lhs.value, MAX_IDENT_LEN - 1);
+			h->effect[MAX_IDENT_LEN - 1] = '\0';
+			strncpy(h->binding, binding_name, MAX_IDENT_LEN - 1);
+			h->binding[MAX_IDENT_LEN - 1] = '\0';
+			h->line = lhs.line;
+			h->column = lhs.column;
 		}
-		struct handler_binding *h = &w->handlers[w->nr_handlers++];
-		strncpy(h->effect, effect.value, MAX_IDENT_LEN - 1);
-		h->effect[MAX_IDENT_LEN - 1] = '\0';
-		strncpy(h->binding, binding_name, MAX_IDENT_LEN - 1);
-		h->binding[MAX_IDENT_LEN - 1] = '\0';
-		h->line = effect.line;
-		h->column = effect.column;
 
 		struct token sep;
 		if (!parser_peek(parser, &sep) || !token_is_op(&sep, ",")) {
@@ -2182,6 +2270,21 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 		func->params[func->nr_params].is_borrow = is_borrow;
 		func->params[func->nr_params].is_mut = is_mut;
 		func->params[func->nr_params].type = parse_type_annotation(parser);
+		func->params[func->nr_params].region[0] = '\0';
+		if (is_borrow) {
+			struct token maybe_in;
+			if (parser_peek(parser, &maybe_in) && token_is_ident(&maybe_in, "in")) {
+				parser_next(parser, &maybe_in);
+				struct token reg;
+				if (!parser_next(parser, &reg) || reg.type != TOKEN_IDENT ||
+				    is_reserved_ident(reg.value)) {
+					parse_error(parser, &reg, "expected region name after 'in'");
+				}
+				strncpy(func->params[func->nr_params].region, reg.value,
+				        sizeof(func->params[func->nr_params].region) - 1);
+				func->params[func->nr_params].region[sizeof(func->params[func->nr_params].region) - 1] = '\0';
+			}
+		}
 		func->nr_params++;
 
 		struct token sep;
@@ -2305,14 +2408,19 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	func->column = name.column;
 
 	struct token open_paren;
-	if (!parser_next(parser, &open_paren)) {
+	if (!parser_peek(parser, &open_paren)) {
 		parse_error(parser, NULL, "expected '('");
 	}
 	if (token_is_op(&open_paren, "<")) {
-		parse_error(parser, &open_paren,
-		            "a method declares no type parameters; it uses those of its type");
+		func->nr_type_params = parse_type_params(parser, func->type_params);
+		for (int i = 0; i < func->nr_type_params; i++) {
+			if (!func->type_params[i].is_region) {
+				parse_error(parser, &open_paren,
+				            "a method declares no type parameters; it uses those of its type");
+			}
+		}
 	}
-	if (!token_is_op(&open_paren, "(")) {
+	if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
 		parse_error(parser, &open_paren, "expected '('");
 	}
 
@@ -2326,12 +2434,8 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	if (token_is_op(&peek, "&")) {
 		parser_next(parser, &peek);
 
-		/* `&!self` is a mutable borrow. `&`, `!`, and `self` are three
-		 * separate tokens here — whitespace between them is technically
-		 * accepted (`& ! self` parses). That's harmless: this is the
-		 * only place in the grammar where `&` can appear in a method
-		 * header, and the `!` after `&` is unambiguous (logical-not
-		 * lives only in expression position). */
+		/* `&!self` is a mutable borrow; `&self in R` and `&!self in R`
+		 * bind the receiver's lexical region `R`. */
 		struct token maybe_bang;
 		if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
 			parser_next(parser, &maybe_bang);
@@ -2346,6 +2450,18 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 			parse_error(parser, &self_tok, expected_after);
 		}
 		func->has_self = true;
+
+		struct token maybe_in;
+		if (parser_peek(parser, &maybe_in) && token_is_ident(&maybe_in, "in")) {
+			parser_next(parser, &maybe_in);
+			struct token reg;
+			if (!parser_next(parser, &reg) || reg.type != TOKEN_IDENT ||
+			    is_reserved_ident(reg.value)) {
+				parse_error(parser, &reg, "expected region name after 'in'");
+			}
+			strncpy(func->self_region, reg.value, sizeof(func->self_region) - 1);
+			func->self_region[sizeof(func->self_region) - 1] = '\0';
+		}
 
 		struct token after;
 		if (!parser_next(parser, &after)) {
@@ -2408,7 +2524,8 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 	struct effect_decl *e = effect_decl__new();
 
 	struct token name;
-	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT || is_reserved_ident(name.value)) {
+	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT ||
+	    is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
 		parse_error(parser, &name, "expected effect name");
 	}
 	strncpy(e->name, name.value, MAX_IDENT_LEN - 1);
@@ -2516,7 +2633,8 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 	struct interface_decl *iface = interface_decl__new();
 
 	struct token name;
-	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT || is_reserved_ident(name.value)) {
+	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT ||
+	    is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
 		parse_error(parser, &name, "expected interface name");
 	}
 	strncpy(iface->name, name.value, MAX_IDENT_LEN - 1);
@@ -2774,7 +2892,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
 		parse_error(parser, &name, "expected struct name");
 	}
-	if (is_reserved_ident(name.value)) {
+	if (is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
 		parse_error(parser, &name, "invalid struct name");
 	}
 	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
@@ -2902,7 +3020,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
 		parse_error(parser, &name, "expected enum name");
 	}
-	if (is_reserved_ident(name.value)) {
+	if (is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
 		parse_error(parser, &name, "invalid enum name");
 	}
 	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);

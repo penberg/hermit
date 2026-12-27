@@ -12,6 +12,8 @@ export {
   Vec.get,
   Vec.set,
   Vec.clear,
+  Vec.as_slice,
+  Vec.as_mut_slice,
   Vec.free,
 }
 
@@ -122,6 +124,16 @@ struct Vec<T: Free, A: Allocator> : Linear {
 
   fn clear(&!self) {
     self.len = 0
+  }
+
+  fn as_slice<R: Region>(&self in R) -> Slice<T, R> {
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
+    return unsafe Slice.from_raw_parts(p, self.len)
+  }
+
+  fn as_mut_slice<R: Region>(&!self in R) -> MutSlice<T, R> {
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
+    return unsafe MutSlice.from_raw_parts(p, self.len)
   }
 
   fn free(v: Vec<T, A>) -> A {

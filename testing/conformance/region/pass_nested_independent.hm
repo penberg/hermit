@@ -1,0 +1,62 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: region nested pass
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct View<T: Free, R: Region> : Free {
+  val: T,
+
+  fn get(&self) -> T {
+    return self.val
+  }
+}
+
+struct Boxed : Linear {
+  val: i32,
+
+  fn view<R: Region>(&self in R) -> View<i32, R> {
+    return View { val: self.val }
+  }
+
+  fn close(b: Boxed) -> i32 {
+    match b {
+      Boxed { val } => { return val }
+    }
+  }
+}
+
+// Output region is H only; N can close and its owner can be freed immediately.
+fn pick_if_gt<H: Region, N: Region>(
+  hay: View<i32, H>,
+  needle: View<i32, N>
+) -> Option<View<i32, H>> {
+  if hay.get() > needle.get() {
+    return Option.Some { value: hay }
+  }
+  return Option.None
+}
+
+fn main() {
+  let hay = Boxed { val: 50 }
+  let needle = Boxed { val: 10 }
+
+  with h = &hay {
+    var chosen: Option<View<i32, h>> = Option.None
+    with p = &needle {
+      chosen = pick_if_gt(h.view(), p.view())
+    }
+    // `p` is dead; `needle` is unlocked and can be freed while `chosen` lives in `h`!
+    assert(Boxed.close(needle) == 10)
+
+    match chosen {
+      Some { value as v } => { assert(v.get() == 50) }
+      None                => { assert(false) }
+    }
+  }
+
+  assert(Boxed.close(hay) == 50)
+  print("region nested pass\n")
+}

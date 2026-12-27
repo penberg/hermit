@@ -1,0 +1,27 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type 'View<i32,r>', found 'View<i32,r>'
+// CHECK: exit=1
+
+struct View<T: Free, R: Region> : Free {
+  val: T,
+}
+
+struct Cell {
+  v: i32,
+
+  fn view<R: Region>(&self in R) -> View<i32, R> {
+    return View { val: self.v }
+  }
+}
+
+fn main() {
+  let a = Cell { v: 1 }
+  let b = Cell { v: 2 }
+  with r = &a {
+    var v: View<i32, r> = r.view()
+    with r = &b {
+      // Inner `r` shadows outer `r`; assigning inner View into outer `v` must fail!
+      v = r.view()
+    }
+  }
+}

@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: unknown region 'r'
+// CHECK: exit=1
+
+struct View<T: Free, R: Region> : Free {
+  val: T,
+}
+
+fn main() {
+  let x = 1
+  with r = &x {
+  }
+  let v: View<i32, r> = View { val: 1 }
+}

@@ -1,0 +1,60 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: region erasure pass
+
+struct View<T: Free, R: Region> : Free {
+  val: T,
+
+  fn get(&self) -> T {
+    return self.val
+  }
+}
+
+struct Pair<R: Region> {
+  a: View<i32, R>,
+  b: View<i32, R>,
+}
+
+struct Item : Linear {
+  x: i32,
+
+  fn view<R: Region>(&self in R) -> View<i32, R> {
+    return View { val: self.x }
+  }
+
+  fn close(i: Item) -> i32 {
+    match i {
+      Item { x } => { return x }
+    }
+  }
+}
+
+fn sum_pair<R: Region>(p: Pair<R>) -> i32 {
+  return p.a.get() + p.b.get()
+}
+
+fn main() {
+  let sp: Pair<Static> = Pair {
+    a: View { val: 1 },
+    b: View { val: 2 },
+  }
+  assert(sum_pair(sp) == 3)
+
+  let a = Item { x: 10 }
+  let b = Item { x: 20 }
+  // Nested `with` reusing the same name `r` stays sound and distinct.
+  with r = &a {
+    let va: View<i32, r> = r.view()
+    let pa: Pair<r> = Pair { a: va, b: va }
+    assert(sum_pair(pa) == 20)
+    with r = &b {
+      let vb: View<i32, r> = r.view()
+      let pb: Pair<r> = Pair { a: vb, b: vb }
+      assert(sum_pair(pb) == 40)
+    }
+    assert(va.get() == 10)
+  }
+
+  assert(Item.close(a) == 10)
+  assert(Item.close(b) == 20)
+  print("region erasure pass\n")
+}

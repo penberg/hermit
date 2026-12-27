@@ -1,0 +1,32 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type 'View<i32,Static>', found 'View<i32,r>'
+// CHECK: exit=1
+
+struct View<T: Free, R: Region> : Free {
+  val: T,
+}
+
+struct Cell : Linear {
+  v: i32,
+
+  fn view<R: Region>(&self in R) -> View<i32, R> {
+    return View { val: self.v }
+  }
+
+  fn close(c: Cell) -> i32 {
+    match c {
+      Cell { v } => { return v }
+    }
+  }
+}
+
+fn bad() -> View<i32, Static> {
+  let c = Cell { v: 1 }
+  with r = &c {
+    return r.view()
+  }
+}
+
+fn main() {
+  let _ = bad()
+}
