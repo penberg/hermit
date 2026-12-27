@@ -1686,6 +1686,7 @@ class FunctionVerifier:
 
         # 2. Havoc all variables mutated in the loop (except pure locals created inside).
         mutated = self._collect_mutated_roots(s["body"], env)
+        self._collect_mutated_in_expr(s["condition"], env, mutated)
         loop_env = dict(env)
         for name in sorted(mutated):
             if name in loop_env:
@@ -1700,12 +1701,17 @@ class FunctionVerifier:
             inv_smt, _, loop_pc = self.encode_expr(inv, loop_env, loop_pc, check_obligations=False)
             loop_pc = self.and_bool(loop_pc, inv_smt)
 
-        cond_s, _, loop_pc = self.encode_expr(s["condition"], loop_env, loop_pc, True, "bool")
+        # The condition may itself mutate state through `&!` calls: the body
+        # and the exit both start from the state after evaluating it.
+        cond_env = dict(loop_env)
+        cond_s, _, loop_pc = self.encode_expr(
+            s["condition"], cond_env, loop_pc, True, "bool", mutate_env=True
+        )
 
         # 4. Verify the loop body preserves invariants.
         linfo: dict[str, Any] = {"invariants": invs, "breaks": [], "depth": len(self.frames)}
         self.loop_stack.append(linfo)
-        body_env, body_pc = self.walk_block(s["body"], dict(loop_env), self.and_bool(loop_pc, cond_s))
+        body_env, body_pc = self.walk_block(s["body"], dict(cond_env), self.and_bool(loop_pc, cond_s))
         self.loop_stack.pop()
 
         if body_pc != "false":
@@ -1719,7 +1725,7 @@ class FunctionVerifier:
 
         # 5. Exit state: loop condition false, merged with any `break` states.
         exit_pc = self.and_bool(loop_pc, f"(not {cond_s})")
-        exit_env = dict(loop_env)
+        exit_env = dict(cond_env)
         for brk_pc, brk_env in linfo["breaks"]:
             exit_env, exit_pc = self._merge_envs(
                 brk_pc, brk_env, brk_pc, exit_env, exit_pc, set(env.keys())

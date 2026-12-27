@@ -551,6 +551,34 @@ fn h(e: E, x: i32) -> r: i32
         self.assertEqual(res["g"], "proved")
         self.assertEqual(res["h"], "failed")
 
+    def test_loop_condition_side_effects(self):
+        src = """
+struct Cnt { n: i32 }
+
+fn bump(c: &!Cnt) -> r: i32
+  requires c.n < 100
+  ensures c.n == old(c.n) + 1
+  ensures r == c.n
+{
+  c.n = c.n + 1
+  return c.n
+}
+
+fn f() -> r: i32
+  ensures r == %d
+{
+  var c = Cnt { n: 0 }
+  while bump(c) < 3
+    invariant c.n >= 0 && c.n < 3
+  {
+  }
+  return c.n
+}
+"""
+        self.assertEqual(self._statuses(src % 12345)["f"], "failed")
+        self.assertEqual(self._statuses(src % 0)["f"], "failed")
+        self.assertEqual(self._statuses(src % 3)["f"], "proved")
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"
