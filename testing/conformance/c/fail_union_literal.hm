@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot construct C union 'C.Mock_Event' with a struct literal; use 'C.Mock_Event.zeroed()'
+// CHECK: exit=1
+
+import C "sdl_mock.h"
+
+fn main() {
+  let ev = C.Mock_Event { type: 1 }
+}

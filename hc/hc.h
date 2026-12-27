@@ -1,6 +1,7 @@
 #ifndef HC_H
 #define HC_H
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -190,6 +191,10 @@ struct call_expression {
 	bool is_forget;
 	struct type_ref bitcast_from;
 	struct type_ref bitcast_to;
+	/* Set by the checker on imported C function/zeroed calls. */
+	bool is_c_call;
+	bool is_c_zeroed;
+	struct type_ref c_ret_type;
 };
 
 struct field_init {
@@ -213,6 +218,9 @@ struct enum_constructor_expression {
 struct field_access_expression {
 	struct expression *object;
 	char field_name[MAX_IDENT_LEN];
+	/* Set by the checker on C header constants and global variables (`C.NAME`). */
+	bool is_c_value;
+	struct type_ref c_value_type;
 };
 
 struct expression {
@@ -376,6 +384,86 @@ struct effect_ref {
 	int column;
 };
 
+/* ======================================================================== */
+/* C header imports (`import C "<header.h>"`)                               */
+/* ======================================================================== */
+
+struct c_header_import {
+	char header[MAX_IMPORT_LEN];
+	char dir[PATH_MAX];
+	char resolved[PATH_MAX];
+};
+
+enum c_const_kind {
+	C_CONST_INT,
+	C_CONST_FLOAT,
+	C_CONST_STR,
+};
+
+struct c_const_decl {
+	char name[MAX_IDENT_LEN];
+	enum c_const_kind kind;
+	struct type_ref type;
+};
+
+struct c_var_decl {
+	char name[MAX_IDENT_LEN];
+	struct type_ref type;
+};
+
+struct c_type_alias {
+	char name[MAX_IDENT_LEN];
+	struct type_ref target;
+};
+
+struct c_func_decl {
+	char name[MAX_IDENT_LEN];
+	int nr_params;
+	struct type_ref params[MAX_ARGS];
+	struct type_ref return_type;
+	bool is_variadic;
+	bool unsupported;
+};
+
+struct c_field_decl {
+	char name[MAX_IDENT_LEN];
+	struct type_ref type;
+};
+
+struct c_record_decl {
+	char name[MAX_IDENT_LEN];
+	char c_spelling[MAX_TYPE_NAME];
+	bool is_union;
+	bool is_opaque;
+	int nr_fields;
+	struct c_field_decl *fields;
+};
+
+struct c_env {
+	struct c_header_import *headers;
+	int nr_headers;
+	struct c_func_decl *funcs;
+	int nr_funcs;
+	struct c_record_decl *records;
+	int nr_records;
+	struct c_type_alias *aliases;
+	int nr_aliases;
+	struct c_const_decl *consts;
+	int nr_consts;
+	struct c_var_decl *vars;
+	int nr_vars;
+};
+
+struct c_env *c_env__load(const struct c_header_import *headers, int nr_headers,
+                          char *const *cflags, int nr_cflags);
+void c_env__delete(struct c_env *env);
+const struct c_func_decl *c_env__lookup_func(const struct c_env *env, const char *name);
+const struct c_record_decl *c_env__lookup_record(const struct c_env *env, const char *name);
+const struct c_type_alias *c_env__lookup_alias(const struct c_env *env, const char *name);
+const struct c_const_decl *c_env__lookup_const(const struct c_env *env, const char *name);
+const struct c_var_decl *c_env__lookup_var(const struct c_env *env, const char *name);
+void c_env__inspect(const struct c_env *env, const char *filter, FILE *out);
+
 struct function_decl {
 	char name[MAX_TYPE_NAME];
 	char path[256];
@@ -400,6 +488,8 @@ struct function_decl {
 	char self_type[MAX_TYPE_NAME];
 	/* Whether the module declaring this function imported `C`. */
 	bool import_c;
+	/* Imported C header declarations visible in this function's module, if any. */
+	struct c_env *c_env;
 	/* Whether the module declaring this function imported `unsafe`. */
 	bool import_unsafe;
 	/* Whether calling this function requires `unsafe` (and `import unsafe`). */
@@ -461,6 +551,13 @@ struct type_decl {
 	bool universe_explicit;
 	/* Whether the module declaring this type imported `unsafe`. */
 	bool import_unsafe;
+	/* Imported C header declarations visible in this type's module, if any. */
+	struct c_env *c_env;
+	/* Set on types imported from a C header via `import C "<header>"`. */
+	bool is_c_type;
+	bool is_c_union;
+	bool is_c_opaque;
+	char c_spelling[MAX_TYPE_NAME];
 	/* Whether referencing this type requires `import unsafe` (prelude/unsafe.hm). */
 	bool requires_import_unsafe;
 	/* Whether this type is exported by its defining module. */
@@ -515,6 +612,7 @@ struct effect_decl {
 	int column;
 	/* Whether the module declaring this effect imported `unsafe`. */
 	bool import_unsafe;
+	struct c_env *c_env;
 	/* Whether this effect is exported by its defining module. */
 	bool exported;
 	int nr_operations;
@@ -536,6 +634,7 @@ struct interface_decl {
 	int column;
 	/* Whether the module declaring this interface imported `unsafe`. */
 	bool import_unsafe;
+	struct c_env *c_env;
 	/* Whether this interface is exported by its defining module. */
 	bool exported;
 	int nr_methods;
@@ -607,6 +706,11 @@ struct module {
 	char path[256];
 	bool import_c;
 	bool import_unsafe;
+	struct c_header_import *c_headers;
+	int nr_c_headers;
+	struct c_env *c_env;
+	struct c_env **c_envs;
+	int nr_c_envs;
 	bool has_export;
 	struct export_item *exports;
 	int nr_exports;
@@ -630,6 +734,8 @@ struct module *module__new(void);
 void module__delete(struct module *mod);
 void module__add_function(struct module *mod, struct function_decl *func);
 void module__add_import(struct module *mod, const char *name);
+void module__add_c_header(struct module *mod, const char *header, const char *dir);
+void module__add_c_env(struct module *mod, struct c_env *env);
 void module__add_export(struct module *mod, const char *name, const char *member,
                         int line, int column);
 void module__add_type(struct module *mod, struct type_decl *t);

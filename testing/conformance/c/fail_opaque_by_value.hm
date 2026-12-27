@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: opaque C type 'C.Mock_Window' cannot be used as a parameter type
+// CHECK: exit=1
+
+import C "sdl_mock.h"
+
+fn bad(w: C.Mock_Window) {
+}
+
+fn main() {
+}

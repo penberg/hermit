@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: unknown C operation 'strlen'
+// CHECK: exit=1
+
+import C
+import unsafe
+
+fn main() {
+  let n = unsafe C.strlen("abc")
+  assert(n == 3)
+}

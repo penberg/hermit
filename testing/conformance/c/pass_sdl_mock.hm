@@ -1,0 +1,119 @@
+// RUN: %hc %s %S/sdl_mock.c -o %t && %t
+// CHECK: sdl mock pass
+
+import C "sdl_mock.h"
+import std.alloc
+import std.vec
+import unsafe
+
+struct Window : Linear {
+  raw: Ptr<C.Mock_Window>,
+
+  fn create(title: C.Str, w: i32, h: i32) -> Window {
+    let raw = unsafe C.Mock_CreateWindow(
+      title,
+      C.MOCK_WINDOWPOS_CENTERED as C.Int,
+      C.MOCK_WINDOWPOS_CENTERED as C.Int,
+      w as C.Int,
+      h as C.Int,
+      C.MOCK_WINDOW_SHOWN
+    )
+    assert(!raw.is_null())
+    return Window { raw: raw }
+  }
+
+  fn create_texture(&self, w: i32, h: i32) -> Texture {
+    let raw = unsafe C.Mock_CreateTexture(self.raw, w as C.Int, h as C.Int)
+    assert(!raw.is_null())
+    return Texture { raw: raw }
+  }
+
+  fn destroy(w: Window) {
+    match w {
+      Window { raw } => { unsafe C.Mock_DestroyWindow(raw) }
+    }
+  }
+}
+
+struct Texture : Linear {
+  raw: Ptr<C.Mock_Texture>,
+
+  fn upload(&!self, pixels: ConstRawPtr, pitch: i32) {
+    let rc = unsafe C.Mock_UpdateTexture(self.raw, ConstPtr.null(), pixels, pitch as C.Int)
+    assert(rc == 0)
+  }
+
+  fn upload_rect(&!self, rect: &C.Mock_Rect, pixels: ConstRawPtr, pitch: i32) {
+    let rc = unsafe C.Mock_UpdateTexture(self.raw, ConstPtr.of(rect), pixels, pitch as C.Int)
+    assert(rc == 0)
+  }
+
+  fn pixel(&self, idx: i32) -> u32 {
+    return unsafe C.Mock_ReadPixel(self.raw, idx as C.Int)
+  }
+
+  fn destroy(t: Texture) {
+    match t {
+      Texture { raw } => { unsafe C.Mock_DestroyTexture(raw) }
+    }
+  }
+}
+
+fn main() {
+  assert(unsafe C.Mock_Init(C.MOCK_INIT_VIDEO | C.MOCK_INIT_AUDIO) == 0)
+  assert(unsafe C.Mock_IsInitialized() == true)
+  let err: C.Str = unsafe C.Mock_GetError()
+  assert(!err.is_null())
+  let hint: C.Str = C.MOCK_HINT_RENDER
+  assert(!hint.is_null())
+
+  let win = Window.create("Hermit Doom", 320, 200)
+  var tex = win.create_texture(4, 2)
+
+  // Framebuffer in a Vec<u32, SystemAllocator>, blitted with zero copies.
+  var fb: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var i: u32 = 0
+  while i < 8 {
+    assert(fb.push(0xFF000000 | i))
+    i = i + 1
+  }
+  tex.upload(fb.as_const_ptr().to_raw(), 16)
+  assert(tex.pixel(0) == 0xFF000000)
+  assert(tex.pixel(7) == 0xFF000007)
+
+  let r = C.Mock_Rect { x: 0, y: 0, w: 2, h: 2 }
+  fb.set(0, 0xDEADBEEF)
+  tex.upload_rect(r, fb.as_const_ptr().to_raw(), 16)
+  assert(tex.pixel(0) == 0xDEADBEEF)
+
+  // Poll events through a stack-allocated C union.
+  var ev = C.Mock_Event.zeroed()
+  var saw_escape = false
+  var saw_quit = false
+  while unsafe C.Mock_PollEvent(Ptr.of(ev)) != 0 {
+    if ev.type == C.MOCK_KEYDOWN {
+      if ev.key.keysym.scancode == C.MOCK_SCANCODE_ESCAPE && ev.key.keysym.sym == 27 {
+        saw_escape = true
+      }
+    } else if ev.type == C.MOCK_QUIT {
+      saw_quit = true
+    }
+  }
+  assert(saw_escape)
+  assert(saw_quit)
+
+  // Audio push-mode setup with NULL callback in a zeroed C struct.
+  var spec = C.Mock_AudioSpec.zeroed()
+  spec.freq = 44100
+  spec.format = 0x8010
+  spec.channels = 2
+  spec.callback = RawPtr.null()
+  assert(unsafe C.Mock_OpenAudio(ConstPtr.of(spec)) == 1)
+
+  Vec.free(fb)
+  Texture.destroy(tex)
+  Window.destroy(win)
+  unsafe C.Mock_Quit()
+  assert(unsafe C.Mock_IsInitialized() == false)
+  print("sdl mock pass\n")
+}

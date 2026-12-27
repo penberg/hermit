@@ -32,6 +32,7 @@ enum compile_mode {
 	MODE_EMIT_C,
 	MODE_DUMP_IR,
 	MODE_CHECK,
+	MODE_INSPECT_C,
 };
 
 struct string_list {
@@ -211,7 +212,8 @@ static void resolve_module_exports(struct module *mod)
 }
 
 static struct module *parse_module_file(const char *path, bool is_prelude,
-                                        bool is_unsafe_prelude)
+                                        bool is_unsafe_prelude,
+                                        const struct string_list *cflags)
 {
 	struct stream *stream = stream__open(path);
 	if (!stream) {
@@ -228,11 +230,24 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		mod->import_unsafe = true;
 	}
 
+	if (mod->nr_c_headers > 0) {
+		char path_copy[PATH_MAX];
+		snprintf(path_copy, sizeof(path_copy), "%s", path);
+		const char *mod_dir = dirname(path_copy);
+		for (int i = 0; i < mod->nr_c_headers; i++) {
+			snprintf(mod->c_headers[i].dir, sizeof(mod->c_headers[i].dir), "%s", mod_dir);
+		}
+		mod->c_env = c_env__load(mod->c_headers, mod->nr_c_headers,
+		                         cflags ? cflags->items : NULL,
+		                         cflags ? cflags->nr_items : 0);
+	}
+
 	for (int i = 0; i < mod->nr_functions; i++) {
 		strncpy(mod->functions[i]->path, mod->path,
 		        sizeof(mod->functions[i]->path) - 1);
 		mod->functions[i]->path[sizeof(mod->functions[i]->path) - 1] = '\0';
 		mod->functions[i]->import_c = mod->import_c;
+		mod->functions[i]->c_env = mod->c_env;
 		mod->functions[i]->import_unsafe = mod->import_unsafe;
 		mod->functions[i]->requires_import_unsafe = is_unsafe_prelude;
 	}
@@ -241,12 +256,14 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		strncpy(t->path, mod->path, sizeof(t->path) - 1);
 		t->path[sizeof(t->path) - 1] = '\0';
 		t->import_unsafe = mod->import_unsafe;
+		t->c_env = mod->c_env;
 		t->requires_import_unsafe = is_unsafe_prelude;
 		for (int j = 0; j < t->nr_methods; j++) {
 			strncpy(t->methods[j]->path, mod->path,
 			        sizeof(t->methods[j]->path) - 1);
 			t->methods[j]->path[sizeof(t->methods[j]->path) - 1] = '\0';
 			t->methods[j]->import_c = mod->import_c;
+			t->methods[j]->c_env = mod->c_env;
 			t->methods[j]->import_unsafe = mod->import_unsafe;
 		}
 	}
@@ -256,12 +273,14 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		strncpy(e->path, mod->path, sizeof(e->path) - 1);
 		e->path[sizeof(e->path) - 1] = '\0';
 		e->import_unsafe = mod->import_unsafe;
+		e->c_env = mod->c_env;
 	}
 	for (int i = 0; i < mod->nr_interfaces; i++) {
 		struct interface_decl *iface = mod->interfaces[i];
 		strncpy(iface->path, mod->path, sizeof(iface->path) - 1);
 		iface->path[sizeof(iface->path) - 1] = '\0';
 		iface->import_unsafe = mod->import_unsafe;
+		iface->c_env = mod->c_env;
 	}
 	for (int i = 0; i < mod->nr_consts; i++) {
 		struct const_decl *cd = mod->consts[i];
@@ -425,6 +444,7 @@ static void move_module_decls(struct module *dst, struct module *src)
 static void load_module_recursive(const char *path,
                                   bool is_prelude,
                                   bool is_unsafe_prelude,
+                                  const struct string_list *cflags,
                                   struct module *amalgamated,
                                   struct string_list *loaded,
                                   struct string_list *loading)
@@ -443,15 +463,33 @@ static void load_module_recursive(const char *path,
 
 	string_list_push(loading, resolved_path);
 
-	struct module *mod = parse_module_file(resolved_path, is_prelude, is_unsafe_prelude);
+	struct module *mod = parse_module_file(resolved_path, is_prelude, is_unsafe_prelude, cflags);
 	amalgamated->import_c = amalgamated->import_c || mod->import_c;
+	if (mod->c_env) {
+		module__add_c_env(amalgamated, mod->c_env);
+		for (int i = 0; i < mod->c_env->nr_headers; i++) {
+			const struct c_header_import *h = &mod->c_env->headers[i];
+			module__add_c_header(amalgamated, h->header, h->dir);
+			if (h->resolved[0]) {
+				for (int j = 0; j < amalgamated->nr_c_headers; j++) {
+					if (strcmp(amalgamated->c_headers[j].header, h->header) == 0 &&
+					    strcmp(amalgamated->c_headers[j].dir, h->dir) == 0) {
+						snprintf(amalgamated->c_headers[j].resolved,
+						         sizeof(amalgamated->c_headers[j].resolved),
+						         "%s", h->resolved);
+					}
+				}
+			}
+		}
+		mod->c_env = NULL;
+	}
 
 	for (int i = 0; i < mod->nr_imports; i++) {
 		char import_path[PATH_MAX];
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
 		}
-		load_module_recursive(import_path, false, false, amalgamated, loaded, loading);
+		load_module_recursive(import_path, false, false, cflags, amalgamated, loaded, loading);
 	}
 
 	move_module_decls(amalgamated, mod);
@@ -639,6 +677,8 @@ int main(int argc, char *argv[])
 	enum compile_mode mode = MODE_BUILD;
 	const char *input_file = NULL;
 	const char *output_path = NULL;
+	const char *inspect_header = NULL;
+	const char *inspect_filter = NULL;
 	struct string_list cflags = {0};
 	struct string_list ldflags = {0};
 	struct string_list extra_inputs = {0};
@@ -654,6 +694,21 @@ int main(int argc, char *argv[])
 		}
 		if (strcmp(argv[i], "--check") == 0) {
 			mode = MODE_CHECK;
+			continue;
+		}
+		if (strcmp(argv[i], "--inspect-c") == 0) {
+			if (i + 1 >= argc) {
+				error("missing header name after --inspect-c");
+			}
+			mode = MODE_INSPECT_C;
+			inspect_header = argv[++i];
+			continue;
+		}
+		if (strcmp(argv[i], "--filter") == 0) {
+			if (i + 1 >= argc) {
+				error("missing filter string after --filter");
+			}
+			inspect_filter = argv[++i];
 			continue;
 		}
 		if (strcmp(argv[i], "-o") == 0) {
@@ -733,6 +788,21 @@ int main(int argc, char *argv[])
 		input_file = argv[i];
 	}
 
+	if (mode == MODE_INSPECT_C) {
+		struct c_header_import h = {0};
+		snprintf(h.header, sizeof(h.header), "%s", inspect_header);
+		if (!getcwd(h.dir, sizeof(h.dir))) {
+			h.dir[0] = '\0';
+		}
+		struct c_env *env = c_env__load(&h, 1, cflags.items, cflags.nr_items);
+		c_env__inspect(env, inspect_filter, stdout);
+		c_env__delete(env);
+		string_list_delete(&cflags);
+		string_list_delete(&ldflags);
+		string_list_delete(&extra_inputs);
+		return 0;
+	}
+
 	if (!input_file) {
 		error("no input file");
 	}
@@ -774,10 +844,10 @@ int main(int argc, char *argv[])
 		}
 		load_module_recursive(prelude_path, true,
 		                      strcmp(prelude_modules[i], "unsafe") == 0,
-		                      mod, &loaded, &loading);
+		                      &cflags, mod, &loaded, &loading);
 	}
 
-	load_module_recursive(input_file, false, false, mod, &loaded, &loading);
+	load_module_recursive(input_file, false, false, &cflags, mod, &loaded, &loading);
 	strncpy(mod->path, entry_path, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 
@@ -803,7 +873,6 @@ int main(int argc, char *argv[])
 		string_list_delete(&extra_inputs);
 		return 0;
 	}
-
 	strncpy(mod->path, input_file, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 	check_module(mod);

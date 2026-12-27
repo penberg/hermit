@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: accessing field 'type' of C union 'C.Mock_Event' requires 'import unsafe'
+// CHECK: exit=1
+
+import C "sdl_mock.h"
+
+fn main() {
+  let ev = C.Mock_Event.zeroed()
+  let t = ev.type
+  assert(t == 0)
+}

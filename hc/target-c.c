@@ -105,6 +105,8 @@ static struct symbol *ctx__lookup(struct emit_ctx *ctx, const char *name)
 	return NULL;
 }
 
+static struct module *current_emit_mod;
+
 static struct type_decl *module__lookup_type(struct module *mod, const char *name)
 {
 	for (int i = 0; i < mod->nr_types; i++) {
@@ -241,6 +243,12 @@ static const char *primitive_type_c_name(enum primitive_type type)
 static const char *type_ref_c_name(const struct type_ref *type)
 {
 	if (type->primitive == TYPE_STRUCT) {
+		struct type_decl *td = current_emit_mod
+		                           ? module__lookup_type(current_emit_mod, type->struct_name)
+		                           : NULL;
+		if (td && td->is_c_type) {
+			return td->c_spelling;
+		}
 		static char bufs[4][MAX_TYPE_NAME + 8];
 		static int idx = 0;
 		char *buf = bufs[idx++ & 3];
@@ -434,6 +442,9 @@ static struct type_decl *module__find_ptr_type(struct module *mod, const char *i
 
 static struct type_ref infer_method_call_return(struct expression *call_expr, struct emit_ctx *ctx)
 {
+	if (call_expr->call_expression.is_c_call || call_expr->call_expression.is_c_zeroed) {
+		return call_expr->call_expression.c_ret_type;
+	}
 	struct expression *callee = call_expr->call_expression.callee;
 	struct expression *recv = callee->field_access_expression.object;
 	const char *method_name = callee->field_access_expression.field_name;
@@ -556,11 +567,21 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		         expr->struct_literal_expression.type_name);
 		return out;
 	case EXPR_ENUM_CONSTRUCTOR:
+		if (strcmp(expr->enum_constructor_expression.enum_name, "C") == 0 &&
+		    !ctx__lookup(ctx, "C")) {
+			out.primitive = TYPE_STRUCT;
+			snprintf(out.struct_name, sizeof(out.struct_name), "C.%s",
+			         expr->enum_constructor_expression.variant_name);
+			return out;
+		}
 		out.primitive = TYPE_STRUCT;
 		snprintf(out.struct_name, sizeof(out.struct_name), "%s",
 		         expr->enum_constructor_expression.enum_name);
 		return out;
 	case EXPR_FIELD_ACCESS: {
+		if (expr->field_access_expression.is_c_value) {
+			return expr->field_access_expression.c_value_type;
+		}
 		struct expression *obj = expr->field_access_expression.object;
 		if (obj->type == EXPR_IDENT && !ctx__lookup(ctx, obj->ident_expression.name)) {
 			struct type_decl *e = module__lookup_enum(ctx->mod, obj->ident_expression.name);
@@ -896,6 +917,22 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	struct expression *callee = expr->call_expression.callee;
 	struct expression *recv = callee->field_access_expression.object;
 	const char *method_name = callee->field_access_expression.field_name;
+
+	if (expr->call_expression.is_c_zeroed) {
+		fprintf(out, "((%s){0})", type_ref_c_name(&expr->call_expression.c_ret_type));
+		return;
+	}
+	if (expr->call_expression.is_c_call) {
+		fprintf(out, "%s(", method_name);
+		for (int i = 0; i < expr->call_expression.argc; i++) {
+			if (i > 0) {
+				fprintf(out, ", ");
+			}
+			emit_expression(expr->call_expression.args[i], ctx, out);
+		}
+		fprintf(out, ")");
+		return;
+	}
 
 	if (recv->type == EXPR_FIELD_ACCESS &&
 	    recv->field_access_expression.object->type == EXPR_IDENT &&
@@ -1275,6 +1312,29 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 	case EXPR_ENUM_CONSTRUCTOR: {
 		const char *enum_name = expr->enum_constructor_expression.enum_name;
 		const char *variant_name = expr->enum_constructor_expression.variant_name;
+		if (strcmp(enum_name, "C") == 0 && !ctx__lookup(ctx, "C")) {
+			char cname[MAX_TYPE_NAME];
+			snprintf(cname, sizeof(cname), "C.%s", variant_name);
+			struct type_decl *ct = module__lookup_type(ctx->mod, cname);
+			if (!ct || !ct->is_c_type) {
+				error("unknown C struct '%s' in literal", cname);
+			}
+			if (expr->enum_constructor_expression.nr_fields == 0) {
+				fprintf(out, "((%s){0})", ct->c_spelling);
+				break;
+			}
+			fprintf(out, "((%s){", ct->c_spelling);
+			for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+				struct field_init *f = &expr->enum_constructor_expression.fields[i];
+				fprintf(out, ".%s = ", f->name);
+				emit_expression(f->value, ctx, out);
+				if (i < expr->enum_constructor_expression.nr_fields - 1) {
+					fprintf(out, ", ");
+				}
+			}
+			fprintf(out, "})");
+			break;
+		}
 		if (ctx__lookup(ctx, enum_name)) {
 			error("local '%s' shadows enum type", enum_name);
 		}
@@ -1303,6 +1363,10 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		break;
 	}
 	case EXPR_FIELD_ACCESS: {
+		if (expr->field_access_expression.is_c_value) {
+			fprintf(out, "(%s)", expr->field_access_expression.field_name);
+			break;
+		}
 		struct expression *obj = expr->field_access_expression.object;
 		if (obj->type == EXPR_IDENT) {
 			const char *name = obj->ident_expression.name;
@@ -1387,9 +1451,12 @@ static void emit_struct_match(struct statement *stmt, struct type_decl *s,
 	}
 	if (subject_is_pointer) {
 		struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
-		fprintf(out, "const hm__%s *__hc_match = %s;\n", s->name, sym->c_name);
+		fprintf(out, "const %s *__hc_match = %s;\n",
+		        s->is_c_type ? s->c_spelling : type_ref_c_name(&sym->type), sym->c_name);
 	} else {
-		fprintf(out, "hm__%s __hc_match = ", s->name);
+		struct type_ref st = { .primitive = TYPE_STRUCT };
+		snprintf(st.struct_name, sizeof(st.struct_name), "%s", s->name);
+		fprintf(out, "%s __hc_match = ", type_ref_c_name(&st));
 		emit_expression(subject, ctx, out);
 		fprintf(out, ";\n");
 	}
@@ -2007,7 +2074,7 @@ static void emit_function(struct function_decl *func, struct module *mod,
 	} else if (ctx.is_main || func->return_type.primitive != TYPE_STRUCT) {
 		fprintf(out, "\treturn 0;\n");
 	} else {
-		fprintf(out, "\treturn (hm__%s){0};\n", func->return_type.struct_name);
+		fprintf(out, "\treturn (%s){0};\n", type_ref_c_name(&func->return_type));
 	}
 	fprintf(out, "}\n\n");
 }
@@ -2182,15 +2249,51 @@ static void emit_const_decl(const struct const_decl *cd, FILE *out)
 	fprintf(out, ";\n");
 }
 
+static bool method_skipped_for_opaque_ptr(struct type_decl *owner, struct function_decl *m,
+                                          struct module *mod)
+{
+	if (!owner || !m || !m->intrinsic[0]) {
+		return false;
+	}
+	if (strcmp(owner->intrinsic, "ptr") != 0 && strcmp(owner->intrinsic, "constptr") != 0) {
+		return false;
+	}
+	if (owner->nr_type_args < 1 || owner->type_args[0].primitive != TYPE_STRUCT) {
+		return false;
+	}
+	struct type_decl *elem = module__lookup_type(mod, owner->type_args[0].struct_name);
+	if (!elem || !elem->is_c_opaque) {
+		return false;
+	}
+	return strcmp(m->intrinsic, "ptr_elem_size") == 0 ||
+	       strcmp(m->intrinsic, "ptr_elem_align") == 0 ||
+	       strcmp(m->intrinsic, "ptr_read") == 0 ||
+	       strcmp(m->intrinsic, "ptr_write") == 0 ||
+	       strcmp(m->intrinsic, "constptr_elem_size") == 0 ||
+	       strcmp(m->intrinsic, "constptr_elem_align") == 0 ||
+	       strcmp(m->intrinsic, "constptr_read") == 0;
+}
+
 void emit_module(struct module *mod, FILE *out)
 {
+	current_emit_mod = mod;
 	fprintf(out, "#include <stdio.h>\n");
 	fprintf(out, "#include <stdlib.h>\n");
 	fprintf(out, "#include <stdbool.h>\n");
 	fprintf(out, "#include <stdint.h>\n");
 	fprintf(out, "#include <stddef.h>\n");
-	fprintf(out, "#include <string.h>\n\n");
-	fprintf(out, "typedef const char *hm__c_str;\n\n");
+	fprintf(out, "#include <string.h>\n");
+	for (int i = 0; i < mod->nr_c_headers; i++) {
+		const struct c_header_import *h = &mod->c_headers[i];
+		if (h->header[0] == '<') {
+			fprintf(out, "#include %s\n", h->header);
+		} else if (h->resolved[0]) {
+			fprintf(out, "#include \"%s\"\n", h->resolved);
+		} else {
+			fprintf(out, "#include \"%s\"\n", h->header);
+		}
+	}
+	fprintf(out, "\ntypedef const char *hm__c_str;\n\n");
 	fprintf(out, "static void hermit_assert(int cond)\n");
 	fprintf(out, "{\n");
 	fprintf(out, "\tif (!cond) {\n");
@@ -2204,7 +2307,9 @@ void emit_module(struct module *mod, FILE *out)
 	bool *emitted_fwd = mod->nr_types > 0 ? calloc(mod->nr_types, sizeof(bool)) : NULL;
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
-		if (strcmp(t->intrinsic, "rawptr") == 0) {
+		if (t->is_c_type) {
+			emitted_fwd[i] = true;
+		} else if (strcmp(t->intrinsic, "rawptr") == 0) {
 			fprintf(out, "typedef void *hm__%s;\n", t->name);
 			emitted_fwd[i] = true;
 		} else if (strcmp(t->intrinsic, "constrawptr") == 0) {
@@ -2255,7 +2360,7 @@ void emit_module(struct module *mod, FILE *out)
 
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
-		if (t->intrinsic[0]) {
+		if (t->intrinsic[0] || t->is_c_type) {
 			continue;
 		}
 		if (t->kind == TYPE_KIND_ENUM) {
@@ -2293,6 +2398,9 @@ void emit_module(struct module *mod, FILE *out)
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		for (int j = 0; j < t->nr_methods; j++) {
+			if (method_skipped_for_opaque_ptr(t, t->methods[j], mod)) {
+				continue;
+			}
 			emit_function_signature(t->methods[j], mod, out);
 			fprintf(out, ";\n");
 		}
@@ -2337,6 +2445,9 @@ void emit_module(struct module *mod, FILE *out)
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		for (int j = 0; j < t->nr_methods; j++) {
+			if (method_skipped_for_opaque_ptr(t, t->methods[j], mod)) {
+				continue;
+			}
 			emit_function(t->methods[j], mod, &bitcasts, out);
 		}
 	}
@@ -2344,4 +2455,5 @@ void emit_module(struct module *mod, FILE *out)
 	for (int i = 0; i < mod->nr_functions; i++) {
 		emit_function(mod->functions[i], mod, &bitcasts, out);
 	}
+	current_emit_mod = NULL;
 }
