@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: field 'n' of struct 'Counter' is private to its defining module
+// CHECK: exit=1
+
+import lib
+
+fn main() {
+  let c = Counter.new(1)
+  assert(c.n == 1)
+}

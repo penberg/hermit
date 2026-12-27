@@ -213,6 +213,101 @@ static bool integer_type_range(enum primitive_type primitive,
 static struct type_ref struct_type_ref(const char *name);
 static struct type_decl *instantiate_type(struct checker *c, const char *name);
 static struct function_decl *instantiate_function(struct checker *c, const char *name);
+static struct type_decl *lookup_type(struct checker *c, const char *name);
+
+static bool same_module(const char *a, const char *b)
+{
+	if (!a || !a[0] || !b || !b[0]) {
+		return true;
+	}
+	return strcmp(a, b) == 0;
+}
+
+static bool struct_has_private_fields(const struct type_decl *t)
+{
+	return t && t->kind == TYPE_KIND_STRUCT && t->nr_methods > 0;
+}
+
+static void check_type_visible(struct checker *c, const struct type_decl *t,
+                               int line, int column)
+{
+	if (c->in_instance || !t || t->is_param || t->scope) {
+		return;
+	}
+	if (!same_module(c->path, t->path) && !t->exported) {
+		check_error(c, line, column,
+		            "type '%s' is not exported from its defining module",
+		            t->generic ? t->generic->name : t->name);
+	}
+	for (int i = 0; i < t->nr_type_args; i++) {
+		if (t->type_args[i].primitive == TYPE_STRUCT) {
+			struct type_decl *arg = lookup_type(c, t->type_args[i].struct_name);
+			check_type_visible(c, arg, line, column);
+		}
+	}
+}
+
+static void check_function_visible(struct checker *c, const struct function_decl *f,
+                                   int line, int column)
+{
+	if (c->in_instance || !f || f->scope) {
+		return;
+	}
+	if (!same_module(c->path, f->path) && !f->exported) {
+		check_error(c, line, column,
+		            "function '%s' is not exported from its defining module", f->name);
+	}
+}
+
+static void check_method_visible(struct checker *c, const struct type_decl *t,
+                                 const struct function_decl *m, int line, int column)
+{
+	if (c->in_instance || !t || !m || t->is_param || t->scope) {
+		return;
+	}
+	if (!same_module(c->path, t->path) && !m->exported) {
+		check_error(c, line, column,
+		            "method '%s.%s' is not exported from its defining module",
+		            t->generic ? t->generic->name : t->name, m->name);
+	}
+}
+
+static void check_effect_visible(struct checker *c, const struct effect_decl *e,
+                                 int line, int column)
+{
+	if (c->in_instance || !e) {
+		return;
+	}
+	if (!same_module(c->path, e->path) && !e->exported) {
+		check_error(c, line, column,
+		            "effect '%s' is not exported from its defining module", e->name);
+	}
+}
+
+static void check_interface_visible(struct checker *c, const struct interface_decl *iface,
+                                    int line, int column)
+{
+	if (c->in_instance || !iface) {
+		return;
+	}
+	if (!same_module(c->path, iface->path) && !iface->exported) {
+		check_error(c, line, column,
+		            "interface '%s' is not exported from its defining module", iface->name);
+	}
+}
+
+static void check_field_visible(struct checker *c, const struct type_decl *t,
+                                const char *field_name, int line, int column)
+{
+	if (c->in_instance || !t || t->is_param || t->scope) {
+		return;
+	}
+	if (struct_has_private_fields(t) && !same_module(c->path, t->path)) {
+		check_error(c, line, column,
+		            "field '%s' of struct '%s' is private to its defining module",
+		            field_name, t->generic ? t->generic->name : t->name);
+	}
+}
 
 /*
  * A type parameter, and an instantiation that mentions one, belong to the
@@ -318,10 +413,17 @@ static void check_interface_bounds(struct checker *c, const char *arg_name,
 		char missing[512] = "";
 		for (int j = 0; j < iface->nr_methods; j++) {
 			struct function_decl *im = iface->methods[j];
-			if (!type_decl__interface_method(arg_decl, im)) {
+			struct function_decl *m = type_decl__interface_method(arg_decl, im);
+			if (!m) {
 				size_t len = strlen(missing);
 				snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
 				         len ? ", " : "", im->name);
+			} else if (!c->in_instance && !same_module(c->path, arg_decl->path) && !m->exported) {
+				check_error(c, c->line, c->column,
+				            "type argument '%s' does not implement interface '%s' (required by type parameter '%s' of '%s'): method '%s.%s' is not exported from its defining module",
+				            arg_name, iface->name, param->name, base,
+				            arg_decl->generic ? arg_decl->generic->name : arg_decl->name,
+				            m->name);
 			}
 		}
 		if (missing[0]) {
@@ -374,6 +476,7 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 				            "generic type '%s' needs type arguments, as in '%s<...>'",
 				            d->name, d->name);
 			}
+			check_type_visible(c, d, c->line, c->column);
 			u = d->universe;
 			if (d->scope) {
 				*abstract = true;
@@ -415,6 +518,7 @@ static struct type_decl *instantiate_type(struct checker *c, const char *name)
 		check_error(c, c->line, c->column, "type '%s' is not generic and takes no type arguments",
 		            base);
 	}
+	check_type_visible(c, g, c->line, c->column);
 
 	struct type_ref args[MAX_TYPE_PARAMS];
 	bool abstract;
@@ -428,6 +532,7 @@ static struct type_decl *instantiate_type(struct checker *c, const char *name)
 	t->column = g->column;
 	t->kind = g->kind;
 	t->generic = g;
+	t->exported = g->exported;
 	snprintf(t->intrinsic, sizeof(t->intrinsic), "%s", g->intrinsic);
 	t->nr_type_args = g->nr_type_params;
 	for (int i = 0; i < g->nr_type_params; i++) {
@@ -456,8 +561,13 @@ static struct type_decl *instantiate_type(struct checker *c, const char *name)
 		t->methods[t->nr_methods++] = function_decl__instantiate(
 			g->methods[j], g->type_params, args, g->nr_type_params, !abstract);
 	}
-	/* Looking at each field also instantiates the types it names. */
+	/* Looking at each field also instantiates the types it names.
+	 * Visibility of both `g`'s own fields and the caller's type arguments
+	 * is checked in their respective modules, so skip visibility checks here. */
+	bool saved_in_instance = c->in_instance;
+	c->in_instance = true;
 	enum universe strictest = strictest_field_universe(c, t);
+	c->in_instance = saved_in_instance;
 	if (!t->universe_explicit) {
 		t->universe = strictest;
 	}
@@ -1529,6 +1639,11 @@ static struct type_ref check_method_receiver(struct checker *c, struct expressio
 				            "a value of type parameter '%s' has no fields",
 				            obj_type.struct_name);
 			}
+			if (obj_type.primitive == TYPE_STRUCT) {
+				struct type_decl *ot = lookup_type(c, obj_type.struct_name);
+				check_field_visible(c, ot, recv->field_access_expression.field_name,
+				                    recv->line, recv->column);
+			}
 			struct field_decl *fd = lookup_struct_field(
 				c, &obj_type, recv->field_access_expression.field_name);
 			return fd ? fd->type : free_type();
@@ -1682,6 +1797,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		}
 		if (effect) {
 			/* Operation call: requires the effect itself. */
+			check_effect_visible(c, effect, expr->line, expr->column);
 			struct function_decl *op = effect_decl__lookup_operation(effect, member);
 			if (!op) {
 				check_error(c, expr->line, expr->column,
@@ -1750,6 +1866,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		if (recv->type == EXPR_IDENT && !recv_is_binding &&
 		    (recv_type = lookup_type(c, recv->ident_expression.name))) {
 			/* Type method: nothing to check on the receiver side. */
+			check_type_visible(c, recv_type, expr->line, expr->column);
 			if (recv_type->is_param) {
 				fn = lookup_param_method(c, recv_type, member, false,
 				                         expr->line, expr->column);
@@ -1763,6 +1880,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 					            "generic type '%s' has no type method '%s'",
 					            recv_type->name, member);
 				}
+				check_method_visible(c, recv_type, tm, expr->line, expr->column);
 				char name[MAX_TYPE_NAME];
 				check_generic_call(c, expr, recv_type->name, recv_type->type_params,
 				                   recv_type->nr_type_params, tm, expected, name);
@@ -1773,6 +1891,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				fn = lookup_method(recv_type, member);
 			} else {
 				fn = lookup_method(recv_type, member);
+				check_method_visible(c, recv_type, fn, expr->line, expr->column);
 			}
 		} else {
 			struct type_ref rt = check_method_receiver(c, recv);
@@ -1785,6 +1904,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				strict_args = true;
 			} else {
 				fn = lookup_method(recv_type, member);
+				check_method_visible(c, recv_type, fn, expr->line, expr->column);
 			}
 		}
 		if (fn) {
@@ -1802,6 +1922,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		}
 	} else if (callee->type == EXPR_IDENT && !is_drop) {
 		fn = lookup_function(c, callee->ident_expression.name);
+		check_function_visible(c, fn, expr->line, expr->column);
 		if (fn && fn->nr_type_params > 0) {
 			char name[MAX_TYPE_NAME];
 			check_generic_call(c, expr, fn->name, fn->type_params, fn->nr_type_params,
@@ -1882,6 +2003,12 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 		check_error(c, expr->line, expr->column,
 		            "cannot construct opaque intrinsic type '%s' with a struct literal", t->name);
 	}
+	check_type_visible(c, t, expr->line, expr->column);
+	if (!c->in_instance && struct_has_private_fields(t) && !same_module(c->path, t->path)) {
+		check_error(c, expr->line, expr->column,
+		            "cannot construct struct '%s' outside its defining module because it has methods and its fields are private",
+		            t->name);
+	}
 	if (!t || t->nr_type_params == 0) {
 		check_field_inits(c, NULL, t && t->kind == TYPE_KIND_STRUCT ? &t->variants[0] : NULL,
 		                  lit->fields, lit->nr_fields, lit->type_name);
@@ -1921,6 +2048,7 @@ static struct type_ref check_enum_value(struct checker *c, struct expression *ex
 {
 	struct type_decl *t = lookup_type(c, enum_name);
 	struct variant_decl *v = find_variant(t, variant_name);
+	check_type_visible(c, t, expr->line, expr->column);
 
 	if (!t || t->nr_type_params == 0) {
 		check_field_inits(c, NULL, v, inits, nr_inits, enum_name);
@@ -2085,6 +2213,11 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			check_error(c, expr->line, expr->column,
 			            "a value of type parameter '%s' has no fields", obj_type.struct_name);
 		}
+		if (obj_type.primitive == TYPE_STRUCT) {
+			struct type_decl *ot = lookup_type(c, obj_type.struct_name);
+			check_field_visible(c, ot, expr->field_access_expression.field_name,
+			                    expr->line, expr->column);
+		}
 		struct field_decl *fd = lookup_struct_field(c, &obj_type,
 		                                            expr->field_access_expression.field_name);
 		if (fd && type_moves(c, &fd->type)) {
@@ -2236,6 +2369,12 @@ static void check_match(struct checker *c, struct match_statement *m)
 	if (subject_decl && subject_decl->intrinsic[0]) {
 		check_error(c, m->subject->line, m->subject->column,
 		            "cannot match on opaque intrinsic type '%s'", subject_decl->name);
+	}
+	if (!c->in_instance && struct_has_private_fields(subject_decl) &&
+	    !same_module(c->path, subject_decl->path)) {
+		check_error(c, m->subject->line, m->subject->column,
+		            "cannot destructure struct '%s' outside its defining module because it has methods and its fields are private",
+		            subject_decl->generic ? subject_decl->generic->name : subject_decl->name);
 	}
 
 	struct snap pre;
@@ -2417,6 +2556,7 @@ static void check_with(struct checker *c, struct with_statement *w)
 			}
 			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
 		}
+		check_effect_visible(c, effect, h->line, h->column);
 		if (effect->intrinsic[0]) {
 			if (h->binding[0] != '\0') {
 				check_error(c, h->line, h->column,
@@ -2482,6 +2622,11 @@ static void check_with(struct checker *c, struct with_statement *w)
 				size_t len = strlen(missing);
 				snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
 				         len ? ", " : "", op->name);
+			} else if (!c->in_instance && !same_module(c->path, t->path) && !m->exported) {
+				check_error(c, h->line, h->column,
+				            "type '%s' cannot handle effect '%s': method '%s.%s' is not exported from its defining module",
+				            t->generic ? t->generic->name : t->name, effect->name,
+				            t->generic ? t->generic->name : t->name, m->name);
 			} else if (m->self_mut && !mut_op) {
 				mut_op = op->name;
 			}
@@ -2731,6 +2876,15 @@ static void check_type_ref(struct checker *c, const struct type_ref *ty, int lin
 		check_error(c, line, column, "generic type '%s' needs type arguments, as in '%s<...>'",
 		            t->name, t->name);
 	}
+	check_type_visible(c, t, line, column);
+	if (!c->in_instance && t && t->generic) {
+		for (int i = 0; i < t->nr_type_args && i < t->generic->nr_type_params; i++) {
+			struct type_decl *arg_decl = t->type_args[i].primitive == TYPE_STRUCT
+			                                 ? lookup_type(c, t->type_args[i].struct_name) : NULL;
+			check_interface_bounds(c, type_ref_name(&t->type_args[i]), arg_decl,
+			                       &t->generic->type_params[i], t->generic->name);
+		}
+	}
 }
 
 static void check_function(struct checker *c, struct function_decl *func,
@@ -2748,13 +2902,15 @@ static void check_function(struct checker *c, struct function_decl *func,
 	for (int i = 0; i < func->nr_effects; i++) {
 		struct effect_ref *ref = &func->effects[i];
 		c->effect_used[i] = false;
-		if (!module__lookup_effect(c->mod, ref->name)) {
+		struct effect_decl *eff = module__lookup_effect(c->mod, ref->name);
+		if (!eff) {
 			if (module__lookup_interface(c->mod, ref->name)) {
 				check_error(c, ref->line, ref->column,
 				            "'%s' is an interface, not an effect", ref->name);
 			}
 			check_error(c, ref->line, ref->column, "unknown effect '%s'", ref->name);
 		}
+		check_effect_visible(c, eff, ref->line, ref->column);
 	}
 	if (func->intrinsic[0]) {
 		return;
@@ -2886,7 +3042,8 @@ static void check_interface_decls(struct checker *c)
 			check_signature_types(c, iface->path, m);
 			for (int k = 0; k < m->nr_effects; k++) {
 				struct effect_ref *ref = &m->effects[k];
-				if (!module__lookup_effect(c->mod, ref->name)) {
+				struct effect_decl *eff = module__lookup_effect(c->mod, ref->name);
+				if (!eff) {
 					if (module__lookup_interface(c->mod, ref->name)) {
 						error("%s:%d:%d: error: '%s' is an interface, not an effect",
 						      path, ref->line, ref->column, ref->name);
@@ -2894,6 +3051,8 @@ static void check_interface_decls(struct checker *c)
 					error("%s:%d:%d: error: unknown effect '%s'",
 					      path, ref->line, ref->column, ref->name);
 				}
+				c->path = path;
+				check_effect_visible(c, eff, ref->line, ref->column);
 			}
 		}
 	}
@@ -2964,7 +3123,10 @@ static void check_type_params(struct checker *c, const struct type_param *params
 		}
 		for (int k = 0; k < p->nr_interfaces; k++) {
 			const char *bname = p->interfaces[k];
-			if (module__lookup_interface(c->mod, bname)) {
+			struct interface_decl *iface = module__lookup_interface(c->mod, bname);
+			if (iface) {
+				check_interface_visible(c, iface, p->interface_lines[k],
+				                        p->interface_columns[k]);
 				continue;
 			}
 			if (module__lookup_effect(c->mod, bname)) {
@@ -3101,7 +3263,7 @@ static void check_declared_types(struct checker *c)
 {
 	for (int i = 0; i < c->mod->nr_types; i++) {
 		struct type_decl *t = c->mod->types[i];
-		if (t->nr_type_params > 0 || t->scope) {
+		if (t->nr_type_params > 0 || t->scope || t->generic) {
 			continue;
 		}
 		c->path = t->path[0] ? t->path : c->mod->path;

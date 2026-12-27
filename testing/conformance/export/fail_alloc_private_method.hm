@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: method 'SystemAllocator.is_power_of_two' is not exported from its defining module
+// CHECK: exit=1
+
+import std.alloc
+
+fn main() {
+  assert(SystemAllocator.is_power_of_two(8))
+}

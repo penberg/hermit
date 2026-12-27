@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot construct struct 'Counter' outside its defining module because it has methods and its fields are private
+// CHECK: exit=1
+
+import lib
+
+fn main() {
+  let c = Counter { n: 1 }
+  assert(c.get() == 1)
+}

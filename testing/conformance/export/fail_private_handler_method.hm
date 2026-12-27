@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'HiddenHandler' cannot handle effect 'Clock': method 'HiddenHandler.now' is not exported from its defining module
+// CHECK: exit=1
+
+import lib
+
+fn main() {
+  let h = HiddenHandler.new(7)
+  with Clock = h {
+    assert(Clock.now() == 7)
+  }
+}

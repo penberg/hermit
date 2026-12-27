@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot destructure struct 'Vec' outside its defining module because it has methods and its fields are private
+// CHECK: exit=1
+
+import std.alloc
+import std.vec
+
+fn main() {
+  let xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  match xs {
+    Vec { alloc, ptr, len, cap } => {}
+  }
+}
