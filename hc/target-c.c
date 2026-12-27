@@ -29,6 +29,7 @@ struct symbol {
 
 #define MAX_LOOP_DEPTH 64
 #define MAX_BITCASTS 128
+#define MAX_SHIFT_HELPERS 64
 
 struct bitcast_pair {
 	char from[MAX_TYPE_NAME];
@@ -37,6 +38,16 @@ struct bitcast_pair {
 
 struct bitcast_list {
 	struct bitcast_pair items[MAX_BITCASTS];
+	int n;
+};
+
+struct shift_helper {
+	bool is_right;
+	enum primitive_type type;
+};
+
+struct shift_list {
+	struct shift_helper items[MAX_SHIFT_HELPERS];
 	int n;
 };
 
@@ -227,6 +238,88 @@ static const char *type_ref_c_name(const struct type_ref *type)
 		return type->struct_name;
 	}
 	return primitive_type_c_name(type->primitive);
+}
+
+static const char *primitive_type_helper_suffix(enum primitive_type type)
+{
+	switch (type) {
+	case TYPE_I8: return "i8";
+	case TYPE_I16: return "i16";
+	case TYPE_I32: return "i32";
+	case TYPE_I64: return "i64";
+	case TYPE_ISIZE: return "isize";
+	case TYPE_U8: return "u8";
+	case TYPE_U16: return "u16";
+	case TYPE_U32: return "u32";
+	case TYPE_U64: return "u64";
+	case TYPE_USIZE: return "usize";
+	case TYPE_C_CHAR: return "c_char";
+	case TYPE_C_SCHAR: return "c_schar";
+	case TYPE_C_UCHAR: return "c_uchar";
+	case TYPE_C_SHORT: return "c_short";
+	case TYPE_C_USHORT: return "c_ushort";
+	case TYPE_C_INT: return "c_int";
+	case TYPE_C_UINT: return "c_uint";
+	case TYPE_C_LONG: return "c_long";
+	case TYPE_C_ULONG: return "c_ulong";
+	case TYPE_C_LONGLONG: return "c_longlong";
+	case TYPE_C_ULONGLONG: return "c_ulonglong";
+	case TYPE_C_SIZET: return "c_sizet";
+	case TYPE_C_PTRDIFFT: return "c_ptrdifft";
+	default:
+		error("non-integer primitive type in shift helper");
+	}
+}
+
+static const char *primitive_type_unsigned_c_name(enum primitive_type type)
+{
+	switch (type) {
+	case TYPE_I8:
+	case TYPE_U8: return "uint8_t";
+	case TYPE_I16:
+	case TYPE_U16: return "uint16_t";
+	case TYPE_I32:
+	case TYPE_U32: return "uint32_t";
+	case TYPE_I64:
+	case TYPE_U64: return "uint64_t";
+	case TYPE_ISIZE:
+	case TYPE_USIZE: return "uintptr_t";
+	case TYPE_C_CHAR:
+	case TYPE_C_SCHAR:
+	case TYPE_C_UCHAR: return "unsigned char";
+	case TYPE_C_SHORT:
+	case TYPE_C_USHORT: return "unsigned short";
+	case TYPE_C_INT:
+	case TYPE_C_UINT: return "unsigned int";
+	case TYPE_C_LONG:
+	case TYPE_C_ULONG: return "unsigned long";
+	case TYPE_C_LONGLONG:
+	case TYPE_C_ULONGLONG: return "unsigned long long";
+	case TYPE_C_SIZET:
+	case TYPE_C_PTRDIFFT: return "size_t";
+	default:
+		error("non-integer primitive type in unsigned type lookup");
+	}
+}
+
+static bool primitive_type_is_unsigned(enum primitive_type type)
+{
+	switch (type) {
+	case TYPE_U8:
+	case TYPE_U16:
+	case TYPE_U32:
+	case TYPE_U64:
+	case TYPE_USIZE:
+	case TYPE_C_UCHAR:
+	case TYPE_C_USHORT:
+	case TYPE_C_UINT:
+	case TYPE_C_ULONG:
+	case TYPE_C_ULONGLONG:
+	case TYPE_C_SIZET:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static bool function_is_method(struct function_decl *func)
@@ -452,12 +545,18 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 			out.primitive = TYPE_BOOL;
 			return out;
 		}
+		if (expr->binary_expression.has_op_type) {
+			return expr->binary_expression.op_type;
+		}
 		return infer_type(expr->binary_expression.left, ctx);
 	}
 	case EXPR_UNARY:
 		if (strcmp(expr->unary_expression.op, "!") == 0) {
 			out.primitive = TYPE_BOOL;
 			return out;
+		}
+		if (expr->unary_expression.has_op_type) {
+			return expr->unary_expression.op_type;
 		}
 		return infer_type(expr->unary_expression.operand, ctx);
 	case EXPR_CAST:
@@ -535,47 +634,73 @@ static void bitcast_list__add(struct bitcast_list *list,
 	list->n++;
 }
 
-static void collect_bitcasts_stmts(struct statement *stmt, struct bitcast_list *list);
+static void shift_list__add(struct shift_list *list, bool is_right, enum primitive_type type)
+{
+	for (int i = 0; i < list->n; i++) {
+		if (list->items[i].is_right == is_right && list->items[i].type == type) {
+			return;
+		}
+	}
+	if (list->n >= MAX_SHIFT_HELPERS) {
+		error("too many distinct shift helpers");
+	}
+	list->items[list->n].is_right = is_right;
+	list->items[list->n].type = type;
+	list->n++;
+}
 
-static void collect_bitcasts_expr(struct expression *expr, struct bitcast_list *list)
+static void collect_helpers_stmts(struct statement *stmt, struct bitcast_list *bitcasts,
+                                  struct shift_list *shifts);
+
+static void collect_helpers_expr(struct expression *expr, struct bitcast_list *bitcasts,
+                                 struct shift_list *shifts)
 {
 	if (!expr) {
 		return;
 	}
 	switch (expr->type) {
 	case EXPR_UNARY:
-		collect_bitcasts_expr(expr->unary_expression.operand, list);
+		collect_helpers_expr(expr->unary_expression.operand, bitcasts, shifts);
 		break;
 	case EXPR_CAST:
-		collect_bitcasts_expr(expr->cast_expression.operand, list);
+		collect_helpers_expr(expr->cast_expression.operand, bitcasts, shifts);
 		break;
-	case EXPR_BINARY:
-		collect_bitcasts_expr(expr->binary_expression.left, list);
-		collect_bitcasts_expr(expr->binary_expression.right, list);
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		if (expr->binary_expression.has_op_type &&
+		    (strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0)) {
+			shift_list__add(shifts, strcmp(op, ">>") == 0,
+			                expr->binary_expression.op_type.primitive);
+		}
+		collect_helpers_expr(expr->binary_expression.left, bitcasts, shifts);
+		collect_helpers_expr(expr->binary_expression.right, bitcasts, shifts);
 		break;
+	}
 	case EXPR_CALL:
 		if (expr->call_expression.is_bitcast) {
-			bitcast_list__add(list,
+			bitcast_list__add(bitcasts,
 			                  type_ref_c_name(&expr->call_expression.bitcast_from),
 			                  type_ref_c_name(&expr->call_expression.bitcast_to));
 		}
-		collect_bitcasts_expr(expr->call_expression.callee, list);
+		collect_helpers_expr(expr->call_expression.callee, bitcasts, shifts);
 		for (int i = 0; i < expr->call_expression.argc; i++) {
-			collect_bitcasts_expr(expr->call_expression.args[i], list);
+			collect_helpers_expr(expr->call_expression.args[i], bitcasts, shifts);
 		}
 		break;
 	case EXPR_STRUCT_LITERAL:
 		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
-			collect_bitcasts_expr(expr->struct_literal_expression.fields[i].value, list);
+			collect_helpers_expr(expr->struct_literal_expression.fields[i].value,
+			                     bitcasts, shifts);
 		}
 		break;
 	case EXPR_ENUM_CONSTRUCTOR:
 		for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
-			collect_bitcasts_expr(expr->enum_constructor_expression.fields[i].value, list);
+			collect_helpers_expr(expr->enum_constructor_expression.fields[i].value,
+			                     bitcasts, shifts);
 		}
 		break;
 	case EXPR_FIELD_ACCESS:
-		collect_bitcasts_expr(expr->field_access_expression.object, list);
+		collect_helpers_expr(expr->field_access_expression.object, bitcasts, shifts);
 		break;
 	case EXPR_IDENT:
 	case EXPR_STRING:
@@ -585,47 +710,86 @@ static void collect_bitcasts_expr(struct expression *expr, struct bitcast_list *
 	}
 }
 
-static void collect_bitcasts_stmts(struct statement *stmt, struct bitcast_list *list)
+static void collect_helpers_stmts(struct statement *stmt, struct bitcast_list *bitcasts,
+                                  struct shift_list *shifts)
 {
 	for (; stmt; stmt = stmt->next) {
 		switch (stmt->type) {
 		case STMT_LET:
 		case STMT_VAR:
-			collect_bitcasts_expr(stmt->binding_statement.initializer, list);
+			collect_helpers_expr(stmt->binding_statement.initializer, bitcasts, shifts);
 			break;
 		case STMT_ASSIGN:
-			collect_bitcasts_expr(stmt->assign_statement.lhs, list);
-			collect_bitcasts_expr(stmt->assign_statement.rhs, list);
+			collect_helpers_expr(stmt->assign_statement.lhs, bitcasts, shifts);
+			collect_helpers_expr(stmt->assign_statement.rhs, bitcasts, shifts);
 			break;
 		case STMT_IF:
-			collect_bitcasts_expr(stmt->if_statement.condition, list);
-			collect_bitcasts_stmts(stmt->if_statement.then_body, list);
-			collect_bitcasts_stmts(stmt->if_statement.else_body, list);
+			collect_helpers_expr(stmt->if_statement.condition, bitcasts, shifts);
+			collect_helpers_stmts(stmt->if_statement.then_body, bitcasts, shifts);
+			collect_helpers_stmts(stmt->if_statement.else_body, bitcasts, shifts);
 			break;
 		case STMT_WHILE:
-			collect_bitcasts_expr(stmt->while_statement.condition, list);
-			collect_bitcasts_stmts(stmt->while_statement.body, list);
+			collect_helpers_expr(stmt->while_statement.condition, bitcasts, shifts);
+			collect_helpers_stmts(stmt->while_statement.body, bitcasts, shifts);
 			break;
 		case STMT_MATCH:
-			collect_bitcasts_expr(stmt->match_statement.subject, list);
+			collect_helpers_expr(stmt->match_statement.subject, bitcasts, shifts);
 			for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
-				collect_bitcasts_stmts(stmt->match_statement.arms[i].body, list);
+				collect_helpers_stmts(stmt->match_statement.arms[i].body,
+				                      bitcasts, shifts);
 			}
 			break;
 		case STMT_WITH:
-			collect_bitcasts_stmts(stmt->with_statement.body, list);
+			collect_helpers_stmts(stmt->with_statement.body, bitcasts, shifts);
 			break;
 		case STMT_RETURN:
-			collect_bitcasts_expr(stmt->return_statement.expr, list);
+			collect_helpers_expr(stmt->return_statement.expr, bitcasts, shifts);
 			break;
 		case STMT_EXPRESSION:
-			collect_bitcasts_expr(stmt->expression_statement.expr, list);
+			collect_helpers_expr(stmt->expression_statement.expr, bitcasts, shifts);
 			break;
 		case STMT_BREAK:
 		case STMT_CONTINUE:
 			break;
 		}
 	}
+}
+
+static void emit_shift_helper(const struct shift_helper *h, FILE *out)
+{
+	const char *ty = primitive_type_c_name(h->type);
+	const char *uty = primitive_type_unsigned_c_name(h->type);
+	const char *suffix = primitive_type_helper_suffix(h->type);
+
+	if (!h->is_right) {
+		fprintf(out, "static %s hermit_shl_%s(%s lhs, uint64_t rhs)\n", ty, suffix, ty);
+		fprintf(out, "{\n");
+		fprintf(out, "\tif (rhs >= sizeof(%s) * 8) {\n", ty);
+		fprintf(out, "\t\treturn 0;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\treturn (%s)((uint64_t)(%s)lhs << rhs);\n", ty, uty);
+		fprintf(out, "}\n\n");
+		return;
+	}
+
+	fprintf(out, "static %s hermit_shr_%s(%s lhs, uint64_t rhs)\n", ty, suffix, ty);
+	fprintf(out, "{\n");
+	if (primitive_type_is_unsigned(h->type)) {
+		fprintf(out, "\tif (rhs >= sizeof(%s) * 8) {\n", ty);
+		fprintf(out, "\t\treturn 0;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\treturn (%s)((uint64_t)lhs >> rhs);\n", ty);
+	} else {
+		fprintf(out, "\tif (rhs >= sizeof(%s) * 8) {\n", ty);
+		fprintf(out, "\t\treturn lhs < 0 ? (%s)-1 : (%s)0;\n", ty, ty);
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tif (lhs < 0) {\n");
+		fprintf(out, "\t\t%s u = (%s)(~(%s)lhs);\n", uty, uty, uty);
+		fprintf(out, "\t\treturn (%s)(~(%s)((uint64_t)u >> rhs));\n", ty, uty);
+		fprintf(out, "\t}\n");
+		fprintf(out, "\treturn (%s)((uint64_t)(%s)lhs >> rhs);\n", ty, uty);
+	}
+	fprintf(out, "}\n\n");
 }
 
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out);
@@ -850,6 +1014,14 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		fprintf(out, "%d", expr->bool_expression.value ? 1 : 0);
 		break;
 	case EXPR_UNARY:
+		if (strcmp(expr->unary_expression.op, "~") == 0 &&
+		    expr->unary_expression.has_op_type) {
+			const char *ty = type_ref_c_name(&expr->unary_expression.op_type);
+			fprintf(out, "((%s)(~(%s)(", ty, ty);
+			emit_expression(expr->unary_expression.operand, ctx, out);
+			fprintf(out, ")))");
+			break;
+		}
 		fprintf(out, "(%s", expr->unary_expression.op);
 		emit_expression(expr->unary_expression.operand, ctx, out);
 		fprintf(out, ")");
@@ -885,6 +1057,28 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 					break;
 				}
 			}
+		}
+		if ((strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0) &&
+		    expr->binary_expression.has_op_type) {
+			const char *ty = type_ref_c_name(&expr->binary_expression.op_type);
+			fprintf(out, "((%s)((%s)(", ty, ty);
+			emit_expression(left, ctx, out);
+			fprintf(out, ") %s (%s)(", op, ty);
+			emit_expression(right, ctx, out);
+			fprintf(out, ")))");
+			break;
+		}
+		if ((strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) &&
+		    expr->binary_expression.has_op_type) {
+			bool is_right = strcmp(op, ">>") == 0;
+			const char *suffix =
+				primitive_type_helper_suffix(expr->binary_expression.op_type.primitive);
+			fprintf(out, "hermit_%s_%s((", is_right ? "shr" : "shl", suffix);
+			emit_expression(left, ctx, out);
+			fprintf(out, "), (uint64_t)(");
+			emit_expression(right, ctx, out);
+			fprintf(out, "))");
+			break;
 		}
 		fprintf(out, "(");
 		emit_expression(left, ctx, out);
@@ -1813,14 +2007,18 @@ void emit_module(struct module *mod, FILE *out)
 	}
 
 	struct bitcast_list bitcasts = {0};
+	struct shift_list shifts = {0};
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		for (int j = 0; j < t->nr_methods; j++) {
-			collect_bitcasts_stmts(t->methods[j]->body, &bitcasts);
+			collect_helpers_stmts(t->methods[j]->body, &bitcasts, &shifts);
 		}
 	}
 	for (int i = 0; i < mod->nr_functions; i++) {
-		collect_bitcasts_stmts(mod->functions[i]->body, &bitcasts);
+		collect_helpers_stmts(mod->functions[i]->body, &bitcasts, &shifts);
+	}
+	for (int i = 0; i < shifts.n; i++) {
+		emit_shift_helper(&shifts.items[i], out);
 	}
 	for (int i = 0; i < bitcasts.n; i++) {
 		const char *from = bitcasts.items[i].from;

@@ -64,7 +64,7 @@ static bool is_op_char(int ch)
 {
 	return ch == '(' || ch == ')' || ch == '{' || ch == '}' ||
 	       ch == ',' || ch == ';' || ch == '=' || ch == ':' || ch == '>' ||
-	       ch == '<' || ch == '.';
+	       ch == '<' || ch == '.' || ch == '^' || ch == '~';
 }
 
 static bool is_digit(int ch)
@@ -284,6 +284,9 @@ restart:
 		} else if (ch == '=' && next == '>') {
 			token->value[1] = '>';
 			token->value[2] = '\0';
+		} else if ((ch == '<' || ch == '>') && next == ch) {
+			token->value[1] = (char)next;
+			token->value[2] = '\0';
 		} else {
 			token->value[1] = '\0';
 			if (next != EOF) {
@@ -313,13 +316,10 @@ restart:
 		if (next != EOF) {
 			stream__ungetc(parser->stream, next);
 		}
-		if (ch == '&') {
-			token->type = TOKEN_OP;
-			token->value[0] = '&';
-			token->value[1] = '\0';
-			return true;
-		}
-		parse_error(parser, token, "unexpected character");
+		token->type = TOKEN_OP;
+		token->value[0] = (char)ch;
+		token->value[1] = '\0';
+		return true;
 	}
 
 	if (ch == '.') {
@@ -553,7 +553,8 @@ static void parse_type_args(struct parser *parser, struct token *base, struct ty
 			parse_error(parser, NULL, "expected ',' or '>' in type arguments");
 		}
 		bool more = token_is_op(&sep, ",");
-		bool close = token_is_op(&sep, ">") || token_is_op(&sep, ">=");
+		bool close = token_is_op(&sep, ">") || token_is_op(&sep, ">=") ||
+		             token_is_op(&sep, ">>");
 		if (!more && !close) {
 			parse_error(parser, &sep, "expected ',' or '>' in type arguments");
 		}
@@ -572,6 +573,13 @@ static void parse_type_args(struct parser *parser, struct token *base, struct ty
 			strcpy(eq.value, "=");
 			eq.column++;
 			parser_unget(parser, &eq);
+		} else if (token_is_op(&sep, ">>")) {
+			/* In `Option<Option<i32>>` the first `>` closes the inner
+			 * type arguments and the second belongs to the outer ones. */
+			struct token gt = sep;
+			strcpy(gt.value, ">");
+			gt.column++;
+			parser_unget(parser, &gt);
 		}
 		break;
 	}
@@ -1176,7 +1184,8 @@ static struct expression *parse_unary(struct parser *parser)
 		parse_error(parser, NULL, "expected expression");
 	}
 
-	if (token_is_op(&token, "!") || token_is_op(&token, "+") || token_is_op(&token, "-")) {
+	if (token_is_op(&token, "!") || token_is_op(&token, "+") || token_is_op(&token, "-") ||
+	    token_is_op(&token, "~")) {
 		struct expression *expr = expression__new();
 		expr->type = EXPR_UNARY;
 		expr->line = token.line;
@@ -1291,9 +1300,129 @@ static struct expression *parse_additive(struct parser *parser)
 	return left;
 }
 
-static struct expression *parse_comparison(struct parser *parser)
+static struct expression *parse_shift(struct parser *parser)
 {
 	struct expression *left = parse_additive(parser);
+
+	while (1) {
+		struct token token;
+		if (!parser_next(parser, &token)) {
+			break;
+		}
+
+		if (!token_is_op(&token, "<<") && !token_is_op(&token, ">>")) {
+			parser_unget(parser, &token);
+			break;
+		}
+
+		struct expression *right = parse_additive(parser);
+		struct expression *binary = expression__new();
+		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
+		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
+		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		binary->binary_expression.left = left;
+		binary->binary_expression.right = right;
+		left = binary;
+	}
+
+	return left;
+}
+
+static struct expression *parse_bitwise_and(struct parser *parser)
+{
+	struct expression *left = parse_shift(parser);
+
+	while (1) {
+		struct token token;
+		if (!parser_next(parser, &token)) {
+			break;
+		}
+
+		if (!token_is_op(&token, "&")) {
+			parser_unget(parser, &token);
+			break;
+		}
+
+		struct expression *right = parse_shift(parser);
+		struct expression *binary = expression__new();
+		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
+		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
+		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		binary->binary_expression.left = left;
+		binary->binary_expression.right = right;
+		left = binary;
+	}
+
+	return left;
+}
+
+static struct expression *parse_bitwise_xor(struct parser *parser)
+{
+	struct expression *left = parse_bitwise_and(parser);
+
+	while (1) {
+		struct token token;
+		if (!parser_next(parser, &token)) {
+			break;
+		}
+
+		if (!token_is_op(&token, "^")) {
+			parser_unget(parser, &token);
+			break;
+		}
+
+		struct expression *right = parse_bitwise_and(parser);
+		struct expression *binary = expression__new();
+		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
+		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
+		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		binary->binary_expression.left = left;
+		binary->binary_expression.right = right;
+		left = binary;
+	}
+
+	return left;
+}
+
+static struct expression *parse_bitwise_or(struct parser *parser)
+{
+	struct expression *left = parse_bitwise_xor(parser);
+
+	while (1) {
+		struct token token;
+		if (!parser_next(parser, &token)) {
+			break;
+		}
+
+		if (!token_is_op(&token, "|")) {
+			parser_unget(parser, &token);
+			break;
+		}
+
+		struct expression *right = parse_bitwise_xor(parser);
+		struct expression *binary = expression__new();
+		binary->type = EXPR_BINARY;
+		binary->line = left->line;
+		binary->column = left->column;
+		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
+		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		binary->binary_expression.left = left;
+		binary->binary_expression.right = right;
+		left = binary;
+	}
+
+	return left;
+}
+
+static struct expression *parse_comparison(struct parser *parser)
+{
+	struct expression *left = parse_bitwise_or(parser);
 
 	while (1) {
 		struct token token;
@@ -1323,7 +1452,7 @@ static struct expression *parse_comparison(struct parser *parser)
 			}
 		}
 
-		struct expression *right = parse_additive(parser);
+		struct expression *right = parse_bitwise_or(parser);
 		struct expression *binary = expression__new();
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;

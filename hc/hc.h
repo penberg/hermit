@@ -146,6 +146,9 @@ struct bool_expression {
 struct unary_expression {
 	char op[3];
 	struct expression *operand;
+	/* Set by the checker for `~`: the integer type the complement operates at. */
+	bool has_op_type;
+	struct type_ref op_type;
 };
 
 /* `operand as type` */
@@ -158,6 +161,9 @@ struct binary_expression {
 	char op[3];
 	struct expression *left;
 	struct expression *right;
+	/* Set by the checker for bitwise and shift ops: the integer type they operate at. */
+	bool has_op_type;
+	struct type_ref op_type;
 };
 
 struct call_expression {

@@ -1,0 +1,52 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: bitwise c abi pass
+//
+// Bitwise and shift operators work on C ABI integer types.
+
+import C
+
+fn main() {
+  let uc: C.UChar = 0x0f
+  assert(~uc == 0xf0)
+  assert((uc << 4) == 0xf0)
+  assert((uc << 8) == 0)
+  assert((uc >> 2) == 3)
+
+  let sc: C.SChar = -8
+  assert((sc >> 1) == -4)
+  assert((sc >> 8) == -1)
+  assert(~sc == 7)
+
+  let ch: C.Char = 0x0a
+  assert((ch | 0x05) == 0x0f)
+  assert((ch << 1) == 0x14)
+  assert((ch >> 1) == 0x05)
+
+  let s: C.Short = -16
+  assert((s >> 2) == -4)
+  let us: C.UShort = 0x00ff
+  assert((us << 8) == 0xff00)
+  assert((us & 0x000f) == 0x000f)
+
+  let ci: C.Int = -8
+  let cu: C.UInt = 0x0f0f
+  assert((ci >> 1) == -4)
+  assert((cu ^ 0x00ff) == 0x0ff0)
+
+  let cl: C.Long = 1
+  let cul: C.ULong = 1
+  assert(((cl << 4) | 1) == 17)
+  assert(((cul << 4) >> 2) == 4)
+
+  let cll: C.LongLong = -8
+  let cull: C.ULongLong = 1
+  assert((cll >> 1) == -4)
+  assert((cull << 40) == 1099511627776)
+
+  let sz: C.SizeT = 0x1234
+  let pd: C.PtrDiffT = -32
+  assert((sz & 0x00ff) == 0x0034)
+  assert((pd >> 3) == -4)
+
+  print("bitwise c abi pass\n")
+}
