@@ -31,6 +31,7 @@ enum compile_mode {
 	MODE_BUILD,
 	MODE_EMIT_C,
 	MODE_DUMP_IR,
+	MODE_CHECK,
 };
 
 struct string_list {
@@ -467,7 +468,97 @@ static const char *c_compiler(void)
 	return cc && cc[0] ? cc : "cc";
 }
 
-static int build_with_cc(struct module *mod, const char *cc, const char *output_path)
+static bool has_suffix(const char *s, const char *suffix)
+{
+	size_t slen = strlen(s);
+	size_t suflen = strlen(suffix);
+	return slen >= suflen && strcmp(s + slen - suflen, suffix) == 0;
+}
+
+static bool is_c_or_object_input(const char *path)
+{
+	return has_suffix(path, ".c") || has_suffix(path, ".o") ||
+	       has_suffix(path, ".a") || has_suffix(path, ".so") ||
+	       has_suffix(path, ".dylib");
+}
+
+static void run_pkg_config(const char *flag, const char *pkg, struct string_list *out)
+{
+	int pipe_fds[2];
+	if (pipe(pipe_fds) < 0) {
+		error("failed to create pipe for pkg-config");
+	}
+	pid_t pid = fork();
+	if (pid < 0) {
+		error("failed to fork pkg-config");
+	}
+	if (pid == 0) {
+		close(pipe_fds[0]);
+		if (dup2(pipe_fds[1], STDOUT_FILENO) < 0) {
+			perror("dup2");
+			_exit(127);
+		}
+		close(pipe_fds[1]);
+		execlp("pkg-config", "pkg-config", flag, pkg, (char *)NULL);
+		perror("pkg-config");
+		_exit(127);
+	}
+	close(pipe_fds[1]);
+
+	size_t cap = 1024;
+	size_t len = 0;
+	char *buf = malloc(cap);
+	if (!buf) {
+		error("out of memory");
+	}
+	for (;;) {
+		if (len + 512 > cap) {
+			cap *= 2;
+			char *nb = realloc(buf, cap);
+			if (!nb) {
+				error("out of memory");
+			}
+			buf = nb;
+		}
+		ssize_t n = read(pipe_fds[0], buf + len, cap - len - 1);
+		if (n <= 0) {
+			break;
+		}
+		len += (size_t)n;
+	}
+	close(pipe_fds[0]);
+	buf[len] = '\0';
+
+	int status = 0;
+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		free(buf);
+		error("pkg-config %s '%s' failed", flag, pkg);
+	}
+
+	char *p = buf;
+	while (*p) {
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+			p++;
+		}
+		if (!*p) {
+			break;
+		}
+		char *start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+			p++;
+		}
+		if (*p) {
+			*p++ = '\0';
+		}
+		string_list_push(out, start);
+	}
+	free(buf);
+}
+
+static int build_with_cc(struct module *mod, const char *cc, const char *output_path,
+                         const struct string_list *cflags,
+                         const struct string_list *extra_inputs,
+                         const struct string_list *ldflags)
 {
 	int pipe_fds[2];
 	if (pipe(pipe_fds) < 0) {
@@ -486,7 +577,35 @@ static int build_with_cc(struct module *mod, const char *cc, const char *output_
 			_exit(127);
 		}
 		close(pipe_fds[0]);
-		execlp(cc, cc, "-x", "c", "-", "-o", output_path, (char *)NULL);
+
+		int max_args = 10 + cflags->nr_items + extra_inputs->nr_items + ldflags->nr_items;
+		char **cc_argv = malloc(sizeof(char *) * max_args);
+		if (!cc_argv) {
+			_exit(127);
+		}
+		int n = 0;
+		cc_argv[n++] = (char *)cc;
+		for (int i = 0; i < cflags->nr_items; i++) {
+			cc_argv[n++] = cflags->items[i];
+		}
+		cc_argv[n++] = "-x";
+		cc_argv[n++] = "c";
+		cc_argv[n++] = "-";
+		if (extra_inputs->nr_items > 0) {
+			cc_argv[n++] = "-x";
+			cc_argv[n++] = "none";
+			for (int i = 0; i < extra_inputs->nr_items; i++) {
+				cc_argv[n++] = extra_inputs->items[i];
+			}
+		}
+		cc_argv[n++] = "-o";
+		cc_argv[n++] = (char *)output_path;
+		for (int i = 0; i < ldflags->nr_items; i++) {
+			cc_argv[n++] = ldflags->items[i];
+		}
+		cc_argv[n] = NULL;
+
+		execvp(cc, cc_argv);
 		perror(cc);
 		_exit(127);
 	}
@@ -520,6 +639,9 @@ int main(int argc, char *argv[])
 	enum compile_mode mode = MODE_BUILD;
 	const char *input_file = NULL;
 	const char *output_path = NULL;
+	struct string_list cflags = {0};
+	struct string_list ldflags = {0};
+	struct string_list extra_inputs = {0};
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-E") == 0 || strcmp(argv[i], "--emit-c") == 0) {
@@ -530,6 +652,10 @@ int main(int argc, char *argv[])
 			mode = MODE_DUMP_IR;
 			continue;
 		}
+		if (strcmp(argv[i], "--check") == 0) {
+			mode = MODE_CHECK;
+			continue;
+		}
 		if (strcmp(argv[i], "-o") == 0) {
 			if (i + 1 >= argc) {
 				error("missing output path after -o");
@@ -537,8 +663,69 @@ int main(int argc, char *argv[])
 			output_path = argv[++i];
 			continue;
 		}
+		if (strcmp(argv[i], "-I") == 0) {
+			if (i + 1 >= argc) {
+				error("missing include directory after -I");
+			}
+			string_list_push(&cflags, "-I");
+			string_list_push(&cflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-I", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&cflags, argv[i]);
+			continue;
+		}
+		if (strcmp(argv[i], "-D") == 0) {
+			if (i + 1 >= argc) {
+				error("missing macro definition after -D");
+			}
+			string_list_push(&cflags, "-D");
+			string_list_push(&cflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-D", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&cflags, argv[i]);
+			continue;
+		}
+		if (strcmp(argv[i], "-L") == 0) {
+			if (i + 1 >= argc) {
+				error("missing library directory after -L");
+			}
+			string_list_push(&ldflags, "-L");
+			string_list_push(&ldflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-L", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&ldflags, argv[i]);
+			continue;
+		}
+		if (strcmp(argv[i], "-l") == 0) {
+			if (i + 1 >= argc) {
+				error("missing library name after -l");
+			}
+			string_list_push(&ldflags, "-l");
+			string_list_push(&ldflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-l", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&ldflags, argv[i]);
+			continue;
+		}
+		if (strcmp(argv[i], "--pkg-config") == 0) {
+			if (i + 1 >= argc) {
+				error("missing package name after --pkg-config");
+			}
+			const char *pkg = argv[++i];
+			run_pkg_config("--cflags", pkg, &cflags);
+			run_pkg_config("--libs", pkg, &ldflags);
+			continue;
+		}
 		if (argv[i][0] == '-') {
 			error("unknown option: %s", argv[i]);
+		}
+		if (is_c_or_object_input(argv[i])) {
+			string_list_push(&extra_inputs, argv[i]);
+			continue;
 		}
 		if (input_file) {
 			error("multiple input files are not supported");
@@ -611,6 +798,9 @@ int main(int argc, char *argv[])
 		module__delete(mod);
 		string_list_delete(&loaded);
 		string_list_delete(&loading);
+		string_list_delete(&cflags);
+		string_list_delete(&ldflags);
+		string_list_delete(&extra_inputs);
 		return 0;
 	}
 
@@ -618,9 +808,11 @@ int main(int argc, char *argv[])
 	mod->path[sizeof(mod->path) - 1] = '\0';
 	check_module(mod);
 
-	if (mode == MODE_BUILD) {
+	if (mode == MODE_CHECK) {
+		/* Parse and type check only. */
+	} else if (mode == MODE_BUILD) {
 		const char *cc = c_compiler();
-		int exit_code = build_with_cc(mod, cc, output_path);
+		int exit_code = build_with_cc(mod, cc, output_path, &cflags, &extra_inputs, &ldflags);
 		if (exit_code != 0) {
 			error("%s failed with exit code %d", cc, exit_code);
 		}
@@ -640,5 +832,8 @@ int main(int argc, char *argv[])
 	module__delete(mod);
 	string_list_delete(&loaded);
 	string_list_delete(&loading);
+	string_list_delete(&cflags);
+	string_list_delete(&ldflags);
+	string_list_delete(&extra_inputs);
 	return 0;
 }
