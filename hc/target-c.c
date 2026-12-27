@@ -1983,6 +1983,56 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 				fprintf(out, "\treturn 1;\n");
 			}
 		}
+	} else if (strcmp(intr, "host_fs_open") == 0) {
+		fprintf(out, "\tif (path_len == 0) return -3;\n");
+		fprintf(out, "\tchar *p = hermit_cstr(path, (size_t)path_len);\n");
+		fprintf(out, "\tif (!p) return -3;\n");
+		fprintf(out, "\tint flags;\n");
+		fprintf(out, "\tif (mode == 0) {\n");
+		fprintf(out, "\t\tflags = O_RDONLY;\n");
+		fprintf(out, "\t} else if (mode == 1) {\n");
+		fprintf(out, "\t\tflags = O_WRONLY | O_CREAT | O_TRUNC;\n");
+		fprintf(out, "\t} else if (mode == 2) {\n");
+		fprintf(out, "\t\tflags = O_RDWR | O_CREAT;\n");
+		fprintf(out, "\t} else {\n");
+		fprintf(out, "\t\tfree(p);\n");
+		fprintf(out, "\t\treturn -3;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tint fd;\n");
+		fprintf(out, "\tdo {\n");
+		fprintf(out, "\t\tfd = open(p, flags, 0666);\n");
+		fprintf(out, "\t} while (fd < 0 && errno == EINTR);\n");
+		fprintf(out, "\tint saved = errno;\n");
+		fprintf(out, "\tfree(p);\n");
+		fprintf(out, "\treturn fd < 0 ? hermit_errno_to_io(saved) : (int64_t)fd;\n");
+	} else if (strcmp(intr, "host_fs_read") == 0) {
+		fprintf(out, "\tif (len == 0) return 0;\n");
+		fprintf(out, "\tssize_t n;\n");
+		fprintf(out, "\tdo {\n");
+		fprintf(out, "\t\tn = read(fd, buf, (size_t)len);\n");
+		fprintf(out, "\t} while (n < 0 && errno == EINTR);\n");
+		fprintf(out, "\treturn n < 0 ? hermit_errno_to_io(errno) : (int64_t)n;\n");
+	} else if (strcmp(intr, "host_fs_write") == 0) {
+		fprintf(out, "\tif (len == 0) return 0;\n");
+		fprintf(out, "\tssize_t n;\n");
+		fprintf(out, "\tdo {\n");
+		fprintf(out, "\t\tn = write(fd, data, (size_t)len);\n");
+		fprintf(out, "\t} while (n < 0 && errno == EINTR);\n");
+		fprintf(out, "\treturn n < 0 ? hermit_errno_to_io(errno) : (int64_t)n;\n");
+	} else if (strcmp(intr, "host_fs_seek") == 0) {
+		fprintf(out, "\tint w = whence == 0 ? SEEK_SET : (whence == 1 ? SEEK_CUR : (whence == 2 ? SEEK_END : -1));\n");
+		fprintf(out, "\tif (w < 0) return -3;\n");
+		fprintf(out, "\toff_t pos = lseek(fd, (off_t)offset, w);\n");
+		fprintf(out, "\treturn pos < 0 ? hermit_errno_to_io(errno) : (int64_t)pos;\n");
+	} else if (strcmp(intr, "host_fs_close") == 0) {
+		fprintf(out, "\treturn close(fd) == 0;\n");
+	} else if (strcmp(intr, "host_fs_exists") == 0) {
+		fprintf(out, "\tif (path_len == 0) return 0;\n");
+		fprintf(out, "\tchar *p = hermit_cstr(path, (size_t)path_len);\n");
+		fprintf(out, "\tif (!p) return 0;\n");
+		fprintf(out, "\tint ok = access(p, F_OK) == 0;\n");
+		fprintf(out, "\tfree(p);\n");
+		fprintf(out, "\treturn ok;\n");
 	} else {
 		error("unknown compiler intrinsic '%s'", intr);
 	}
@@ -2229,15 +2279,40 @@ static bool method_skipped_for_opaque_ptr(struct type_decl *owner, struct functi
 	       strcmp(m->intrinsic, "constptr_read") == 0;
 }
 
+static bool module_has_intrinsic_prefix(struct module *mod, const char *prefix)
+{
+	size_t len = strlen(prefix);
+	for (int i = 0; i < mod->nr_functions; i++) {
+		if (strncmp(mod->functions[i]->intrinsic, prefix, len) == 0) {
+			return true;
+		}
+	}
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		for (int j = 0; j < t->nr_methods; j++) {
+			if (strncmp(t->methods[j]->intrinsic, prefix, len) == 0) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 void emit_module(struct module *mod, FILE *out)
 {
 	current_emit_mod = mod;
+	bool needs_host_fs = module_has_intrinsic_prefix(mod, "host_fs_");
 	fprintf(out, "#include <stdio.h>\n");
 	fprintf(out, "#include <stdlib.h>\n");
 	fprintf(out, "#include <stdbool.h>\n");
 	fprintf(out, "#include <stdint.h>\n");
 	fprintf(out, "#include <stddef.h>\n");
 	fprintf(out, "#include <string.h>\n");
+	if (needs_host_fs) {
+		fprintf(out, "#include <errno.h>\n");
+		fprintf(out, "#include <fcntl.h>\n");
+		fprintf(out, "#include <unistd.h>\n");
+	}
 	for (int i = 0; i < mod->nr_c_headers; i++) {
 		const struct c_header_import *h = &mod->c_headers[i];
 		if (h->header[0] == '<') {
@@ -2256,6 +2331,32 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "\t\texit(1);\n");
 	fprintf(out, "\t}\n");
 	fprintf(out, "}\n\n");
+	if (needs_host_fs) {
+		fprintf(out, "static int64_t hermit_errno_to_io(int err)\n");
+		fprintf(out, "{\n");
+		fprintf(out, "\tswitch (err) {\n");
+		fprintf(out, "\tcase ENOENT:\n\t\treturn -1;\n");
+		fprintf(out, "\tcase EACCES:\n\tcase EPERM:\n\t\treturn -2;\n");
+		fprintf(out, "\tcase EINVAL:\n\tcase EBADF:\n\tcase EISDIR:\n\tcase ENOTDIR:\n\tcase ENAMETOOLONG:\n\t\treturn -3;\n");
+		fprintf(out, "\tdefault:\n\t\treturn -4;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "}\n\n");
+		fprintf(out, "static char *hermit_cstr(const void *ptr, size_t len)\n");
+		fprintf(out, "{\n");
+		fprintf(out, "\tif (len > 0 && (!ptr || memchr(ptr, '\\0', len) != NULL)) {\n");
+		fprintf(out, "\t\treturn NULL;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tchar *buf = malloc(len + 1);\n");
+		fprintf(out, "\tif (!buf) {\n");
+		fprintf(out, "\t\treturn NULL;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tif (len > 0) {\n");
+		fprintf(out, "\t\tmemcpy(buf, ptr, len);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tbuf[len] = '\\0';\n");
+		fprintf(out, "\treturn buf;\n");
+		fprintf(out, "}\n\n");
+	}
 
 	/* Emit non-pointer type forward declarations first, then typed Ptr/ConstPtr
 	 * typedefs in dependency order so nested pointers like Ptr<Ptr<T>> resolve. */

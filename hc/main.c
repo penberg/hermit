@@ -349,6 +349,37 @@ static bool resolve_bundled_dir(const char *env_var,
 	return false;
 }
 
+static bool path_under_dir(const char *resolved_path, const char *dir)
+{
+	char resolved_dir[PATH_MAX];
+	if (!realpath(dir, resolved_dir)) {
+		return false;
+	}
+	size_t len = strlen(resolved_dir);
+	return strncmp(resolved_path, resolved_dir, len) == 0 &&
+	       resolved_path[len] == '/';
+}
+
+static bool path_in_bundled_std(const char *resolved_path)
+{
+	const char *env_dir = getenv("HERMIT_STD");
+	if (env_dir && env_dir[0] && path_under_dir(resolved_path, env_dir)) {
+		return true;
+	}
+	if (exe_dir[0]) {
+		char bundled[PATH_MAX];
+		if (snprintf(bundled, sizeof(bundled), "%s/../std", exe_dir) < (int)sizeof(bundled) &&
+		    path_under_dir(resolved_path, bundled)) {
+			return true;
+		}
+		if (snprintf(bundled, sizeof(bundled), "%s/../share/hermit/std", exe_dir) < (int)sizeof(bundled) &&
+		    path_under_dir(resolved_path, bundled)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
  * `import a.b.c` names the file a/b/c.hm under the directory of the entry
  * module, whichever module the import appears in. `import std.*` resolves
@@ -495,7 +526,8 @@ static void load_module_recursive(const char *path,
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
 		}
-		load_module_recursive(import_path, false, false, cflags, amalgamated, loaded, loading);
+		bool is_std = strncmp(mod->imports[i].name, "std.", 4) == 0;
+		load_module_recursive(import_path, is_std, false, cflags, amalgamated, loaded, loading);
 	}
 
 	move_module_decls(amalgamated, mod);
@@ -853,7 +885,8 @@ int main(int argc, char *argv[])
 		                      &cflags, mod, &loaded, &loading);
 	}
 
-	load_module_recursive(input_file, false, false, &cflags, mod, &loaded, &loading);
+	load_module_recursive(input_file, path_in_bundled_std(entry_path), false,
+	                      &cflags, mod, &loaded, &loading);
 	strncpy(mod->path, entry_path, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 

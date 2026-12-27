@@ -1,0 +1,11 @@
+// RUN: ! %hc %s -o %t
+
+import std.fs
+
+fn main() {
+  let f = File.from_raw_fd(1)
+  let fs = SystemFs.new()
+  with fs: Fs {
+    Fs.close(f)
+  }
+}

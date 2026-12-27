@@ -1,0 +1,15 @@
+// RUN: ! %hc %s -o %t
+
+import std.fs
+
+fn main() {
+  let fs = SystemFs.new()
+  with fs: Fs {
+    match Fs.open("/tmp/hermit_leak_test", OpenMode.Write) {
+      Ok { file } => {
+        // Compile error: Linear File is never closed.
+      }
+      Err { .. } => {}
+    }
+  }
+}
