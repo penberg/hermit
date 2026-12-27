@@ -1553,6 +1553,8 @@ primary-expr ::=
 
 All binary operators are left-associative.
 
+**Evaluation order.** The operands of an expression are evaluated in the order they are written: the receiver of a method call and then its arguments from left to right, the left operand of a binary operator before the right, and the field initializers of a struct literal or an enum constructor in source order, whatever order the fields are declared in. The right operand of `&&` or `||` is evaluated only if the left operand does not decide the result. The [move rules](#move-semantics) are applied in the same order.
+
 ### Literals
 
 An integer literal is a non-negative integer, written in decimal or with a lowercase base prefix `0x` (hexadecimal), `0o` (octal), or `0b` (binary). Uppercase prefixes are not supported. An underscore `_` may appear between digits as a visual separator.

@@ -904,8 +904,141 @@ static void emit_call_arg(struct expression *arg, struct function_decl *fn, int 
 	}
 }
 
+/*
+ * Operand sequencing.
+ *
+ * Hermit evaluates the operands of a call, a binary operator, a struct
+ * literal, and an enum constructor in source order, and the checker tracks
+ * moves in that order. C leaves the order unspecified, so `f(v.get(0),
+ * Vec.free(v))` could free `v` before reading it. When operand order can be
+ * observed, the operands are evaluated into temporaries, in source order,
+ * inside a statement expression that then performs the operation.
+ */
+struct operand {
+	struct expression *expr;
+	/* The declaration that says which operands are borrowed, if any. */
+	struct function_decl *fn;
+	int param;
+	/* A borrowed receiver or `==` operand, with the type it borrows. */
+	const struct type_ref *borrow_type;
+};
+
+static bool expression_has_call(struct expression *expr)
+{
+	switch (expr->type) {
+	case EXPR_CALL:
+		return true;
+	case EXPR_UNARY:
+		return expression_has_call(expr->unary_expression.operand);
+	case EXPR_CAST:
+		return expression_has_call(expr->cast_expression.operand);
+	case EXPR_BINARY:
+		return expression_has_call(expr->binary_expression.left) ||
+		       expression_has_call(expr->binary_expression.right);
+	case EXPR_FIELD_ACCESS:
+		return expression_has_call(expr->field_access_expression.object);
+	case EXPR_STRUCT_LITERAL:
+		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
+			if (expression_has_call(expr->struct_literal_expression.fields[i].value)) {
+				return true;
+			}
+		}
+		return false;
+	case EXPR_ENUM_CONSTRUCTOR:
+		for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+			if (expression_has_call(expr->enum_constructor_expression.fields[i].value)) {
+				return true;
+			}
+		}
+		return false;
+	case EXPR_OLD:
+		return expression_has_call(expr->old_expression.operand);
+	default:
+		return false;
+	}
+}
+
+/* A literal has the same value whenever it is evaluated. */
+static bool operand_is_literal(const struct operand *op)
+{
+	return op->expr->type == EXPR_INTEGER || op->expr->type == EXPR_BOOL ||
+	       op->expr->type == EXPR_STRING;
+}
+
+static void emit_operand_value(const struct operand *op, struct emit_ctx *ctx, FILE *out)
+{
+	if (op->borrow_type) {
+		emit_borrow_arg(op->expr, op->borrow_type, ctx, out);
+	} else {
+		emit_call_arg(op->expr, op->fn, op->param, ctx, out);
+	}
+}
+
+/*
+ * Opens a sequenced operation over `ops` and returns its id, or -1 if the
+ * order of the operands cannot be observed and they are emitted in place.
+ */
+static int seq_open(const struct operand *ops, int n, struct emit_ctx *ctx, FILE *out)
+{
+	static int next_id;
+	int movable = 0;
+	bool has_call = false;
+	for (int i = 0; i < n; i++) {
+		if (!operand_is_literal(&ops[i])) {
+			movable++;
+		}
+		has_call = has_call || expression_has_call(ops[i].expr);
+	}
+	if (movable < 2 || !has_call) {
+		return -1;
+	}
+	int id = next_id++;
+	fprintf(out, "({ ");
+	for (int i = 0; i < n; i++) {
+		if (operand_is_literal(&ops[i])) {
+			continue;
+		}
+		fprintf(out, "__auto_type __hc_s%d_%d = ", id, i);
+		emit_operand_value(&ops[i], ctx, out);
+		fprintf(out, "; ");
+	}
+	return id;
+}
+
+static void seq_operand(const struct operand *ops, int i, int id,
+                        struct emit_ctx *ctx, FILE *out)
+{
+	if (id >= 0 && !operand_is_literal(&ops[i])) {
+		fprintf(out, "__hc_s%d_%d", id, i);
+	} else {
+		emit_operand_value(&ops[i], ctx, out);
+	}
+}
+
+static void seq_close(int id, FILE *out)
+{
+	if (id >= 0) {
+		fprintf(out, "; })");
+	}
+}
+
+/* The arguments of `call` as operands, after `first` operands already set. */
+static int call_operands(struct operand *ops, int first, struct expression *call,
+                         struct function_decl *fn)
+{
+	for (int i = 0; i < call->call_expression.argc; i++) {
+		ops[first + i] = (struct operand){
+			.expr = call->call_expression.args[i], .fn = fn, .param = i,
+		};
+	}
+	return first + call->call_expression.argc;
+}
+
 static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE *out)
 {
+	struct operand ops[MAX_ARGS + 1];
+	int nr_ops;
+	int seq;
 	struct expression *callee = expr->call_expression.callee;
 	struct expression *recv = callee->field_access_expression.object;
 	const char *method_name = callee->field_access_expression.field_name;
@@ -915,14 +1048,15 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		return;
 	}
 	if (expr->call_expression.is_c_call) {
+		nr_ops = call_operands(ops, 0, expr, NULL);
+		seq = seq_open(ops, nr_ops, ctx, out);
 		fprintf(out, "%s(", method_name);
-		for (int i = 0; i < expr->call_expression.argc; i++) {
-			if (i > 0) {
-				fprintf(out, ", ");
-			}
-			emit_expression(expr->call_expression.args[i], ctx, out);
+		for (int i = 0; i < nr_ops; i++) {
+			fprintf(out, "%s", i ? ", " : "");
+			seq_operand(ops, i, seq, ctx, out);
 		}
 		fprintf(out, ")");
+		seq_close(seq, out);
 		return;
 	}
 
@@ -951,12 +1085,15 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		if (e) {
 			struct function_decl *op = effect_decl__lookup_operation(e, method_name);
 			/* Operation call: dispatch through the handler in effect. */
+			nr_ops = call_operands(ops, 0, expr, op);
+			seq = seq_open(ops, nr_ops, ctx, out);
 			fprintf(out, "hm__%s__h->%s(hm__%s__h->__hc_self", e->name, method_name, e->name);
-			for (int i = 0; i < expr->call_expression.argc; i++) {
+			for (int i = 0; i < nr_ops; i++) {
 				fprintf(out, ", ");
-				emit_call_arg(expr->call_expression.args[i], op, i, ctx, out);
+				seq_operand(ops, i, seq, ctx, out);
 			}
 			fprintf(out, ")");
+			seq_close(seq, out);
 			return;
 		}
 		struct type_decl *t = sym ? NULL : module__lookup_type(ctx->mod, recv->ident_expression.name);
@@ -964,14 +1101,17 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 			struct function_decl *m = type_decl__lookup_method(t, method_name);
 			if (m && !m->has_self) {
 				bool first = true;
+				nr_ops = call_operands(ops, 0, expr, m);
+				seq = seq_open(ops, nr_ops, ctx, out);
 				fprintf(out, "hm__%s__%s(", t->name, method_name);
 				emit_handler_args(m, ctx->mod, &first, out);
-				for (int i = 0; i < expr->call_expression.argc; i++) {
+				for (int i = 0; i < nr_ops; i++) {
 					fprintf(out, "%s", first ? "" : ", ");
-					emit_call_arg(expr->call_expression.args[i], m, i, ctx, out);
+					seq_operand(ops, i, seq, ctx, out);
 					first = false;
 				}
 				fprintf(out, ")");
+				seq_close(seq, out);
 				return;
 			}
 		}
@@ -1000,11 +1140,15 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	}
 	if (recv_type.primitive != TYPE_STRUCT &&
 	    strcmp(method_name, "eq") == 0 && type_ref__is_primitive_eq(&recv_type)) {
+		ops[0] = (struct operand){ .expr = recv };
+		nr_ops = call_operands(ops, 1, expr, NULL);
+		seq = seq_open(ops, nr_ops, ctx, out);
 		fprintf(out, "((");
-		emit_expression(recv, ctx, out);
+		seq_operand(ops, 0, seq, ctx, out);
 		fprintf(out, ") == (");
-		emit_expression(expr->call_expression.args[0], ctx, out);
+		seq_operand(ops, 1, seq, ctx, out);
 		fprintf(out, "))");
+		seq_close(seq, out);
 		return;
 	}
 	if (recv_type.primitive != TYPE_STRUCT) {
@@ -1048,15 +1192,19 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		}
 	}
 
+	ops[0] = (struct operand){ .expr = recv, .borrow_type = &recv_type };
+	nr_ops = call_operands(ops, 1, expr, m);
+	seq = seq_open(ops, nr_ops, ctx, out);
 	fprintf(out, "hm__%s__%s(", t->name, method_name);
-	emit_borrow_arg(recv, &recv_type, ctx, out);
+	seq_operand(ops, 0, seq, ctx, out);
 	bool first = false;
 	emit_handler_args(m, ctx->mod, &first, out);
-	for (int i = 0; i < expr->call_expression.argc; i++) {
+	for (int i = 1; i < nr_ops; i++) {
 		fprintf(out, ", ");
-		emit_call_arg(expr->call_expression.args[i], m, i, ctx, out);
+		seq_operand(ops, i, seq, ctx, out);
 	}
 	fprintf(out, ")");
+	seq_close(seq, out);
 }
 
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out)
@@ -1160,35 +1308,45 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		const char *op = expr->binary_expression.op;
 		struct expression *left = expr->binary_expression.left;
 		struct expression *right = expr->binary_expression.right;
+		/* `&&` and `||` evaluate their right operand conditionally, and C
+		 * already sequences them. */
+		bool short_circuit = strcmp(op, "&&") == 0 || strcmp(op, "||") == 0;
+		struct operand ops[2] = { { .expr = left }, { .expr = right } };
+		struct type_ref lt = infer_type(left, ctx);
 		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
-			struct type_ref lt = infer_type(left, ctx);
 			if (lt.primitive == TYPE_STRUCT) {
 				struct type_decl *td = module__lookup_type(ctx->mod, lt.struct_name);
 				if (td) {
 					bool is_ne = strcmp(op, "!=") == 0;
+					ops[0].borrow_type = &lt;
+					ops[1].borrow_type = &lt;
+					int seq = seq_open(ops, 2, ctx, out);
 					if (is_ne) {
 						fprintf(out, "(!");
 					}
 					fprintf(out, "hm__%s__eq(", td->name);
-					emit_borrow_arg(left, &lt, ctx, out);
+					seq_operand(ops, 0, seq, ctx, out);
 					fprintf(out, ", ");
-					emit_borrow_arg(right, &lt, ctx, out);
+					seq_operand(ops, 1, seq, ctx, out);
 					fprintf(out, ")");
 					if (is_ne) {
 						fprintf(out, ")");
 					}
+					seq_close(seq, out);
 					break;
 				}
 			}
 		}
+		int seq = short_circuit ? -1 : seq_open(ops, 2, ctx, out);
 		if ((strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0) &&
 		    expr->binary_expression.has_op_type) {
 			const char *ty = type_ref_c_name(&expr->binary_expression.op_type);
 			fprintf(out, "((%s)((%s)(", ty, ty);
-			emit_expression(left, ctx, out);
+			seq_operand(ops, 0, seq, ctx, out);
 			fprintf(out, ") %s (%s)(", op, ty);
-			emit_expression(right, ctx, out);
+			seq_operand(ops, 1, seq, ctx, out);
 			fprintf(out, ")))");
+			seq_close(seq, out);
 			break;
 		}
 		if ((strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) &&
@@ -1197,17 +1355,19 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			const char *suffix =
 				primitive_type_helper_suffix(expr->binary_expression.op_type.primitive);
 			fprintf(out, "hermit_%s_%s((", is_right ? "shr" : "shl", suffix);
-			emit_expression(left, ctx, out);
+			seq_operand(ops, 0, seq, ctx, out);
 			fprintf(out, "), (uint64_t)(");
-			emit_expression(right, ctx, out);
+			seq_operand(ops, 1, seq, ctx, out);
 			fprintf(out, "))");
+			seq_close(seq, out);
 			break;
 		}
 		fprintf(out, "(");
-		emit_expression(left, ctx, out);
+		seq_operand(ops, 0, seq, ctx, out);
 		fprintf(out, " %s ", op);
-		emit_expression(right, ctx, out);
+		seq_operand(ops, 1, seq, ctx, out);
 		fprintf(out, ")");
+		seq_close(seq, out);
 		break;
 	}
 	case EXPR_CALL:
@@ -1233,8 +1393,6 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			emit_method_call(expr, ctx, out);
 			break;
 		}
-		emit_expression(expr->call_expression.callee, ctx, out);
-		fprintf(out, "(");
 		{
 			bool first = true;
 			struct expression *callee = expr->call_expression.callee;
@@ -1242,16 +1400,22 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			if (callee->type == EXPR_IDENT && !ctx__lookup(ctx, callee->ident_expression.name)) {
 				f = module__lookup_function(ctx->mod, callee->ident_expression.name);
 			}
+			struct operand ops[MAX_ARGS];
+			int nr_ops = call_operands(ops, 0, expr, f);
+			int seq = seq_open(ops, nr_ops, ctx, out);
+			emit_expression(callee, ctx, out);
+			fprintf(out, "(");
 			if (f) {
 				emit_handler_args(f, ctx->mod, &first, out);
 			}
-			for (int i = 0; i < expr->call_expression.argc; i++) {
+			for (int i = 0; i < nr_ops; i++) {
 				fprintf(out, "%s", first ? "" : ", ");
-				emit_call_arg(expr->call_expression.args[i], f, i, ctx, out);
+				seq_operand(ops, i, seq, ctx, out);
 				first = false;
 			}
+			fprintf(out, ")");
+			seq_close(seq, out);
 		}
-		fprintf(out, ")");
 		break;
 	case EXPR_STRUCT_LITERAL:
 		if (expr->struct_literal_expression.nr_fields == 0) {
@@ -1259,16 +1423,27 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			fprintf(out, "((hm__%s){0})", expr->struct_literal_expression.type_name);
 			break;
 		}
-		fprintf(out, "((hm__%s){", expr->struct_literal_expression.type_name);
-		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
-			struct field_init *f = &expr->struct_literal_expression.fields[i];
-			fprintf(out, ".%s = ", f->name);
-			emit_expression(f->value, ctx, out);
-			if (i < expr->struct_literal_expression.nr_fields - 1) {
-				fprintf(out, ", ");
+		{
+			int n = expr->struct_literal_expression.nr_fields;
+			struct operand ops[MAX_FIELDS];
+			for (int i = 0; i < n; i++) {
+				ops[i] = (struct operand){
+					.expr = expr->struct_literal_expression.fields[i].value,
+				};
 			}
+			int seq = seq_open(ops, n, ctx, out);
+			fprintf(out, "((hm__%s){", expr->struct_literal_expression.type_name);
+			for (int i = 0; i < n; i++) {
+				struct field_init *f = &expr->struct_literal_expression.fields[i];
+				fprintf(out, ".%s = ", f->name);
+				seq_operand(ops, i, seq, ctx, out);
+				if (i < n - 1) {
+					fprintf(out, ", ");
+				}
+			}
+			fprintf(out, "})");
+			seq_close(seq, out);
 		}
-		fprintf(out, "})");
 		break;
 	case EXPR_ENUM_CONSTRUCTOR: {
 		const char *enum_name = expr->enum_constructor_expression.enum_name;
@@ -1284,16 +1459,25 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				fprintf(out, "((%s){0})", ct->c_spelling);
 				break;
 			}
+			int nc = expr->enum_constructor_expression.nr_fields;
+			struct operand cops[MAX_FIELDS];
+			for (int i = 0; i < nc; i++) {
+				cops[i] = (struct operand){
+					.expr = expr->enum_constructor_expression.fields[i].value,
+				};
+			}
+			int cseq = seq_open(cops, nc, ctx, out);
 			fprintf(out, "((%s){", ct->c_spelling);
-			for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+			for (int i = 0; i < nc; i++) {
 				struct field_init *f = &expr->enum_constructor_expression.fields[i];
 				fprintf(out, ".%s = ", f->name);
-				emit_expression(f->value, ctx, out);
-				if (i < expr->enum_constructor_expression.nr_fields - 1) {
+				seq_operand(cops, i, cseq, ctx, out);
+				if (i < nc - 1) {
 					fprintf(out, ", ");
 				}
 			}
 			fprintf(out, "})");
+			seq_close(cseq, out);
 			break;
 		}
 		if (ctx__lookup(ctx, enum_name)) {
@@ -1307,20 +1491,29 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		if (idx < 0) {
 			error("unknown variant '%s' in enum '%s'", variant_name, enum_name);
 		}
+		int n = expr->enum_constructor_expression.nr_fields;
+		struct operand ops[MAX_FIELDS];
+		for (int i = 0; i < n; i++) {
+			ops[i] = (struct operand){
+				.expr = expr->enum_constructor_expression.fields[i].value,
+			};
+		}
+		int seq = seq_open(ops, n, ctx, out);
 		fprintf(out, "((hm__%s){.tag = hm__%s__%s", enum_name, enum_name, variant_name);
-		if (expr->enum_constructor_expression.nr_fields > 0) {
+		if (n > 0) {
 			fprintf(out, ", .payload.%s = {", variant_name);
-			for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+			for (int i = 0; i < n; i++) {
 				struct field_init *f = &expr->enum_constructor_expression.fields[i];
 				fprintf(out, ".%s = ", f->name);
-				emit_expression(f->value, ctx, out);
-				if (i < expr->enum_constructor_expression.nr_fields - 1) {
+				seq_operand(ops, i, seq, ctx, out);
+				if (i < n - 1) {
 					fprintf(out, ", ");
 				}
 			}
 			fprintf(out, "}");
 		}
 		fprintf(out, "})");
+		seq_close(seq, out);
 		break;
 	}
 	case EXPR_FIELD_ACCESS: {

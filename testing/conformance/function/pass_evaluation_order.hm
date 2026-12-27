@@ -1,0 +1,65 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: evaluation order pass
+//
+// Operands are evaluated in source order: the arguments of a call, the
+// operands of a binary operator, and the field initializers of a struct
+// literal or an enum constructor, in the order they are written.
+
+import std.alloc
+import std.vec
+
+struct Counter {
+  n: i32,
+
+  fn next(&!self) -> i32 {
+    self.n = self.n + 1
+    return self.n
+  }
+}
+
+struct Pair {
+  a: i32,
+  b: i32,
+}
+
+enum Shape {
+  Rect { w: i32, h: i32 },
+}
+
+fn first_minus_second(a: i32, b: i32) -> i32 {
+  return a - b
+}
+
+fn keep_first(a: u8, b: SystemAllocator) -> u8 {
+  return a
+}
+
+fn main() {
+  var c = Counter { n: 0 }
+  assert(first_minus_second(c.next(), c.next()) == -1)
+  assert(c.next() - c.next() * 10 == 3 - 40)
+
+  // Field initializers run as written, not in declaration order.
+  let p = Pair { b: c.next(), a: c.next() }
+  assert(p.b == 5)
+  assert(p.a == 6)
+
+  let s = Shape.Rect { h: c.next(), w: c.next() }
+  match s {
+    Rect { w, h } => {
+      assert(h == 7)
+      assert(w == 8)
+    }
+  }
+
+  // A value read by an earlier operand is read before a later operand
+  // changes it.
+  assert(first_minus_second(c.n, c.next()) == -1)
+
+  // The first argument reads the vector before the second frees it.
+  var v: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(v.push('a'))
+  assert(keep_first(v.get(0), Vec.free(v)) == 'a')
+
+  print("evaluation order pass\n")
+}
