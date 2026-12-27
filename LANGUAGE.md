@@ -949,10 +949,10 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'unsafe'? 'fn' identifier '(' parameter-list? ')' return-type?
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' return-type? contract-clause*
 ```
 
-An effect declares one or more operations. An operation is a function signature without a body: it has a name, zero or more parameters, an optional `unsafe` modifier, and an optional return type. An operation without a return type returns no value. An operation has no receiver and no effect clause. Operation names must be unique within an effect.
+An effect declares one or more operations. An operation is a function signature without a body: it has a name, optional `Region` parameters (non-region type parameters are a compile error), zero or more parameters, an optional `unsafe` modifier, and an optional return type. Operation signatures participate in region elision in the same way as function signatures. An operation without a return type returns no value. An operation has no receiver and no effect clause. Operation names must be unique within an effect.
 
 An effect name shares a namespace with struct and enum names: a module may not declare an effect and a type with the same name. An effect is not a type. An effect name may not appear as a type reference, and there are no values of an effect: an effect cannot be stored in a binding or a field, passed as an argument, or returned.
 
@@ -1019,8 +1019,9 @@ A function whose effect clause names `E` receives, at each call, the handler in 
 
 A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, for each operation `op` of `E`, an instance method named `op` such that:
 
-- the method's parameter types and borrow modes, in order, match the operation's parameter types (for a borrowed parameter, `&U` satisfies both `&U` and `&!U`),
-- the method's return type is identical to the operation's return type, or neither has one,
+- the method declares the same number of `Region` parameters as `op` (and no non-region type parameters),
+- up to renaming of those region parameters, the method's parameter types and borrow modes, in order, match the operation's parameter types (for a borrowed parameter, `&U` satisfies both `&U` and `&!U`),
+- up to renaming of those region parameters, the method's return type is identical to the operation's return type, or neither has one,
 - if the operation is safe, the method must be safe (an `unsafe fn` cannot implement a safe operation); if the operation is `unsafe`, the method may be either safe or `unsafe`, and
 - the method has no effect clause.
 
@@ -1841,8 +1842,8 @@ interface Allocator {
 
 The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
 
-- `struct Slice<T: Free, R: Region> : Free` — an immutable contiguous view (`ptr`, `len`) valid for region `R`. Its fields are private; constructing one from raw pointers requires `unsafe Slice.from_raw_parts(ptr, len)`. Operations: `s.len()`, `s.is_empty()`, `s.get(index)` (aborts if out of bounds), and `s.slice(start, end) -> Slice<T, R>` (aborts if `start > end` or `end > s.len()`).
-- `struct MutSlice<T: Free, R: Region> : Linear` — an exclusive mutable contiguous view valid for region `R`. Being `Linear`, it cannot be copied and must be consumed explicitly. Operations: `unsafe MutSlice.from_raw_parts(ptr, len)`, `s.len()`, `s.is_empty()`, `s.get(index)`, `s.set(index, value)`, `MutSlice.slice(s, start, end) -> MutSlice<T, R>`, `MutSlice.into_slice(s) -> Slice<T, R>`, `MutSlice.split_at(s, mid) -> SplitMut<T, R>` (consuming `s` and returning two disjoint halves `{ left, right }`), and `MutSlice.release(s)` (explicitly releasing the mutable view).
+- `struct Slice<T: Free, R: Region> : Free` — an immutable contiguous view (`ptr`, `len`) valid for region `R`. Its fields are private; constructing one from raw pointers requires `unsafe Slice.from_raw_parts(ptr, len)`, and obtaining its backing pointer requires `unsafe s.as_ptr() -> Ptr<T>`. Operations: `s.len()`, `s.is_empty()`, `s.get(index)` (aborts if out of bounds), and `s.slice(start, end) -> Slice<T, R>` (aborts if `start > end` or `end > s.len()`).
+- `struct MutSlice<T: Free, R: Region> : Linear` — an exclusive mutable contiguous view valid for region `R`. Being `Linear`, it cannot be copied and must be consumed explicitly. Operations: `unsafe MutSlice.from_raw_parts(ptr, len)`, `unsafe s.as_ptr() -> Ptr<T>`, `s.len()`, `s.is_empty()`, `s.get(index)`, `s.set(index, value)`, `MutSlice.slice(s, start, end) -> MutSlice<T, R>`, `MutSlice.into_slice(s) -> Slice<T, R>`, `MutSlice.split_at(s, mid) -> SplitMut<T, R>` (consuming `s` and returning two disjoint halves `{ left, right }`), and `MutSlice.release(s)` (explicitly releasing the mutable view).
 - `struct SplitMut<T: Free, R: Region>` — virally `Linear` pair of disjoint `MutSlice<T, R>` halves (`left`, `right`) returned by `MutSlice.split_at`.
 - `fn slice_eq<T: Free + Eq, R1: Region, R2: Region>(a: Slice<T, R1>, b: Slice<T, R2>) -> bool` — compares two slices element-wise across any two regions.
 
@@ -1857,11 +1858,26 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
   - `v.pop(&!self) -> T` — removes and returns the last element; aborts if empty.
   - `v.get(&self, index: usize) -> T` — returns a copy of the element at `index`; aborts if `index >= v.len()`.
   - `v.set(&!self, index: usize, value: T)` — overwrites the element at `index`; aborts if `index >= v.len()`.
+  - `v.resize(&!self, new_len: usize, value: T) -> bool` — resizes the vector to `new_len`, filling newly appended slots with `value`; returns `false` on allocation failure without modifying `v`.
+  - `v.truncate(&!self, new_len: usize)` — shortens the vector to `new_len` if `new_len < v.len()`, keeping its allocated capacity.
   - `v.clear(&!self)` — resets the length to zero while keeping the allocated buffer.
   - `v.as_slice<R: Region>(&self in R) -> Slice<T, R>` — returns an immutable view over `v`'s elements in region `R`.
   - `v.as_mut_slice<R: Region>(&!self in R) -> MutSlice<T, R>` — returns an exclusive mutable view over `v`'s elements in region `R`.
   - `v.as_ptr(&!self) -> Ptr<T>` and `v.as_const_ptr(&self) -> ConstPtr<T>` — return raw typed pointers to the backing buffer (requiring `import unsafe` to use).
   - `Vec.free(v: Vec<T, A>) -> A` — consumes the `Linear` vector, releases its backing buffer through the owned allocator if allocated, and returns `A` to the caller.
+- `std.fs` — provides the handleable `Fs` effect, the opaque `Linear` file handle `File`, and the POSIX-backed handler `SystemFs`:
+  - `enum OpenMode : Free + Eq` (`Read`, `Write`, `ReadWrite`), `enum SeekFrom : Free + Eq` (`Start`, `Current`, `End`), and `enum IoError : Free + Eq` (`NotFound`, `PermissionDenied`, `InvalidInput`, `Other`).
+  - `struct File : Linear` — opaque handle whose private `fd` field ensures every opened file is explicitly closed on every execution path. Raw descriptor conversion (`unsafe File.from_raw_fd(fd)`, `unsafe f.as_raw_fd()`, `unsafe File.into_raw_fd(f)`) requires `import unsafe`; convenience methods `f.read(buf)`, `f.write(data)`, `f.seek(offset, from)`, and `File.close(f)` delegate to `Fs`.
+  - Result enums: `enum OpenResult` (`Ok { file: File }`, `Err { err: IoError }`, virally `Linear`), `enum IoResult : Free + Eq` (`Ok { count: usize }`, `Err { err: IoError }`), and `enum SeekResult : Free + Eq` (`Ok { pos: u64 }`, `Err { err: IoError }`).
+  - `effect Fs` — operations `open<R: Region>(path: Slice<u8, R>, mode: OpenMode) -> OpenResult`, `read<R: Region>(file: &!File, buf: &!MutSlice<u8, R>) -> IoResult`, `write<R: Region>(file: &!File, data: Slice<u8, R>) -> IoResult`, `seek(file: &!File, offset: i64, from: SeekFrom) -> SeekResult`, `close(file: File) -> bool`, and `exists<R: Region>(path: Slice<u8, R>) -> bool`.
+  - `struct SystemFs : Fs` (`SystemFs.new()`) — stateless host handler for `Fs` backed by POSIX file descriptors (`open`, `read`, `write`, `lseek`, `close`, `access`).
+  - Convenience helpers built on `Fs` and `Vec<u8, A>`: `read_all`, `write_all`, `read_file`, and `write_file`.
+- `std.process` — provides the handleable `Process` effect, `enum EnvResult : Free` (`Found { value: Slice<u8, Static> }`, `NotSet`), and the POSIX-backed handler `SystemProcess : Process` (`SystemProcess.new()`):
+  - `Process.arg_count() -> usize` — number of command-line arguments.
+  - `Process.arg(index: usize) -> Slice<u8, Static>` — returns the `index`-th command-line argument without allocating; aborts if out of bounds.
+  - `Process.env<R: Region>(name: Slice<u8, R>) -> EnvResult` — looks up environment variable `name`, distinguishing unset variables from empty values.
+  - `Process.run<R1: Region, R2: Region, R3: Region>(argv: Slice<Slice<u8, R1>, R2>, input: Slice<u8, R3>) -> i32` — spawns `argv[0]` via `PATH`, writes `input` to its standard input, waits for completion, and returns its exit status (`127` if it could not be started, `-1` if terminated by a signal; aborts on empty `argv`).
+  - `Process.exit(code: i32)` — flushes standard streams and exits with status `code`.
 
 ## Appendix: Grammar
 
@@ -1938,7 +1954,7 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'unsafe'? 'fn' identifier '(' parameter-list? ')' return-type? contract-clause*
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' return-type? contract-clause*
 
 interface-decl ::=
   'interface' identifier '{' interface-method-decl+ '}'

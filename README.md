@@ -265,7 +265,7 @@ fn main() {
 A program can span files: `import geometry` brings in `geometry.hm`, and
 `import compiler.parser` brings in `compiler/parser.hm`, both found from the
 directory of the file being compiled. Standard library modules live under
-`std.*`, such as `std.alloc` and `std.vec`:
+`std.*`, including `std.alloc`, `std.vec`, `std.fs`, and `std.process`:
 
 ```
 import std.alloc
@@ -350,6 +350,42 @@ struct Counter {
         ensures self.value == old(self.value) + 1
     {
         self.value = self.value + 1
+    }
+}
+```
+
+Host I/O uses handleable effects in `std.fs` and `std.process`, with an opaque
+`Linear` `File` handle that must be closed on every path:
+
+```
+import std.alloc
+import std.vec
+import std.fs
+import std.process
+
+fn copy<R1: Region, R2: Region>(from: Slice<u8, R1>, to: Slice<u8, R2>) uses Fs -> bool {
+    var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var ok = read_file(from, buf)
+    if ok {
+        with v = &buf {
+            ok = write_file(to, v.as_slice())
+        }
+    }
+    Vec.free(buf)
+    return ok
+}
+
+fn main() {
+    let fs = SystemFs.new()
+    let proc = SystemProcess.new()
+    with fs: Fs, proc: Process {
+        if Process.arg_count() != 3 {
+            print("usage: copy <from> <to>\n")
+            Process.exit(2)
+        }
+        if !copy(Process.arg(1), Process.arg(2)) {
+            Process.exit(1)
+        }
     }
 }
 ```
