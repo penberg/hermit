@@ -1900,6 +1900,16 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
   - `Process.run<R1: Region, R2: Region, R3: Region>(argv: Slice<Slice<u8, R1>, R2>, input: Slice<u8, R3>) -> i32` — spawns `argv[0]` via `PATH`, writes `input` to its standard input, waits for completion, and returns its exit status (`127` if it could not be started, `-1` if terminated by a signal; aborts on empty `argv`).
   - `Process.exit(code: i32)` — flushes standard streams and exits with status `code`.
 
+### Freestanding mode
+
+When compiled with `--freestanding`, a program targets an environment without a hosted operating system or C standard library:
+
+- All prelude modules (`unsafe`, `allocator`, `eq`, `slice`) and `std.vec` are available.
+- The built-in `print` function is unavailable (a module may define its own `fn print`), and importing the hosted standard library modules `std.alloc`, `std.fs`, or `std.process` is a compile-time error.
+- An entry `main` function is optional; top-level Hermit functions may be called directly from boot or runtime code.
+- Generated C depends only on C17 freestanding headers (`<stdbool.h>`, `<stdint.h>`, `<stddef.h>`) plus any explicitly imported C headers (parsed with `-ffreestanding`).
+- Runtime failures (`assert`, division or remainder by zero, and unreachable enum tags) call `_Noreturn void hermit_panic(const char *msg)`. The compiler emits a weak default implementation that traps (`__builtin_trap()`); kernel or runtime code may define a strong `hermit_panic` symbol to override it.
+
 ## Appendix: Grammar
 
 The full grammar of Hermit, consolidated from the preceding sections.
