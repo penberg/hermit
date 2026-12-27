@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operator '~' cannot be applied to a value of type 'Color'
+// CHECK: exit=1
+
+enum Color {
+  Red,
+  Blue,
+}
+
+fn main() {
+  let c = ~Color.Red
+}

@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot apply operator '&' to values of different types 'u8' and 'u32'
+// CHECK: exit=1
+
+fn main() {
+  let a: u8 = 0x0f
+  let b: u32 = 0xff
+  let c = a & b
+}

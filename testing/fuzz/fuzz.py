@@ -11,6 +11,7 @@ This intentionally targets only the currently implemented Hermit subset:
   - expression statements
   - identifiers, string literals, integer literals, boolean literals, call expressions
   - arithmetic expressions: unary +/-, binary + - * / %
+  - bitwise and shift expressions: unary ~, binary & | ^ << >>
   - logical expressions: !, &&, ||
   - struct literal expressions and field-access expressions
   - type methods (S.m()) and instance methods (s.m()) on structs
@@ -169,10 +170,10 @@ class ProgramGenerator:
         if kind == "atom":
             return self._gen_arith_atom(scope)
         if kind == "unary":
-            op = "+" if self.rng.random() < 0.5 else "-"
+            op = self.rng.choice(["+", "-", "~"])
             return f"{op}({self._gen_arith_expr(depth + 1, scope)})"
 
-        op = self.rng.choice(["+", "-", "*", "/", "%"])
+        op = self.rng.choice(["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"])
         left = self._gen_arith_expr(depth + 1, scope)
         if op in ["/", "%"]:
             # Keep rhs simple and non-zero to avoid undefined behavior.

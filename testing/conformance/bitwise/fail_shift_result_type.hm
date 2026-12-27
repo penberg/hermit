@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: let binding 'y' is annotated 'u32' but its initializer has type 'u8'
+// CHECK: exit=1
+
+fn main() {
+  let x: u8 = 1
+  let s: u32 = 2
+  // Shift result has the type of its left operand (u8), not its right operand (u32).
+  let y: u32 = x << s
+}

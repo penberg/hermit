@@ -1194,6 +1194,52 @@ static void infer_from_expected(struct checker *c, struct inference *inf, const 
 	infer_unify(c, inf, &pattern, expected, NULL);
 }
 
+/*
+ * Assigns a concrete integer type to an untyped integer-literal expression
+ * tree once its context or sibling determines the type (for example `~0`
+ * in `~0 == x` or `1 << 40` in `(1 << 40) | x`).
+ */
+static void resolve_int_literal_expr(struct expression *expr, struct type_ref ty)
+{
+	if (!expr) {
+		return;
+	}
+	switch (expr->type) {
+	case EXPR_UNARY: {
+		const char *op = expr->unary_expression.op;
+		if (strcmp(op, "~") == 0) {
+			expr->unary_expression.has_op_type = true;
+			expr->unary_expression.op_type = ty;
+			resolve_int_literal_expr(expr->unary_expression.operand, ty);
+		} else if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0) {
+			resolve_int_literal_expr(expr->unary_expression.operand, ty);
+		}
+		break;
+	}
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		if (strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0) {
+			expr->binary_expression.has_op_type = true;
+			expr->binary_expression.op_type = ty;
+			resolve_int_literal_expr(expr->binary_expression.left, ty);
+			resolve_int_literal_expr(expr->binary_expression.right, ty);
+		} else if (strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) {
+			expr->binary_expression.has_op_type = true;
+			expr->binary_expression.op_type = ty;
+			resolve_int_literal_expr(expr->binary_expression.left, ty);
+		} else if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+		           strcmp(op, "*") == 0 || strcmp(op, "/") == 0 ||
+		           strcmp(op, "%") == 0) {
+			resolve_int_literal_expr(expr->binary_expression.left, ty);
+			resolve_int_literal_expr(expr->binary_expression.right, ty);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
 /* An integer literal takes the type inferred for its type parameter. */
 static void check_inferred_literal(struct checker *c, struct inference *inf,
                                    struct expression *lit, int idx)
@@ -1206,6 +1252,9 @@ static void check_inferred_literal(struct checker *c, struct inference *inf,
 		check_error(c, lit->line, lit->column,
 		            "an integer cannot have type '%s', which is type parameter '%s' of '%s' here",
 		            type_ref_name(ty), inf->params[idx].name, inf->what);
+	}
+	if (type_is_integer(ty)) {
+		resolve_int_literal_expr(lit, *ty);
 	}
 	if (!integer_type_range(ty->primitive, &max, &is_unsigned)) {
 		return;
@@ -2396,6 +2445,7 @@ static struct type_ref check_eq_expr(struct checker *c, struct expression *expr)
 		struct type_ref lit_type = primitive_type_ref(TYPE_INT_LITERAL);
 		const struct type_ref *other = left.primitive == TYPE_INT_LITERAL ? &right : &left;
 		if (type_is_integer(other)) {
+			resolve_int_literal_expr(lit, *other);
 			check_interface_arg(c, other, &lit_type, lit);
 			return primitive_type_ref(TYPE_BOOL);
 		}
@@ -2496,11 +2546,32 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 	case EXPR_BOOL:
 		return primitive_type_ref(TYPE_BOOL);
 	case EXPR_UNARY: {
-		struct type_ref operand = check_expr(c, expr->unary_expression.operand);
-		check_operand_not_param(c, &operand, expr->unary_expression.operand,
-		                        expr->unary_expression.op);
-		if (strcmp(expr->unary_expression.op, "!") == 0) {
+		const char *op = expr->unary_expression.op;
+		const struct type_ref *op_expected = NULL;
+		if ((strcmp(op, "~") == 0 || strcmp(op, "+") == 0 || strcmp(op, "-") == 0) &&
+		    expected && type_is_integer(expected)) {
+			op_expected = expected;
+		}
+		struct type_ref operand = check_expr_expecting(c, expr->unary_expression.operand, op_expected);
+		check_operand_not_param(c, &operand, expr->unary_expression.operand, op);
+		if (strcmp(op, "!") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
+		}
+		if (strcmp(op, "~") == 0) {
+			if (operand.primitive != TYPE_UNKNOWN && operand.primitive != TYPE_INT_LITERAL &&
+			    !type_is_integer(&operand)) {
+				check_error(c, expr->line, expr->column,
+				            "operator '~' cannot be applied to a value of type '%s'",
+				            type_ref_name(&operand));
+			}
+			if (type_is_integer(&operand)) {
+				expr->unary_expression.has_op_type = true;
+				expr->unary_expression.op_type = operand;
+			} else if (operand.primitive == TYPE_INT_LITERAL) {
+				expr->unary_expression.has_op_type = true;
+				expr->unary_expression.op_type =
+					op_expected ? *op_expected : primitive_type_ref(TYPE_I32);
+			}
 		}
 		return operand;
 	}
@@ -2525,6 +2596,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 	case EXPR_BINARY: {
 		const char *op = expr->binary_expression.op;
 		struct expression *lhs = expr->binary_expression.left;
+		struct expression *rhs = expr->binary_expression.right;
 		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
 			return check_eq_expr(c, expr);
 		}
@@ -2539,10 +2611,26 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 				            lhs->ident_expression.name);
 			}
 		}
-		struct type_ref left = check_expr(c, expr->binary_expression.left);
-		struct type_ref right = check_expr(c, expr->binary_expression.right);
-		check_operand_not_param(c, &left, expr->binary_expression.left, op);
-		check_operand_not_param(c, &right, expr->binary_expression.right, op);
+		bool is_bitwise = strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0;
+		bool is_shift = strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0;
+		bool is_arith = strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+		                strcmp(op, "*") == 0 || strcmp(op, "/") == 0 ||
+		                strcmp(op, "%") == 0;
+		const struct type_ref *int_expected =
+			(expected && type_is_integer(expected)) ? expected : NULL;
+
+		struct type_ref left = check_expr_expecting(
+			c, lhs, (is_bitwise || is_shift || is_arith) ? int_expected : NULL);
+		const struct type_ref *rhs_expected = NULL;
+		if (is_bitwise || is_arith) {
+			rhs_expected = type_is_integer(&left) ? &left : int_expected;
+		} else if (strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+		           strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+			rhs_expected = type_is_integer(&left) ? &left : NULL;
+		}
+		struct type_ref right = check_expr_expecting(c, rhs, rhs_expected);
+		check_operand_not_param(c, &left, lhs, op);
+		check_operand_not_param(c, &right, rhs, op);
 		if (left.primitive == TYPE_STRUCT) {
 			check_error(c, expr->line, expr->column,
 			            "operator '%s' is not defined for type '%s'",
@@ -2553,18 +2641,96 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			            "operator '%s' is not defined for type '%s'",
 			            op, type_ref_name(&right));
 		}
+		if (is_bitwise || is_shift) {
+			/* The bitwise and shift operators apply only to integer types. */
+			if (left.primitive != TYPE_UNKNOWN && left.primitive != TYPE_INT_LITERAL &&
+			    !type_is_integer(&left)) {
+				check_error(c, expr->line, expr->column,
+				            "operator '%s' cannot be applied to a value of type '%s'",
+				            op, type_ref_name(&left));
+			}
+			if (right.primitive != TYPE_UNKNOWN && right.primitive != TYPE_INT_LITERAL &&
+			    !type_is_integer(&right)) {
+				check_error(c, expr->line, expr->column,
+				            "operator '%s' cannot be applied to a value of type '%s'",
+				            op, type_ref_name(&right));
+			}
+		}
+		if (is_bitwise) {
+			if (type_is_integer(&left) && type_is_integer(&right) &&
+			    !type_ref__equal(&left, &right)) {
+				check_error(c, expr->line, expr->column,
+				            "cannot apply operator '%s' to values of different types '%s' and '%s'",
+				            op, type_ref_name(&left), type_ref_name(&right));
+			}
+			if (type_is_integer(&left)) {
+				if (right.primitive == TYPE_INT_LITERAL) {
+					resolve_int_literal_expr(rhs, left);
+				}
+				expr->binary_expression.has_op_type = true;
+				expr->binary_expression.op_type = left;
+				return left;
+			}
+			if (type_is_integer(&right)) {
+				if (left.primitive == TYPE_INT_LITERAL) {
+					resolve_int_literal_expr(lhs, right);
+				}
+				expr->binary_expression.has_op_type = true;
+				expr->binary_expression.op_type = right;
+				return right;
+			}
+			if (left.primitive == TYPE_INT_LITERAL && right.primitive == TYPE_INT_LITERAL) {
+				struct type_ref resolved =
+					int_expected ? *int_expected : primitive_type_ref(TYPE_I32);
+				resolve_int_literal_expr(lhs, resolved);
+				resolve_int_literal_expr(rhs, resolved);
+				expr->binary_expression.has_op_type = true;
+				expr->binary_expression.op_type = resolved;
+				return primitive_type_ref(TYPE_INT_LITERAL);
+			}
+			return free_type();
+		}
+		if (is_shift) {
+			if (type_is_integer(&left)) {
+				expr->binary_expression.has_op_type = true;
+				expr->binary_expression.op_type = left;
+				return left;
+			}
+			if (left.primitive == TYPE_INT_LITERAL) {
+				struct type_ref resolved =
+					int_expected ? *int_expected : primitive_type_ref(TYPE_I32);
+				resolve_int_literal_expr(lhs, resolved);
+				expr->binary_expression.has_op_type = true;
+				expr->binary_expression.op_type = resolved;
+				return primitive_type_ref(TYPE_INT_LITERAL);
+			}
+			return free_type();
+		}
 		if (strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
-		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
-		    strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+			if (left.primitive == TYPE_INT_LITERAL && type_is_integer(&right)) {
+				resolve_int_literal_expr(lhs, right);
+			} else if (right.primitive == TYPE_INT_LITERAL && type_is_integer(&left)) {
+				resolve_int_literal_expr(rhs, left);
+			}
+			return primitive_type_ref(TYPE_BOOL);
+		}
+		if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
 		}
 		/* Arithmetic has the type of its operands; an integer literal
 		 * takes the type of the other operand. Operands of two different
 		 * types are left to the C backend. */
 		if (left.primitive == TYPE_INT_LITERAL) {
+			if (type_is_integer(&right)) {
+				resolve_int_literal_expr(lhs, right);
+			}
 			return right;
 		}
 		if (right.primitive == TYPE_INT_LITERAL || type_ref__equal(&left, &right)) {
+			if (right.primitive == TYPE_INT_LITERAL && type_is_integer(&left)) {
+				resolve_int_literal_expr(rhs, left);
+			}
 			return left;
 		}
 		return free_type();

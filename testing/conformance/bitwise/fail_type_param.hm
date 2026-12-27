@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: operator '&' cannot be applied to a value of type parameter 'T'
+// CHECK: exit=1
+
+fn bad<T: Free>(a: T, b: T) -> T {
+  return a & b
+}
+
+fn main() {
+  let x = bad(1, 2)
+}

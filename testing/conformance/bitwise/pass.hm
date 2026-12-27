@@ -1,0 +1,84 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: bitwise pass
+//
+// Bitwise operators (&, |, ^, ~) across all primitive integer widths.
+
+fn main() {
+  // u8
+  let a8: u8 = 0b1100_1010
+  let b8: u8 = 0b1010_1100
+  assert((a8 & b8) == 0b1000_1000)
+  assert((a8 | b8) == 0b1110_1110)
+  assert((a8 ^ b8) == 0b0110_0110)
+  assert(~a8 == 0b0011_0101)
+  assert(~~a8 == a8)
+  let zero8: u8 = 0
+  assert(~zero8 == 255)
+  let max8: u8 = 255
+  assert(~max8 == 0)
+
+  // i8
+  let s8: i8 = 0
+  assert(~s8 == -1)
+  let s8_neg: i8 = -1
+  assert(~s8_neg == 0)
+  let s8_val: i8 = 42
+  assert(~s8_val == -43)
+  assert((s8_val & 0x0f) == 10)
+  assert((s8_val | 0x01) == 43)
+  assert((s8_val ^ 0x0f) == 37)
+
+  // u16 / i16
+  let a16: u16 = 0xf00f
+  let b16: u16 = 0x0ff0
+  assert((a16 & b16) == 0)
+  assert((a16 | b16) == 0xffff)
+  assert((a16 ^ b16) == 0xffff)
+  assert(~a16 == 0x0ff0)
+  let s16: i16 = 1234
+  assert(~s16 == -1235)
+
+  // u32 / i32
+  let a32: u32 = 0xdead_beef
+  let b32: u32 = 0x00ff_00ff
+  assert((a32 & b32) == 0x00ad_00ef)
+  assert((a32 | b32) == 0xdeff_beff)
+  assert((a32 ^ b32) == 0xde52_be10)
+  assert(~a32 == 0x2152_4110)
+  let s32: i32 = -100
+  assert(~s32 == 99)
+
+  // u64 / i64
+  let a64: u64 = 0x0123_4567_89ab_cdef
+  let b64: u64 = 0xfedc_ba98_7654_3210
+  assert((a64 & b64) == 0)
+  assert((a64 | b64) == 0xffff_ffff_ffff_ffff)
+  assert((a64 ^ b64) == 0xffff_ffff_ffff_ffff)
+  assert(~a64 == b64)
+  let s64: i64 = 0
+  assert(~s64 == -1)
+  let s64_val: i64 = 1000000000000
+  assert(~s64_val == -1000000000001)
+
+  // usize / isize
+  let au: usize = 0x0f0f
+  let bu: usize = 0x00ff
+  assert((au & bu) == 0x000f)
+  assert((au | bu) == 0x0fff)
+  assert((au ^ bu) == 0x0ff0)
+  assert(~~au == au)
+  let ai: isize = 77
+  assert(~ai == -78)
+
+  // Integer literals default to i32 when unconstrained.
+  let lit_and = 0xff & 0x0f
+  let lit_or = 0xf0 | 0x0f
+  let lit_xor = 0xff ^ 0x0f
+  let lit_not = ~0
+  assert(lit_and == 0x0f)
+  assert(lit_or == 0xff)
+  assert(lit_xor == 0xf0)
+  assert(lit_not == -1)
+
+  print("bitwise pass\n")
+}
