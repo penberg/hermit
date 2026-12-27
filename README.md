@@ -17,42 +17,15 @@ verifiable code.
 
 ## Features
 
-- **Linear types.** Ownership and resource safety without GC or lifetimes.
-  Every type belongs to one of two universes: `Free` (copyable and
-  discardable) or `Linear` (moved instead of copied, and must be explicitly
-  consumed on every execution path). `Linear` resources such as heap `Memory`,
-  `Vec<T, A>`, and `MutSlice<T, R>` cannot leak, double-free, or be used after
-  move.
-- **Lexical regions and zero-cost slices.** Scoped borrows (`with r = &xs`
-  for shared access, `with m = &!xs` for exclusive mutable access) introduce
-  compile-time region tags (`R: Region`, plus `Static` for program-long data
-  like string literals). Views such as `Slice<T, R>` (`Free`) and
-  `MutSlice<T, R>` (`Linear`) cannot outlive their `with` block or alias
-  mutably, giving memory-safe slices without a garbage collector or
-  lifetime-inference borrow checker. Regions are completely erased before
-  code generation.
-- **Typed effects.** Functions are pure by default and declare every effect
-  they use with `uses`. Callers supply handlers lexically with
-  `with Effect = handler { ... }` — unifying scoped effects and scoped
-  borrows around `with` — so side effects stay visible in signatures and are
-  easy to test deterministically.
-- **Generics with universe and interface bounds.** Structs, enums, and
-  functions can be generic over types and regions, with arguments inferred at
-  call sites. Type parameters accept any universe by default (or `: Free` to
-  copy and discard), compose with structural `interface` bounds (such as `Eq`
-  and `Allocator`), and are checked once against their bounds.
-- **Explicit `unsafe` boundary and safe allocators.** Raw pointer arithmetic
-  and low-level intrinsics (`RawPtr`, `Ptr<T>`, `bitcast`) require
-  `import unsafe` and explicit `unsafe` call expressions. Memory allocation
-  goes through the safe `Allocator` interface and opaque `Linear` `Memory`
-  handle, so containers like `Vec<T, A>` own their allocator explicitly.
-- **Contracts and SMT verification.** Functions, methods, interfaces, and
-  effects can specify pure `requires` preconditions and `ensures`
-  postconditions (with named return bindings and `old(...)`), and structs and
-  `while` loops can declare `invariant`s. `hc` validates contract purity and
-  read-only rules and exports IR via `--dump-ir`, and `tools/hermit-verify`
-  verifies each function modularly with Z3, producing concrete counterexamples
-  when a proof fails.
+- **Linear types.** Memory model foundation with explicit ownership and no GC.
+- **Lexical regions.** Explicit, zero-cost borrow checking — no lifetime
+  inference, nothing at runtime.
+- **Safe allocators.** Allocation through a safe interface.
+- **Generic types.** Generic over types and regions — inferred, checked once.
+- **Typed effects.** Pure by default; side effects are explicit.
+- **Explicit `unsafe` boundary.** Unsafe operations are explicit and isolated.
+- **C FFI support.** Link and call C from Hermit.
+- **Contracts and SMT verification.** Pre/postconditions verified with Z3.
 
 ## Getting Started
 
