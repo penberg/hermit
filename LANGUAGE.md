@@ -1332,8 +1332,24 @@ logical-and-expr ::=
   logical-and-expr '&&' comparison-expr
 
 comparison-expr ::=
+  bitwise-or-expr
+  comparison-expr comparison-op bitwise-or-expr
+
+bitwise-or-expr ::=
+  bitwise-xor-expr
+  bitwise-or-expr '|' bitwise-xor-expr
+
+bitwise-xor-expr ::=
+  bitwise-and-expr
+  bitwise-xor-expr '^' bitwise-and-expr
+
+bitwise-and-expr ::=
+  shift-expr
+  bitwise-and-expr '&' shift-expr
+
+shift-expr ::=
   additive-expr
-  comparison-expr comparison-op additive-expr
+  shift-expr shift-op additive-expr
 
 additive-expr ::=
   multiplicative-expr
@@ -1388,11 +1404,11 @@ A string literal is double-quoted text. The escape sequence `\n` denotes a newli
 
 ### Operators
 
-The unary operators are `!` (logical not), `+`, and `-`:
+The unary operators are `!` (logical not), `+`, `-`, and `~` (bitwise complement):
 
 ```
 unary-op ::= (one of)
-  ! + -
+  ! + - ~
 ```
 
 The binary operators are grouped by precedence, from tightest to loosest:
@@ -1404,11 +1420,28 @@ multiplicative-op ::= (one of)
 additive-op ::= (one of)
   + -
 
+shift-op ::= (one of)
+  << >>
+
+bitwise-and-op ::= &
+
+bitwise-xor-op ::= ^
+
+bitwise-or-op ::= |
+
 comparison-op ::= (one of)
   == != < <= > >=
 ```
 
 Below comparison sit `&&` (logical and) and `||` (logical or), which appear directly in the expression grammar.
+
+The bitwise operators (`&`, `^`, `|`, `~`) and shift operators (`<<`, `>>`) apply only to integer types (primitive integer types, C ABI integer types, and integer literals). Applying them to `bool`, `C.Float`, `C.Double`, structs, enums, or type parameters is a compile error:
+
+- For `&`, `^`, and `|`, both operands must have the same integer type `T`, and the result has type `T`. Applying `&`, `^`, or `|` to values of different integer types is a compile error. An integer literal takes the type of the other operand, or the expected integer type from context (defaulting to `i32`).
+- For `<<` and `>>`, both operands must be integers and need not have the same type. The result has the type of the left operand; if the left operand is an integer literal, it takes the expected integer type from context (defaulting to `i32`).
+- `~` complements every bit of its operand at the operand's width: in two's complement, `~x` equals `-x - 1` for signed types and `(2ᴺ - 1) - x` for `N`-bit unsigned types. An integer literal operand takes the expected integer type from context (defaulting to `i32`).
+- `<<` shifts in zero bits from the right and discards shifted-out high bits. `>>` is arithmetic (sign-extending) on signed types, so `-8 >> 1` is `-4`, and logical (zero-filling) on unsigned types.
+- Shifting an `N`-bit value by a negative amount or by `N` or more never fails at run time: `<<` yields `0`, and `>>` yields `0` for unsigned or non-negative signed values and `-1` for negative signed values.
 
 The equality operators `==` and `!=` desugar through the prelude [`Eq`](#equality-interface-preludeeqhm) interface (`a.eq(b)` and `!a.eq(b)` respectively) and yield `bool`:
 
@@ -1900,11 +1933,30 @@ logical-and-expr ::=
   logical-and-expr '&&' comparison-expr
 
 comparison-expr ::=
-  additive-expr
-  comparison-expr comparison-op additive-expr
+  bitwise-or-expr
+  comparison-expr comparison-op bitwise-or-expr
 
 comparison-op ::= (one of)
   == != < <= > >=
+
+bitwise-or-expr ::=
+  bitwise-xor-expr
+  bitwise-or-expr '|' bitwise-xor-expr
+
+bitwise-xor-expr ::=
+  bitwise-and-expr
+  bitwise-xor-expr '^' bitwise-and-expr
+
+bitwise-and-expr ::=
+  shift-expr
+  bitwise-and-expr '&' shift-expr
+
+shift-expr ::=
+  additive-expr
+  shift-expr shift-op additive-expr
+
+shift-op ::= (one of)
+  << >>
 
 additive-expr ::=
   multiplicative-expr
@@ -1930,7 +1982,7 @@ unary-expr ::=
   postfix-expr
 
 unary-op ::= (one of)
-  ! + -
+  ! + - ~
 
 postfix-expr ::=
   primary-expr
