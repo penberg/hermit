@@ -32,6 +32,10 @@ struct parser {
 	/* Whether the function being parsed declares a return type, which
 	 * decides whether its `return` statements take an expression. */
 	bool fn_returns_value;
+	/* Enclosing struct/enum identity name for `Self`, or NULL outside one. */
+	const char *self_type;
+	/* True while parsing an `interface` declaration, where `Self` stays symbolic. */
+	bool in_interface;
 };
 
 static void parse_error(struct parser *parser, struct token *token, const char *msg)
@@ -399,7 +403,8 @@ static bool is_reserved_ident(const char *name)
 	       strcmp(name, "with") == 0 ||
 	       strcmp(name, "as") == 0 ||
 	       strcmp(name, "true") == 0 ||
-	       strcmp(name, "false") == 0;
+	       strcmp(name, "false") == 0 ||
+	       strcmp(name, "Self") == 0;
 }
 
 static bool token_to_primitive_type(struct token *token, enum primitive_type *out_type)
@@ -736,6 +741,23 @@ static struct type_ref parse_type(struct parser *parser, bool allow_args)
 		}
 		out.primitive = prim;
 		return out;
+	}
+	if (token.type == TOKEN_IDENT && strcmp(token.value, "Self") == 0) {
+		struct token open;
+		if (parser_peek(parser, &open) && token_is_op(&open, "<")) {
+			parse_error(parser, &open, "'Self' takes no type arguments");
+		}
+		if (parser->in_interface) {
+			out.primitive = TYPE_STRUCT;
+			snprintf(out.struct_name, sizeof(out.struct_name), "Self");
+			return out;
+		}
+		if (parser->self_type && parser->self_type[0]) {
+			out.primitive = TYPE_STRUCT;
+			snprintf(out.struct_name, sizeof(out.struct_name), "%s", parser->self_type);
+			return out;
+		}
+		parse_error(parser, &token, "'Self' can only be used inside a struct, enum, or interface");
 	}
 	if (token.type == TOKEN_IDENT && !is_reserved_ident(token.value)) {
 		struct token open;
@@ -2360,6 +2382,8 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		parse_error(parser, &open, "expected '{' after interface name");
 	}
 
+	parser->in_interface = true;
+
 	while (1) {
 		struct token tok;
 		if (!parser_next(parser, &tok) || tok.type == TOKEN_EOF) {
@@ -2467,6 +2491,8 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		iface->methods[iface->nr_methods++] = m;
 	}
 
+	parser->in_interface = false;
+
 	if (iface->nr_methods == 0) {
 		parse_error(parser, &name, "interface must declare at least one method");
 	}
@@ -2532,6 +2558,8 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 
 	struct variant_decl *body = &t->variants[0];
 	bool fields_done = false;
+	const char *saved_self = parser->self_type;
+	parser->self_type = self_name;
 
 	while (1) {
 		struct token tok;
@@ -2612,6 +2640,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 		parse_error(parser, &sep, "expected ',' or '}'");
 	}
 
+	parser->self_type = saved_self;
 	return t;
 }
 
@@ -2646,6 +2675,8 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	}
 
 	bool variants_done = false;
+	const char *saved_self = parser->self_type;
+	parser->self_type = self_name;
 
 	while (1) {
 		struct token tok;
@@ -2789,6 +2820,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 		parser_next(parser, &sep);
 	}
 
+	parser->self_type = saved_self;
 	if (t->nr_variants == 0) {
 		parse_error(parser, &name, "enum must declare at least one variant");
 	}

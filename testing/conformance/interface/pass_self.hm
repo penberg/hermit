@@ -1,0 +1,93 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: interface Self pass
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+interface Default {
+  fn default() -> Self
+}
+
+interface Same {
+  fn same(&self, other: &Self) -> bool
+}
+
+interface Wrappable {
+  fn wrap(&self) -> Option<Self>
+}
+
+struct Point {
+  x: i32,
+  y: i32,
+
+  fn default() -> Self {
+    return Point { x: 0, y: 0 }
+  }
+
+  fn same(&self, other: &Self) -> bool {
+    return self.x == other.x && self.y == other.y
+  }
+
+  fn wrap(&self) -> Option<Self> {
+    let copy: Self = self
+    return Option.Some { value: copy }
+  }
+}
+
+struct Tag {
+  id: i32,
+
+  // Naming the concrete type explicitly also satisfies `Self`.
+  fn same(&self, other: &Tag) -> bool {
+    return self.id == other.id
+  }
+}
+
+struct Pair<A: Free + Same, B: Free + Same> {
+  first: A,
+  second: B,
+
+  fn same(&self, other: &Self) -> bool {
+    return self.first.same(other.first) && self.second.same(other.second)
+  }
+}
+
+fn is_default<T: Free + Default + Same>(x: &T) -> bool {
+  let d = T.default()
+  return x.same(d)
+}
+
+fn same_pair<T: Same>(a: &T, b: &T) -> bool {
+  return a.same(b)
+}
+
+fn wrap_one<T: Free + Wrappable>(x: &T) -> Option<T> {
+  return x.wrap()
+}
+
+fn main() {
+  let p0 = Point.default()
+  let p1 = Point { x: 1, y: 2 }
+  assert(is_default(p0))
+  assert(!is_default(p1))
+  assert(same_pair(p0, Point { x: 0, y: 0 }))
+  assert(!same_pair(p0, p1))
+
+  match wrap_one(p1) {
+    None => { assert(false) }
+    Some { value } => { assert(same_pair(value, p1)) }
+  }
+
+  assert(same_pair(Tag { id: 7 }, Tag { id: 7 }))
+  assert(!same_pair(Tag { id: 7 }, Tag { id: 8 }))
+
+  let a: Pair<Point, Tag> = Pair { first: p1, second: Tag { id: 3 } }
+  let b: Pair<Point, Tag> = Pair { first: Point { x: 1, y: 2 }, second: Tag { id: 3 } }
+  let c: Pair<Point, Tag> = Pair { first: p0, second: Tag { id: 3 } }
+  assert(same_pair(a, b))
+  assert(!same_pair(a, c))
+
+  print("interface Self pass\n")
+}

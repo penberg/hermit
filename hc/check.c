@@ -1850,15 +1850,20 @@ static void check_call_borrow_aliasing(struct checker *c, struct expression *rec
 	}
 }
 
+static void check_type_ref(struct checker *c, const struct type_ref *ty, int line, int column);
+
 /*
  * Looks up a method on a type parameter `param` across all of its interface
  * bounds. Multiple bounds declaring the same method name must agree on
  * parameter types, return type, and effects; if one bound guarantees `&self`,
- * that signature is selected so immutable callers are accepted.
+ * that signature is selected so immutable callers are accepted. Any `Self`
+ * occurrences in the matched signature are substituted with `param->name` and
+ * written into `out`.
  */
 static struct function_decl *lookup_param_method(struct checker *c, struct type_decl *param,
                                                  const char *method_name, bool want_self,
-                                                 int line, int column)
+                                                 int line, int column,
+                                                 struct function_decl *out)
 {
 	struct function_decl *found = NULL;
 	const char *found_iface = NULL;
@@ -1927,7 +1932,17 @@ static struct function_decl *lookup_param_method(struct checker *c, struct type_
 		            "type parameter '%s' has no %s method '%s' in its interface bounds",
 		            param->name, want_self ? "instance" : "type", method_name);
 	}
-	return found;
+	*out = *found;
+	struct type_param self_param = {0};
+	snprintf(self_param.name, sizeof(self_param.name), "Self");
+	struct type_ref self_arg = struct_type_ref(param->name);
+	for (int j = 0; j < out->nr_params; j++) {
+		out->params[j].type = type_ref__subst(&out->params[j].type, &self_param, &self_arg, 1);
+		check_type_ref(c, &out->params[j].type, line, column);
+	}
+	out->return_type = type_ref__subst(&out->return_type, &self_param, &self_arg, 1);
+	check_type_ref(c, &out->return_type, line, column);
+	return out;
 }
 
 static struct type_ref check_call(struct checker *c, struct expression *expr,
@@ -1936,6 +1951,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	struct expression *callee = expr->call_expression.callee;
 	struct expression *method_recv = NULL;
 	struct function_decl *fn = NULL;
+	struct function_decl param_method_sig = {0};
 	/* Set once the arguments of a generic call have been checked. */
 	bool args_done = false;
 	bool strict_args = false;
@@ -2037,7 +2053,8 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			check_type_visible(c, recv_type, expr->line, expr->column);
 			if (recv_type->is_param) {
 				fn = lookup_param_method(c, recv_type, member, false,
-				                         expr->line, expr->column);
+				                         expr->line, expr->column,
+				                         &param_method_sig);
 				strict_args = true;
 			} else if (recv_type->nr_type_params > 0) {
 				/* The call names the generic type alone; its type
@@ -2069,7 +2086,8 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 			if (recv_type && recv_type->is_param) {
 				fn = lookup_param_method(c, recv_type, member, true,
-				                         expr->line, expr->column);
+				                         expr->line, expr->column,
+				                         &param_method_sig);
 				strict_args = true;
 			} else {
 				fn = lookup_method(recv_type, member);
@@ -3485,8 +3503,16 @@ static void check_declared_types(struct checker *c)
 		for (int j = 0; j < iface->nr_methods; j++) {
 			struct function_decl *m = iface->methods[j];
 			for (int k = 0; k < m->nr_params; k++) {
+				if (m->params[k].type.primitive == TYPE_STRUCT &&
+				    type_name__mentions(m->params[k].type.struct_name, "Self")) {
+					continue;
+				}
 				check_type_ref(c, &m->params[k].type, m->params[k].line,
 				               m->params[k].column);
+			}
+			if (m->return_type.primitive == TYPE_STRUCT &&
+			    type_name__mentions(m->return_type.struct_name, "Self")) {
+				continue;
 			}
 			check_type_ref(c, &m->return_type, m->line, m->column);
 		}
