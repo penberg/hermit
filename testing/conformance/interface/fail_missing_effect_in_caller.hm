@@ -1,15 +1,19 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: uses effect 'Unsafe'
+// CHECK: uses effect 'Clock'
 // CHECK: exit=1
 //
-// Calling an interface method declared `uses Unsafe` requires Unsafe to be available.
+// Calling an interface method declared `uses Clock` requires Clock to be available.
 
-interface RawOp {
-  fn peek(&self, addr: usize) uses Unsafe -> usize
+effect Clock {
+  fn now() -> u64
 }
 
-fn bad<R: Free + RawOp>(r: R) -> usize {
-  return r.peek(0)
+interface Source {
+  fn read(&self) uses Clock -> u64
+}
+
+fn bad<S: Free + Source>(s: S) -> u64 {
+  return s.read()
 }
 
 fn main() {

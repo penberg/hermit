@@ -1,6 +1,7 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: ptr pass
 
+import unsafe
 import std.alloc
 
 struct Point {
@@ -26,7 +27,7 @@ fn close(h: Handle) -> i32 {
 }
 
 fn main() {
-  // Safe inspection requires no Unsafe effect.
+  // Safe inspection requires no `unsafe` at the call site.
   let n: Ptr<i32> = Ptr.null()
   assert(n.is_null())
   assert(n.to_raw().is_null())
@@ -42,89 +43,79 @@ fn main() {
 
   // Primitive array read/write.
   var ip: Ptr<i32> = Ptr.null()
-  with Unsafe {
-    match alloc.alloc(3 * ip.elem_size(), ip.elem_align()) {
-      Ok { ptr } => { ip = Ptr.from_raw(ptr) }
-      OutOfMemory => { assert(false) }
-    }
-    assert(!ip.is_null())
-    ip.write(0, 10)
-    ip.write(1, 20)
-    ip.write(2, 30)
-    assert(ip.read(0) == 10)
-    assert(ip.read(1) == 20)
-    assert(ip.read(2) == 30)
-    alloc.free(ip.to_raw(), 3 * ip.elem_size(), ip.elem_align())
+  match unsafe alloc.alloc(3 * ip.elem_size(), ip.elem_align()) {
+    Ok { ptr } => { ip = Ptr.from_raw(ptr) }
+    OutOfMemory => { assert(false) }
   }
+  assert(!ip.is_null())
+  unsafe ip.write(0, 10)
+  unsafe ip.write(1, 20)
+  unsafe ip.write(2, 30)
+  assert(unsafe ip.read(0) == 10)
+  assert(unsafe ip.read(1) == 20)
+  assert(unsafe ip.read(2) == 30)
+  unsafe alloc.free(ip.to_raw(), 3 * ip.elem_size(), ip.elem_align())
 
   // Struct elements (with alignment).
   var pp: Ptr<Point> = Ptr.null()
   assert(pp.elem_size() >= 12)
   assert(pp.elem_align() >= 8)
-  with Unsafe {
-    match alloc.alloc(2 * pp.elem_size(), pp.elem_align()) {
-      Ok { ptr } => { pp = Ptr.from_raw(ptr) }
-      OutOfMemory => { assert(false) }
-    }
-    pp.write(0, Point { x: 1, y: 100 })
-    pp.write(1, Point { x: 2, y: 200 })
-    let p0 = pp.read(0)
-    let p1 = pp.read(1)
-    assert(p0.x == 1 && p0.y == 100)
-    assert(p1.x == 2 && p1.y == 200)
-    alloc.free(pp.to_raw(), 2 * pp.elem_size(), pp.elem_align())
+  match unsafe alloc.alloc(2 * pp.elem_size(), pp.elem_align()) {
+    Ok { ptr } => { pp = Ptr.from_raw(ptr) }
+    OutOfMemory => { assert(false) }
   }
+  unsafe pp.write(0, Point { x: 1, y: 100 })
+  unsafe pp.write(1, Point { x: 2, y: 200 })
+  let p0 = unsafe pp.read(0)
+  let p1 = unsafe pp.read(1)
+  assert(p0.x == 1 && p0.y == 100)
+  assert(p1.x == 2 && p1.y == 200)
+  unsafe alloc.free(pp.to_raw(), 2 * pp.elem_size(), pp.elem_align())
 
   // Zero-field struct elements.
   var ep: Ptr<Empty> = Ptr.null()
   assert(ep.elem_size() >= 1)
   assert(ep.elem_align() >= 1)
-  with Unsafe {
-    match alloc.alloc(2 * ep.elem_size(), ep.elem_align()) {
-      Ok { ptr } => { ep = Ptr.from_raw(ptr) }
-      OutOfMemory => { assert(false) }
-    }
-    ep.write(0, Empty {})
-    let e0 = ep.read(0)
-    match e0 {
-      Empty {} => {}
-    }
-    alloc.free(ep.to_raw(), 2 * ep.elem_size(), ep.elem_align())
+  match unsafe alloc.alloc(2 * ep.elem_size(), ep.elem_align()) {
+    Ok { ptr } => { ep = Ptr.from_raw(ptr) }
+    OutOfMemory => { assert(false) }
   }
+  unsafe ep.write(0, Empty {})
+  let e0 = unsafe ep.read(0)
+  match e0 {
+    Empty {} => {}
+  }
+  unsafe alloc.free(ep.to_raw(), 2 * ep.elem_size(), ep.elem_align())
 
   // Enum elements.
   var tp: Ptr<Tag> = Ptr.null()
-  with Unsafe {
-    match alloc.alloc(2 * tp.elem_size(), tp.elem_align()) {
-      Ok { ptr } => { tp = Ptr.from_raw(ptr) }
-      OutOfMemory => { assert(false) }
-    }
-    tp.write(0, Tag.A)
-    tp.write(1, Tag.B { v: 99 })
-    match tp.read(0) {
-      A => {}
-      B { .. } => { assert(false) }
-    }
-    match tp.read(1) {
-      A => { assert(false) }
-      B { v } => { assert(v == 99) }
-    }
-    alloc.free(tp.to_raw(), 2 * tp.elem_size(), tp.elem_align())
+  match unsafe alloc.alloc(2 * tp.elem_size(), tp.elem_align()) {
+    Ok { ptr } => { tp = Ptr.from_raw(ptr) }
+    OutOfMemory => { assert(false) }
   }
+  unsafe tp.write(0, Tag.A)
+  unsafe tp.write(1, Tag.B { v: 99 })
+  match unsafe tp.read(0) {
+    A => {}
+    B { .. } => { assert(false) }
+  }
+  match unsafe tp.read(1) {
+    A => { assert(false) }
+    B { v } => { assert(v == 99) }
+  }
+  unsafe alloc.free(tp.to_raw(), 2 * tp.elem_size(), tp.elem_align())
 
   // Linear elements: write consumes, read produces a Linear value.
   var hp: Ptr<Handle> = Ptr.null()
-  with Unsafe {
-    match alloc.alloc(hp.elem_size(), hp.elem_align()) {
-      Ok { ptr } => { hp = Ptr.from_raw(ptr) }
-      OutOfMemory => { assert(false) }
-    }
-    let h = Handle { fd: 7 }
-    hp.write(0, h)
-    let out = hp.read(0)
-    assert(close(out) == 7)
-    alloc.free(hp.to_raw(), hp.elem_size(), hp.elem_align())
+  match unsafe alloc.alloc(hp.elem_size(), hp.elem_align()) {
+    Ok { ptr } => { hp = Ptr.from_raw(ptr) }
+    OutOfMemory => { assert(false) }
   }
+  let h = Handle { fd: 7 }
+  unsafe hp.write(0, h)
+  let out = unsafe hp.read(0)
+  assert(close(out) == 7)
+  unsafe alloc.free(hp.to_raw(), hp.elem_size(), hp.elem_align())
 
   print("ptr pass\n")
 }

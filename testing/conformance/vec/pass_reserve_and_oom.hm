@@ -1,6 +1,7 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: vec reserve and oom pass
 
+import unsafe
 import std.alloc
 import std.vec
 
@@ -21,11 +22,11 @@ struct CountingAllocator {
     }
   }
 
-  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult {
+  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult {
     if self.total_allocs >= self.limit {
       return AllocResult.OutOfMemory
     }
-    match self.inner.alloc(size, align) {
+    match unsafe self.inner.alloc(size, align) {
       Ok { ptr } => {
         self.total_allocs = self.total_allocs + 1
         self.live_allocs = self.live_allocs + 1
@@ -38,11 +39,11 @@ struct CountingAllocator {
     }
   }
 
-  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult {
+  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
     if self.total_allocs >= self.limit {
       return AllocResult.OutOfMemory
     }
-    match self.inner.realloc(ptr, old_size, new_size, align) {
+    match unsafe self.inner.realloc(ptr, old_size, new_size, align) {
       Ok { ptr as next } => {
         self.total_allocs = self.total_allocs + 1
         self.live_bytes = self.live_bytes - old_size + new_size
@@ -54,8 +55,8 @@ struct CountingAllocator {
     }
   }
 
-  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe {
-    self.inner.free(ptr, size, align)
+  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize) {
+    unsafe self.inner.free(ptr, size, align)
     self.live_allocs = self.live_allocs - 1
     self.live_bytes = self.live_bytes - size
   }

@@ -1,10 +1,14 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: unnecessary 'Unsafe' in 'with' statement
+// CHECK: unnecessary 'unsafe': call to 'add' is not unsafe
 // CHECK: exit=1
 
+import unsafe
+
+fn add(a: i32, b: i32) -> i32 {
+  return a + b
+}
+
 fn main() {
-  with Unsafe {
-    let x = 1 + 2
-    assert(x == 3)
-  }
+  let x = unsafe add(1, 2)
+  assert(x == 3)
 }

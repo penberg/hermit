@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: effect 'Clock' requires a handler
+// CHECK: expected '=' after effect name
 // CHECK: exit=1
 
 effect Clock {

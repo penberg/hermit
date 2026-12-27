@@ -1,6 +1,8 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: uses effect 'Unsafe'
+// CHECK: call to 'forget' is unsafe; call it with 'unsafe'
 // CHECK: exit=1
+
+import unsafe
 
 struct Handle : Linear {
   fd: i32,
@@ -8,5 +10,5 @@ struct Handle : Linear {
 
 fn main() {
   let h = Handle { fd: 3 }
-  Unsafe.forget(h)
+  forget(h)
 }

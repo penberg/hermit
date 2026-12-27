@@ -1,4 +1,5 @@
 import C
+import unsafe
 
 export {
   SystemAllocator,
@@ -31,7 +32,7 @@ struct SystemAllocator : Allocator {
     return SystemAllocator {}
   }
 
-  fn alloc(&self, size: usize, align: usize) uses Unsafe -> AllocResult {
+  unsafe fn alloc(&self, size: usize, align: usize) -> AllocResult {
     if !SystemAllocator.is_power_of_two(align) {
       return AllocResult.OutOfMemory
     }
@@ -41,7 +42,7 @@ struct SystemAllocator : Allocator {
     }
     var ptr = RawPtr.null()
     if align <= 8 {
-      ptr = C.malloc(eff_size as C.SizeT)
+      ptr = unsafe C.malloc(eff_size as C.SizeT)
     } else {
       // C17 aligned_alloc requires size to be a multiple of align.
       let rem = eff_size % align
@@ -53,7 +54,7 @@ struct SystemAllocator : Allocator {
         }
         eff_size = eff_size + pad
       }
-      ptr = C.aligned_alloc(align as C.SizeT, eff_size as C.SizeT)
+      ptr = unsafe C.aligned_alloc(align as C.SizeT, eff_size as C.SizeT)
     }
     if ptr.is_null() {
       return AllocResult.OutOfMemory
@@ -61,32 +62,32 @@ struct SystemAllocator : Allocator {
     return AllocResult.Ok { ptr: ptr }
   }
 
-  fn realloc(&self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult {
+  unsafe fn realloc(&self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
     if !SystemAllocator.is_power_of_two(align) {
       return AllocResult.OutOfMemory
     }
     if ptr.is_null() {
-      return self.alloc(new_size, align)
+      return unsafe self.alloc(new_size, align)
     }
     var eff_size = new_size
     if eff_size == 0 {
       eff_size = 1
     }
     if align <= 8 {
-      let next = C.realloc(ptr, eff_size as C.SizeT)
+      let next = unsafe C.realloc(ptr, eff_size as C.SizeT)
       if next.is_null() {
         return AllocResult.OutOfMemory
       }
       return AllocResult.Ok { ptr: next }
     }
-    match self.alloc(new_size, align) {
+    match unsafe self.alloc(new_size, align) {
       Ok { ptr as next } => {
         var copy_len = old_size
         if new_size < copy_len {
           copy_len = new_size
         }
-        RawPtr.copy(next, ptr, copy_len)
-        C.free(ptr)
+        unsafe RawPtr.copy(next, ptr, copy_len)
+        unsafe C.free(ptr)
         return AllocResult.Ok { ptr: next }
       }
       OutOfMemory => {
@@ -95,7 +96,7 @@ struct SystemAllocator : Allocator {
     }
   }
 
-  fn free(&self, ptr: RawPtr, size: usize, align: usize) uses Unsafe {
-    C.free(ptr)
+  unsafe fn free(&self, ptr: RawPtr, size: usize, align: usize) {
+    unsafe C.free(ptr)
   }
 }

@@ -164,8 +164,11 @@ struct call_expression {
 	struct expression *callee;
 	int argc;
 	struct expression *args[MAX_ARGS];
-	/* Set by the checker on `Unsafe.bitcast(x)` calls. */
+	/* Set by the parser on `unsafe <call>` expressions. */
+	bool is_unsafe;
+	/* Set by the checker on `bitcast(x)` and `forget(x)` calls. */
 	bool is_bitcast;
+	bool is_forget;
 	struct type_ref bitcast_from;
 	struct type_ref bitcast_to;
 };
@@ -352,6 +355,12 @@ struct function_decl {
 	char self_type[MAX_TYPE_NAME];
 	/* Whether the module declaring this function imported `C`. */
 	bool import_c;
+	/* Whether the module declaring this function imported `unsafe`. */
+	bool import_unsafe;
+	/* Whether calling this function requires `unsafe` (and `import unsafe`). */
+	bool is_unsafe;
+	/* Whether referencing this function requires `import unsafe` (prelude/unsafe.hm). */
+	bool requires_import_unsafe;
 	/* Whether this function or method is exported by its defining module. */
 	bool exported;
 	/* Non-empty for compiler-intrinsic functions/methods declared in prelude/. */
@@ -405,6 +414,10 @@ struct type_decl {
 	enum type_kind kind;
 	enum universe universe;
 	bool universe_explicit;
+	/* Whether the module declaring this type imported `unsafe`. */
+	bool import_unsafe;
+	/* Whether referencing this type requires `import unsafe` (prelude/unsafe.hm). */
+	bool requires_import_unsafe;
 	/* Whether this type is exported by its defining module. */
 	bool exported;
 	bool derives_eq;
@@ -452,10 +465,10 @@ struct effect_decl {
 	char path[256];
 	int line;
 	int column;
+	/* Whether the module declaring this effect imported `unsafe`. */
+	bool import_unsafe;
 	/* Whether this effect is exported by its defining module. */
 	bool exported;
-	/* Non-empty for compiler-backed capability effects declared in prelude/. */
-	char intrinsic[MAX_IDENT_LEN];
 	int nr_operations;
 	struct function_decl *operations[MAX_OPERATIONS];
 };
@@ -473,6 +486,8 @@ struct interface_decl {
 	char path[256];
 	int line;
 	int column;
+	/* Whether the module declaring this interface imported `unsafe`. */
+	bool import_unsafe;
 	/* Whether this interface is exported by its defining module. */
 	bool exported;
 	int nr_methods;
@@ -499,6 +514,7 @@ struct export_item {
 struct module {
 	char path[256];
 	bool import_c;
+	bool import_unsafe;
 	bool has_export;
 	struct export_item *exports;
 	int nr_exports;

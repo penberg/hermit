@@ -1,0 +1,22 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'BadHandler' is not a handler for effect 'SafeEff': no matching method for operation 'run'
+// CHECK: exit=1
+
+import unsafe
+
+effect SafeEff {
+  fn run() -> i32
+}
+
+struct BadHandler {
+  unsafe fn run(&self) -> i32 {
+    return 1
+  }
+}
+
+fn main() {
+  let h = BadHandler {}
+  with SafeEff = h {
+    assert(SafeEff.run() == 1)
+  }
+}

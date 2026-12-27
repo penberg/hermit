@@ -1,6 +1,8 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: uses effect 'Unsafe'
+// CHECK: call to 'RawPtr.from_addr' is unsafe; call it with 'unsafe'
 // CHECK: exit=1
+
+import unsafe
 
 fn main() {
   let p = RawPtr.from_addr(0x1000)

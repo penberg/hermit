@@ -1,8 +1,11 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: interface effects pass
 //
-// Interface methods may declare effects in `uses ...`. Concrete
-// implementations may use those effects or a strict subset (including none).
+// Interface methods may declare effects in `uses ...` or be `unsafe fn`.
+// Concrete implementations may use a strict subset of effects (including none)
+// and a safe `fn` satisfies an `unsafe fn` interface method.
+
+import unsafe
 
 effect Clock {
   fn now() -> u64
@@ -13,7 +16,7 @@ interface Source {
 }
 
 interface RawOp {
-  fn peek(&self, addr: usize) uses Unsafe -> usize
+  unsafe fn peek(&self, addr: usize) -> usize
 }
 
 struct LiveClock {
@@ -42,8 +45,8 @@ struct ConstSource {
 }
 
 struct RealRaw {
-  fn peek(&self, addr: usize) uses Unsafe -> usize {
-    let p = RawPtr.from_addr(addr)
+  unsafe fn peek(&self, addr: usize) -> usize {
+    let p = unsafe RawPtr.from_addr(addr)
     return p.addr()
   }
 }
@@ -60,9 +63,7 @@ fn sample<S: Affine + Source>(s: S) uses Clock -> u64 {
 }
 
 fn safe_peek<R: Free + RawOp>(r: R, a: usize) -> usize {
-  with Unsafe {
-    return r.peek(a)
-  }
+  return unsafe r.peek(a)
 }
 
 fn main() {

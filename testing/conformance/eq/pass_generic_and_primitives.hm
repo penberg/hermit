@@ -2,6 +2,7 @@
 // CHECK: eq generic and primitives pass
 
 import C
+import unsafe
 
 struct Handle : Linear {
   fd: i32,

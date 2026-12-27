@@ -1,8 +1,8 @@
-// Intrinsic capability effect for unchecked low-level operations.
-// Zero runtime overhead: discharged lexically with `with Unsafe { ... }`.
+// Unchecked low-level primitives, exposed only to modules with `import unsafe`.
 
 export {
-  Unsafe,
+  bitcast,
+  forget,
   RawPtr,
   RawPtr.null,
   RawPtr.from_addr,
@@ -25,32 +25,29 @@ export {
   Ptr.write,
 }
 
-effect Unsafe = intrinsic("unsafe") {
-  fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
-  fn forget<T>(value: T) = intrinsic("unsafe_forget")
-}
+unsafe fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
+unsafe fn forget<T>(value: T) = intrinsic("unsafe_forget")
 
 // Opaque Free untyped memory address (`void *` in C).
-// Safe inspection (`null`, `is_null`, `addr`) requires no effects;
+// Safe inspection (`null`, `is_null`, `eq`, `addr`) requires no `unsafe`;
 // dereferencing, pointer arithmetic, copying, and minting from an address
-// require `Unsafe`.
+// are `unsafe fn`s.
 struct RawPtr = intrinsic("rawptr") {
   fn null() -> RawPtr = intrinsic("rawptr_null")
-  fn from_addr(addr: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_from_addr")
-  fn copy(dst: RawPtr, src: RawPtr, len: usize) uses Unsafe = intrinsic("rawptr_copy")
+  unsafe fn from_addr(addr: usize) -> RawPtr = intrinsic("rawptr_from_addr")
+  unsafe fn copy(dst: RawPtr, src: RawPtr, len: usize) = intrinsic("rawptr_copy")
 
   fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
   fn eq(&self, other: &Self) -> bool = intrinsic("rawptr_eq")
   fn addr(&self) -> usize = intrinsic("rawptr_addr")
-  fn add(&self, offset: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_add")
-  fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
-  fn write_u8(&self, offset: usize, value: u8) uses Unsafe = intrinsic("rawptr_write_u8")
+  unsafe fn add(&self, offset: usize) -> RawPtr = intrinsic("rawptr_add")
+  unsafe fn read_u8(&self, offset: usize) -> u8 = intrinsic("rawptr_read_u8")
+  unsafe fn write_u8(&self, offset: usize, value: u8) = intrinsic("rawptr_write_u8")
 }
 
 // Opaque Free typed pointer (`T *` in C, represented as `void *`).
-// Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `elem_size`,
-// `elem_align`) requires no effects; indexed `read` and `write` require
-// `Unsafe`.
+// Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `eq`, `elem_size`,
+// `elem_align`) requires no `unsafe`; indexed `read` and `write` are `unsafe fn`s.
 struct Ptr<T> = intrinsic("ptr") {
   fn null() -> Ptr<T> = intrinsic("ptr_null")
   fn from_raw(raw: RawPtr) -> Ptr<T> = intrinsic("ptr_from_raw")
@@ -60,6 +57,6 @@ struct Ptr<T> = intrinsic("ptr") {
   fn eq(&self, other: &Self) -> bool = intrinsic("ptr_eq")
   fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
   fn elem_align(&self) -> usize = intrinsic("ptr_elem_align")
-  fn read(&self, index: usize) uses Unsafe -> T = intrinsic("ptr_read")
-  fn write(&self, index: usize, value: T) uses Unsafe = intrinsic("ptr_write")
+  unsafe fn read(&self, index: usize) -> T = intrinsic("ptr_read")
+  unsafe fn write(&self, index: usize, value: T) = intrinsic("ptr_write")
 }

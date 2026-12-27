@@ -78,6 +78,8 @@ struct checker {
 	/* The innermost `while` enclosing the current point, if any. */
 	struct loop *loop;
 	const char *path;
+	/* Whether the module currently being checked imported `unsafe`. */
+	bool import_unsafe;
 	/* The function being checked, and whether it is the entry point. */
 	struct function_decl *func;
 	bool is_main;
@@ -87,7 +89,6 @@ struct checker {
 	bool effect_used[MAX_EFFECTS];
 	/* Effects handled by the `with` statements enclosing the current point. */
 	const char *handled[MAX_HANDLED];
-	bool handled_used[MAX_HANDLED];
 	int nr_handled;
 	/* The generic declaration being checked, if any. Its type parameters,
 	 * and the types that mention them, are visible only meanwhile. */
@@ -234,6 +235,11 @@ static void check_type_visible(struct checker *c, const struct type_decl *t,
 	if (c->in_instance || !t || t->is_param || t->scope) {
 		return;
 	}
+	if (t->requires_import_unsafe && !c->import_unsafe) {
+		check_error(c, line, column,
+		            "type '%s' requires 'import unsafe'",
+		            t->generic ? t->generic->name : t->name);
+	}
 	if (!same_module(c->path, t->path) && !t->exported) {
 		check_error(c, line, column,
 		            "type '%s' is not exported from its defining module",
@@ -253,9 +259,36 @@ static void check_function_visible(struct checker *c, const struct function_decl
 	if (c->in_instance || !f || f->scope) {
 		return;
 	}
+	if (f->requires_import_unsafe && !c->import_unsafe) {
+		check_error(c, line, column,
+		            "function '%s' requires 'import unsafe'", f->name);
+	}
 	if (!same_module(c->path, f->path) && !f->exported) {
 		check_error(c, line, column,
 		            "function '%s' is not exported from its defining module", f->name);
+	}
+}
+
+static void check_unsafe_call(struct checker *c, struct expression *expr,
+                              bool callee_is_unsafe, const char *what, const char *name)
+{
+	bool marked_unsafe = expr->call_expression.is_unsafe;
+	if (marked_unsafe && !c->in_instance && !c->import_unsafe) {
+		check_error(c, expr->line, expr->column,
+		            "'unsafe' calls require 'import unsafe'");
+	}
+	if (callee_is_unsafe && !marked_unsafe) {
+		if (!c->import_unsafe && !c->in_instance) {
+			check_error(c, expr->line, expr->column,
+			            "%s '%s' is unsafe; add 'import unsafe' and call it with 'unsafe'",
+			            what, name);
+		}
+		check_error(c, expr->line, expr->column,
+		            "%s '%s' is unsafe; call it with 'unsafe'", what, name);
+	}
+	if (!callee_is_unsafe && marked_unsafe && !c->in_instance) {
+		check_error(c, expr->line, expr->column,
+		            "unnecessary 'unsafe': %s '%s' is not unsafe", what, name);
 	}
 }
 
@@ -541,6 +574,8 @@ static struct type_decl *instantiate_type(struct checker *c, const char *name)
 	t->column = g->column;
 	t->kind = g->kind;
 	t->generic = g;
+	t->import_unsafe = g->import_unsafe;
+	t->requires_import_unsafe = g->requires_import_unsafe;
 	t->exported = g->exported;
 	snprintf(t->intrinsic, sizeof(t->intrinsic), "%s", g->intrinsic);
 	t->nr_type_args = g->nr_type_params;
@@ -932,7 +967,6 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 {
 	for (int i = c->nr_handled - 1; i >= 0; i--) {
 		if (strcmp(c->handled[i], effect) == 0) {
-			c->handled_used[i] = true;
 			return;
 		}
 	}
@@ -941,17 +975,6 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 			c->effect_used[i] = true;
 			return;
 		}
-	}
-	struct effect_decl *decl = module__lookup_effect(c->mod, effect);
-	if (decl && decl->intrinsic[0]) {
-		if (c->is_main) {
-			check_error(c, line, column,
-			            "%s '%s' uses effect '%s', which is not available in 'main'; wrap it in 'with %s { ... }'",
-			            what, name, effect, effect);
-		}
-		check_error(c, line, column,
-		            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or wrap it in 'with %s { ... }'",
-		            what, name, effect, c->func->name, effect, effect);
 	}
 	if (c->is_main) {
 		check_error(c, line, column,
@@ -1623,26 +1646,22 @@ static struct type_ref check_c_call(struct checker *c, struct expression *expr, 
 	struct type_ref rawptr = struct_type_ref("RawPtr");
 	struct type_ref sizet = primitive_type_ref(TYPE_C_SIZET);
 	if (strcmp(member, "malloc") == 0) {
-		require_effect(c, "Unsafe", expr->line, expr->column,
-		               "call to", "C.malloc");
+		check_unsafe_call(c, expr, true, "call to", "C.malloc");
 		const struct type_ref p[] = { sizet };
 		return check_builtin_call(c, expr, "C.malloc", p, 1, rawptr);
 	}
 	if (strcmp(member, "aligned_alloc") == 0) {
-		require_effect(c, "Unsafe", expr->line, expr->column,
-		               "call to", "C.aligned_alloc");
+		check_unsafe_call(c, expr, true, "call to", "C.aligned_alloc");
 		const struct type_ref p[] = { sizet, sizet };
 		return check_builtin_call(c, expr, "C.aligned_alloc", p, 2, rawptr);
 	}
 	if (strcmp(member, "realloc") == 0) {
-		require_effect(c, "Unsafe", expr->line, expr->column,
-		               "call to", "C.realloc");
+		check_unsafe_call(c, expr, true, "call to", "C.realloc");
 		const struct type_ref p[] = { rawptr, sizet };
 		return check_builtin_call(c, expr, "C.realloc", p, 2, rawptr);
 	}
 	if (strcmp(member, "free") == 0) {
-		require_effect(c, "Unsafe", expr->line, expr->column,
-		               "call to", "C.free");
+		check_unsafe_call(c, expr, true, "call to", "C.free");
 		const struct type_ref p[] = { rawptr };
 		return check_builtin_call(c, expr, "C.free", p, 1, primitive_type_ref(TYPE_VOID));
 	}
@@ -1919,6 +1938,10 @@ static struct function_decl *lookup_param_method(struct checker *c, struct type_
 			found = m;
 			found_iface = iface->name;
 		}
+		if (found->is_unsafe && !m->is_unsafe) {
+			found = m;
+			found_iface = iface->name;
+		}
 	}
 
 	if (!found) {
@@ -2007,45 +2030,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			snprintf(call_name, sizeof(call_name), "%s.%s", effect->name, member);
 			require_effect(c, effect->name, expr->line, expr->column,
 			               "operation", call_name);
-			for (int i = 0; i < op->nr_effects; i++) {
-				require_effect(c, op->effects[i].name, expr->line, expr->column,
-				               "operation", call_name);
-			}
-			if (strcmp(op->intrinsic, "unsafe_forget") == 0) {
-				struct expression *arg = expr->call_expression.args[0];
-				struct type_ref arg_type = check_expr(c, arg);
-				if (type_universe(c, &arg_type) == UNIV_FREE && !c->in_instance) {
-					check_error(c, arg->line, arg->column,
-					            "Unsafe.forget() requires an Affine or Linear value");
-				}
-				if (type_moves(c, &arg_type)) {
-					consume_if_ident(c, arg);
-				}
-				return primitive_type_ref(TYPE_VOID);
-			}
-			if (strcmp(op->intrinsic, "unsafe_bitcast") == 0) {
-				if (!expected || expected->primitive == TYPE_UNKNOWN || expected->primitive == TYPE_VOID) {
-					check_error(c, expr->line, expr->column,
-					            "cannot infer target type of Unsafe.bitcast(); annotate the binding or return type");
-				}
-				struct expression *arg = expr->call_expression.args[0];
-				struct type_ref arg_type = check_expr(c, arg);
-				if (arg_type.primitive == TYPE_INT_LITERAL) {
-					check_error(c, arg->line, arg->column,
-					            "cannot bitcast an untyped integer literal; bind it with a type annotation first");
-				}
-				if (arg_type.primitive == TYPE_UNKNOWN || arg_type.primitive == TYPE_VOID) {
-					check_error(c, arg->line, arg->column,
-					            "cannot determine source type of Unsafe.bitcast()");
-				}
-				if (type_moves(c, &arg_type)) {
-					consume_if_ident(c, arg);
-				}
-				expr->call_expression.is_bitcast = true;
-				expr->call_expression.bitcast_from = arg_type;
-				expr->call_expression.bitcast_to = *expected;
-				return *expected;
-			}
+			check_unsafe_call(c, expr, op->is_unsafe, "operation", call_name);
 			check_args(c, NULL, op, expr, false);
 			check_call_borrow_aliasing(c, NULL, false, false, op, expr);
 			return op->return_type;
@@ -2144,6 +2129,54 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	} else if (callee->type == EXPR_IDENT && !is_drop) {
 		fn = lookup_function(c, callee->ident_expression.name);
 		check_function_visible(c, fn, expr->line, expr->column);
+		if (fn && strcmp(fn->intrinsic, "unsafe_forget") == 0) {
+			check_unsafe_call(c, expr, fn->is_unsafe, "call to", fn->name);
+			if (expr->call_expression.argc != 1) {
+				check_error(c, expr->line, expr->column,
+				            "forget() takes 1 argument(s), but %d given",
+				            expr->call_expression.argc);
+			}
+			struct expression *arg = expr->call_expression.args[0];
+			struct type_ref arg_type = check_expr(c, arg);
+			if (type_universe(c, &arg_type) == UNIV_FREE && !c->in_instance) {
+				check_error(c, arg->line, arg->column,
+				            "forget() requires an Affine or Linear value");
+			}
+			if (type_moves(c, &arg_type)) {
+				consume_if_ident(c, arg);
+			}
+			expr->call_expression.is_forget = true;
+			return primitive_type_ref(TYPE_VOID);
+		}
+		if (fn && strcmp(fn->intrinsic, "unsafe_bitcast") == 0) {
+			check_unsafe_call(c, expr, fn->is_unsafe, "call to", fn->name);
+			if (expr->call_expression.argc != 1) {
+				check_error(c, expr->line, expr->column,
+				            "bitcast() takes 1 argument(s), but %d given",
+				            expr->call_expression.argc);
+			}
+			if (!expected || expected->primitive == TYPE_UNKNOWN || expected->primitive == TYPE_VOID) {
+				check_error(c, expr->line, expr->column,
+				            "cannot infer target type of bitcast(); annotate the binding or return type");
+			}
+			struct expression *arg = expr->call_expression.args[0];
+			struct type_ref arg_type = check_expr(c, arg);
+			if (arg_type.primitive == TYPE_INT_LITERAL) {
+				check_error(c, arg->line, arg->column,
+				            "cannot bitcast an untyped integer literal; bind it with a type annotation first");
+			}
+			if (arg_type.primitive == TYPE_UNKNOWN || arg_type.primitive == TYPE_VOID) {
+				check_error(c, arg->line, arg->column,
+				            "cannot determine source type of bitcast()");
+			}
+			if (type_moves(c, &arg_type)) {
+				consume_if_ident(c, arg);
+			}
+			expr->call_expression.is_bitcast = true;
+			expr->call_expression.bitcast_from = arg_type;
+			expr->call_expression.bitcast_to = *expected;
+			return *expected;
+		}
 		if (fn && fn->nr_type_params > 0) {
 			char name[MAX_TYPE_NAME];
 			check_generic_call(c, expr, fn->name, fn->type_params, fn->nr_type_params,
@@ -2159,6 +2192,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	}
 
 	if (is_drop) {
+		check_unsafe_call(c, expr, false, "call to", "drop");
 		if (expr->call_expression.argc != 1) {
 			check_error(c, expr->line, expr->column,
 			            "drop() takes exactly one argument");
@@ -2192,11 +2226,16 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	}
 
 	if (fn) {
+		check_unsafe_call(c, expr, fn->is_unsafe, "call to", call_name);
 		for (int i = 0; i < fn->nr_effects; i++) {
 			require_effect(c, fn->effects[i].name, expr->line, expr->column,
 			               "call to", call_name);
 		}
 		return fn->return_type;
+	}
+	if (expr->call_expression.is_unsafe) {
+		check_unsafe_call(c, expr, false, "call to",
+		                  call_name[0] ? call_name : "function");
 	}
 	return free_type();
 }
@@ -2223,11 +2262,11 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 		check_error(c, expr->line, expr->column,
 		            "interface '%s' is not a type and cannot be constructed", lit->type_name);
 	}
+	check_type_visible(c, t, expr->line, expr->column);
 	if (t && t->intrinsic[0]) {
 		check_error(c, expr->line, expr->column,
 		            "cannot construct opaque intrinsic type '%s' with a struct literal", t->name);
 	}
-	check_type_visible(c, t, expr->line, expr->column);
 	if (!c->in_instance && struct_has_private_fields(t) && !same_module(c->path, t->path)) {
 		check_error(c, expr->line, expr->column,
 		            "cannot construct struct '%s' outside its defining module because it has methods and its fields are private",
@@ -2878,7 +2917,6 @@ static void check_while(struct checker *c, struct statement *stmt)
 static void check_with(struct checker *c, struct with_statement *w)
 {
 	struct binding *bindings[MAX_EFFECTS];
-	bool is_intrinsic[MAX_EFFECTS] = {0};
 
 	for (int i = 0; i < w->nr_handlers; i++) {
 		struct handler_binding *h = &w->handlers[i];
@@ -2892,35 +2930,6 @@ static void check_with(struct checker *c, struct with_statement *w)
 			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
 		}
 		check_effect_visible(c, effect, h->line, h->column);
-		if (effect->intrinsic[0]) {
-			if (h->binding[0] != '\0') {
-				check_error(c, h->line, h->column,
-				            "intrinsic effect '%s' takes no handler; write 'with %s { ... }'",
-				            effect->name, effect->name);
-			}
-			for (int j = c->nr_handled - 1; j >= 0; j--) {
-				if (strcmp(c->handled[j], effect->name) == 0) {
-					check_error(c, h->line, h->column,
-					            "redundant '%s' in 'with' statement: '%s' is already available here",
-					            effect->name, effect->name);
-				}
-			}
-			for (int j = 0; j < c->func->nr_effects; j++) {
-				if (strcmp(c->func->effects[j].name, effect->name) == 0) {
-					check_error(c, h->line, h->column,
-					            "redundant '%s' in 'with' statement: '%s' already has 'uses %s'",
-					            effect->name, c->func->name, effect->name);
-				}
-			}
-			bindings[i] = NULL;
-			is_intrinsic[i] = true;
-			continue;
-		}
-		if (h->binding[0] == '\0') {
-			check_error(c, h->line, h->column,
-			            "effect '%s' requires a handler; write 'with %s = ...'",
-			            effect->name, effect->name);
-		}
 
 		struct binding *b = lookup_binding(c, h->binding);
 		if (strcmp(h->binding, "self") == 0) {
@@ -2986,14 +2995,9 @@ static void check_with(struct checker *c, struct with_statement *w)
 	if (c->nr_handled + w->nr_handlers > MAX_HANDLED) {
 		error("'with' statements nested too deeply");
 	}
-	int base = c->nr_handled;
 	for (int i = 0; i < w->nr_handlers; i++) {
-		if (bindings[i]) {
-			bindings[i]->handling++;
-		}
-		int slot = c->nr_handled++;
-		c->handled_used[slot] = false;
-		c->handled[slot] = w->handlers[i].effect;
+		bindings[i]->handling++;
+		c->handled[c->nr_handled++] = w->handlers[i].effect;
 	}
 
 	push_scope(c);
@@ -3003,23 +3007,10 @@ static void check_with(struct checker *c, struct with_statement *w)
 	}
 	pop_scope(c);
 
-	bool used[MAX_EFFECTS] = {0};
 	for (int i = 0; i < w->nr_handlers; i++) {
-		used[i] = c->handled_used[base + i];
-		if (bindings[i]) {
-			bindings[i]->handling--;
-		}
+		bindings[i]->handling--;
 	}
 	c->nr_handled -= w->nr_handlers;
-
-	for (int i = 0; i < w->nr_handlers; i++) {
-		if (is_intrinsic[i] && !used[i] && !c->in_instance) {
-			struct handler_binding *h = &w->handlers[i];
-			check_error(c, h->line, h->column,
-			            "unnecessary '%s' in 'with' statement: body performs no '%s' operations",
-			            h->effect, h->effect);
-		}
-	}
 }
 
 static void check_not_effect_type(struct checker *c, const char *path,
@@ -3241,6 +3232,7 @@ static void check_function(struct checker *c, struct function_decl *func,
                            const char *self_type_name)
 {
 	c->path = func->path[0] ? func->path : c->mod->path;
+	c->import_unsafe = func->import_unsafe;
 	for (int i = 0; i < func->nr_params; i++) {
 		check_type_ref(c, &func->params[i].type, func->params[i].line, func->params[i].column);
 	}
@@ -3344,27 +3336,22 @@ static void check_effect_decls(struct checker *c)
 			error("%s:%d:%d: error: effect '%s' has the same name as a type",
 			      path, e->line, e->column, e->name);
 		}
-		if (e->intrinsic[0]) {
-			continue;
-		}
 		for (int j = 0; j < e->nr_operations; j++) {
 			struct function_decl *op = e->operations[j];
 			check_signature_types(c, e->path, op);
-			for (int k = 0; k < op->nr_effects; k++) {
-				struct effect_ref *ref = &op->effects[k];
-				struct effect_decl *dep = module__lookup_effect(c->mod, ref->name);
-				if (!dep || !dep->intrinsic[0]) {
-					error("%s:%d:%d: error: an operation cannot have an effect clause (except intrinsic capability effects)",
-					      path, ref->line, ref->column);
-				}
-			}
 		}
 	}
 	for (int i = 0; i < c->mod->nr_functions; i++) {
+		if (c->mod->functions[i]->intrinsic[0]) {
+			continue;
+		}
 		check_signature_types(c, c->mod->functions[i]->path, c->mod->functions[i]);
 	}
 	for (int i = 0; i < c->mod->nr_types; i++) {
 		struct type_decl *t = c->mod->types[i];
+		if (t->intrinsic[0]) {
+			continue;
+		}
 		for (int v = 0; v < t->nr_variants; v++) {
 			for (int f = 0; f < t->variants[v].nr_fields; f++) {
 				check_not_effect_type(c, t->path, &t->variants[v].fields[f].type, 0, 0);
@@ -3605,6 +3592,7 @@ static void check_declared_interfaces(struct checker *c, struct type_decl *t,
 static void check_generic_type(struct checker *c, struct type_decl *t)
 {
 	c->path = t->path[0] ? t->path : c->mod->path;
+	c->import_unsafe = t->import_unsafe;
 	enter_generic(c, t, t->path, t->type_params, t->nr_type_params);
 
 	for (int v = 0; v < t->nr_variants; v++) {
@@ -3643,6 +3631,7 @@ static void check_generic_type(struct checker *c, struct type_decl *t)
 static void check_generic_function(struct checker *c, struct function_decl *f)
 {
 	c->path = f->path[0] ? f->path : c->mod->path;
+	c->import_unsafe = f->import_unsafe;
 	for (int i = 0; i < f->nr_type_params; i++) {
 		const struct type_param *p = &f->type_params[i];
 		bool used = f->return_type.primitive == TYPE_STRUCT &&
@@ -3697,6 +3686,7 @@ static void check_declared_types(struct checker *c)
 			continue;
 		}
 		c->path = t->path[0] ? t->path : c->mod->path;
+		c->import_unsafe = t->import_unsafe;
 		for (int v = 0; v < t->nr_variants; v++) {
 			for (int f = 0; f < t->variants[v].nr_fields; f++) {
 				struct field_decl *fd = &t->variants[v].fields[f];
@@ -3713,12 +3703,14 @@ static void check_declared_types(struct checker *c)
 			continue;
 		}
 		c->path = t->path[0] ? t->path : c->mod->path;
+		c->import_unsafe = t->import_unsafe;
 		check_synthesized_eq(c, t);
 		check_declared_interfaces(c, t, t);
 	}
 	for (int i = 0; i < c->mod->nr_effects; i++) {
 		struct effect_decl *e = c->mod->effects[i];
 		c->path = e->path[0] ? e->path : c->mod->path;
+		c->import_unsafe = e->import_unsafe;
 		for (int j = 0; j < e->nr_operations; j++) {
 			struct function_decl *op = e->operations[j];
 			for (int k = 0; k < op->nr_params; k++) {
@@ -3731,6 +3723,7 @@ static void check_declared_types(struct checker *c)
 	for (int i = 0; i < c->mod->nr_interfaces; i++) {
 		struct interface_decl *iface = c->mod->interfaces[i];
 		c->path = iface->path[0] ? iface->path : c->mod->path;
+		c->import_unsafe = iface->import_unsafe;
 		for (int j = 0; j < iface->nr_methods; j++) {
 			struct function_decl *m = iface->methods[j];
 			for (int k = 0; k < m->nr_params; k++) {
@@ -3756,11 +3749,17 @@ void check_module(struct module *mod)
 	/* Before anything reads a type name, which a type parameter may be. */
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
+		if (t->intrinsic[0]) {
+			continue;
+		}
 		c.path = t->path[0] ? t->path : mod->path;
 		check_type_params(&c, t->type_params, t->nr_type_params);
 	}
 	for (int i = 0; i < mod->nr_functions; i++) {
 		struct function_decl *f = mod->functions[i];
+		if (f->intrinsic[0]) {
+			continue;
+		}
 		c.path = f->path[0] ? f->path : mod->path;
 		check_type_params(&c, f->type_params, f->nr_type_params);
 	}
@@ -3779,7 +3778,7 @@ void check_module(struct module *mod)
 	}
 	int nr_functions = mod->nr_functions;
 	for (int i = 0; i < nr_functions; i++) {
-		if (mod->functions[i]->nr_type_params > 0) {
+		if (mod->functions[i]->nr_type_params > 0 && !mod->functions[i]->intrinsic[0]) {
 			check_generic_function(&c, mod->functions[i]);
 		}
 	}

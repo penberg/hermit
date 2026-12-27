@@ -1,16 +1,17 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: allocator system pass
 
+import unsafe
 import std.alloc
 
-fn alloc_and_fill<A: Free + Allocator>(alloc: A, size: usize, align: usize, seed: u8) uses Unsafe -> AllocResult {
+unsafe fn alloc_and_fill<A: Free + Allocator>(alloc: A, size: usize, align: usize, seed: u8) -> AllocResult {
   var a = alloc
-  let res = a.alloc(size, align)
+  let res = unsafe a.alloc(size, align)
   match res {
     Ok { ptr } => {
       var i: usize = 0
       while i < size {
-        ptr.write_u8(i, (seed as usize + i) as u8)
+        unsafe ptr.write_u8(i, (seed as usize + i) as u8)
         i = i + 1
       }
       return AllocResult.Ok { ptr: ptr }
@@ -21,66 +22,66 @@ fn alloc_and_fill<A: Free + Allocator>(alloc: A, size: usize, align: usize, seed
   }
 }
 
-fn run_checks<A: Free + Allocator>(alloc: A) uses Unsafe {
+unsafe fn run_checks<A: Free + Allocator>(alloc: A) {
   var a = alloc
 
   // Normal allocation, read/write, grow via realloc, and free.
   var p = RawPtr.null()
-  match alloc_and_fill(a, 16, 8, 10) {
+  match unsafe alloc_and_fill(a, 16, 8, 10) {
     Ok { ptr } => { p = ptr }
     OutOfMemory => { assert(false) }
   }
   assert(!p.is_null())
   assert(p.addr() % 8 == 0)
-  assert(p.read_u8(0) == 10)
-  assert(p.read_u8(15) == 25)
+  assert(unsafe p.read_u8(0) == 10)
+  assert(unsafe p.read_u8(15) == 25)
 
-  match a.realloc(p, 16, 64, 8) {
+  match unsafe a.realloc(p, 16, 64, 8) {
     Ok { ptr } => { p = ptr }
     OutOfMemory => { assert(false) }
   }
   assert(!p.is_null())
   assert(p.addr() % 8 == 0)
-  assert(p.read_u8(0) == 10)
-  assert(p.read_u8(15) == 25)
-  p.write_u8(63, 99)
-  assert(p.read_u8(63) == 99)
-  a.free(p, 64, 8)
+  assert(unsafe p.read_u8(0) == 10)
+  assert(unsafe p.read_u8(15) == 25)
+  unsafe p.write_u8(63, 99)
+  assert(unsafe p.read_u8(63) == 99)
+  unsafe a.free(p, 64, 8)
 
   // Over-aligned allocation and over-aligned realloc preserving bytes.
   var aligned = RawPtr.null()
-  match alloc_and_fill(a, 24, 64, 42) {
+  match unsafe alloc_and_fill(a, 24, 64, 42) {
     Ok { ptr } => { aligned = ptr }
     OutOfMemory => { assert(false) }
   }
   assert(!aligned.is_null())
   assert(aligned.addr() % 64 == 0)
-  assert(aligned.read_u8(0) == 42)
-  assert(aligned.read_u8(23) == 65)
+  assert(unsafe aligned.read_u8(0) == 42)
+  assert(unsafe aligned.read_u8(23) == 65)
 
-  match a.realloc(aligned, 24, 128, 64) {
+  match unsafe a.realloc(aligned, 24, 128, 64) {
     Ok { ptr } => { aligned = ptr }
     OutOfMemory => { assert(false) }
   }
   assert(!aligned.is_null())
   assert(aligned.addr() % 64 == 0)
-  assert(aligned.read_u8(0) == 42)
-  assert(aligned.read_u8(23) == 65)
-  a.free(aligned, 128, 64)
+  assert(unsafe aligned.read_u8(0) == 42)
+  assert(unsafe aligned.read_u8(23) == 65)
+  unsafe a.free(aligned, 128, 64)
 
   // Zero-sized allocation succeeds and is freeable.
-  match a.alloc(0, 8) {
+  match unsafe a.alloc(0, 8) {
     Ok { ptr } => {
       assert(!ptr.is_null())
-      a.free(ptr, 0, 8)
+      unsafe a.free(ptr, 0, 8)
     }
     OutOfMemory => { assert(false) }
   }
 
   // Invalid (non-power-of-two) alignment fails cleanly instead of aborting.
   var saw_oom = false
-  match a.alloc(16, 3) {
-    Ok { ptr } => { a.free(ptr, 16, 3) }
+  match unsafe a.alloc(16, 3) {
+    Ok { ptr } => { unsafe a.free(ptr, 16, 3) }
     OutOfMemory => { saw_oom = true }
   }
   assert(saw_oom)
@@ -88,8 +89,6 @@ fn run_checks<A: Free + Allocator>(alloc: A) uses Unsafe {
 
 fn main() {
   let sys = SystemAllocator.new()
-  with Unsafe {
-    run_checks(sys)
-  }
+  unsafe run_checks(sys)
   print("allocator system pass\n")
 }

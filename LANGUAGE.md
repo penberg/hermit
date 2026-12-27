@@ -211,12 +211,12 @@ c-abi-name ::= (one of)
 
 C ABI types are intended for interoperability boundaries. Regular Hermit code should prefer the primitive types (`i*`, `u*`, `bool`).
 
-Importing `C` also exposes standard C17 `<stdlib.h>` memory functions directly. Calling any C function requires the `Unsafe` effect:
+Importing `C` also exposes standard C17 `<stdlib.h>` memory functions directly. Each C function is an `unsafe fn`, so calling it requires `import unsafe` and an `unsafe` call expression:
 
-- `C.malloc(size: C.SizeT) uses Unsafe -> RawPtr` — calls `malloc(size)`.
-- `C.aligned_alloc(align: C.SizeT, size: C.SizeT) uses Unsafe -> RawPtr` — calls `aligned_alloc(align, size)` (`size` must be a multiple of `align`).
-- `C.realloc(ptr: RawPtr, size: C.SizeT) uses Unsafe -> RawPtr` — calls `realloc(ptr, size)`.
-- `C.free(ptr: RawPtr) uses Unsafe` — calls `free(ptr)`.
+- `unsafe fn C.malloc(size: C.SizeT) -> RawPtr` — calls `malloc(size)`.
+- `unsafe fn C.aligned_alloc(align: C.SizeT, size: C.SizeT) -> RawPtr` — calls `aligned_alloc(align, size)` (`size` must be a multiple of `align`).
+- `unsafe fn C.realloc(ptr: RawPtr, size: C.SizeT) -> RawPtr` — calls `realloc(ptr, size)`.
+- `unsafe fn C.free(ptr: RawPtr)` — calls `free(ptr)`.
 
 ## Modules
 
@@ -245,7 +245,7 @@ fn main() {
 }
 ```
 
-The `main` function is special with respect to [effects](#effects): it may not carry an effect clause.
+The `main` function is special: it may not be declared `unsafe` and may not carry an effect clause; see [Effects](#effects).
 
 ## Declarations
 
@@ -255,6 +255,7 @@ An import declaration brings another module into the current module's scope. It 
 
 ```
 import-decl ::=
+  'import' 'unsafe'
   'import' module-path
 
 module-path ::=
@@ -281,6 +282,8 @@ Compilation uses an amalgamation strategy: all imported modules are merged into 
 **Not yet specified.** Namespaces and importing from outside the root directory are not yet specified.
 
 The identifier `C` names the built-in C ABI namespace rather than a source file; `import C` brings the C ABI types and memory operations listed under [C ABI types](#c-abi-types) into scope.
+
+The keyword `unsafe` names the built-in unsafe namespace rather than a source file and has no submodules (`import unsafe.foo` is a compile error). `import unsafe` brings the unsafe prelude declarations (`bitcast`, `forget`, `RawPtr`, and `Ptr<T>`) into scope and permits `unsafe` call expressions in the importing module. A module without `import unsafe` may not reference those declarations or write `unsafe` calls.
 
 Imports whose path begins with `std.` resolve against the bundled standard library (`HERMIT_STD` if set, otherwise `std/` relative to the compiler).
 
@@ -354,7 +357,7 @@ A function declaration introduces a named function at module scope. It has the f
 
 ```
 function-decl ::=
-  'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
 
 parameter-list ::=
   parameter
@@ -373,6 +376,8 @@ return-type ::=
 ```
 
 A function takes zero or more parameters. Each parameter carries a parameter type: `name: T` takes a value by move (or copy for `Free` types), `name: &T` borrows a value immutably, and `name: &!T` borrows a value mutably. Borrowed parameters are non-escaping parameter modes rather than first-class types: `&T` and `&!T` may appear only in parameter lists (functions, methods, effects, and interfaces), not in fields, local annotations, return types, or type arguments. Passing an argument to a `&!T` parameter requires a mutable lvalue root (`var`, `&!self`, or `&!T`), under the same rules as [Assignment statement](#assignment-statement). The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
+
+Prefixing a function with `unsafe` marks it as having unchecked preconditions that callers must uphold. Calling an `unsafe` function requires `import unsafe` and an `unsafe` call expression (see [Call expression](#call-expression)), even inside the body of another `unsafe` function. The `main` function may not be declared `unsafe`.
 
 A function without a return type returns no value. A call to such a function has no value: it may appear only as an [expression statement](#expression-statement), and using it anywhere a value is required — as an initializer, an operand, an argument, a condition, or the expression of a `return` — is a compile error.
 
@@ -488,10 +493,10 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
 
 instance-method-decl ::=
-  'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
 
 receiver ::= (one of)
   '&self'  '&!self'
@@ -499,7 +504,7 @@ receiver ::= (one of)
 
 The receiver form determines what the method may do with `self`. A `&self` receiver is an _immutable borrow_: the method may read `self` and its fields but may not assign to them. A `&!self` receiver is a _mutable borrow_: the method may also assign to fields reachable from `self`. See [Assignment statement](#assignment-statement).
 
-A method may carry an effect clause under the same rules as a function; see [Effect clauses](#effect-clauses).
+A method may be declared `unsafe` and may carry an effect clause under the same rules as a function; see [Function declarations](#function-declarations) and [Effect clauses](#effect-clauses).
 
 Method names must be unique within their enclosing type. Inside an enum, a method name must also not collide with any variant name, because both share the `EnumName.identifier` form at the call site.
 
@@ -798,11 +803,11 @@ interface-decl ::=
   'interface' identifier '{' interface-method-decl+ '}'
 
 interface-method-decl ::=
-  'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type?
-  'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
+  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type?
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
 ```
 
-An interface declares one or more method signatures without bodies. Each method may be an instance method (`&self` or `&!self`) or a type method (no receiver), may take value or borrowed (`&T`, `&!T`) parameters, may refer to `Self` in parameter and return types (including nested inside generic type arguments), may carry a `uses` effect clause before the optional return type, and declares no type parameters of its own. Method names must be unique within an interface.
+An interface declares one or more method signatures without bodies. Each method may be an instance method (`&self` or `&!self`) or a type method (no receiver), may be declared `unsafe`, may take value or borrowed (`&T`, `&!T`) parameters, may refer to `Self` in parameter and return types (including nested inside generic type arguments), may carry a `uses` effect clause before the optional return type, and declares no type parameters of its own. Method names must be unique within an interface.
 
 An interface shares a namespace with structs, enums, and effects: a program may not declare an interface with the same name as a type or an effect. An interface is neither a type nor an effect: naming an interface as a type reference, in a struct literal, in `uses`, in `with`, or as the direct receiver of a call is a compile error.
 
@@ -814,6 +819,7 @@ Interface conformance is _structural_. A struct or enum type `T` (including an i
 - if `im` takes `&self`, `m` takes `&self` (a `&!self` method cannot satisfy `&self`); if `im` takes `&!self`, `m` may take either `&self` or `&!self`;
 - `m`'s parameter types, in order, are identical to `im`'s parameter types, with matching borrow modes (for a borrowed parameter, `&U` satisfies both `&U` and `&!U`, while `&!U` cannot satisfy `&U`);
 - `m`'s return type is identical to `im`'s return type, or neither has one;
+- if `im` is safe, `m` must be safe (an `unsafe fn` cannot satisfy a safe interface method); if `im` is `unsafe`, `m` may be either safe or `unsafe`;
 - every effect in `m`'s effect clause is also in `im`'s effect clause (`m` may use fewer effects, including none).
 
 A struct or enum may also list interfaces explicitly in its `:` conformance clause (such as `struct SystemAllocator : Allocator` or `enum Mode : Affine + Eq`) to verify conformance at the declaration site — and for `Eq`, to synthesize structural equality when no manual `eq` method is defined. A type may have additional methods and may satisfy multiple interfaces. Primitive `bool`, primitive integer types, and C ABI integer types conform built-in to the prelude [`Eq`](#equality-interface-preludeeqhm) interface; primitive and C ABI types satisfy no other interface, and IEEE floating-point types (`C.Float`, `C.Double`) do not satisfy `Eq`. A type parameter `U` satisfies `I` if and only if `I` appears in `U`'s own bounds.
@@ -825,8 +831,9 @@ Inside a generic declaration whose type parameter `T` is bounded by an interface
 - An instance method `im` of `I` is called on a value of type `T` (`x.im(...)`). If `im` declares `&!self`, the receiver must have a mutable root (`var` or `&!self`), just as for any `&!self` method call, even if a particular instantiation uses a `&self` implementation.
 - A type method `im` of `I` is called on `T` itself (`T.im(...)`), unless a local binding named `T` shadows it.
 - Any effects declared in `im`'s `uses` clause must be available at the call site.
+- If `im` is declared `unsafe`, calling it requires `import unsafe` and an `unsafe` call expression.
 
-If two interface bounds on the same type parameter declare a method with the same name, their parameter types, return type, receiver kind, and effect clauses must agree (otherwise calling the method is a compile error); if one bound guarantees `&self` and another `&!self`, `&self` applies.
+If two interface bounds on the same type parameter declare a method with the same name, their parameter types, return type, receiver kind, and effect clauses must agree (otherwise calling the method is a compile error); if one bound guarantees `&self` and another `&!self`, `&self` applies; if one bound declares a safe method and another declares it `unsafe`, the safe signature applies.
 
 **Not yet specified.** Generic interfaces, default method implementations, superinterfaces, and dynamic dispatch via interface values are not yet specified.
 
@@ -879,10 +886,10 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'fn' identifier '(' parameter-list? ')' return-type?
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' return-type?
 ```
 
-An effect declares one or more operations. An operation is a function signature without a body: it has a name, zero or more parameters, and an optional return type. An operation without a return type returns no value. An operation has no receiver and no effect clause. Operation names must be unique within an effect.
+An effect declares one or more operations. An operation is a function signature without a body: it has a name, zero or more parameters, an optional `unsafe` modifier, and an optional return type. An operation without a return type returns no value. An operation has no receiver and no effect clause. Operation names must be unique within an effect.
 
 An effect name shares a namespace with struct and enum names: a module may not declare an effect and a type with the same name. An effect is not a type. An effect name may not appear as a type reference, and there are no values of an effect: an effect cannot be stored in a binding or a field, passed as an argument, or returned.
 
@@ -950,7 +957,8 @@ A function whose effect clause names `E` receives, at each call, the handler in 
 A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, for each operation `op` of `E`, an instance method named `op` such that:
 
 - the method's parameter types and borrow modes, in order, match the operation's parameter types (for a borrowed parameter, `&U` satisfies both `&U` and `&!U`),
-- the method's return type is identical to the operation's return type, or neither has one, and
+- the method's return type is identical to the operation's return type, or neither has one,
+- if the operation is safe, the method must be safe (an `unsafe fn` cannot implement a safe operation); if the operation is `unsafe`, the method may be either safe or `unsafe`, and
 - the method has no effect clause.
 
 The method's receiver may be `&self` or `&!self`. The type `T` may have other methods, and may be a handler for more than one effect. A type does not declare the effects it handles; whether a value is a handler for `E` is checked at each `with` statement that uses it.
@@ -1250,12 +1258,9 @@ handler-list ::=
 
 handler-binding ::=
   identifier '=' identifier
-  identifier
 ```
 
 In each `handler-binding` of the form `E = b`, the first identifier names a declared effect `E`, and the second names the _handler binding_: a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope. Borrowed bindings (`self`, `&T`, `&!T`) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for `E`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
-
-The bare form `E` (with no `= binding`) is used for prelude intrinsic capability effects (such as `Unsafe`), making the capability available for the duration of the block with zero runtime cost. Using the bare form for a regular effect, or supplying `= b` for an intrinsic effect, is a compile error. A bare intrinsic capability in `with` is exact: it is a compile error if the capability is already available (via `uses` or an enclosing `with`), or if the block performs no operation that requires it.
 
 If any method that implements an operation of `E` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
 
@@ -1344,6 +1349,7 @@ cast-expr ::=
 
 unary-expr ::=
   unary-op unary-expr
+  'unsafe' postfix-expr
   postfix-expr
 
 postfix-expr ::=
@@ -1455,13 +1461,26 @@ A cast binds tighter than the binary operators and looser than the unary operato
 
 ### Call expression
 
-A call expression invokes a function with zero or more arguments:
+A call expression invokes a function, method, effect operation, or C function with zero or more arguments:
 
 ```
 argument-list ::=
   expression
   argument-list ',' expression
 ```
+
+A call to an `unsafe` function, method, effect operation, or C function is written by prefixing the call with `unsafe`:
+
+```hermit
+let bits: u32 = unsafe bitcast(x)
+unsafe ptr.write(i, value)
+```
+
+The `unsafe` prefix obeys these rules:
+
+- `unsafe` must precede a call expression; applying `unsafe` to any non-call expression is a compile error.
+- An `unsafe` call expression requires `import unsafe` in the enclosing module.
+- `unsafe` is exact at every call site: calling an `unsafe` callee without `unsafe` is a compile error (even inside the body of an `unsafe fn`), and writing `unsafe` on a call to a safe callee or built-in is a compile error.
 
 ### Field access expression
 
@@ -1506,27 +1525,25 @@ Every module is compiled with an implicit prelude in scope. The prelude provides
 
 `print` and `assert` are ordinary functions, not language keywords, and use no effects.
 
-### Unsafe, RawPtr, and Ptr (`prelude/unsafe.hm`)
+### Unsafe primitives (`prelude/unsafe.hm`)
 
-The prelude loads `prelude/unsafe.hm`, which declares the intrinsic `Unsafe` capability effect and the opaque `RawPtr` and `Ptr<T>` types using compiler-private `= intrinsic("...")` declarations (forbidden in user code):
+The prelude loads `prelude/unsafe.hm`, which declares the intrinsic functions `bitcast` and `forget` and the opaque `RawPtr` and `Ptr<T>` types using compiler-private `= intrinsic("...")` declarations (forbidden in user code). These declarations are visible only in modules that include `import unsafe`:
 
 ```hermit
-effect Unsafe = intrinsic("unsafe") {
-  fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
-  fn forget<T>(value: T) = intrinsic("unsafe_forget")
-}
+unsafe fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
+unsafe fn forget<T>(value: T) = intrinsic("unsafe_forget")
 
 struct RawPtr = intrinsic("rawptr") {
   fn null() -> RawPtr = intrinsic("rawptr_null")
-  fn from_addr(addr: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_from_addr")
-  fn copy(dst: RawPtr, src: RawPtr, len: usize) uses Unsafe = intrinsic("rawptr_copy")
+  unsafe fn from_addr(addr: usize) -> RawPtr = intrinsic("rawptr_from_addr")
+  unsafe fn copy(dst: RawPtr, src: RawPtr, len: usize) = intrinsic("rawptr_copy")
 
   fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
   fn eq(&self, other: &Self) -> bool = intrinsic("rawptr_eq")
   fn addr(&self) -> usize = intrinsic("rawptr_addr")
-  fn add(&self, offset: usize) uses Unsafe -> RawPtr = intrinsic("rawptr_add")
-  fn read_u8(&self, offset: usize) uses Unsafe -> u8 = intrinsic("rawptr_read_u8")
-  fn write_u8(&self, offset: usize, value: u8) uses Unsafe = intrinsic("rawptr_write_u8")
+  unsafe fn add(&self, offset: usize) -> RawPtr = intrinsic("rawptr_add")
+  unsafe fn read_u8(&self, offset: usize) -> u8 = intrinsic("rawptr_read_u8")
+  unsafe fn write_u8(&self, offset: usize, value: u8) = intrinsic("rawptr_write_u8")
 }
 
 struct Ptr<T> = intrinsic("ptr") {
@@ -1538,17 +1555,17 @@ struct Ptr<T> = intrinsic("ptr") {
   fn eq(&self, other: &Self) -> bool = intrinsic("ptr_eq")
   fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
   fn elem_align(&self) -> usize = intrinsic("ptr_elem_align")
-  fn read(&self, index: usize) uses Unsafe -> T = intrinsic("ptr_read")
-  fn write(&self, index: usize, value: T) uses Unsafe = intrinsic("ptr_write")
+  unsafe fn read(&self, index: usize) -> T = intrinsic("ptr_read")
+  unsafe fn write(&self, index: usize, value: T) = intrinsic("ptr_write")
 }
 ```
 
-`Unsafe` is a zero-cost, non-ambient capability effect for operations that step outside Hermit's safety checks. Effect operations may also declare `uses Unsafe` (and handler methods implementing them may declare `uses Unsafe` or omit it). A function that propagates unsafe preconditions declares `uses Unsafe`; a function that upholds those invariants internally discharges `Unsafe` with `with Unsafe { ... }`.
+A function that propagates unchecked preconditions to its callers is declared `unsafe fn`; a safe function that upholds those invariants internally marks each unchecked call with `unsafe` inside a module that has `import unsafe`.
 
-- `Unsafe.bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
-- `Unsafe.forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
-- `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `eq`, `addr`) requires no effects; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` require `Unsafe`.
-- `Ptr<T>` is an opaque `Free` typed pointer for any element type `T` (`Free`, `Affine`, or `Linear`). Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `eq`, `elem_size`, `elem_align`) requires no effects; indexed `read` and `write` require `Unsafe`. `write` moves a value of moving type `T` into raw memory, and `read` produces an owned value of type `T`.
+- `unsafe bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
+- `unsafe forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
+- `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `eq`, `addr`) requires no `unsafe` at the call site; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` are `unsafe fn`s.
+- `Ptr<T>` is an opaque `Free` typed pointer for any element type `T` (`Free`, `Affine`, or `Linear`). Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `eq`, `elem_size`, `elem_align`) requires no `unsafe` at the call site; indexed `read` and `write` are `unsafe fn`s. `write` moves a value of moving type `T` into raw memory, and `read` produces an owned value of type `T`.
 
 ### Equality interface (`prelude/eq.hm`)
 
@@ -1575,13 +1592,13 @@ enum AllocResult {
 }
 
 interface Allocator {
-  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult
-  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
-  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe
+  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult
+  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult
+  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize)
 }
 ```
 
-`Allocator` is a structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations, preventing accidental cross-allocator frees. Because `&self` satisfies `&!self` in interface conformance, both stateless allocators (`SystemAllocator` with `&self` methods) and stateful allocators (with `&!self` methods) implement `Allocator`. Because its methods work on untyped `RawPtr` values, calling them directly requires `Unsafe`, while safe data structures encapsulate `with Unsafe { ... }` internally.
+`Allocator` is a structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations, preventing accidental cross-allocator frees. Because `&self` satisfies `&!self` in interface conformance, both stateless allocators (`SystemAllocator` with `&self` methods) and stateful allocators (with `&!self` methods) implement `Allocator`. Because its methods work on untyped `RawPtr` values, they are `unsafe fn`s: calling them directly requires `import unsafe` and `unsafe` calls, while safe data structures encapsulate those calls internally.
 
 - `alloc(&!self, size, align)` returns `AllocResult.Ok { ptr }` on success or `AllocResult.OutOfMemory` on failure.
 - `realloc(&!self, ptr, old_size, new_size, align)` resizes a live allocation, preserving `min(old_size, new_size)` bytes. On `AllocResult.OutOfMemory`, `ptr` remains valid and untouched.
@@ -1619,6 +1636,7 @@ module-decl ::=
   interface-decl
 
 import-decl ::=
+  'import' 'unsafe'
   'import' module-path
 
 module-path ::=
@@ -1638,7 +1656,7 @@ export-item ::=
   identifier '.' identifier
 
 function-decl ::=
-  'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
 
 parameter-list ::=
   parameter
@@ -1666,7 +1684,7 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' return-type?
 
 interface-decl ::=
   'interface' identifier '{' interface-method-decl+ '}'
@@ -1716,10 +1734,10 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type? block
 
 instance-method-decl ::=
-  'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
 
 receiver ::= (one of)
   '&self'  '&!self'
@@ -1908,6 +1926,7 @@ cast-expr ::=
 
 unary-expr ::=
   unary-op unary-expr
+  'unsafe' postfix-expr
   postfix-expr
 
 unary-op ::= (one of)

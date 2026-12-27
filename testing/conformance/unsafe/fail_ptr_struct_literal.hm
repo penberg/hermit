@@ -2,6 +2,8 @@
 // CHECK: cannot construct opaque intrinsic type 'Ptr'
 // CHECK: exit=1
 
+import unsafe
+
 fn main() {
   let p: Ptr<i32> = Ptr {}
   assert(p.is_null())

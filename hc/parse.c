@@ -386,6 +386,7 @@ static bool is_reserved_ident(const char *name)
 	return strcmp(name, "fn") == 0 ||
 	       strcmp(name, "import") == 0 ||
 	       strcmp(name, "export") == 0 ||
+	       strcmp(name, "unsafe") == 0 ||
 	       strcmp(name, "if") == 0 ||
 	       strcmp(name, "else") == 0 ||
 	       strcmp(name, "while") == 0 ||
@@ -1186,6 +1187,17 @@ static struct expression *parse_unary(struct parser *parser)
 		return expr;
 	}
 
+	if (token_is_ident(&token, "unsafe")) {
+		struct expression *sub = parse_postfix(parser);
+		if (!sub || sub->type != EXPR_CALL) {
+			parse_error(parser, &token, "'unsafe' must precede a function or method call");
+		}
+		sub->call_expression.is_unsafe = true;
+		sub->line = token.line;
+		sub->column = token.column;
+		return sub;
+	}
+
 	parser_unget(parser, &token);
 	return parse_postfix(parser);
 }
@@ -1768,21 +1780,18 @@ static struct statement *parse_with_statement(struct parser *parser)
 		    is_reserved_ident(effect.value)) {
 			parse_error(parser, &effect, "expected effect name after 'with'");
 		}
-		char binding_name[MAX_IDENT_LEN] = "";
-		struct token peek;
-		if (parser_peek(parser, &peek) && token_is_op(&peek, "=")) {
-			parser_next(parser, &peek);
-			struct token binding;
-			if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
-			    is_reserved_ident(binding.value)) {
-				parse_error(parser, &binding, "expected handler binding name after '='");
-			}
-			strncpy(binding_name, binding.value, MAX_IDENT_LEN - 1);
-			binding_name[MAX_IDENT_LEN - 1] = '\0';
-		} else if (!parser_peek(parser, &peek) ||
-		           (!token_is_op(&peek, ",") && !token_is_op(&peek, "{"))) {
-			parse_error(parser, &peek, "expected '=' after effect name");
+		struct token eq;
+		if (!parser_next(parser, &eq) || !token_is_op(&eq, "=")) {
+			parse_error(parser, &eq, "expected '=' after effect name");
 		}
+		struct token binding;
+		if (!parser_next(parser, &binding) || binding.type != TOKEN_IDENT ||
+		    is_reserved_ident(binding.value)) {
+			parse_error(parser, &binding, "expected handler binding name after '='");
+		}
+		char binding_name[MAX_IDENT_LEN] = "";
+		strncpy(binding_name, binding.value, MAX_IDENT_LEN - 1);
+		binding_name[MAX_IDENT_LEN - 1] = '\0';
 		if (w->nr_handlers >= MAX_EFFECTS) {
 			parse_error(parser, &effect, "too many effects in 'with' statement");
 		}
@@ -2056,11 +2065,12 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 	}
 }
 
-static struct function_decl *parse_function(struct parser *parser)
+static struct function_decl *parse_function(struct parser *parser, bool is_unsafe)
 {
 	struct function_decl *func = function_decl__new();
 	func->return_type.primitive = TYPE_VOID;
 	func->import_c = parser->import_c;
+	func->is_unsafe = is_unsafe;
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
@@ -2073,6 +2083,10 @@ static struct function_decl *parse_function(struct parser *parser)
 	func->name[MAX_IDENT_LEN - 1] = '\0';
 	func->line = name.line;
 	func->column = name.column;
+
+	if (is_unsafe && strcmp(func->name, "main") == 0) {
+		parse_error(parser, &name, "main function cannot be declared 'unsafe'");
+	}
 
 	func->nr_type_params = parse_type_params(parser, func->type_params);
 	if (func->nr_type_params > 0 && strcmp(func->name, "main") == 0) {
@@ -2136,12 +2150,14 @@ static struct function_decl *parse_function(struct parser *parser)
 	return func;
 }
 
-static struct function_decl *parse_method(struct parser *parser, const char *type_name)
+static struct function_decl *parse_method(struct parser *parser, const char *type_name,
+                                          bool is_unsafe)
 {
 	struct function_decl *func = function_decl__new();
 	func->return_type.primitive = TYPE_VOID;
 	func->has_self = false;
 	func->import_c = parser->import_c;
+	func->is_unsafe = is_unsafe;
 	snprintf(func->self_type, sizeof(func->self_type), "%s", type_name);
 
 	struct token name;
@@ -2268,8 +2284,6 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 	e->line = name.line;
 	e->column = name.column;
 
-	parse_optional_intrinsic(parser, e->intrinsic, sizeof(e->intrinsic));
-
 	struct token open;
 	if (!parser_next(parser, &open) || !token_is_op(&open, "{")) {
 		parse_error(parser, &open, "expected '{' after effect name");
@@ -2283,12 +2297,19 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		if (token_is_op(&tok, "}")) {
 			break;
 		}
-		if (!token_is_ident(&tok, "fn")) {
+		bool op_unsafe = false;
+		if (token_is_ident(&tok, "unsafe")) {
+			op_unsafe = true;
+			if (!parser_next(parser, &tok) || !token_is_ident(&tok, "fn")) {
+				parse_error(parser, &tok, "expected 'fn' after 'unsafe'");
+			}
+		} else if (!token_is_ident(&tok, "fn")) {
 			parse_error(parser, &tok, "expected 'fn' to start an operation");
 		}
 
 		struct function_decl *op = function_decl__new();
 		op->return_type.primitive = TYPE_VOID;
+		op->is_unsafe = op_unsafe;
 
 		struct token op_name;
 		if (!parser_next(parser, &op_name) || op_name.type != TOKEN_IDENT ||
@@ -2301,9 +2322,6 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		op->column = op_name.column;
 		if (effect_decl__lookup_operation(e, op->name)) {
 			parse_error(parser, &op_name, "duplicate operation name in effect");
-		}
-		if (e->intrinsic[0]) {
-			op->nr_type_params = parse_type_params(parser, op->type_params);
 		}
 
 		struct token open_paren;
@@ -2324,7 +2342,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		}
 
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
-			parse_effect_clause(parser, op);
+			parse_error(parser, &peek, "an operation cannot have an effect clause");
 		}
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "-")) {
 			struct token dash;
@@ -2337,10 +2355,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		}
 
 		if (parser_peek(parser, &peek) && token_is_ident(&peek, "uses")) {
-			parse_error(parser, &peek, "an operation effect clause must appear before the return type");
-		}
-		if (e->intrinsic[0]) {
-			parse_optional_intrinsic(parser, op->intrinsic, sizeof(op->intrinsic));
+			parse_error(parser, &peek, "an operation cannot have an effect clause");
 		}
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {
 			parse_error(parser, &peek, "an operation has no body");
@@ -2392,12 +2407,19 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		if (token_is_op(&tok, "}")) {
 			break;
 		}
-		if (!token_is_ident(&tok, "fn")) {
+		bool m_unsafe = false;
+		if (token_is_ident(&tok, "unsafe")) {
+			m_unsafe = true;
+			if (!parser_next(parser, &tok) || !token_is_ident(&tok, "fn")) {
+				parse_error(parser, &tok, "expected 'fn' after 'unsafe'");
+			}
+		} else if (!token_is_ident(&tok, "fn")) {
 			parse_error(parser, &tok, "expected 'fn' to start an interface method");
 		}
 
 		struct function_decl *m = function_decl__new();
 		m->return_type.primitive = TYPE_VOID;
+		m->is_unsafe = m_unsafe;
 
 		struct token m_name;
 		if (!parser_next(parser, &m_name) || m_name.type != TOKEN_IDENT ||
@@ -2656,8 +2678,16 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 			break;
 		}
 
-		if (token_is_ident(&tok, "fn")) {
-			struct function_decl *method = parse_method(parser, self_name);
+		if (token_is_ident(&tok, "fn") || token_is_ident(&tok, "unsafe")) {
+			bool method_unsafe = false;
+			if (token_is_ident(&tok, "unsafe")) {
+				method_unsafe = true;
+				struct token fn_tok;
+				if (!parser_next(parser, &fn_tok) || !token_is_ident(&fn_tok, "fn")) {
+					parse_error(parser, &fn_tok, "expected 'fn' after 'unsafe'");
+				}
+			}
+			struct function_decl *method = parse_method(parser, self_name, method_unsafe);
 			for (int i = 0; i < t->nr_methods; i++) {
 				if (strcmp(t->methods[i]->name, method->name) == 0) {
 					parse_error(parser, &tok, "duplicate method name in struct");
@@ -2719,7 +2749,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 			parser_next(parser, &sep);
 			continue;
 		}
-		if (token_is_ident(&sep, "fn")) {
+		if (token_is_ident(&sep, "fn") || token_is_ident(&sep, "unsafe")) {
 			/* No comma required between last field and first method. */
 			continue;
 		}
@@ -2774,9 +2804,17 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 			parser_next(parser, &tok);
 			break;
 		}
-		if (token_is_ident(&tok, "fn")) {
+		if (token_is_ident(&tok, "fn") || token_is_ident(&tok, "unsafe")) {
 			parser_next(parser, &tok);
-			struct function_decl *method = parse_method(parser, self_name);
+			bool method_unsafe = false;
+			if (token_is_ident(&tok, "unsafe")) {
+				method_unsafe = true;
+				struct token fn_tok;
+				if (!parser_next(parser, &fn_tok) || !token_is_ident(&fn_tok, "fn")) {
+					parse_error(parser, &fn_tok, "expected 'fn' after 'unsafe'");
+				}
+			}
+			struct function_decl *method = parse_method(parser, self_name, method_unsafe);
 			for (int i = 0; i < t->nr_variants; i++) {
 				if (strcmp(t->variants[i].name, method->name) == 0) {
 					parse_error(parser, &tok, "method name collides with variant name");
@@ -2897,7 +2935,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 			/* Top of loop consumes. */
 			continue;
 		}
-		if (token_is_ident(&sep, "fn")) {
+		if (token_is_ident(&sep, "fn") || token_is_ident(&sep, "unsafe")) {
 			/* No comma required between last variant and first method. */
 			continue;
 		}
@@ -2991,8 +3029,16 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 			break;
 		}
 
-		if (token_is_ident(&token, "fn")) {
-			struct function_decl *func = parse_function(&parser);
+		if (token_is_ident(&token, "fn") || token_is_ident(&token, "unsafe")) {
+			bool fn_unsafe = false;
+			if (token_is_ident(&token, "unsafe")) {
+				fn_unsafe = true;
+				struct token fn_tok;
+				if (!parser_next(&parser, &fn_tok) || !token_is_ident(&fn_tok, "fn")) {
+					parse_error(&parser, &fn_tok, "expected 'fn' after 'unsafe'");
+				}
+			}
+			struct function_decl *func = parse_function(&parser, fn_unsafe);
 			module__add_function(mod, func);
 			continue;
 		}
@@ -3038,8 +3084,22 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 			struct token import_name;
 			struct token maybe_semi;
 
-			if (!parser_next(&parser, &import_name) || import_name.type != TOKEN_IDENT ||
-			    is_reserved_ident(import_name.value)) {
+			if (!parser_next(&parser, &import_name) || import_name.type != TOKEN_IDENT) {
+				parse_error(&parser, &import_name, "expected module name after import");
+			}
+			if (token_is_ident(&import_name, "unsafe")) {
+				struct token dot;
+				if (parser_peek(&parser, &dot) && token_is_op(&dot, ".")) {
+					parse_error(&parser, &import_name,
+					            "'unsafe' is a built-in namespace and cannot have submodules");
+				}
+				mod->import_unsafe = true;
+				if (parser_peek(&parser, &maybe_semi) && token_is_op(&maybe_semi, ";")) {
+					parser_next(&parser, &maybe_semi);
+				}
+				continue;
+			}
+			if (is_reserved_ident(import_name.value)) {
 				parse_error(&parser, &import_name, "expected module name after import");
 			}
 			/* `import a.b.c` names the module in a/b/c.hm. */

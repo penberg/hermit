@@ -4,9 +4,10 @@
 // Custom pure-Hermit stateful allocator implementing `interface Allocator`
 // with `&!self` methods, counting live allocations and bytes, and injecting
 // OutOfMemory once a configured allocation budget is reached.
-// Also demonstrates encapsulating `with Unsafe { ... }` inside a safe generic
+// Also demonstrates encapsulating `unsafe` calls inside a safe generic
 // struct owning `alloc: A` where `A: Allocator`.
 
+import unsafe
 import std.alloc
 
 struct CountingAllocator {
@@ -26,11 +27,11 @@ struct CountingAllocator {
     }
   }
 
-  fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult {
+  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult {
     if self.total_allocs >= self.limit {
       return AllocResult.OutOfMemory
     }
-    match self.inner.alloc(size, align) {
+    match unsafe self.inner.alloc(size, align) {
       Ok { ptr } => {
         self.total_allocs = self.total_allocs + 1
         self.live_allocs = self.live_allocs + 1
@@ -43,11 +44,11 @@ struct CountingAllocator {
     }
   }
 
-  fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult {
+  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
     if self.total_allocs >= self.limit {
       return AllocResult.OutOfMemory
     }
-    match self.inner.realloc(ptr, old_size, new_size, align) {
+    match unsafe self.inner.realloc(ptr, old_size, new_size, align) {
       Ok { ptr as next } => {
         self.total_allocs = self.total_allocs + 1
         self.live_bytes = self.live_bytes - old_size + new_size
@@ -59,8 +60,8 @@ struct CountingAllocator {
     }
   }
 
-  fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe {
-    self.inner.free(ptr, size, align)
+  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize) {
+    unsafe self.inner.free(ptr, size, align)
     self.live_allocs = self.live_allocs - 1
     self.live_bytes = self.live_bytes - size
   }
@@ -69,30 +70,28 @@ struct CountingAllocator {
 struct PairRunner<A: Allocator> {
   alloc: A,
 
-  // Safe public method: encapsulates `with Unsafe { ... }` internally.
+  // Safe public method: encapsulates `unsafe` calls internally.
   fn allocate_pair(&!self) -> bool {
-    with Unsafe {
-      var p1 = RawPtr.null()
-      match self.alloc.alloc(16, 8) {
-        Ok { ptr } => { p1 = ptr }
-        OutOfMemory => { return false }
-      }
-      p1.write_u8(0, 123)
-
-      var p2 = RawPtr.null()
-      match self.alloc.alloc(32, 8) {
-        Ok { ptr } => { p2 = ptr }
-        OutOfMemory => {
-          // Clean up p1 on OOM so nothing leaks!
-          self.alloc.free(p1, 16, 8)
-          return false
-        }
-      }
-
-      assert(p1.read_u8(0) == 123)
-      self.alloc.free(p2, 32, 8)
-      self.alloc.free(p1, 16, 8)
+    var p1 = RawPtr.null()
+    match unsafe self.alloc.alloc(16, 8) {
+      Ok { ptr } => { p1 = ptr }
+      OutOfMemory => { return false }
     }
+    unsafe p1.write_u8(0, 123)
+
+    var p2 = RawPtr.null()
+    match unsafe self.alloc.alloc(32, 8) {
+      Ok { ptr } => { p2 = ptr }
+      OutOfMemory => {
+        // Clean up p1 on OOM so nothing leaks!
+        unsafe self.alloc.free(p1, 16, 8)
+        return false
+      }
+    }
+
+    assert(unsafe p1.read_u8(0) == 123)
+    unsafe self.alloc.free(p2, 32, 8)
+    unsafe self.alloc.free(p1, 16, 8)
     return true
   }
 
