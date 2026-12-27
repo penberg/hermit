@@ -1835,6 +1835,7 @@ The prelude also brings the safe fallible memory allocation interface and its li
 struct Memory : Linear {
   fn nil() -> Memory
   fn size(&self) -> usize
+  fn swap(&!self, other: &!Memory)
 
   unsafe fn as_raw(&self) -> RawPtr
   unsafe fn into_raw(m: Memory) -> RawPtr
@@ -1847,7 +1848,9 @@ interface Allocator {
 }
 ```
 
-`Memory` is an opaque `Linear` struct whose private fields hold `(ptr, size)`. Because `Memory` is `Linear` and cannot be constructed or destructured outside `prelude/allocator.hm`, safe code cannot leak, double-free, use after free, or forge the size of an allocation. Only raw allocator and container implementations with `import unsafe` cross between `Memory` and `RawPtr` using `as_raw`, `into_raw`, and `replace_raw`.
+`Memory` is an opaque `Linear` struct whose private fields hold `(ptr, size)`. Because `Memory` is `Linear` and cannot be constructed or destructured outside `prelude/allocator.hm`, safe code cannot leak, double-free, use after free, or forge the size of an allocation. Only raw allocator and container implementations with `import unsafe` cross between `Memory` and `RawPtr` using `as_raw`, `into_raw`, and `replace_raw`. `a.swap(b)` exchanges the allocations of two handles in safe code; each handle still owns exactly one allocation of the size it reports.
+
+An allocator may be written entirely in safe code, so a container must not rely on an allocator for memory safety beyond what `Memory` itself guarantees: that a handle owns a live allocation of `size()` bytes. In particular, a container that reads elements back after `resize` checks the new size and alignment itself and does not assume that `resize` preserved the old contents. `Vec` grows by resizing a fresh `Memory.nil()` handle, copying its elements into it, and exchanging it with its own handle by `swap`.
 
 `Allocator` is a safe structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations. Because `&self` satisfies `&!self` in interface conformance, both stateless allocators (`SystemAllocator` with `&self` methods) and stateful allocators (with `&!self` methods) implement `Allocator`, and composable wrapper allocators (such as counting or quota allocators) require no `unsafe`.
 

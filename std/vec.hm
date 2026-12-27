@@ -100,12 +100,32 @@ struct Vec<T: Free, A: Allocator> : Linear {
     }
     let new_bytes = new_cap * elem_size
 
-    if !self.alloc.resize(self.mem, new_bytes, elem_align) {
+    // Grow into a fresh allocation and copy the elements over, instead of
+    // resizing `self.mem` in place. `A` may be any allocator written in
+    // safe code, and safe code can satisfy `Allocator.resize` without
+    // preserving the old contents (by resizing to zero first). The size and
+    // alignment of the new block are checked here, and its contents are
+    // written here, so the elements `0..len` stay initialized whatever the
+    // allocator does.
+    let old_ptr = unsafe self.mem.as_raw()
+    var fresh = Memory.nil()
+    if !self.alloc.resize(fresh, new_bytes, elem_align) {
+      self.alloc.free(fresh)
       return false
     }
-    assert(self.mem.size() >= new_bytes)
-    let raw = unsafe self.mem.as_raw()
-    assert(raw.addr() % elem_align == 0)
+    assert(fresh.size() >= new_bytes)
+    let fresh_ptr = unsafe fresh.as_raw()
+    assert(fresh_ptr.addr() % elem_align == 0)
+
+    assert(self.len <= self.cap)
+    if self.len > 0 {
+      unsafe RawPtr.copy(fresh_ptr, old_ptr, self.len * elem_size)
+    }
+
+    // Exchange the two blocks: the vector takes the new one, and `fresh`
+    // takes the old one so that it can be freed.
+    self.mem.swap(fresh)
+    self.alloc.free(fresh)
     self.cap = new_cap
     return true
   }

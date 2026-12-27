@@ -1,0 +1,54 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: one two three four five
+// CHECK: forgetful allocator pass
+//
+// An allocator written entirely in safe code can meet 'Allocator.resize'
+// and still lose the old contents, by resizing to zero first. 'Vec' must
+// keep its elements across growth with such an allocator: it copies them
+// into the new block itself rather than trusting the allocator to.
+
+import std.alloc
+import std.vec
+
+struct Forgetful : Allocator {
+  inner: SystemAllocator,
+
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    let dropped = self.inner.resize(mem, 0, align)
+    return self.inner.resize(mem, new_size, align)
+  }
+
+  fn free(&!self, mem: Memory) {
+    self.inner.free(mem)
+  }
+}
+
+fn main() {
+  // Leave recognizable garbage behind for the allocator to hand out again.
+  var junk: Vec<u64, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var i = 0
+  while i < 16 {
+    assert(junk.push(0x4141414141414141))
+    i = i + 1
+  }
+  let a0 = Vec.free(junk)
+
+  var v: Vec<Slice<u8, Static>, Forgetful> = Vec.new(Forgetful { inner: SystemAllocator.new() })
+  assert(v.push("one"))
+  assert(v.push("two"))
+  assert(v.push("three"))
+  assert(v.push("four"))
+  assert(v.push("five"))
+
+  var k: usize = 0
+  while k < v.len() {
+    print(v.get(k))
+    if k + 1 < v.len() {
+      print(" ")
+    }
+    k = k + 1
+  }
+  print("\n")
+  let a1 = Vec.free(v)
+  print("forgetful allocator pass\n")
+}
