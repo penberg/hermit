@@ -22,6 +22,9 @@
   area prefix; the `area:` prefix applies to commit subjects only.
 - Always validate and submit pull requests with `./tools/make-pull`
   (do not run `gh pr create` directly).
+- Pass the PR description to `./tools/make-pull` via stdin (`--body-file -`)
+  or a private temporary file (e.g. `mktemp`). Never write it to a fixed
+  path like `/tmp/pr-body.md`: parallel runs would clobber each other.
 
 A pull request's description is mandatory and is written for a reader
 who has not seen the code or the commits, and does not know how the

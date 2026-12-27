@@ -4,6 +4,7 @@
 Deterministic gatekeeper for Hermit's commit and pull request rules in
 AGENTS.md. Run with --check to validate without pushing or calling gh,
 or with --title and --body-file to validate and submit a pull request.
+Pass --body-file - to read the description from stdin instead of a file.
 """
 
 from __future__ import annotations
@@ -525,6 +526,23 @@ def infer_gh_base_branch(base_ref: str) -> str:
     return base_ref
 
 
+def materialize_body_file(body_text: str) -> Path:
+    """Write the PR body to a private, unique 0600 temp file.
+
+    gh reads the body from this path, so it must never alias a
+    caller-owned shared path (e.g. /tmp/pr-body.md) that another
+    process could overwrite between validation and the gh call.
+    """
+    fd, name = tempfile.mkstemp(prefix="hermit-pr-body-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(body_text)
+    except Exception:
+        os.unlink(name)
+        raise
+    return Path(name)
+
+
 def submit_pr(
     root: Path,
     *,
@@ -620,7 +638,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--body-file",
         type=Path,
-        help="Path to a Markdown file containing the 4-part PR description.",
+        help=(
+            "Path to a Markdown file containing the 4-part PR description, or "
+            "'-' to read it from stdin. Prefer stdin or a private temporary "
+            "file over a shared path."
+        ),
     )
     parser.add_argument(
         "--draft",
@@ -755,11 +777,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print("  [OK]   PR title")
 
+    body_text: str | None = None
     if args.body_file is not None:
-        if not args.body_file.is_file():
+        if str(args.body_file) == "-":
+            body_text = sys.stdin.read()
+        elif not args.body_file.is_file():
             all_errors.append(f"PR body file not found: {args.body_file}")
         else:
             body_text = args.body_file.read_text(encoding="utf-8", errors="replace")
+
+        if body_text is not None:
             body_errs = validate_pr_body(body_text)
             if body_errs:
                 print("  [FAIL] PR description")
@@ -778,15 +805,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     assert args.title is not None and args.body_file is not None
-    return submit_pr(
-        root,
-        branch=branch,
-        base_ref=base_ref,
-        title=args.title,
-        body_file=args.body_file,
-        draft=args.draft,
-        force_with_lease=args.force_with_lease,
-    )
+    assert body_text is not None
+    tmp_body = materialize_body_file(body_text)
+    try:
+        return submit_pr(
+            root,
+            branch=branch,
+            base_ref=base_ref,
+            title=args.title,
+            body_file=tmp_body,
+            draft=args.draft,
+            force_with_lease=args.force_with_lease,
+        )
+    finally:
+        tmp_body.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
