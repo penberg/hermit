@@ -1,0 +1,28 @@
+// RUN: ! %hc %s -o %t
+
+import std.alloc
+import std.vec
+
+effect Slicer {
+  fn head(data: Slice<u8>) -> Slice<u8>
+}
+
+struct IdentitySlicer {
+  fn head(&self, data: Slice<u8>) -> Slice<u8> {
+    return data
+  }
+}
+
+fn main() {
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(buf.push('x'))
+  let h = IdentitySlicer {}
+  var escaped: Slice<u8, Static> = ""
+  with h: Slicer {
+    with v = &buf {
+      escaped = Slicer.head(v.as_slice())
+    }
+  }
+  assert(escaped.len() == 1)
+  Vec.free(buf)
+}

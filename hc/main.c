@@ -274,6 +274,12 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		e->path[sizeof(e->path) - 1] = '\0';
 		e->import_unsafe = mod->import_unsafe;
 		e->c_env = mod->c_env;
+		for (int j = 0; j < e->nr_operations; j++) {
+			strncpy(e->operations[j]->path, mod->path,
+			        sizeof(e->operations[j]->path) - 1);
+			e->operations[j]->path[sizeof(e->operations[j]->path) - 1] = '\0';
+			e->operations[j]->import_unsafe = mod->import_unsafe;
+		}
 	}
 	for (int i = 0; i < mod->nr_interfaces; i++) {
 		struct interface_decl *iface = mod->interfaces[i];
@@ -337,6 +343,37 @@ static bool resolve_bundled_dir(const char *env_var,
 		}
 		if (snprintf(bundled, sizeof(bundled), "%s/../share/hermit/%s", exe_dir, dir_name) < (int)sizeof(bundled) &&
 		    try_import_candidate(bundled, sub, ".hm", out_path, out_size)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool path_under_dir(const char *resolved_path, const char *dir)
+{
+	char resolved_dir[PATH_MAX];
+	if (!realpath(dir, resolved_dir)) {
+		return false;
+	}
+	size_t len = strlen(resolved_dir);
+	return strncmp(resolved_path, resolved_dir, len) == 0 &&
+	       resolved_path[len] == '/';
+}
+
+static bool path_in_bundled_std(const char *resolved_path)
+{
+	const char *env_dir = getenv("HERMIT_STD");
+	if (env_dir && env_dir[0] && path_under_dir(resolved_path, env_dir)) {
+		return true;
+	}
+	if (exe_dir[0]) {
+		char bundled[PATH_MAX];
+		if (snprintf(bundled, sizeof(bundled), "%s/../std", exe_dir) < (int)sizeof(bundled) &&
+		    path_under_dir(resolved_path, bundled)) {
+			return true;
+		}
+		if (snprintf(bundled, sizeof(bundled), "%s/../share/hermit/std", exe_dir) < (int)sizeof(bundled) &&
+		    path_under_dir(resolved_path, bundled)) {
 			return true;
 		}
 	}
@@ -489,7 +526,8 @@ static void load_module_recursive(const char *path,
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
 		}
-		load_module_recursive(import_path, false, false, cflags, amalgamated, loaded, loading);
+		bool is_std = strncmp(mod->imports[i].name, "std.", 4) == 0;
+		load_module_recursive(import_path, is_std, false, cflags, amalgamated, loaded, loading);
 	}
 
 	move_module_decls(amalgamated, mod);
@@ -847,7 +885,8 @@ int main(int argc, char *argv[])
 		                      &cflags, mod, &loaded, &loading);
 	}
 
-	load_module_recursive(input_file, false, false, &cflags, mod, &loaded, &loading);
+	load_module_recursive(input_file, path_in_bundled_std(entry_path), false,
+	                      &cflags, mod, &loaded, &loading);
 	strncpy(mod->path, entry_path, sizeof(mod->path) - 1);
 	mod->path[sizeof(mod->path) - 1] = '\0';
 

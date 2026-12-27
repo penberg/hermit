@@ -1,0 +1,76 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+import std.alloc
+import std.vec
+
+effect ByteSink {
+  fn write<R: Region>(data: Slice<u8, R>) -> usize
+  fn fill<R: Region>(buf: &!MutSlice<u8, R>, byte: u8) -> usize
+  fn head(data: Slice<u8>) -> Slice<u8>
+  // Intentionally never called, to verify handler vtable lowering still works.
+  fn unused<R1: Region, R2: Region>(a: Slice<u8, R1>, b: &!MutSlice<u8, R2>) -> usize
+}
+
+struct MockSink {
+  total: usize,
+
+  // Different region parameter name (`A` vs `R`) tests alpha-renaming.
+  fn write<A: Region>(&!self, data: Slice<u8, A>) -> usize {
+    self.total = self.total + data.len()
+    return data.len()
+  }
+
+  fn fill<B: Region>(&self, buf: &!MutSlice<u8, B>, byte: u8) -> usize {
+    var i: usize = 0
+    while i < buf.len() {
+      buf.set(i, byte)
+      i = i + 1
+    }
+    return buf.len()
+  }
+
+  fn head(&self, data: Slice<u8>) -> Slice<u8> {
+    if data.len() == 0 {
+      return data
+    }
+    return data.slice(0, 1)
+  }
+
+  fn unused<X: Region, Y: Region>(&self, a: Slice<u8, X>, b: &!MutSlice<u8, Y>) -> usize {
+    return a.len() + b.len()
+  }
+}
+
+fn emit_both<R: Region>(a: Slice<u8, R>) uses ByteSink -> usize {
+  let n1 = ByteSink.write("hi")
+  let n2 = ByteSink.write(a)
+  return n1 + n2
+}
+
+fn main() {
+  var sink = MockSink { total: 0 }
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(buf.push('a'))
+  assert(buf.push('b'))
+  assert(buf.push('c'))
+
+  with sink: ByteSink {
+    with v = &buf {
+      let s = v.as_slice()
+      assert(emit_both(s) == 5)
+      let h = ByteSink.head(s)
+      assert(h.len() == 1 && h.get(0) == 'a')
+    }
+    with m = &!buf {
+      var ms = m.as_mut_slice()
+      assert(ByteSink.fill(ms, 'z') == 3)
+      MutSlice.release(ms)
+    }
+  }
+
+  assert(sink.total == 5)
+  assert(buf.get(0) == 'z' && buf.get(1) == 'z' && buf.get(2) == 'z')
+  Vec.free(buf)
+  print("ok\n")
+}

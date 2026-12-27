@@ -1,0 +1,133 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+import unsafe
+import std.alloc
+import std.vec
+import std.fs
+
+// In-memory mock Fs handler storing a single virtual file.
+struct MemFs : Linear {
+  data: Vec<u8, SystemAllocator>,
+  pos: usize,
+  has_file: bool,
+  opens: u32,
+  closes: u32,
+
+  fn new() -> MemFs {
+    return MemFs {
+      data: Vec.new(SystemAllocator.new()),
+      pos: 0,
+      has_file: false,
+      opens: 0,
+      closes: 0,
+    }
+  }
+
+  fn open<R: Region>(&!self, path: Slice<u8, R>, mode: OpenMode) -> OpenResult {
+    if !slice_eq(path, "virtual.hm") {
+      return OpenResult.Err { err: IoError.NotFound }
+    }
+    match mode {
+      Read => {
+        if !self.has_file {
+          return OpenResult.Err { err: IoError.NotFound }
+        }
+      }
+      Write => {
+        self.data.clear()
+        self.has_file = true
+      }
+      ReadWrite => {
+        self.has_file = true
+      }
+    }
+    self.pos = 0
+    self.opens = self.opens + 1
+    return OpenResult.Ok { file: unsafe File.from_raw_fd(1) }
+  }
+
+  fn read<R: Region>(&!self, file: &!File, buf: &!MutSlice<u8, R>) -> IoResult {
+    let _fd = unsafe file.as_raw_fd()
+    var count: usize = 0
+    while count < buf.len() && self.pos < self.data.len() {
+      buf.set(count, self.data.get(self.pos))
+      self.pos = self.pos + 1
+      count = count + 1
+    }
+    return IoResult.Ok { count: count }
+  }
+
+  fn write<R: Region>(&!self, file: &!File, data: Slice<u8, R>) -> IoResult {
+    let _fd = unsafe file.as_raw_fd()
+    var i: usize = 0
+    while i < data.len() {
+      if !self.data.push(data.get(i)) {
+        return IoResult.Err { err: IoError.Other }
+      }
+      i = i + 1
+    }
+    self.pos = self.data.len()
+    return IoResult.Ok { count: data.len() }
+  }
+
+  fn seek(&!self, file: &!File, offset: i64, from: SeekFrom) -> SeekResult {
+    let _fd = unsafe file.as_raw_fd()
+    var base: i64 = 0
+    match from {
+      Start   => { base = 0 }
+      Current => { base = self.pos as i64 }
+      End     => { base = self.data.len() as i64 }
+    }
+    let next = base + offset
+    if next < 0 {
+      return SeekResult.Err { err: IoError.InvalidInput }
+    }
+    self.pos = next as usize
+    return SeekResult.Ok { pos: next as u64 }
+  }
+
+  fn close(&!self, file: File) -> bool {
+    let _fd = unsafe File.into_raw_fd(file)
+    self.closes = self.closes + 1
+    return true
+  }
+
+  fn exists<R: Region>(&self, path: Slice<u8, R>) -> bool {
+    return self.has_file && slice_eq(path, "virtual.hm")
+  }
+
+  fn free(m: MemFs) {
+    match m {
+      MemFs { data, .. } => {
+        Vec.free(data)
+      }
+    }
+  }
+}
+
+fn compile_step() uses Fs -> bool {
+  assert(!Fs.exists("virtual.hm"))
+  assert(write_file("virtual.hm", "fn main() {}\n"))
+  assert(Fs.exists("virtual.hm"))
+
+  var src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(read_file("virtual.hm", src))
+  var ok = false
+  with v = &src {
+    ok = slice_eq(v.as_slice(), "fn main() {}\n")
+  }
+  Vec.free(src)
+  return ok
+}
+
+fn main() {
+  var mem = MemFs.new()
+  with mem: Fs {
+    assert(compile_step())
+  }
+  assert(mem.opens == 2)
+  assert(mem.closes == 2)
+  MemFs.free(mem)
+  print("ok\n")
+}

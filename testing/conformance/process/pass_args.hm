@@ -1,0 +1,29 @@
+// RUN: %hc %s -o %t && %t alpha beta ""
+// CHECK: count=4
+// CHECK: 1=alpha
+// CHECK: 2=beta
+// CHECK: 3=empty
+
+import std.process
+
+fn main() {
+  let proc = SystemProcess.new()
+  with proc: Process {
+    assert(Process.arg_count() == 4)
+    assert(Process.arg(0).len() > 0)
+    print("count=4\n")
+
+    assert(slice_eq(Process.arg(1), "alpha"))
+    print("1=")
+    print(Process.arg(1))
+    print("\n")
+
+    assert(slice_eq(Process.arg(2), "beta"))
+    print("2=")
+    print(Process.arg(2))
+    print("\n")
+
+    assert(Process.arg(3).len() == 0)
+    print("3=empty\n")
+  }
+}

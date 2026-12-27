@@ -2726,6 +2726,25 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			require_effect(c, effect->name, expr->line, expr->column,
 			               "operation", call_name);
 			check_unsafe_call(c, expr, op->is_unsafe, "operation", call_name);
+			if (op->nr_type_params > 0) {
+				struct inference inf;
+				infer_init(&inf, call_name, op->type_params, op->nr_type_params);
+				if (expected && op->return_type.primitive != TYPE_VOID) {
+					infer_unify(c, &inf, &op->return_type, expected, NULL);
+				}
+				check_args(c, &inf, op, expr, false);
+				for (int i = 0; i < inf.n; i++) {
+					if (!inf.bound[i]) {
+						check_error(c, expr->line, expr->column,
+						            "cannot infer region parameter '%s' of '%s'",
+						            inf.params[i].name, call_name);
+					}
+				}
+				check_call_borrow_aliasing(c, NULL, false, false, op, expr);
+				struct type_ref ret = type_ref__subst(&op->return_type, inf.params, inf.args, inf.n);
+				check_type_ref(c, &ret, expr->line, expr->column);
+				return ret;
+			}
 			check_args(c, NULL, op, expr, false);
 			check_call_borrow_aliasing(c, NULL, false, false, op, expr);
 			return op->return_type;
@@ -4573,6 +4592,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 	c->import_unsafe = func->import_unsafe;
 	c->c_env = func->c_env;
 	bool skip_opaque_check = c->in_instance && func->intrinsic[0] != '\0';
+	c->next_region_id = 0;
 	int saved_regions = c->nr_regions;
 	const void *saved_tscope = c->tscope;
 	if (self_type_name && func->nr_type_params > 0) {
@@ -4732,7 +4752,18 @@ static void check_effect_decls(struct checker *c)
 		}
 		for (int j = 0; j < e->nr_operations; j++) {
 			struct function_decl *op = e->operations[j];
+			int saved_regions = c->nr_regions;
+			const void *saved_tscope = c->tscope;
+			if (op->nr_type_params > 0) {
+				c->tscope = op;
+				for (int k = 0; k < op->nr_type_params; k++) {
+					push_region(c, op->type_params[k].name,
+					            op->type_params[k].name, true);
+				}
+			}
 			check_signature_types(c, e->path, op);
+			c->nr_regions = saved_regions;
+			c->tscope = saved_tscope;
 		}
 	}
 	for (int i = 0; i < c->mod->nr_functions; i++) {
@@ -5152,9 +5183,25 @@ static void check_declared_types(struct checker *c)
 		c->c_env = e->c_env;
 		for (int j = 0; j < e->nr_operations; j++) {
 			struct function_decl *op = e->operations[j];
+			int saved_regions = c->nr_regions;
+			const void *saved_tscope = c->tscope;
+			if (op->nr_type_params > 0) {
+				c->tscope = op;
+				for (int k = 0; k < op->nr_type_params; k++) {
+					push_region(c, op->type_params[k].name,
+					            op->type_params[k].name, true);
+				}
+			}
 			for (int k = 0; k < op->nr_params; k++) {
 				resolve_c_type_ref(c, &op->params[k].type, op->params[k].line,
 				                   op->params[k].column);
+				if (op->params[k].region[0] &&
+				    !lookup_region(c, op->params[k].region, NULL, 0, NULL)) {
+					check_error(c, op->params[k].line, op->params[k].column,
+					            "unknown region '%s' on parameter '%s' of '%s.%s'",
+					            op->params[k].region, op->params[k].name,
+					            e->name, op->name);
+				}
 				check_type_ref(c, &op->params[k].type, op->params[k].line,
 				               op->params[k].column);
 				check_not_opaque_c_type(c, &op->params[k].type, "as a parameter type",
@@ -5165,6 +5212,29 @@ static void check_declared_types(struct checker *c)
 			check_not_opaque_c_type(c, &op->return_type, "as a return type",
 			                        op->line, op->column);
 			check_function_contracts(c, op, NULL);
+			c->nr_regions = saved_regions;
+			c->tscope = saved_tscope;
+
+			/* Materialize concrete Static-substituted types so C handler
+			 * vtable typedefs always have instantiated types even if an
+			 * operation is never called directly. */
+			if (op->nr_type_params > 0) {
+				struct type_ref static_args[MAX_TYPE_PARAMS];
+				for (int k = 0; k < op->nr_type_params; k++) {
+					static_args[k] = struct_type_ref("Static");
+				}
+				for (int k = 0; k < op->nr_params; k++) {
+					struct type_ref concrete =
+						type_ref__subst(&op->params[k].type, op->type_params,
+						                static_args, op->nr_type_params);
+					check_type_ref(c, &concrete, op->params[k].line,
+					               op->params[k].column);
+				}
+				struct type_ref concrete_ret =
+					type_ref__subst(&op->return_type, op->type_params,
+					                static_args, op->nr_type_params);
+				check_type_ref(c, &concrete_ret, op->line, op->column);
+			}
 		}
 	}
 	for (int i = 0; i < c->mod->nr_interfaces; i++) {
@@ -6080,6 +6150,23 @@ void check_module_no_lower(struct module *mod)
 			elide_function_regions(&c, mod->functions[i]);
 		}
 	}
+	for (int i = 0; i < mod->nr_types; i++) {
+		struct type_decl *t = mod->types[i];
+		if (t->intrinsic[0]) {
+			continue;
+		}
+		for (int j = 0; j < t->nr_methods; j++) {
+			if (!t->methods[j]->intrinsic[0]) {
+				elide_function_regions(&c, t->methods[j]);
+			}
+		}
+	}
+	for (int i = 0; i < mod->nr_effects; i++) {
+		struct effect_decl *e = mod->effects[i];
+		for (int j = 0; j < e->nr_operations; j++) {
+			elide_function_regions(&c, e->operations[j]);
+		}
+	}
 	/* Before anything reads a type name, which a type parameter may be. */
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
@@ -6102,6 +6189,16 @@ void check_module_no_lower(struct module *mod)
 		}
 		c.path = f->path[0] ? f->path : mod->path;
 		check_type_params(&c, f->type_params, f->nr_type_params);
+	}
+	for (int i = 0; i < mod->nr_effects; i++) {
+		struct effect_decl *e = mod->effects[i];
+		c.path = e->path[0] ? e->path : mod->path;
+		for (int j = 0; j < e->nr_operations; j++) {
+			if (e->operations[j]->nr_type_params > 0) {
+				check_type_params(&c, e->operations[j]->type_params,
+				                  e->operations[j]->nr_type_params);
+			}
+		}
 	}
 	c.path = mod->path;
 	check_effect_decls(&c);

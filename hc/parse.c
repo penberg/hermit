@@ -2730,6 +2730,18 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		}
 
 		struct token open_paren;
+		if (!parser_peek(parser, &open_paren)) {
+			parse_error(parser, NULL, "expected '('");
+		}
+		if (token_is_op(&open_paren, "<")) {
+			op->nr_type_params = parse_type_params(parser, op->type_params);
+			for (int i = 0; i < op->nr_type_params; i++) {
+				if (!op->type_params[i].is_region) {
+					parse_error(parser, &open_paren,
+					            "an effect operation may only declare Region parameters");
+				}
+			}
+		}
 		if (!parser_next(parser, &open_paren) || !token_is_op(&open_paren, "(")) {
 			parse_error(parser, &open_paren, "expected '('");
 		}

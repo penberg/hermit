@@ -1,0 +1,7 @@
+// RUN: ! %hc %s -o %t
+
+fn main() {
+  let s = "abc"
+  let p = s.as_ptr()
+  assert(!p.is_null())
+}

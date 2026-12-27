@@ -1,0 +1,38 @@
+// RUN: %hc %s -o %t && HERMIT_TEST_VAR=hello HERMIT_EMPTY_VAR= %t
+// CHECK: ok
+
+import std.process
+
+fn main() {
+  let proc = SystemProcess.new()
+  with proc: Process {
+    match Process.env("HERMIT_TEST_VAR") {
+      Found { value } => { assert(slice_eq(value, "hello")) }
+      NotSet          => { assert(false) }
+    }
+
+    // Subslice key works without trailing NUL.
+    let padded = "HERMIT_TEST_VAR___"
+    match Process.env(padded.slice(0, 15)) {
+      Found { value } => { assert(slice_eq(value, "hello")) }
+      NotSet          => { assert(false) }
+    }
+
+    // Empty env var is distinguished from unset.
+    match Process.env("HERMIT_EMPTY_VAR") {
+      Found { value } => { assert(value.len() == 0) }
+      NotSet          => { assert(false) }
+    }
+
+    match Process.env("HERMIT_DEFINITELY_UNSET_VAR_999999") {
+      Found { .. } => { assert(false) }
+      NotSet       => {}
+    }
+
+    match Process.env("") {
+      Found { .. } => { assert(false) }
+      NotSet       => {}
+    }
+  }
+  print("ok\n")
+}
