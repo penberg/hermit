@@ -2,7 +2,7 @@
 // CHECK: duplicate universe annotation on type
 // CHECK: exit=1
 
-struct Bad : Free + Affine {
+struct Bad : Free + Linear {
   x: i32,
 }
 

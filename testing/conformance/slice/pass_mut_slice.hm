@@ -29,6 +29,8 @@ fn main() {
         var r = right
         fill(l, 'A')
         fill(r, 'B')
+        MutSlice.release(l)
+        MutSlice.release(r)
       }
     }
   }

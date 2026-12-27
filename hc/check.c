@@ -10,13 +10,12 @@
 #include <string.h>
 
 /*
- * Move-semantics checker for Affine and Linear values.
+ * Move-semantics checker for Linear values.
  *
- * Walks every function body, tracks which Affine and Linear bindings are
- * currently live (not yet consumed), and rejects programs that violate
- * the rules laid out in LANGUAGE.md under "Move semantics". Both universes
- * move; they differ in what happens to a value nobody consumed: an
- * Affine value is dropped implicitly, a Linear value is a compile error.
+ * Walks every function body, tracks which Linear bindings are currently live
+ * (not yet consumed), and rejects programs that violate the rules laid out in
+ * LANGUAGE.md under "Move semantics". A Linear value must be consumed
+ * explicitly on every path; leaving one unconsumed is a compile error.
  *
  * The checker is intentionally permissive about everything that isn't
  * about moves or effects: unknown identifiers, mismatched arities, and
@@ -913,12 +912,7 @@ static bool type_is_param(struct checker *c, const struct type_ref *ty)
 	return t && t->is_param;
 }
 
-/* Affine and Linear values move; Free values are copied. */
-static bool type_moves(struct checker *c, const struct type_ref *ty)
-{
-	return type_universe(c, ty) != UNIV_FREE;
-}
-
+/* Linear values move; Free values are copied. */
 static bool type_is_linear(struct checker *c, const struct type_ref *ty)
 {
 	return type_universe(c, ty) == UNIV_LINEAR;
@@ -929,8 +923,6 @@ static const char *universe_name(enum universe u)
 	switch (u) {
 	case UNIV_FREE:
 		return "Free";
-	case UNIV_AFFINE:
-		return "Affine";
 	case UNIV_LINEAR:
 		return "Linear";
 	}
@@ -943,8 +935,6 @@ static const char *universe_noun(enum universe u)
 	switch (u) {
 	case UNIV_FREE:
 		return "a Free";
-	case UNIV_AFFINE:
-		return "an Affine";
 	case UNIV_LINEAR:
 		return "a Linear";
 	}
@@ -1007,12 +997,13 @@ static struct binding *add_binding(struct checker *c, const char *name,
 
 /*
  * Whether a binding's consumption state is tracked across statements, branches,
- * and loops: moving values (`Affine`/`Linear`) and mutable regional borrows
- * (`with m = &!x` / `&!T in R`), which are Affine when passed to regional calls.
+ * and loops: Linear values and mutable regional borrows
+ * (`with m = &!x` / `&!T in R`), which may be consumed at most once by
+ * regional calls.
  */
 static bool binding_is_tracked(struct checker *c, const struct binding *b)
 {
-	return type_moves(c, &b->type) || (b->is_borrow && b->is_var && b->region[0]);
+	return type_is_linear(c, &b->type) || (b->is_borrow && b->is_var && b->region[0]);
 }
 
 static struct field_decl *lookup_struct_field(struct checker *c,
@@ -1045,7 +1036,7 @@ static void snap_take(struct checker *c, struct snap *s)
 				continue;
 			}
 			if (s->n >= MAX_TRACKED_BINDINGS) {
-				error("too many Affine or Linear bindings");
+				error("too many Linear or regional borrow bindings");
 			}
 			s->entries[s->n].b = b;
 			s->entries[s->n].consumed = b->is_consumed;
@@ -1140,8 +1131,7 @@ static void check_block(struct checker *c, struct statement *stmt);
 
 /*
  * A Linear binding has no implicit drop: one that is still live when its
- * scope ends was never consumed, which is a compile error. Affine
- * bindings are dropped implicitly and need no check. Callers skip this
+ * scope ends was never consumed, which is a compile error. Callers skip this
  * for a block that ends in `return`; check_return covers those paths.
  */
 static void check_scope_exit(struct checker *c)
@@ -1200,14 +1190,14 @@ static void log_event(struct checker *c, struct binding *b, bool is_move, int li
 	c->events[c->nr_events++] = (struct event){ b, is_move, line, column };
 }
 
-/* If expr is an identifier referring to an Affine or Linear binding, mark consumed. */
+/* If expr is an identifier referring to a Linear binding, mark consumed. */
 static void consume_if_ident(struct checker *c, struct expression *expr)
 {
 	if (!expr || expr->type != EXPR_IDENT) {
 		return;
 	}
 	struct binding *b = lookup_binding(c, expr->ident_expression.name);
-	if (!b || !type_moves(c, &b->type)) {
+	if (!b || !type_is_linear(c, &b->type)) {
 		return;
 	}
 	if (c->in_contract) {
@@ -1859,7 +1849,7 @@ static void check_field_inits(struct checker *c, struct inference *inf, struct v
 			}
 			operand_begin(c, &ops, i);
 			struct type_ref vt = check_expr_expecting(c, v, has_expected ? &expected : NULL);
-			if (type_moves(c, &vt)) {
+			if (type_is_linear(c, &vt)) {
 				consume_if_ident(c, v);
 			}
 			operand_end(c, &ops, i);
@@ -1996,7 +1986,7 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 			} else {
 				arg_type = check_expr_expecting(
 					c, arg, has_expected ? &expected : NULL);
-				if (type_moves(c, &arg_type)) {
+				if (type_is_linear(c, &arg_type)) {
 					consume_if_ident(c, arg);
 				}
 			}
@@ -2453,8 +2443,6 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	/* Set once the arguments of a generic call have been checked. */
 	bool args_done = false;
 	bool strict_args = false;
-	bool is_drop = callee->type == EXPR_IDENT &&
-	               strcmp(callee->ident_expression.name, "drop") == 0;
 	bool is_print = callee->type == EXPR_IDENT &&
 	                strcmp(callee->ident_expression.name, "print") == 0 &&
 	                !lookup_binding(c, "print") && !lookup_function(c, "print");
@@ -2592,7 +2580,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 			snprintf(call_name, sizeof(call_name), "%s.%s", recv_name, member);
 		}
-	} else if (callee->type == EXPR_IDENT && !is_drop && !is_print) {
+	} else if (callee->type == EXPR_IDENT && !is_print) {
 		if (c->in_contract && strcmp(callee->ident_expression.name, "assert") == 0) {
 			check_error(c, expr->line, expr->column,
 			            "cannot call 'assert' inside a contract; contracts must be pure");
@@ -2618,9 +2606,9 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			struct type_ref arg_type = check_expr(c, arg);
 			if (type_universe(c, &arg_type) == UNIV_FREE && !c->in_instance) {
 				check_error(c, arg->line, arg->column,
-				            "forget() requires an Affine or Linear value");
+				            "forget() requires a Linear value");
 			}
-			if (type_moves(c, &arg_type)) {
+			if (type_is_linear(c, &arg_type)) {
 				consume_if_ident(c, arg);
 			}
 			expr->call_expression.is_forget = true;
@@ -2647,7 +2635,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				check_error(c, arg->line, arg->column,
 				            "cannot determine source type of bitcast()");
 			}
-			if (type_moves(c, &arg_type)) {
+			if (type_is_linear(c, &arg_type)) {
 				consume_if_ident(c, arg);
 			}
 			expr->call_expression.is_bitcast = true;
@@ -2665,7 +2653,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			args_done = true;
 		}
 		snprintf(call_name, sizeof(call_name), "%s", callee->ident_expression.name);
-	} else if (!is_drop && !is_print) {
+	} else if (!is_print) {
 		check_expr(c, callee);
 	}
 
@@ -2696,37 +2684,6 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			            display_type_name(abuf, sizeof(abuf), type_ref_name(&arg_type)));
 		}
 		return primitive_type_ref(TYPE_VOID);
-	}
-
-	if (is_drop) {
-		if (c->in_contract) {
-			check_error(c, expr->line, expr->column,
-			            "cannot call 'drop' inside a contract");
-		}
-		check_unsafe_call(c, expr, false, "call to", "drop");
-		if (expr->call_expression.argc != 1) {
-			check_error(c, expr->line, expr->column,
-			            "drop() takes exactly one argument");
-		}
-		struct expression *arg = expr->call_expression.args[0];
-		struct type_ref arg_type = check_expr(c, arg);
-		switch (type_universe(c, &arg_type)) {
-		case UNIV_FREE:
-			if (c->in_instance) {
-				/* The generic body was checked against its bounds; a type
-				 * parameter bounded by Affine also accepts a Free type. */
-				break;
-			}
-			check_error(c, arg->line, arg->column,
-			            "drop() requires an Affine value");
-		case UNIV_LINEAR:
-			check_error(c, arg->line, arg->column,
-			            "cannot drop() a Linear value; it must be consumed explicitly");
-		case UNIV_AFFINE:
-			break;
-		}
-		consume_if_ident(c, arg);
-		return free_type();
 	}
 
 	if (!args_done && method_recv && fn && fn->nr_type_params > 0) {
@@ -3330,7 +3287,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		}
 		struct field_decl *fd = lookup_struct_field(c, &obj_type,
 		                                            expr->field_access_expression.field_name);
-		if (fd && type_moves(c, &fd->type)) {
+		if (fd && type_is_linear(c, &fd->type)) {
 			check_error(c, expr->line, expr->column,
 			            "cannot access %s field '%s' by '.'; use match to destructure",
 			            universe_name(type_universe(c, &fd->type)),
@@ -3547,7 +3504,7 @@ static bool arm_binds_field(const struct match_arm *arm, const char *field_name)
 static void check_match(struct checker *c, struct match_statement *m)
 {
 	struct type_ref st = check_expr(c, m->subject);
-	if (type_moves(c, &st)) {
+	if (type_is_linear(c, &st)) {
 		consume_if_ident(c, m->subject);
 	}
 
@@ -3580,7 +3537,7 @@ static void check_match(struct checker *c, struct match_statement *m)
 		struct match_arm *arm = &m->arms[i];
 		push_scope(c);
 
-		if (strcmp(arm->variant_name, "_") == 0 && type_moves(c, &st)) {
+		if (strcmp(arm->variant_name, "_") == 0 && type_is_linear(c, &st)) {
 			/* A wildcard arm would discard whatever it matched. */
 			check_error(c, m->subject->line, m->subject->column,
 			            "a wildcard arm cannot match a value of %s type '%s'; name every variant",
@@ -4049,7 +4006,7 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		}
 		struct type_ref rt = check_expr_expecting(c, stmt->binding_statement.initializer,
 		                                          annotated ? &stmt->binding_statement.type : NULL);
-		if (type_moves(c, &rt)) {
+		if (type_is_linear(c, &rt)) {
 			consume_if_ident(c, stmt->binding_statement.initializer);
 		}
 		if (annotated) {
@@ -4100,7 +4057,7 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		}
 		if (lhs->type == EXPR_IDENT) {
 			struct binding *b = lookup_binding(c, lhs->ident_expression.name);
-			if (b && type_moves(c, &b->type)) {
+			if (b && type_is_linear(c, &b->type)) {
 				check_error(c, lhs->line, lhs->column,
 				            "cannot assign to %s binding",
 				            universe_name(type_universe(c, &b->type)));
@@ -4111,7 +4068,7 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			(lt.primitive != TYPE_UNKNOWN && lt.primitive != TYPE_VOID) ? &lt : NULL;
 		struct type_ref rt = check_expr_expecting(c, stmt->assign_statement.rhs, lhs_expected);
 		check_param_slot(c, &lt, &rt, stmt->assign_statement.rhs);
-		if (type_moves(c, &rt)) {
+		if (type_is_linear(c, &rt)) {
 			consume_if_ident(c, stmt->assign_statement.rhs);
 		}
 		break;
@@ -4123,7 +4080,7 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			struct type_ref rt = check_expr_expecting(
 				c, stmt->return_statement.expr,
 				declared->primitive == TYPE_VOID ? NULL : declared);
-			if (type_moves(c, &rt)) {
+			if (type_is_linear(c, &rt)) {
 				consume_if_ident(c, stmt->return_statement.expr);
 			}
 			check_param_slot(c, declared, &rt, stmt->return_statement.expr);
@@ -4494,14 +4451,14 @@ static void check_type_params(struct checker *c, const struct type_param *params
 			}
 			if (module__lookup_effect(c->mod, bname)) {
 				check_error(c, p->interface_lines[k], p->interface_columns[k],
-				            "effect '%s' is not an interface; only 'Free', 'Affine', and interfaces may bound a type parameter",
+				            "effect '%s' is not an interface; only 'Free' and interfaces may bound a type parameter",
 				            bname);
 			}
 			for (int j = 0; j < c->mod->nr_types; j++) {
 				struct type_decl *t = c->mod->types[j];
 				if (!t->scope && strcmp(t->name, bname) == 0) {
 					check_error(c, p->interface_lines[k], p->interface_columns[k],
-					            "type '%s' is not an interface; only 'Free', 'Affine', and interfaces may bound a type parameter",
+					            "type '%s' is not an interface; only 'Free' and interfaces may bound a type parameter",
 					            bname);
 				}
 			}

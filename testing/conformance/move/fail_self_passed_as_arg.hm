@@ -5,7 +5,7 @@
 // Passing `self` to a function that takes its type by value would
 // consume the borrow; not allowed.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 
   fn give(&self) -> i32 {
@@ -15,10 +15,13 @@ struct Handle : Affine {
 }
 
 fn take(h: Handle) -> i32 {
-  return h.fd
+  match h {
+    Handle { fd } => { return fd }
+  }
 }
 
 fn main() {
   let h = Handle { fd: 1 }
   assert(h.give() == 1)
+  let _ = take(h)
 }

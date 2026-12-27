@@ -1,12 +1,18 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: free field ok
 //
-// Reading a Free field of an Affine value yields a copy; the Affine
-// value itself remains live and is auto-dropped at scope exit.
+// Reading a Free field of a Linear value yields a copy; the Linear
+// value itself remains live until explicitly consumed.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
   flags: u32,
+}
+
+fn close(h: Handle) {
+  match h {
+    Handle { .. } => {}
+  }
 }
 
 fn main() {
@@ -15,6 +21,6 @@ fn main() {
   let m = h.flags
   assert(n == 5)
   assert(m == 0)
-  // h is still live; auto-drops at end of main.
+  close(h)
   print("free field ok\n")
 }

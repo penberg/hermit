@@ -2,8 +2,8 @@
 // CHECK: branch
 // CHECK: exit=1
 //
-// Branch consistency holds for Linear bindings as it does for Affine
-// ones: consumed in both arms or in neither.
+// Branch consistency holds for Linear bindings: consumed in both arms
+// or in neither.
 
 struct Handle : Linear {
   fd: i32,

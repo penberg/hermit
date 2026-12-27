@@ -9,11 +9,17 @@ struct View<T: Free, R: Region> : Free {
   }
 }
 
-struct MutView<T: Free, R: Region> : Affine {
+struct MutView<T: Free, R: Region> : Linear {
   val: T,
 
   fn get(&self) -> T {
     return self.val
+  }
+
+  fn release(v: MutView<T, R>) {
+    match v {
+      MutView { .. } => {}
+    }
   }
 }
 
@@ -67,6 +73,7 @@ fn main() {
     m.set(42)
     let mv: MutView<i32, m> = read_mut_cell(m)
     assert(mv.get() == 42)
+    MutView.release(mv)
   }
 
   var a = Cell { v: 3 }

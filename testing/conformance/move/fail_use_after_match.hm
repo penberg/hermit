@@ -2,21 +2,27 @@
 // CHECK: moved
 // CHECK: exit=1
 //
-// `match` consumes an Affine subject; later references to the subject
+// `match` consumes a Linear subject; later references to the subject
 // are a compile error.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 
-enum Resource : Affine {
+enum Resource : Linear {
   Local { h: Handle },
+}
+
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
 }
 
 fn main() {
   let r = Resource.Local { h: Handle { fd: 1 } }
   match r {
-    Local { h } => { assert(h.fd == 1) }
+    Local { h } => { assert(close(h) == 1) }
   }
   // ERROR: r was consumed by the match.
   let again = r

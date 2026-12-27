@@ -13,11 +13,6 @@ enum Shape : Eq {
   Rectangle { width: i32, height: i32 },
 }
 
-enum Mode : Affine + Eq {
-  Idle,
-  Busy,
-}
-
 struct Handle : Linear + Eq {
   fd: i32,
 }
@@ -69,11 +64,6 @@ fn main() {
   assert(s1 != s3)
   assert(s1 != d)
   assert(d == Shape.Dot)
-
-  let m = Mode.Busy
-  assert(m == Mode.Busy)
-  assert(m != Mode.Idle)
-  drop(m)
 
   let r1 = Resource.Open { handle: Handle { fd: 3 } }
   let r2 = Resource.Open { handle: Handle { fd: 3 } }

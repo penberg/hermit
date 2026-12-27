@@ -18,7 +18,7 @@ struct Sum {
   }
 }
 
-fn feed<S: Affine + Sink>(s: S) -> i32 {
+fn feed<S: Free + Sink>(s: S) -> i32 {
   var sink = s
   sink.push(10)
   sink.push(20)

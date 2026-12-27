@@ -8,7 +8,7 @@ enum Option<T> {
 }
 
 // ERROR: each call needs an instantiation at a larger type than the last.
-fn grow<T: Affine>(x: T, n: i32) -> i32 {
+fn grow<T: Free>(x: T, n: i32) -> i32 {
   if n == 0 {
     return 0
   }

@@ -76,7 +76,6 @@ struct type_ref {
 /* Ordered by strictness: a type takes the strictest universe among its fields. */
 enum universe {
 	UNIV_FREE,
-	UNIV_AFFINE,
 	UNIV_LINEAR,
 };
 

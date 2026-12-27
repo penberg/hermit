@@ -7,10 +7,6 @@ struct Handle : Linear {
   fd: i32,
 }
 
-struct Token : Affine {
-  id: u32,
-}
-
 unsafe fn leak_handle(h: Handle) {
   unsafe forget(h)
 }
@@ -18,10 +14,8 @@ unsafe fn leak_handle(h: Handle) {
 fn main() {
   let h1 = Handle { fd: 7 }
   let h2 = Handle { fd: 9 }
-  let tok = Token { id: 42 }
   unsafe leak_handle(h1)
   unsafe forget(h2)
-  unsafe forget(tok)
 
   print("unsafe forget pass\n")
 }

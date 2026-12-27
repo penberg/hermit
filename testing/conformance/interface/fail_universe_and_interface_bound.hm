@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: type argument 'LinCounter' is Linear, but type parameter 'T' of 'consume' is bounded by Affine
+// CHECK: type argument 'LinCounter' is Linear, but type parameter 'T' of 'consume' is bounded by Free
 // CHECK: exit=1
 
 interface Counter {
@@ -14,7 +14,7 @@ struct LinCounter : Linear {
   }
 }
 
-fn consume<T: Affine + Counter>(c: T) -> i32 {
+fn consume<T: Free + Counter>(c: T) -> i32 {
   return c.get()
 }
 

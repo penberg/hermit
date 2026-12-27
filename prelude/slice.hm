@@ -16,6 +16,7 @@ export {
   MutSlice.slice,
   MutSlice.into_slice,
   MutSlice.split_at,
+  MutSlice.release,
   SplitMut,
   slice_eq,
 }
@@ -68,9 +69,10 @@ struct Slice<T: Free, R: Region> : Free {
 }
 
 // Exclusive mutable contiguous view into elements valid for region `R`.
-// `MutSlice<T, R>` is `Affine`: it cannot be copied (preventing mutable
-// aliasing) and drops silently at scope exit.
-struct MutSlice<T: Free, R: Region> : Affine {
+// `MutSlice<T, R>` is `Linear`: it cannot be copied (preventing mutable
+// aliasing) and must be consumed explicitly via `MutSlice.release`,
+// `MutSlice.into_slice`, `MutSlice.slice`, or `MutSlice.split_at`.
+struct MutSlice<T: Free, R: Region> : Linear {
   ptr: Ptr<T>,
   len: usize,
 
@@ -158,10 +160,16 @@ struct MutSlice<T: Free, R: Region> : Affine {
       }
     }
   }
+
+  fn release(s: MutSlice<T, R>) {
+    match s {
+      MutSlice { .. } => {}
+    }
+  }
 }
 
 // Two disjoint mutable halves returned by `MutSlice.split_at`.
-// Virally `Affine` from its `MutSlice` fields.
+// Virally `Linear` from its `MutSlice` fields.
 struct SplitMut<T: Free, R: Region> {
   left: MutSlice<T, R>,
   right: MutSlice<T, R>,

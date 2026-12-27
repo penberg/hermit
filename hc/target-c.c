@@ -1130,15 +1130,6 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			emit_method_call(expr, ctx, out);
 			break;
 		}
-		if (expr->call_expression.callee->type == EXPR_IDENT &&
-		    strcmp(expr->call_expression.callee->ident_expression.name, "drop") == 0) {
-			/* Synthesized drops are no-ops today; emit just the arg
-			 * evaluation, cast to void. */
-			fprintf(out, "((void)(");
-			emit_expression(expr->call_expression.args[0], ctx, out);
-			fprintf(out, "))");
-			break;
-		}
 		emit_expression(expr->call_expression.callee, ctx, out);
 		fprintf(out, "(");
 		{

@@ -35,13 +35,20 @@ fn close(h: Handle) -> i32 {
   }
 }
 
-enum Mode : Affine {
+enum Mode : Linear {
   Idle,
   Busy,
 }
 
 fn is_busy(m: &Mode) -> bool {
   return true
+}
+
+fn finish_mode(m: Mode) {
+  match m {
+    Idle => {}
+    Busy => {}
+  }
 }
 
 fn main() {
@@ -63,8 +70,7 @@ fn main() {
 
   let m = Mode.Busy
   assert(is_busy(m))
-  assert(is_busy(Mode.Idle))
-  drop(m)
+  finish_mode(m)
 
   print("borrow moving pass\n")
 }

@@ -6,7 +6,7 @@ effect Clock {
   fn now() -> u64
 }
 
-struct OwnedClock : Affine {
+struct OwnedClock : Linear {
   t: u64,
 
   fn now(&self) -> u64 {
@@ -15,7 +15,9 @@ struct OwnedClock : Affine {
 }
 
 fn take(c: OwnedClock) -> u64 {
-  return 0
+  match c {
+    OwnedClock { t } => { return t }
+  }
 }
 
 fn main() {

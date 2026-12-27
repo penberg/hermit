@@ -42,7 +42,7 @@ fn read_value<T: Free + Counter>(c: T) -> i32 {
   return c.get()
 }
 
-fn step_twice<T: Affine + Counter>(c: T, step: i32) -> i32 {
+fn step_twice<T: Free + Counter>(c: T, step: i32) -> i32 {
   var m = c
   let a = m.bump(step)
   let b = m.bump(step)

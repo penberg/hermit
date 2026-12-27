@@ -1,7 +1,7 @@
-// Helper for fail_imported_affine_use_after_move. No RUN directive so
+// Helper for fail_imported_linear_use_after_move. No RUN directive so
 // the test runner skips this file when walked standalone.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 

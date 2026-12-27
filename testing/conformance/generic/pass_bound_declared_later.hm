@@ -2,10 +2,10 @@
 // CHECK: bound declared later pass
 //
 // The universe of a type argument does not depend on where its type is
-// declared: Inner is Affine here, though the field that makes it so comes
-// after the field that names `Maybe<Inner>`.
+// declared: Inner is Free here, though its field type comes after the
+// field that names `Maybe<Inner>`.
 
-enum Maybe<T: Affine> {
+enum Maybe<T: Free> {
   Nothing,
   Just { value: T },
 }
@@ -18,7 +18,7 @@ struct Inner {
   t: Token,
 }
 
-struct Token : Affine {
+struct Token {
   id: i32,
 }
 

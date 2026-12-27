@@ -57,7 +57,7 @@ struct PureRaw {
   }
 }
 
-fn sample<S: Affine + Source>(s: S) uses Clock -> u64 {
+fn sample<S: Free + Source>(s: S) uses Clock -> u64 {
   var src = s
   return src.read() + src.read()
 }

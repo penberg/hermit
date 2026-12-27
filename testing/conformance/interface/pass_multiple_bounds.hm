@@ -41,7 +41,7 @@ fn inspect<T: Free + Readable + Writable + Labelled>(c: T) -> i32 {
   return copy.value()
 }
 
-fn reset_and_drop<T: Writable + Affine>(x: T) -> i32 {
+fn reset_and_read<T: Writable + Free>(x: T) -> i32 {
   var m = x
   let old = m.value()
   m.set(0)
@@ -51,6 +51,6 @@ fn reset_and_drop<T: Writable + Affine>(x: T) -> i32 {
 fn main() {
   let c = Cell { v: 10, t: 5 }
   assert(inspect(c) == 15)
-  assert(reset_and_drop(c) == 10)
+  assert(reset_and_read(c) == 10)
   print("interface multiple bounds pass\n")
 }

@@ -1,27 +1,30 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: nested term ok
 //
-// One branch consumes the Affine binding; the other terminates via a
-// nested if whose every arm `return`s. The branch-consistency check
-// must treat the inner terminating arm as terminating its outer
-// branch, otherwise it would spuriously flag the consumption as
-// inconsistent.
+// One branch leaves the Linear binding live; the other consumes it and
+// terminates via a nested if whose every arm `return`s. The
+// branch-consistency check must treat the inner terminating arm as
+// terminating its outer branch, otherwise it would spuriously flag the
+// consumption as inconsistent.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 
 fn take(h: Handle) -> i32 {
-  return h.fd
+  match h {
+    Handle { fd } => { return fd }
+  }
 }
 
 fn run(cond: bool, alt: bool) -> i32 {
   let h = Handle { fd: 1 }
   if cond {
-    return take(h)
   } else {
+    let _ = take(h)
     if alt { return 7 } else { return 9 }
   }
+  return take(h)
 }
 
 fn main() {

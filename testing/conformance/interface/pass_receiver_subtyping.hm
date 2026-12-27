@@ -26,7 +26,7 @@ struct Sequence {
   }
 }
 
-fn take_three<G: Affine + Generator>(g: G) -> i32 {
+fn take_three<G: Free + Generator>(g: G) -> i32 {
   var gen = g
   let a = gen.next()
   let b = gen.next()

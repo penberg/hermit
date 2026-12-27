@@ -42,7 +42,7 @@ fn stamp<T>(x: T) uses Clock -> Pair<T, u64> {
   return Pair { first: x, second: Clock.now() }
 }
 
-fn say<T: Affine>(x: T) {
+fn say<T: Free>(x: T) {
   print("said\n")
 }
 
