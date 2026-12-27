@@ -16,7 +16,7 @@ struct Leaf {
   size: i32,
 }
 
-fn index_of<T: Affine>(id: Id<T>) -> u32 {
+fn index_of<T: Free>(id: Id<T>) -> u32 {
   return id.index
 }
 

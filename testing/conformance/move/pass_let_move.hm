@@ -1,15 +1,17 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: let move ok
 //
-// `let g = h` moves the Affine value out of h; the new name g owns it,
+// `let g = h` moves the Linear value out of h; the new name g owns it,
 // and h is no longer accessible.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 
 fn take(h: Handle) -> i32 {
-  return h.fd
+  match h {
+    Handle { fd } => { return fd }
+  }
 }
 
 fn main() {

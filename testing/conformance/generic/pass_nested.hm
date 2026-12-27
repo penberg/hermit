@@ -21,7 +21,7 @@ fn wrap<T>(x: T) -> Box<T> {
   return Box { inner: Option.Some { value: x } }
 }
 
-fn unbox<T: Affine>(b: Box<T>, fallback: T) -> T {
+fn unbox<T: Free>(b: Box<T>, fallback: T) -> T {
   match b {
     Box { inner } => {
       match inner {

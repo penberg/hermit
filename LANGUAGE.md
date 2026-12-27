@@ -58,65 +58,51 @@ for a particular construct.
 | **Interface** | A named set of method signatures used to bound the type parameter of a generic declaration. An interface is neither a type nor an effect. |
 | **Lvalue** | An assignable storage location: a name bound to a mutable binding or a chain of field accesses rooted at one. |
 | **Module** | A collection of declarations in a single source file. |
-| **Moving type** | An `Affine` or `Linear` type. |
 | **Region** | A compile-time lexical lifetime tag tied to a `with` borrow block, or the built-in `Static` region that lasts for the entire program. A region is not a type; there are no values of a region. |
 | **Struct** | A user-defined aggregate type introduced by a struct declaration. A struct is a named set of fields. |
-| **Universe** | One of `Free`, `Affine`, or `Linear`. The universe is a property of a type, not of individual values, and it governs how values of that type may be moved, dropped, and copied. A `Free` value is copied freely and discarded silently. An `Affine` value is moved rather than copied and is dropped implicitly if nothing consumes it. A `Linear` value is moved rather than copied and must be consumed explicitly; it has no implicit drop. |
+| **Universe** | Either `Free` or `Linear`. The universe is a property of a type, not of individual values, and it governs how values of that type may be moved, consumed, and copied. A `Free` value is copied freely and discarded silently. A `Linear` value is moved rather than copied and must be consumed explicitly; it has no implicit drop. |
 | **Value** | The datum bound to a name or produced by an expression. |
 
 ## Types and values
 
-Every Hermit type belongs to exactly one of three _universes_: `Free`, `Affine`, or `Linear`. The universe is a property of the type, not of individual values.
+Every Hermit type belongs to one of two _universes_: `Free` or `Linear`. The universe is a property of the type, not of individual values.
 
 - A `Free` value is copied freely and discarded silently.
-- An `Affine` value is _moved_ rather than copied, and is dropped implicitly if nothing consumes it.
-- A `Linear` value is moved rather than copied, and must be consumed explicitly; it has no implicit drop.
+- A `Linear` value is _moved_ rather than copied, and must be consumed explicitly; it has no implicit drop.
 
-The universes are ordered by strictness: `Free`, then `Affine`, then `Linear`.
+`Linear` is stricter than `Free`.
 
-The primitive types and the C ABI types are `Free`. A user-defined struct or enum takes the strictest universe among its fields: it is `Free` if every field has a `Free` type, `Linear` if any field has a `Linear` type, and `Affine` otherwise. This rule is _viral_: a type that contains a `Linear` field is itself `Linear`, and a type that contains an `Affine` field is at least `Affine`. For a generic struct or enum the rule applies to each instantiation separately; see [Generics](#generics).
+The primitive types and the C ABI types are `Free`. A user-defined struct or enum takes the strictest universe among its fields: it is `Free` if every field has a `Free` type, and `Linear` if any field has a `Linear` type. This rule is _viral_: a type that contains a `Linear` field is itself `Linear`. For a generic struct or enum the rule applies to each instantiation separately; see [Generics](#generics).
 
 A struct or enum may carry an explicit _universe annotation_; see [Struct declarations](#struct-declarations) and [Enum declarations](#enum-declarations) for the grammar. An annotation may strengthen the universe inferred from the fields but never weaken it:
 
 - `: Linear` forces the type to be `Linear` regardless of its field contents.
-- `: Affine` forces the type to be `Affine` if no field is `Linear`; if any field is `Linear`, `: Affine` is a compile error.
-- `: Free` is a no-op if every field is `Free`; if any field is `Affine` or `Linear`, `: Free` is a compile error.
+- `: Free` is a no-op if every field is `Free`; if any field is `Linear`, `: Free` is a compile error.
 
-No built-in type is `Affine` or `Linear`. Such types arise only through an explicit annotation on a user-defined type, or virally from a user-defined type that contains such a type. The rules that govern moves, consumption, and drop are given under [Move semantics](#move-semantics).
+No built-in type is `Linear`. `Linear` types arise only through an explicit `: Linear` annotation on a user-defined type, or virally from a user-defined type that contains a `Linear` field. The rules that govern moves and consumption are given under [Move semantics](#move-semantics).
 
 ### Move semantics
 
-A _moving_ type is an `Affine` or `Linear` type. A value of moving type has one owner at a time and may be _consumed_ at most once on every execution path. A `Linear` value must in addition be consumed exactly once on every terminating execution path. A `Free` value is exempt from every rule in this section: it is copied freely and discarded silently.
+A value of `Linear` type has one owner at a time and must be _consumed_ exactly once on every terminating execution path. A `Free` value is exempt from every rule in this section: it is copied freely and discarded silently.
 
-**Consuming operations.** A value of moving type is consumed by exactly these operations:
+**Consuming operations.** A value of `Linear` type is consumed by exactly these operations:
 
 - `let x = e` — moves the value of `e` into `x`.
 - `var x = e` — moves the value of `e` into `x`.
 - `return e` — moves the value of `e` out of the function.
-- A function call `f(e₁, ..., eₙ)` — for each by-value parameter slot of moving type, moves the corresponding argument into the slot. A borrowed parameter (`&T` or `&!T`) borrows its argument without consuming it.
-- A struct literal or enum constructor — moves each field initializer of moving type into the new value.
+- A function call `f(e₁, ..., eₙ)` — for each by-value parameter slot of `Linear` type, moves the corresponding argument into the slot. A borrowed parameter (`&T` or `&!T`) borrows its argument without consuming it.
+- A struct literal or enum constructor — moves each field initializer of `Linear` type into the new value.
 - `match e { ... }` — destructures `e`; each payload binding owns its field, and `e` itself is no longer accessible after the statement.
-- `drop(v)` — explicitly releases the `Affine` value `v` by running its synthesized destructor at this point.
-- The synthesized `drop`, invoked implicitly on any `Affine` binding still live at the end of its enclosing block.
 
-**Source-name invalidation.** When a consuming operation reads a value of moving type through a name, that name becomes inaccessible for the rest of its scope. Any subsequent reference to the name is a compile error.
+**Source-name invalidation.** When a consuming operation reads a value of `Linear` type through a name, that name becomes inaccessible for the rest of its scope. Any subsequent reference to the name is a compile error.
 
 **Silent duplication is forbidden.** Any reference to a name after the value behind it has been consumed is a compile error.
 
-**Implicit drop of `Affine` values.** An `Affine` value that nothing consumes is released by its synthesized `drop`:
-
-- An `Affine` binding still live at the end of its enclosing block is dropped there. Drops run in reverse declaration order, including shadowed bindings.
-- An `Affine` binding live at the point of a `return` is dropped before the return takes effect.
-- An expression statement whose result has `Affine` type drops the result.
-
-The synthesized `drop` for an `Affine` struct walks each field in declaration order, recursively dropping `Affine` fields and discarding `Free` fields. The synthesized `drop` for an `Affine` enum matches on the variant and drops each payload field of that variant. Because no built-in type is `Affine` and a user-declared `Affine` type whose fields are all `Free` has nothing to release, the synthesized `drop` is currently a no-op for every well-typed program — but the discipline is enforced.
-
-**Explicit consumption of `Linear` values.** A `Linear` value has no synthesized `drop`, and nothing releases it implicitly. Each of the following is a compile error:
+**Explicit consumption of `Linear` values.** A `Linear` value has no implicit drop, and nothing releases it automatically. Each of the following is a compile error:
 
 - A `Linear` binding still live at the end of its enclosing block.
 - A `Linear` binding live at the point of a `return`, after the returned expression has been evaluated.
 - An expression statement whose result has `Linear` type.
-- `drop(v)` where `v` has `Linear` type.
 - A `match` pattern that leaves a `Linear` field unbound, whether through `..` or otherwise.
 - A field access or method call whose receiver is a `Linear` value that no name holds, such as `make().fd`. The value must be bound first.
 
@@ -138,7 +124,7 @@ fn close(h: Handle) -> i32 {
 }
 ```
 
-**Branch consistency.** A binding of moving type that is live at the head of a control-flow construct must be consumed consistently:
+**Branch consistency.** A `Linear` binding that is live at the head of a control-flow construct must be consumed consistently:
 
 - `if c { A } else { B }` — every such binding must be consumed in both `A` and `B`, or in neither.
 - `if c { A }` (no else) — `A` may not consume any such binding from the outer scope.
@@ -147,22 +133,22 @@ fn close(h: Handle) -> i32 {
 
 A branch _terminates_ if its every execution path ends in `return`, `break`, or `continue`. A terminating branch does not participate in the consistency check on subsequent code. This includes a branch whose last statement is itself an `if` with an `else` whose then-arm and else-arm both terminate, or a `match` whose every arm terminates. A `while` statement never terminates in this sense, since its body may not run.
 
-**Leaving a loop body.** A `break` or `continue` leaves every scope between it and the body of its loop, in the same way that `return` leaves every scope of the function. An `Affine` binding declared in those scopes and still live is dropped. A `Linear` binding declared in those scopes and still live at a `break` or `continue` is a compile error.
+**Leaving a loop body.** A `break` or `continue` leaves every scope between it and the body of its loop, in the same way that `return` leaves every scope of the function. A `Linear` binding declared in those scopes and still live at a `break` or `continue` is a compile error.
 
-**Field access on values of moving type.** Given a value `e` and a field `f`:
+**Field access on values of `Linear` type.** Given a value `e` and a field `f`:
 
 - If `f` has `Free` type, `e.f` yields a copy of the field and `e` remains live.
-- If `f` has `Affine` or `Linear` type, `e.f` is a compile error. The field can only be obtained by destructuring `e` with `match`.
+- If `f` has `Linear` type, `e.f` is a compile error. The field can only be obtained by destructuring `e` with `match`.
 
-**Borrowed parameters and receivers.** Receivers (`&self`, `&!self`) and borrowed parameters (`x: &T`, `x: &!T`) borrow rather than consume; passing a value of moving type to a borrowed parameter or receiver does not consume it. A field chain rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)` or `w.h` in `inspect(w.h)`) may likewise be borrowed in place even when a field along the chain has `Affine` or `Linear` type. Passing an unbound `Linear` temporary to a borrowed receiver or parameter is a compile error; bind it to a name first. A consuming receiver is not yet specified.
+**Borrowed parameters and receivers.** Receivers (`&self`, `&!self`) and borrowed parameters (`x: &T`, `x: &!T`) borrow rather than consume; passing a value of `Linear` type to a borrowed parameter or receiver does not consume it. A field chain rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)` or `w.h` in `inspect(w.h)`) may likewise be borrowed in place even when a field along the chain has `Linear` type. Passing an unbound `Linear` temporary to a borrowed receiver or parameter is a compile error; bind it to a name first. A consuming receiver is not yet specified.
 
 Within a single call, if any borrowed receiver or argument is mutable (`&!self` or `&!T`), no other borrowed receiver or argument in that call may overlap the same place (the same root binding with one field chain a prefix of the other). Multiple immutable borrows of the same place (such as `a == a` or `a.eq(a)`) and mutable borrows of disjoint struct fields (such as `swap(p.x, p.y)`) are permitted.
 
-**Borrowed bindings may not be moved.** Inside the body of a function or method, a `&self`, `&!self`, `&T`, or `&!T` binding denotes a borrow. Any consuming operation on it — `let x = b`, `var x = b`, `return b`, passing `b` to a by-value parameter of moving type, embedding `b` in a struct literal or enum constructor, or using `b` as the subject of `match` — is a compile error when its type is a moving type. Bindings introduced inside the body follow the normal rules and may be moved.
+**Borrowed bindings may not be moved.** Inside the body of a function or method, a `&self`, `&!self`, `&T`, or `&!T` binding denotes a borrow. Any consuming operation on it — `let x = b`, `var x = b`, `return b`, passing `b` to a by-value parameter of `Linear` type, embedding `b` in a struct literal or enum constructor, or using `b` as the subject of `match` — is a compile error when its type is `Linear`. Bindings introduced inside the body follow the normal rules and may be moved.
 
-**Assignment to a binding of moving type.** Assigning to a `var` whose type is `Affine` or `Linear` is a compile error. A correct assignment would have to release the old value before moving in the new one, and the language does not yet specify how. Such a `var` may be initialized but not reassigned.
+**Assignment to a binding of `Linear` type.** Assigning to a `var` whose type is `Linear` is a compile error, because the old value would be overwritten without being consumed. Such a `var` may be initialized but not reassigned.
 
-**Not yet specified.** Overriding the synthesized `drop` on an `Affine` type is not yet specified. Restricting which code may destructure a `Linear` struct is governed by [Export declarations](#export-declarations) (structs with methods have private fields outside their defining module).
+Restricting which code may destructure a `Linear` struct is governed by [Export declarations](#export-declarations) (structs with methods have private fields outside their defining module).
 
 ### Type references
 
@@ -318,7 +304,7 @@ Each `export-item` must name a declaration defined in the current module (re-exp
 
 - A struct with **no methods** has _public fields_: when the struct is exported, other modules may read and assign its fields, construct values with a struct literal `T { ... }`, and destructure values with `match`.
 - A struct with **one or more methods** has _private fields_: its fields are accessible only inside its defining module. Outside its defining module, reading or assigning its fields, borrowing a field as a method receiver, constructing it with a struct literal, or destructuring it with `match` are all compile errors.
-- An exported struct with no methods may not carry an explicit `: Affine` or `: Linear` universe annotation, because external code could destructure it with `match` and bypass cleanup. Add methods so its fields are private, or leave its universe inferred from its fields.
+- An exported struct with no methods may not carry an explicit `: Linear` universe annotation, because external code could destructure it with `match` and bypass cleanup. Add methods so its fields are private, or leave its universe inferred from its fields.
 
 **Interface conformance and effect handlers.** When checking whether a type `T` implements an interface `I` or handles an effect `E` from another module, only methods of `T` that are exported are considered.
 
@@ -362,7 +348,7 @@ const-decl ::=
   'const' identifier ':' type-ref '=' expression
 ```
 
-Constant declarations are permitted only at module scope; writing `const` inside a block is a compile error. The type annotation is required, and the declared type must belong to the `Free` universe (a primitive type, a C ABI type, or a `Free` struct or enum, including concrete generic instantiations). Declaring a constant of an `Affine` or `Linear` type is a compile error.
+Constant declarations are permitted only at module scope; writing `const` inside a block is a compile error. The type annotation is required, and the declared type must belong to the `Free` universe (a primitive type, a C ABI type, or a `Free` struct or enum, including concrete generic instantiations). Declaring a constant of a `Linear` type is a compile error.
 
 Constants share the module-level namespace with functions, types, effects, and interfaces: a constant may not have the same name as another module-level declaration, a built-in function, `C`, or a primitive type. Across module boundaries, a constant is private by default and is exported by naming it in the module's [`export` declaration](#export-declarations). Inside a function or method body, a local binding (`let`, `var`, parameter, or `match` binding) may shadow a constant.
 
@@ -460,7 +446,6 @@ conformance-list ::=
 
 conformance-item ::=
   'Free'
-  'Affine'
   'Linear'
   identifier
 
@@ -475,9 +460,9 @@ field-decl ::=
 
 A struct body contains zero or more field declarations followed by zero or more method declarations; methods are described under [Methods](#methods). Field names must be unique within a struct. Field types may be primitive types, C ABI types, or previously declared struct or enum types. The declared name is usable as a type in subsequent type annotations, including parameter types, return types, and other struct fields. A trailing comma is permitted after the last field.
 
-The optional `conformance-clause` lists at most one universe (`Free`, `Affine`, or `Linear`) and any number of distinct [interface](#interfaces) names, separated by `+`, in any order (for example, `struct SystemAllocator : Allocator`, `struct Point : Eq`, or `struct Handle : Linear + Eq`):
+The optional `conformance-clause` lists at most one universe (`Free` or `Linear`) and any number of distinct [interface](#interfaces) names, separated by `+`, in any order (for example, `struct SystemAllocator : Allocator`, `struct Point : Eq`, or `struct Handle : Linear + Eq`):
 
-- A universe item declares the struct's universe (see [Types and values](#types-and-values)): `: Linear` forces the struct to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any field is `Linear`; `: Free` is rejected if any field is `Affine` or `Linear`. Without a universe item, the universe is inferred from the fields.
+- A universe item declares the struct's universe (see [Types and values](#types-and-values)): `: Linear` forces the struct to be `Linear`; `: Free` is rejected if any field is `Linear`. Without a universe item, the universe is inferred from the fields.
 - Each interface name is checked at the declaration site to ensure the struct satisfies that interface (for a generic struct, checked once against its type parameter bounds).
 - If `Eq` is listed and the struct does not define a manual `eq` method, the compiler synthesizes structural `fn eq(&self, other: &Self) -> bool`, comparing every field in declaration order by borrowing each field without moving or copying it; every field's type must implement `Eq`. If the struct defines a manual `eq` method, that method is verified against `Eq` instead.
 
@@ -507,7 +492,7 @@ variant-decl ::=
 
 An enum is a disjoint union of named _variants_. A variant is either a _unit variant_ (no payload) or a _record variant_ (a named payload field list with the same grammar as a struct's field list). Variant names must be unique within an enum. A trailing comma is permitted after the last variant.
 
-The optional `conformance-clause` follows the same rules as for structs: at most one universe (`Free`, `Affine`, or `Linear`) and any number of distinct interface names separated by `+`. `: Linear` forces the enum to be `Linear`; `: Affine` forces it to be `Affine` and is rejected if any variant payload field has a `Linear` type; `: Free` is rejected if any variant payload field has an `Affine` or `Linear` type. Without a universe item, the universe is inferred from the variant payload fields. Every named interface is verified at the declaration site; if `Eq` is listed and the enum does not define a manual `eq` method, the compiler synthesizes `fn eq(&self, other: &Self) -> bool` comparing the variant tag and matching payload fields by borrowing without moving or copying (every payload field across all variants must implement `Eq`, and no variant may be named `eq`).
+The optional `conformance-clause` follows the same rules as for structs: at most one universe (`Free` or `Linear`) and any number of distinct interface names separated by `+`. `: Linear` forces the enum to be `Linear`; `: Free` is rejected if any variant payload field has a `Linear` type. Without a universe item, the universe is inferred from the variant payload fields. Every named interface is verified at the declaration site; if `Eq` is listed and the enum does not define a manual `eq` method, the compiler synthesizes `fn eq(&self, other: &Self) -> bool` comparing the variant tag and matching payload fields by borrowing without moving or copying (every payload field across all variants must implement `Eq`, and no variant may be named `eq`).
 
 The optional `type-params` makes the enum generic; see [Generics](#generics).
 
@@ -649,14 +634,13 @@ bound-list ::=
 
 bound ::=
   'Free'
-  'Affine'
   'Region'
   identifier
 ```
 
 A type parameter is a type name unless bounded by `Region`, in which case it is a _region parameter_; see [Regions](#regions). Its scope is the declaration that introduces it: for a struct or an enum, the field types and the signatures and bodies of the methods; for a function, the parameter types, the return type, and the body. Within its scope a type parameter is used wherever a [type reference](#type-references) may appear, and a region parameter is used wherever a region argument is expected.
 
-A `bound-clause` is either `: Region` alone or one or more bounds separated by `+`: at most one universe bound (`Free` or `Affine`) and any number of distinct [interface](#interfaces) names, in any order. Combining `Region` with any other bound, naming two universe bounds, naming `Linear`, naming the same interface twice, or naming something that is not an interface is a compile error.
+A `bound-clause` is either `: Region` alone or one or more bounds separated by `+`: at most one universe bound (`Free`) and any number of distinct [interface](#interfaces) names, in any order. Combining `Region` with any other bound, naming two universe bounds, naming `Linear`, naming the same interface twice, or naming something that is not an interface is a compile error.
 
 The following are compile errors:
 
@@ -726,20 +710,19 @@ The bound of a type parameter says which types may be its argument, and how the 
 | Parameter | Accepted type arguments | Inside the declaration, the parameter is |
 |---|---|---|
 | `T` | a type of any universe | `Linear` |
-| `T: Affine` | a `Free` or `Affine` type | `Affine` |
 | `T: Free` | a `Free` type | `Free` |
 
 A bound is an upper limit on strictness. Passing a type argument whose universe is stricter than the bound is a compile error. When the type argument is itself a type parameter, its universe is the one in the third column for its own bound.
 
 **A generic declaration is checked once.** Its fields, signatures, and bodies are checked with each type parameter standing for an unknown type of the universe in the third column, under the rules of [Move semantics](#move-semantics). The check does not depend on how the declaration is used, and a declaration that passes it is correct for every type argument that satisfies the bounds. A program that passes a `Free` type for an unbounded parameter is accepted, because every rule for a `Linear` value is also met by a `Free` one.
 
-So the body of a function with an unbounded parameter must move each value of that type exactly once, and may neither copy it nor let it go out of scope. A bound relaxes this:
+So the body of a function with an unbounded parameter must move each value of that type exactly once, and may neither copy it nor let it go out of scope. A `: Free` bound relaxes this:
 
 ```hermit
-fn unwrap_or<T: Affine>(o: Option<T>, fallback: T) -> T {
+fn unwrap_or<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
     None           => { return fallback }
-    Some { value } => { return value }      // 'fallback' is dropped here
+    Some { value } => { return value }      // 'fallback' is discarded here
   }
 }
 
@@ -748,17 +731,16 @@ fn both<T: Free>(x: T) -> Pair<T, T> {
 }
 ```
 
-Without `: Affine`, `unwrap_or` is a compile error, because `fallback` is still live at the second `return`. Without `: Free`, `both` is a compile error, because `x` is used after it has been moved.
+Without `: Free`, `unwrap_or` is a compile error because `fallback` is still live at the second `return`, and `both` is a compile error because `x` is used after it has been moved.
 
 **The universe of an instantiation** is found by the rule under [Types and values](#types-and-values), applied to the fields after the type arguments have been substituted: `Option<i32>` is `Free`, and `Option<Handle>` is `Linear` when `Handle` is. Inside a generic declaration, the same rule is applied with each type parameter at the universe of its bound, so `Option<T>` is `Linear` in the body of a function whose `T` is unbounded.
 
 **A universe annotation on a generic struct or enum** applies to every instantiation, and is checked once against the bounds:
 
 - `: Linear` makes every instantiation `Linear`.
-- `: Affine` is a compile error if a field has `Linear` type, which includes a field whose type is an unbounded type parameter. Every instantiation is then `Affine`.
 - `: Free` is a compile error unless every field has `Free` type, which requires every type parameter that appears in a field to be bounded by `Free`.
 
-**Methods that read `self`.** A borrowed `self` of moving type may not be matched, and a field of moving type may not be read through it; see [Move semantics](#move-semantics). These rules apply to a generic type as written, so a method of `Option<T>` may match on `self` only if `T` is bounded by `Free`:
+**Methods that read `self`.** A borrowed `self` of `Linear` type may not be matched, and a field of `Linear` type may not be read through it; see [Move semantics](#move-semantics). These rules apply to a generic type as written, so a method of `Option<T>` may match on `self` only if `T` is bounded by `Free`:
 
 ```hermit
 enum Maybe<T: Free> {
@@ -781,9 +763,7 @@ A generic type whose parameter is not `Free` is taken apart by a function that r
 Inside a generic declaration, nothing is known about a type parameter except its universe and its [interface](#interfaces) bounds. A value whose type is a type parameter may be:
 
 - bound by `let` or `var`, passed as an argument, returned, and stored in a struct literal or an enum constructor;
-- copied, if the parameter is bounded by `Free`;
-- released by going out of scope, if the parameter is bounded by `Affine` or by `Free`;
-- released by `drop`, if the parameter is bounded by `Affine`;
+- copied or discarded by going out of scope, if the parameter is bounded by `Free`;
 - the receiver of an instance method declared by an interface in the parameter's bounds (and a type method declared by such an interface may be called on the parameter name itself);
 - an operand of `==` or `!=`, if the parameter is bounded by the prelude [`Eq`](#equality-interface-preludeeqhm) interface.
 
@@ -860,7 +840,7 @@ struct Simple {
   }
 }
 
-fn step_twice<T: Affine + Counter>(c: T, step: i32) -> i32 {
+fn step_twice<T: Free + Counter>(c: T, step: i32) -> i32 {
   var m = c
   let a = m.bump(step)
   let b = m.bump(step)
@@ -896,7 +876,7 @@ Interface conformance is _structural_. A struct or enum type `T` (including an i
 - if `im` is safe, `m` must be safe (an `unsafe fn` cannot satisfy a safe interface method); if `im` is `unsafe`, `m` may be either safe or `unsafe`;
 - every effect in `m`'s effect clause is also in `im`'s effect clause (`m` may use fewer effects, including none).
 
-A struct or enum may also list interfaces explicitly in its `:` conformance clause (such as `struct SystemAllocator : Allocator` or `enum Mode : Affine + Eq`) to verify conformance at the declaration site — and for `Eq`, to synthesize structural equality when no manual `eq` method is defined. A type may have additional methods and may satisfy multiple interfaces. Primitive `bool`, primitive integer types, and C ABI integer types conform built-in to the prelude [`Eq`](#equality-interface-preludeeqhm) interface; primitive and C ABI types satisfy no other interface, and IEEE floating-point types (`C.Float`, `C.Double`) do not satisfy `Eq`. A type parameter `U` satisfies `I` if and only if `I` appears in `U`'s own bounds.
+A struct or enum may also list interfaces explicitly in its `:` conformance clause (such as `struct SystemAllocator : Allocator` or `enum Mode : Linear + Eq`) to verify conformance at the declaration site — and for `Eq`, to synthesize structural equality when no manual `eq` method is defined. A type may have additional methods and may satisfy multiple interfaces. Primitive `bool`, primitive integer types, and C ABI integer types conform built-in to the prelude [`Eq`](#equality-interface-preludeeqhm) interface; primitive and C ABI types satisfy no other interface, and IEEE floating-point types (`C.Float`, `C.Double`) do not satisfy `Eq`. A type parameter `U` satisfies `I` if and only if `I` appears in `U`'s own bounds.
 
 ### Calling interface methods
 
@@ -1015,7 +995,7 @@ The compiler does not infer effect clauses. A function without an effect clause 
 
 ### Operation calls
 
-An operation of an effect `E` is called by qualifying the operation name with the effect name: `E.op(e₁, ..., eₙ)`. This is the same form as a call to a type method. Arguments are passed as in any function call; an argument of moving type is moved into the operation.
+An operation of an effect `E` is called by qualifying the operation name with the effect name: `E.op(e₁, ..., eₙ)`. This is the same form as a call to a type method. Arguments are passed as in any function call; an argument of `Linear` type is moved into the operation.
 
 An operation call invokes the method named `op` on the handler that is in effect for `E`, passes it the arguments, and yields the method's result. An operation always returns to its caller exactly once: a handler cannot abandon the computation that called it, and cannot resume it more than once.
 
@@ -1199,7 +1179,7 @@ A `let` binding is _immutable_: its value never changes after introduction. The 
 
 A `var` binding is _mutable_: the name and the fields reachable from it may be reassigned.
 
-If the right-hand expression has `Affine` or `Linear` type, the value is moved into the new binding; if it was held by a name, that name becomes inaccessible. A `var` of such a type may be initialized but not reassigned. See [Move semantics](#move-semantics).
+If the right-hand expression has `Linear` type, the value is moved into the new binding; if it was held by a name, that name becomes inaccessible. A `var` of `Linear` type may be initialized but not reassigned. See [Move semantics](#move-semantics).
 
 A `let` or `var` may reuse a name already in scope; the new declaration _shadows_ the previous one for the rest of the enclosing block. A `let` may shadow a `var` and a `var` may shadow a `let`. The shadowed value remains alive — it simply becomes inaccessible by name. All bindings declared in a block are released at the block's exit in reverse declaration order, regardless of shadowing. Shadowing does not consume: a `Linear` binding that is shadowed while still live can no longer be consumed, which is a compile error.
 
@@ -1227,7 +1207,7 @@ The left-hand side is an _lvalue_: an identifier, or a chain of field accesses r
 
 The bare receiver name `self` is not itself assignable, even with a `&!self` receiver; only fields reachable from it.
 
-Assigning to an lvalue whose type is `Affine` or `Linear` is a compile error; see [Move semantics](#move-semantics).
+Assigning to an lvalue whose type is `Linear` is a compile error; see [Move semantics](#move-semantics).
 
 Calling an instance method declared with a `&!self` receiver follows the same rule: the receiver expression of the call must have a mutable root. Calling a `&!self` method on a `let` binding, a value parameter, a `&self` receiver, or any other non-lvalue (a struct literal, a call result) is a compile error.
 
@@ -1258,7 +1238,7 @@ fn sign(n: i32) -> i32 {
 }
 ```
 
-Because a chain is shorthand for nested `if` statements, every other rule applies to it through that nesting. In particular, the [branch consistency](#move-semantics) rules treat a chain that lacks a final `else` as ending in an `if` without an `else`, whose block may not consume a binding of moving type from the outer scope.
+Because a chain is shorthand for nested `if` statements, every other rule applies to it through that nesting. In particular, the [branch consistency](#move-semantics) rules treat a chain that lacks a final `else` as ending in an `if` without an `else`, whose block may not consume a `Linear` binding from the outer scope.
 
 ### While statement
 
@@ -1287,7 +1267,7 @@ fn sum_to(n: u64) -> u64 {
 }
 ```
 
-Because the block may run zero times or many times, neither the condition nor the block may consume a binding of moving type declared outside the loop, except on a path that ends in `return`. See [Move semantics](#move-semantics).
+Because the block may run zero times or many times, neither the condition nor the block may consume a `Linear` binding declared outside the loop, except on a path that ends in `return`. See [Move semantics](#move-semantics).
 
 ### Break and continue statements
 
@@ -1367,7 +1347,7 @@ fn is_weekend(d: Day) -> bool {
 }
 ```
 
-A wildcard arm is permitted only when the subject's type is `Free`. On an `Affine` or `Linear` subject it would discard whatever it matched, so it is a compile error; every variant must be named. A `match` on a struct has no wildcard arm.
+A wildcard arm is permitted only when the subject's type is `Free`. On a `Linear` subject it would discard whatever it matched, so it is a compile error; every variant must be named. A `match` on a struct has no wildcard arm.
 
 For a struct subject, the `match` has exactly one arm, whose pattern is the struct's name followed by braces. The pattern binds the struct's fields under the same rules as a record variant pattern, including `as` and `..`:
 
@@ -1379,7 +1359,7 @@ fn sum(p: Point) -> i32 {
 }
 ```
 
-If the subject has `Affine` or `Linear` type, the `match` consumes it: each payload binding owns its field, and the subject is no longer accessible after the statement. A field left unbound is dropped if its type is `Affine`; leaving a `Linear` field unbound is a compile error. See [Move semantics](#move-semantics).
+If the subject has `Linear` type, the `match` consumes it: each payload binding owns its field, and the subject is no longer accessible after the statement. Leaving a `Linear` field unbound is a compile error. See [Move semantics](#move-semantics).
 
 For example:
 
@@ -1431,14 +1411,15 @@ In each `borrow-binding` of the form `r = &target` (shared borrow) or `m = &!tar
 
 - A fresh lexical [region](#regions) named `r` (or `m`) is in scope and ceases to exist when the block exits. Nested `with` blocks that reuse a name introduce distinct regions.
 - A borrow binding `r` (or `m`) is in scope with `target`'s type and region `r` (or `m`).
-- For a shared borrow `r = &target`, the root binding may not be moved, dropped, mutated, or mutably borrowed inside the block.
+- For a shared borrow `r = &target`, the root binding may not be moved, mutated, or mutably borrowed inside the block.
 - For a mutable borrow `m = &!target`, the root binding is completely inaccessible inside the block.
-- Passing a mutable regional borrow `m` to a regional receiver (`&!self in R` / `&self in R`) or regional parameter (`&!T in R` / `&T in R`) consumes `m` as an `Affine` borrow so that aliasing mutable slices or post-slice mutations cannot be created from `m`. Ordinary non-regional `&self` and `&!self` methods on `m` do not consume it.
+- Passing a mutable regional borrow `m` to a regional receiver (`&!self in R` / `&self in R`) or regional parameter (`&!T in R` / `&T in R`) consumes `m` so that aliasing mutable slices or post-slice mutations cannot be created from `m`. Ordinary non-regional `&self` and `&!self` methods on `m` do not consume it.
 
 ```hermit
 with m = &!buf {
   var s = m.as_mut_slice()    // MutSlice<u8, m>; consumes `m`
   s.set(0, 'H')
+  MutSlice.release(s)
 }
 with r = &buf {
   let s = r.as_slice()        // Slice<u8, r>; `buf` is locked until `}`
@@ -1454,7 +1435,7 @@ The order of items in a `with-item-list` is not significant. Within the block:
 
 After the block, each handler and borrowed binding is accessible again, and observes every change made to it.
 
-A `with` statement borrows its handler and target bindings; it does not consume them. A binding of moving type remains live throughout the block and after it, and the rules of [Move semantics](#move-semantics) apply to it unchanged. In particular, a `return` inside the block is a compile error if a handler or borrowed root binding has `Linear` type, and so is a `break` or `continue` that leaves the block if that binding was declared inside the loop.
+A `with` statement borrows its handler and target bindings; it does not consume them. A `Linear` binding remains live throughout the block and after it, and the rules of [Move semantics](#move-semantics) apply to it unchanged. In particular, a `return` inside the block is a compile error if a handler or borrowed root binding has `Linear` type, and so is a `break` or `continue` that leaves the block if that binding was declared inside the loop.
 
 The block is an ordinary block: it introduces a scope, it is executed exactly once, and a `return` inside it returns from the enclosing function. A `with` statement whose block terminates is itself terminating for the purposes of [branch consistency](#move-semantics).
 
@@ -1485,7 +1466,7 @@ expression-stmt ::=
   expression
 ```
 
-A result of `Affine` type is dropped. A result of `Linear` type is a compile error: it must be bound or otherwise consumed. See [Move semantics](#move-semantics).
+A result of `Linear` type is a compile error: it must be bound or otherwise consumed. See [Move semantics](#move-semantics).
 
 ## Expressions
 
@@ -1618,7 +1599,7 @@ The bitwise operators (`&`, `^`, `|`, `~`) and shift operators (`<<`, `>>`) appl
 The equality operators `==` and `!=` desugar through the prelude [`Eq`](#equality-interface-preludeeqhm) interface (`a.eq(b)` and `!a.eq(b)` respectively) and yield `bool`:
 
 - Both operands must have the same type `T`, and `T` must implement `Eq`. Comparing values of different types, comparing a non-integer type with an integer literal, or comparing a type that does not implement `Eq` (including `C.Float`, `C.Double`, and an unbounded type parameter) is a compile error.
-- Both operands are borrowed without consuming them, so `==` and `!=` work on `Free`, `Affine`, and `Linear` values. As with any borrow, an unbound `Linear` temporary is a compile error and must be bound first.
+- Both operands are borrowed without consuming them, so `==` and `!=` work on `Free` and `Linear` values. As with any borrow, an unbound `Linear` temporary is a compile error and must be bound first.
 - `a != b` is always the exact negation `!(a == b)` and cannot be overridden independently.
 - If one operand is a generic constructor or call needing an expected type and the other has a known type, that known type serves as the expected type for inference (for example, `o == Option.None` and `Option.None == o`).
 
@@ -1689,7 +1670,7 @@ The `unsafe` prefix obeys these rules:
 
 ### Field access expression
 
-A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type. If `f` has `Affine` or `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics](#move-semantics).
+A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type. If `f` has `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics](#move-semantics).
 
 ### Struct literal expression
 
@@ -1768,9 +1749,9 @@ struct Ptr<T> = intrinsic("ptr") {
 A function that propagates unchecked preconditions to its callers is declared `unsafe fn`; a safe function that upholds those invariants internally marks each unchecked call with `unsafe` inside a module that has `import unsafe`.
 
 - `unsafe bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
-- `unsafe forget(v)` consumes an `Affine` or `Linear` value without running cleanup.
+- `unsafe forget(v)` consumes a `Linear` value without running cleanup.
 - `RawPtr` is an opaque `Free` untyped memory address (`void *` in C): it cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `is_null`, `eq`, `addr`) requires no `unsafe` at the call site; `from_addr`, `copy`, `add`, `read_u8`, and `write_u8` are `unsafe fn`s.
-- `Ptr<T>` is an opaque `Free` typed pointer for any element type `T` (`Free`, `Affine`, or `Linear`). Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `eq`, `elem_size`, `elem_align`) requires no `unsafe` at the call site; indexed `read` and `write` are `unsafe fn`s. `write` moves a value of moving type `T` into raw memory, and `read` produces an owned value of type `T`.
+- `Ptr<T>` is an opaque `Free` typed pointer for any element type `T` (`Free` or `Linear`). Safe inspection (`null`, `from_raw`, `to_raw`, `is_null`, `eq`, `elem_size`, `elem_align`) requires no `unsafe` at the call site; indexed `read` and `write` are `unsafe fn`s. `write` moves a value of `Linear` type `T` into raw memory, and `read` produces an owned value of type `T`.
 
 ### Equality interface (`prelude/eq.hm`)
 
@@ -1818,8 +1799,8 @@ interface Allocator {
 The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
 
 - `struct Slice<T: Free, R: Region> : Free` — an immutable contiguous view (`ptr`, `len`) valid for region `R`. Its fields are private; constructing one from raw pointers requires `unsafe Slice.from_raw_parts(ptr, len)`. Operations: `s.len()`, `s.is_empty()`, `s.get(index)` (aborts if out of bounds), and `s.slice(start, end) -> Slice<T, R>` (aborts if `start > end` or `end > s.len()`).
-- `struct MutSlice<T: Free, R: Region> : Affine` — an exclusive mutable contiguous view valid for region `R`. Being `Affine`, it cannot be copied. Operations: `unsafe MutSlice.from_raw_parts(ptr, len)`, `s.len()`, `s.is_empty()`, `s.get(index)`, `s.set(index, value)`, `MutSlice.slice(s, start, end) -> MutSlice<T, R>`, `MutSlice.into_slice(s) -> Slice<T, R>`, and `MutSlice.split_at(s, mid) -> SplitMut<T, R>` (consuming `s` and returning two disjoint halves `{ left, right }`).
-- `struct SplitMut<T: Free, R: Region>` — virally `Affine` pair of disjoint `MutSlice<T, R>` halves (`left`, `right`) returned by `MutSlice.split_at`.
+- `struct MutSlice<T: Free, R: Region> : Linear` — an exclusive mutable contiguous view valid for region `R`. Being `Linear`, it cannot be copied and must be consumed explicitly. Operations: `unsafe MutSlice.from_raw_parts(ptr, len)`, `s.len()`, `s.is_empty()`, `s.get(index)`, `s.set(index, value)`, `MutSlice.slice(s, start, end) -> MutSlice<T, R>`, `MutSlice.into_slice(s) -> Slice<T, R>`, `MutSlice.split_at(s, mid) -> SplitMut<T, R>` (consuming `s` and returning two disjoint halves `{ left, right }`), and `MutSlice.release(s)` (explicitly releasing the mutable view).
+- `struct SplitMut<T: Free, R: Region>` — virally `Linear` pair of disjoint `MutSlice<T, R>` halves (`left`, `right`) returned by `MutSlice.split_at`.
 - `fn slice_eq<T: Free + Eq, R1: Region, R2: Region>(a: Slice<T, R1>, b: Slice<T, R2>) -> bool` — compares two slices element-wise across any two regions.
 
 ### Standard library modules
@@ -1936,7 +1917,6 @@ conformance-list ::=
 
 conformance-item ::=
   'Free'
-  'Affine'
   'Linear'
   identifier
 
@@ -1993,7 +1973,6 @@ bound-list ::=
 
 bound ::=
   'Free'
-  'Affine'
   'Region'
   identifier
 

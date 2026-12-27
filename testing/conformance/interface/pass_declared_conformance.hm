@@ -6,7 +6,7 @@ interface Counter {
   fn bump(&!self, delta: i32) -> i32
 }
 
-struct Simple : Affine + Counter + Eq {
+struct Simple : Linear + Counter + Eq {
   n: i32,
 
   fn get(&self) -> i32 {
@@ -16,6 +16,12 @@ struct Simple : Affine + Counter + Eq {
   fn bump(&!self, delta: i32) -> i32 {
     self.n = self.n + delta
     return self.n
+  }
+}
+
+fn finish_simple(s: Simple) -> i32 {
+  match s {
+    Simple { n } => { return n }
   }
 }
 
@@ -33,9 +39,8 @@ struct Box<T: Free> : Counter {
   }
 }
 
-fn step<T: Affine + Counter>(c: T) -> i32 {
-  var m = c
-  return m.bump(3) + m.get()
+fn step<T: Counter>(c: &!T) -> i32 {
+  return c.bump(3) + c.get()
 }
 
 fn main() {
@@ -45,9 +50,10 @@ fn main() {
   assert(a.bump(2) == 3)
   assert(a != b)
   assert(step(a) == 12)
-  drop(b)
+  assert(finish_simple(a) == 6)
+  assert(finish_simple(b) == 1)
 
-  let bx: Box<bool> = Box { v: true, count: 4 }
+  var bx: Box<bool> = Box { v: true, count: 4 }
   assert(step(bx) == 14)
 
   print("interface declared conformance pass\n")

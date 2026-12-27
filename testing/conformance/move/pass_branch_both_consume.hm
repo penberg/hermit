@@ -1,15 +1,17 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: branch ok
 //
-// Branch consistency: both arms consume the Affine binding `h`, so the
+// Branch consistency: both arms consume the Linear binding `h`, so the
 // if/else is well-formed. After the if/else, h is dead in both paths.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 
 fn take(h: Handle) -> i32 {
-  return h.fd
+  match h {
+    Handle { fd } => { return fd }
+  }
 }
 
 fn main() {

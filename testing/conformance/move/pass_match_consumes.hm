@@ -1,21 +1,27 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: match consume ok
 //
-// `match` on an Affine subject consumes it; each arm's payload binding
+// `match` on a Linear subject consumes it; each arm's payload binding
 // owns its field. The subject is dead after the statement.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 
-enum Resource : Affine {
+enum Resource : Linear {
   Local  { h: Handle },
   Remote { id: i32 },
 }
 
+fn close(h: Handle) -> i32 {
+  match h {
+    Handle { fd } => { return fd }
+  }
+}
+
 fn fd_of(r: Resource) -> i32 {
   match r {
-    Local  { h }  => { return h.fd }
+    Local  { h }  => { return close(h) }
     Remote { id } => { return id }
   }
 }

@@ -2,16 +2,18 @@
 // CHECK: branch
 // CHECK: exit=1
 //
-// Branch consistency: an Affine binding live at the head of an if/else
+// Branch consistency: a Linear binding live at the head of an if/else
 // must be consumed in both arms or in neither. Consuming in only one
 // arm is a compile error.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 
 fn take(h: Handle) -> i32 {
-  return h.fd
+  match h {
+    Handle { fd } => { return fd }
+  }
 }
 
 fn main() {

@@ -9,7 +9,7 @@ enum Option<T> {
   Some { value: T },
 }
 
-fn never_called<T: Affine>(o: Option<T>, fallback: T) -> T {
+fn never_called<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
     None           => { return fallback }
     Some { value } => { return value }

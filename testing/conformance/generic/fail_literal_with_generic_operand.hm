@@ -7,7 +7,7 @@ enum Option<T> {
   Some { value: T },
 }
 
-fn unwrap_or<T: Affine>(o: Option<T>, fallback: T) -> T {
+fn unwrap_or<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
     None           => { return fallback }
     Some { value } => { return value }

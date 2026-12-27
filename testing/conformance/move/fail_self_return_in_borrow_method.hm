@@ -5,7 +5,7 @@
 // `return self` from a `&self` method would move the borrow out of the
 // method; the caller still owns the value, so this is a compile error.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 
   fn escape(&self) -> Handle {
@@ -17,4 +17,10 @@ struct Handle : Affine {
 fn main() {
   let h = Handle { fd: 1 }
   let g = h.escape()
+  match h {
+    Handle { .. } => {}
+  }
+  match g {
+    Handle { .. } => {}
+  }
 }

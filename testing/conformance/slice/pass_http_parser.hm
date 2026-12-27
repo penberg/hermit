@@ -94,6 +94,7 @@ fn main() {
   with m = &!raw {
     var ms = m.as_mut_slice()
     lowercase_ascii(ms)
+    MutSlice.release(ms)
   }
 
   // 2. Parse zero-copy headers into a Vec<Header<r>, SystemAllocator>.

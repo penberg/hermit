@@ -14,14 +14,14 @@ struct Pair<A, B> {
   second: B,
 }
 
-fn unwrap_or<T: Affine>(o: Option<T>, fallback: T) -> T {
+fn unwrap_or<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
     None           => { return fallback }
     Some { value } => { return value }
   }
 }
 
-fn or_unwrap<T: Affine>(fallback: T, o: Option<T>) -> T {
+fn or_unwrap<T: Free>(fallback: T, o: Option<T>) -> T {
   return unwrap_or(o, fallback)
 }
 

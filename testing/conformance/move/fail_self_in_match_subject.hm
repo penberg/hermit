@@ -2,10 +2,10 @@
 // CHECK: borrowed 'self'
 // CHECK: exit=1
 //
-// `match` consumes an Affine subject. A borrowed `self` cannot be the
+// `match` consumes a Linear subject. A borrowed `self` cannot be the
 // subject of a destructuring match.
 
-enum Resource : Affine {
+enum Resource : Linear {
   Local  { fd: i32 },
   Remote { id: i32 },
 
@@ -21,4 +21,8 @@ enum Resource : Affine {
 fn main() {
   let r = Resource.Local { fd: 1 }
   assert(r.fd() == 1)
+  match r {
+    Local  { .. } => {}
+    Remote { .. } => {}
+  }
 }

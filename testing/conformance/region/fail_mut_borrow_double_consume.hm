@@ -2,7 +2,7 @@
 // CHECK: use of moved value 'm'
 // CHECK: exit=1
 
-struct MutView<T: Free, R: Region> : Affine {
+struct MutView<T: Free, R: Region> : Linear {
   val: T,
 }
 

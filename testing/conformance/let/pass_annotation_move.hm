@@ -1,12 +1,8 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: let annotation move pass
 //
-// An annotated binding of moving type takes ownership as an unannotated
+// An annotated binding of Linear type takes ownership as an unannotated
 // one does.
-
-struct Buffer : Affine {
-  len: i32,
-}
 
 struct Handle : Linear {
   fd: i32,
@@ -19,14 +15,9 @@ fn close(h: Handle) -> i32 {
 }
 
 fn main() {
-  let b: Buffer = Buffer { len: 3 }
-  let moved: Buffer = b
   let h: Handle = Handle { fd: 9 }
   let owner: Handle = h
   let fd: i32 = close(owner)
   assert(fd == 9)
-  match moved {
-    Buffer { len } => { assert(len == 3) }
-  }
   print("let annotation move pass\n")
 }

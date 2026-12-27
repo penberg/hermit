@@ -41,7 +41,6 @@ static const char *ir_universe_name(enum universe u)
 {
 	switch (u) {
 	case UNIV_FREE: return "Free";
-	case UNIV_AFFINE: return "Affine";
 	case UNIV_LINEAR: return "Linear";
 	}
 	return "Free";

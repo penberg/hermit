@@ -2,23 +2,33 @@
 // CHECK: borrowed 'self'
 // CHECK: exit=1
 //
-// Putting `self` into an Affine struct literal field would move it out
+// Putting `self` into a Linear struct literal field would move it out
 // of the borrow. Not allowed.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 
   fn wrap(&self) -> Box {
-    // ERROR: cannot move borrowed self into an Affine field.
+    // ERROR: cannot move borrowed self into a Linear field.
     return Box { inner: self }
   }
 }
 
-struct Box : Affine {
+struct Box : Linear {
   inner: Handle,
 }
 
 fn main() {
   let h = Handle { fd: 1 }
   let b = h.wrap()
+  match h {
+    Handle { .. } => {}
+  }
+  match b {
+    Box { inner } => {
+      match inner {
+        Handle { .. } => {}
+      }
+    }
+  }
 }

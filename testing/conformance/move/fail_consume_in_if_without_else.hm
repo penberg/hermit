@@ -6,12 +6,14 @@
 // the binding would still be live on the fall-through path. The error
 // must be worded for the no-else case specifically.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 
 fn take(h: Handle) -> i32 {
-  return h.fd
+  match h {
+    Handle { fd } => { return fd }
+  }
 }
 
 fn main() {

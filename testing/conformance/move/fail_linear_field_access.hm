@@ -1,21 +1,21 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: Affine field
+// CHECK: Linear field
 // CHECK: exit=1
 //
-// Reading an Affine field via `.` is a compile error; use `match` to
+// Reading a Linear field via `.` is a compile error; use `match` to
 // destructure instead.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 }
 
-struct Owner : Affine {
+struct Owner : Linear {
   h: Handle,
 }
 
 fn main() {
   let o = Owner { h: Handle { fd: 4 } }
-  // ERROR: o.h is an Affine field; cannot project by `.`.
+  // ERROR: o.h is a Linear field; cannot project by `.`.
   let h = o.h
   assert(h.fd == 4)
 }

@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: type argument 'Inner' is Affine, but type parameter 'T' of 'Maybe' is bounded by Free
+// CHECK: type argument 'Inner' is Linear, but type parameter 'T' of 'Maybe' is bounded by Free
 // CHECK: exit=1
 
 enum Maybe<T: Free> {
@@ -20,7 +20,7 @@ struct Inner {
   t: Token,
 }
 
-struct Token : Affine {
+struct Token : Linear {
   id: i32,
 }
 

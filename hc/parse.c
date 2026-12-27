@@ -603,7 +603,7 @@ static bool is_builtin_region_name(const char *name)
 }
 
 /*
- * `<T, U: Affine, R: Region>` after the name of a struct, an enum, a function,
+ * `<T, U: Free, R: Region>` after the name of a struct, an enum, a function,
  * or a method (region parameters only). A type parameter without a bound
  * accepts a type of any universe.
  */
@@ -659,7 +659,7 @@ static int parse_type_params(struct parser *parser, struct type_param *out)
 				if (!parser_next(parser, &bound) || bound.type != TOKEN_IDENT ||
 				    is_reserved_ident(bound.value)) {
 					parse_error(parser, &bound,
-					            "expected 'Free', 'Affine', 'Region', or interface name in bound");
+					            "expected 'Free', 'Region', or interface name in bound");
 				}
 				if (token_to_primitive_type(&bound, &bprim) ||
 				    strcmp(bound.value, "C") == 0 ||
@@ -687,13 +687,6 @@ static int parse_type_params(struct parser *parser, struct type_param *out)
 						            "duplicate universe bound on type parameter");
 					}
 					p->bound = UNIV_FREE;
-					saw_universe = true;
-				} else if (strcmp(bound.value, "Affine") == 0) {
-					if (saw_universe) {
-						parse_error(parser, &bound,
-						            "duplicate universe bound on type parameter");
-					}
-					p->bound = UNIV_AFFINE;
 					saw_universe = true;
 				} else if (strcmp(bound.value, "Linear") == 0) {
 					parse_error(parser, &bound,
@@ -2899,21 +2892,18 @@ static void parse_type_conformance(struct parser *parser, struct type_decl *t)
 		if (!parser_next(parser, &item) || item.type != TOKEN_IDENT ||
 		    is_reserved_ident(item.value)) {
 			parse_error(parser, &item,
-			            "expected 'Free', 'Affine', 'Linear', or interface name after ':'");
+			            "expected 'Free', 'Linear', or interface name after ':'");
 		}
 		if (token_to_primitive_type(&item, &prim) || strcmp(item.value, "C") == 0) {
 			parse_error(parser, &item, "a built-in type cannot be used in a ':' clause");
 		}
 		if (strcmp(item.value, "Free") == 0 ||
-		    strcmp(item.value, "Affine") == 0 ||
 		    strcmp(item.value, "Linear") == 0) {
 			if (t->universe_explicit) {
 				parse_error(parser, &item, "duplicate universe annotation on type");
 			}
 			if (strcmp(item.value, "Free") == 0) {
 				t->universe = UNIV_FREE;
-			} else if (strcmp(item.value, "Affine") == 0) {
-				t->universe = UNIV_AFFINE;
 			} else {
 				t->universe = UNIV_LINEAR;
 			}

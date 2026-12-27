@@ -1,18 +1,8 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: while move in body pass
 //
-// A binding of moving type declared inside the block belongs to one
-// iteration, so each iteration may consume its own.
-
-struct Buffer : Affine {
-  len: i32,
-}
-
-fn take(b: Buffer) -> i32 {
-  match b {
-    Buffer { len } => { return len }
-  }
-}
+// A Linear binding declared inside the block belongs to one iteration,
+// so each iteration may consume its own.
 
 struct Handle : Linear {
   fd: i32,
@@ -28,26 +18,11 @@ fn run(n: i32) -> i32 {
   var total = 0
   var i = 0
   while i < n {
-    let b = Buffer { len: i }
-    let h = Handle { fd: 1 }
-    total = total + take(b) + close(h)
+    let h = Handle { fd: i + 1 }
+    total = total + close(h)
     i = i + 1
   }
   return total
-}
-
-// An Affine binding still live at 'break' or 'continue' is dropped.
-fn dropped(n: i32) -> i32 {
-  var i = 0
-  while true {
-    let b = Buffer { len: i }
-    i = i + 1
-    if i < n {
-      continue
-    }
-    break
-  }
-  return i
 }
 
 // A Linear binding must be consumed before 'break' or 'continue'.
@@ -69,7 +44,6 @@ fn consumed(n: i32) -> i32 {
 
 fn main() {
   assert(run(4) == 10)
-  assert(dropped(3) == 3)
   assert(consumed(4) == 6)
   print("while move in body pass\n")
 }

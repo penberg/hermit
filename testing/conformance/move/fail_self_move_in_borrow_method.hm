@@ -1,22 +1,27 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: self
+// CHECK: borrowed 'self'
 // CHECK: exit=1
 //
 // A `&self` receiver borrows; it must not be movable inside the method
 // body. Moving `self` into a local would silently duplicate the caller's
 // value.
 
-struct Handle : Affine {
+struct Handle : Linear {
   fd: i32,
 
   fn steal(&self) -> i32 {
     // ERROR: cannot move out of borrowed `self`.
     let stolen = self
-    return stolen.fd
+    match stolen {
+      Handle { fd } => { return fd }
+    }
   }
 }
 
 fn main() {
   let h = Handle { fd: 7 }
   assert(h.steal() == 7)
+  match h {
+    Handle { .. } => {}
+  }
 }

@@ -11,7 +11,7 @@ fn build_pair<T: Free, A: Allocator>(alloc: A, a: T, b: T) -> Vec<T, A> {
   return v
 }
 
-fn pop_and_free<T: Free, A: Affine + Allocator>(v: Vec<T, A>) -> T {
+fn pop_and_free<T: Free, A: Free + Allocator>(v: Vec<T, A>) -> T {
   var owned = v
   let last = owned.pop()
   let _alloc = Vec.free(owned)

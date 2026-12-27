@@ -17,17 +17,17 @@ verifiable code.
 
 ## Features
 
-- **Linear and affine ownership without GC.** Every type belongs to one of
-  three universes: `Free` (copyable), `Affine` (move-only, dropped once at
-  scope exit), or `Linear` (move-only, must be explicitly consumed on every
-  path). Moving values never copy silently, and `Linear` resources such as
-  heap `Memory` and `Vec<T, A>` cannot leak, double-free, or be used after
+- **Linear types.** Ownership and resource safety without GC or lifetimes.
+  Every type belongs to one of two universes: `Free` (copyable and
+  discardable) or `Linear` (moved instead of copied, and must be explicitly
+  consumed on every execution path). `Linear` resources such as heap `Memory`,
+  `Vec<T, A>`, and `MutSlice<T, R>` cannot leak, double-free, or be used after
   move.
 - **Lexical regions and zero-cost slices.** Scoped borrows (`with r = &xs`
   for shared access, `with m = &!xs` for exclusive mutable access) introduce
   compile-time region tags (`R: Region`, plus `Static` for program-long data
   like string literals). Views such as `Slice<T, R>` (`Free`) and
-  `MutSlice<T, R>` (`Affine`) cannot outlive their `with` block or alias
+  `MutSlice<T, R>` (`Linear`) cannot outlive their `with` block or alias
   mutably, giving memory-safe slices without a garbage collector or
   lifetime-inference borrow checker. Regions are completely erased before
   code generation.
@@ -38,9 +38,9 @@ verifiable code.
   easy to test deterministically.
 - **Generics with universe and interface bounds.** Structs, enums, and
   functions can be generic over types and regions, with arguments inferred at
-  call sites. Type parameters accept any universe by default (or `: Affine`
-  to drop and `: Free` to copy), compose with structural `interface` bounds
-  (such as `Eq` and `Allocator`), and are checked once against their bounds.
+  call sites. Type parameters accept any universe by default (or `: Free` to
+  copy and discard), compose with structural `interface` bounds (such as `Eq`
+  and `Allocator`), and are checked once against their bounds.
 - **Explicit `unsafe` boundary and safe allocators.** Raw pointer arithmetic
   and low-level intrinsics (`RawPtr`, `Ptr<T>`, `bitcast`) require
   `import unsafe` and explicit `unsafe` call expressions. Memory allocation
@@ -193,7 +193,7 @@ enum that is `Free`.
 Equality (`==` and `!=`) goes through the prelude `Eq` interface
 (`fn eq(&self, other: &Self) -> bool`). Structs and enums declare `: Eq` to
 synthesize structural equality (or write a manual `fn eq` and verify it with
-`: Eq`), combining freely with universe annotations like `: Affine + Eq`:
+`: Eq`), combining freely with universe annotations like `: Linear + Eq`:
 
 ```
 enum Color : Eq {
@@ -207,24 +207,11 @@ fn is_red(c: Color) -> bool {
 }
 ```
 
-Every type belongs to one of three universes — `Free`, `Affine`, or
-`Linear`. `Free` values are copied and discarded silently. `Affine` and
-`Linear` values are moved instead of copied:
-
-```
-struct Buffer : Affine {
-    len: i32,
-}
-
-fn main() {
-    let b = Buffer { len: 3 }
-    let c = b     // b moves into c; the name b is now dead
-}                 // c is dropped implicitly here
-```
-
-A `Linear` value is never dropped implicitly. It must be consumed exactly
-once on every path, and the only way to finally release one is to
-destructure it with `match`:
+Every type belongs to one of two universes — `Free` or `Linear`. `Free`
+values are copied and discarded silently. A `Linear` value is moved instead
+of copied, is never dropped implicitly, and must be consumed exactly once on
+every path; the only way to finally release one is to destructure it with
+`match`:
 
 ```
 struct Handle : Linear {
@@ -239,7 +226,8 @@ fn close(h: Handle) -> i32 {
 
 fn main() {
     let h = Handle { fd: 3 }
-    close(h)      // h moves into close, which destructures it
+    let g = h     // h moves into g; the name h is now dead
+    close(g)      // g moves into close, which destructures it
 }
 ```
 
@@ -278,8 +266,8 @@ fn main() {
 
 A struct, an enum, or a function can be generic. Type arguments are written
 in types and inferred in expressions. A bound says what the code may do with
-a value of the parameter's type: nothing but move it by default, drop it
-with `: Affine`, copy it with `: Free`:
+a value of the parameter's type: nothing but move it by default, or copy and
+discard it with `: Free`:
 
 ```
 enum Option<T> {
@@ -287,7 +275,7 @@ enum Option<T> {
     Some { value: T },
 }
 
-fn unwrap_or<T: Affine>(o: Option<T>, fallback: T) -> T {
+fn unwrap_or<T: Free>(o: Option<T>, fallback: T) -> T {
     match o {
         None           => { return fallback }
         Some { value } => { return value }
@@ -328,7 +316,7 @@ and returns it.
 A `with` statement also introduces _lexical regions_ for borrowed views —
 `with r = &target` for a shared borrow and `with m = &!target` for an
 exclusive mutable borrow. Views such as `Slice<T, R>` (`Free`) and
-`MutSlice<T, R>` (`Affine`) carry the region `R: Region` in their type, so
+`MutSlice<T, R>` (`Linear`) carry the region `R: Region` in their type, so
 the compiler rejects any view that tries to escape its `with` block or alias
 mutably while the owner is locked. String literals have type
 `Slice<u8, Static>`, and top-level function signatures can elide regions:
@@ -355,6 +343,7 @@ fn main() {
     with m = &!xs {
         var view = m.as_mut_slice()   // MutSlice<i32, m>; xs is locked until `}`
         view.set(1, 32)
+        MutSlice.release(view)
     }
 
     with r = &xs {

@@ -5,7 +5,7 @@
 // Borrowing a field for a method call still checks that the root binding
 // has not been moved.
 
-struct Counter : Affine {
+struct Counter : Linear {
   n: i32,
 
   fn get(&self) -> i32 {

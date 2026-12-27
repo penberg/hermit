@@ -1,14 +1,6 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: eq moving pass
 
-struct Token : Affine {
-  id: i32,
-
-  fn eq(&self, other: &Self) -> bool {
-    return self.id == other.id
-  }
-}
-
 struct Handle : Linear {
   fd: i32,
 
@@ -28,11 +20,13 @@ fn close(h: Handle) -> i32 {
 }
 
 fn main() {
-  let t = Token { id: 7 }
-  assert(t == Token { id: 7 })
-  assert(t != Token { id: 8 })
-  assert(t == t)
-  drop(t)
+  let h1 = Handle { fd: 7 }
+  let h2 = Handle { fd: 7 }
+  let h3 = Handle { fd: 8 }
+  assert(h1 == h2)
+  assert(h1 != h3)
+  assert(h1 == h1)
+  assert(close(h1) + close(h2) + close(h3) == 22)
 
   let p1 = Pair { h: Handle { fd: 5 } }
   let p2 = Pair { h: Handle { fd: 5 } }

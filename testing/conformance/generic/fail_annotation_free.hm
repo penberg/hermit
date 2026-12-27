@@ -1,9 +1,9 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: type 'Plain' has an Affine field; cannot annotate as Free
+// CHECK: type 'Plain' has a Linear field; cannot annotate as Free
 // CHECK: exit=1
 
 // ERROR: ': Free' needs '<T: Free>'.
-struct Plain<T: Affine> : Free {
+struct Plain<T> : Free {
   value: T,
 }
 

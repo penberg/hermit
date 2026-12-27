@@ -2,7 +2,7 @@
 // CHECK: duplicate universe bound on type parameter
 // CHECK: exit=1
 
-fn bad<T: Free + Affine>(x: T) -> T {
+fn bad<T: Free + Free>(x: T) -> T {
   return x
 }
 
