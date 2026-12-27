@@ -1,28 +1,23 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: Linear
+// CHECK: Linear value discarded by expression statement
 // CHECK: exit=1
 
-import unsafe
 import std.alloc
 import std.vec
 
-struct LinearAlloc : Linear {
+struct LinearAlloc : Linear + Allocator {
   inner: SystemAllocator,
 
   fn new() -> LinearAlloc {
     return LinearAlloc { inner: SystemAllocator.new() }
   }
 
-  unsafe fn alloc(&self, size: usize, align: usize) -> AllocResult {
-    return unsafe self.inner.alloc(size, align)
+  fn resize(&self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    return self.inner.resize(mem, new_size, align)
   }
 
-  unsafe fn realloc(&self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
-    return unsafe self.inner.realloc(ptr, old_size, new_size, align)
-  }
-
-  unsafe fn free(&self, ptr: RawPtr, size: usize, align: usize) {
-    unsafe self.inner.free(ptr, size, align)
+  fn free(&self, mem: Memory) {
+    self.inner.free(mem)
   }
 }
 

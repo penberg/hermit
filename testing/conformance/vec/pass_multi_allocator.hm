@@ -2,13 +2,13 @@
 // CHECK: vec multi allocator pass
 //
 // Vectors owning distinct allocators (including a Linear allocator) coexist
-// simultaneously; each grows and frees exclusively through its own allocator.
+// simultaneously; each grows and frees exclusively through its own allocator,
+// with ZERO `unsafe`.
 
-import unsafe
 import std.alloc
 import std.vec
 
-struct QuotaAllocator : Linear {
+struct QuotaAllocator : Linear + Allocator {
   inner: SystemAllocator,
   max_bytes: usize,
   live_allocs: usize,
@@ -23,41 +23,30 @@ struct QuotaAllocator : Linear {
     }
   }
 
-  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult {
-    if self.live_bytes + size > self.max_bytes {
-      return AllocResult.OutOfMemory
-    }
-    match unsafe self.inner.alloc(size, align) {
-      Ok { ptr } => {
-        self.live_allocs = self.live_allocs + 1
-        self.live_bytes = self.live_bytes + size
-        return AllocResult.Ok { ptr: ptr }
-      }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
-    }
-  }
-
-  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    let old_size = mem.size()
     if self.live_bytes - old_size + new_size > self.max_bytes {
-      return AllocResult.OutOfMemory
+      return false
     }
-    match unsafe self.inner.realloc(ptr, old_size, new_size, align) {
-      Ok { ptr as next } => {
-        self.live_bytes = self.live_bytes - old_size + new_size
-        return AllocResult.Ok { ptr: next }
-      }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
+    if !self.inner.resize(mem, new_size, align) {
+      return false
     }
+    if old_size == 0 && mem.size() > 0 {
+      self.live_allocs = self.live_allocs + 1
+    } else if old_size > 0 && mem.size() == 0 {
+      self.live_allocs = self.live_allocs - 1
+    }
+    self.live_bytes = self.live_bytes - old_size + mem.size()
+    return true
   }
 
-  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize) {
-    unsafe self.inner.free(ptr, size, align)
-    self.live_allocs = self.live_allocs - 1
-    self.live_bytes = self.live_bytes - size
+  fn free(&!self, mem: Memory) {
+    let sz = mem.size()
+    if sz > 0 {
+      self.live_allocs = self.live_allocs - 1
+      self.live_bytes = self.live_bytes - sz
+    }
+    self.inner.free(mem)
   }
 
   fn destroy(a: QuotaAllocator) {

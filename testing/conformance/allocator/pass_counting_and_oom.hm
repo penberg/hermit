@@ -2,15 +2,12 @@
 // CHECK: allocator counting and oom pass
 //
 // Custom pure-Hermit stateful allocator implementing `interface Allocator`
-// with `&!self` methods, counting live allocations and bytes, and injecting
+// with ZERO `unsafe`, counting live allocations and bytes, and injecting
 // OutOfMemory once a configured allocation budget is reached.
-// Also demonstrates encapsulating `unsafe` calls inside a safe generic
-// struct owning `alloc: A` where `A: Allocator`.
 
-import unsafe
 import std.alloc
 
-struct CountingAllocator {
+struct CountingAllocator : Allocator {
   inner: SystemAllocator,
   limit: usize,
   total_allocs: usize,
@@ -27,71 +24,58 @@ struct CountingAllocator {
     }
   }
 
-  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult {
-    if self.total_allocs >= self.limit {
-      return AllocResult.OutOfMemory
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    let old_size = mem.size()
+    if new_size > 0 && self.total_allocs >= self.limit {
+      return false
     }
-    match unsafe self.inner.alloc(size, align) {
-      Ok { ptr } => {
-        self.total_allocs = self.total_allocs + 1
-        self.live_allocs = self.live_allocs + 1
-        self.live_bytes = self.live_bytes + size
-        return AllocResult.Ok { ptr: ptr }
-      }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
+    if !self.inner.resize(mem, new_size, align) {
+      return false
     }
+    if new_size > 0 {
+      self.total_allocs = self.total_allocs + 1
+    }
+    if old_size == 0 && mem.size() > 0 {
+      self.live_allocs = self.live_allocs + 1
+    } else if old_size > 0 && mem.size() == 0 {
+      self.live_allocs = self.live_allocs - 1
+    }
+    self.live_bytes = self.live_bytes - old_size + mem.size()
+    return true
   }
 
-  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
-    if self.total_allocs >= self.limit {
-      return AllocResult.OutOfMemory
+  fn free(&!self, mem: Memory) {
+    let sz = mem.size()
+    if sz > 0 {
+      self.live_allocs = self.live_allocs - 1
+      self.live_bytes = self.live_bytes - sz
     }
-    match unsafe self.inner.realloc(ptr, old_size, new_size, align) {
-      Ok { ptr as next } => {
-        self.total_allocs = self.total_allocs + 1
-        self.live_bytes = self.live_bytes - old_size + new_size
-        return AllocResult.Ok { ptr: next }
-      }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
-    }
-  }
-
-  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize) {
-    unsafe self.inner.free(ptr, size, align)
-    self.live_allocs = self.live_allocs - 1
-    self.live_bytes = self.live_bytes - size
+    self.inner.free(mem)
   }
 }
 
 struct PairRunner<A: Allocator> {
   alloc: A,
 
-  // Safe public method: encapsulates `unsafe` calls internally.
+  // 100% safe: `Allocator` and `Memory` require zero `unsafe`.
   fn allocate_pair(&!self) -> bool {
-    var p1 = RawPtr.null()
-    match unsafe self.alloc.alloc(16, 8) {
-      Ok { ptr } => { p1 = ptr }
-      OutOfMemory => { return false }
+    var m1 = Memory.nil()
+    if !self.alloc.resize(m1, 16, 8) {
+      self.alloc.free(m1)
+      return false
     }
-    unsafe p1.write_u8(0, 123)
+    assert(m1.size() == 16)
 
-    var p2 = RawPtr.null()
-    match unsafe self.alloc.alloc(32, 8) {
-      Ok { ptr } => { p2 = ptr }
-      OutOfMemory => {
-        // Clean up p1 on OOM so nothing leaks!
-        unsafe self.alloc.free(p1, 16, 8)
-        return false
-      }
+    var m2 = Memory.nil()
+    if !self.alloc.resize(m2, 32, 8) {
+      // Linear `m1` and `m2` must both be freed on OOM so nothing leaks!
+      self.alloc.free(m2)
+      self.alloc.free(m1)
+      return false
     }
-
-    assert(unsafe p1.read_u8(0) == 123)
-    unsafe self.alloc.free(p2, 32, 8)
-    unsafe self.alloc.free(p1, 16, 8)
+    assert(m2.size() == 32)
+    self.alloc.free(m2)
+    self.alloc.free(m1)
     return true
   }
 
@@ -103,7 +87,7 @@ struct PairRunner<A: Allocator> {
 }
 
 fn main() {
-  // Budget = 1: first alloc succeeds, second fails with OOM, p1 is cleaned up.
+  // Budget = 1: first alloc succeeds, second fails with OOM, m1 is cleaned up.
   var r1 = PairRunner { alloc: CountingAllocator.new(1) }
   assert(!r1.allocate_pair())
   let tight = PairRunner.into_allocator(r1)

@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'mem' is never consumed
+// CHECK: exit=1
+
+import std.alloc
+
+fn main() {
+  let a = SystemAllocator.new()
+  var mem = Memory.nil()
+  assert(a.resize(mem, 16, 8))
+  assert(mem.size() == 16)
+}

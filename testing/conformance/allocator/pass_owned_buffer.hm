@@ -1,14 +1,13 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: allocator owned buffer pass
 //
-// Demonstrates the Zig/Rust-like allocator API: a Linear heap buffer owns
-// its `A: Allocator` instance, so two buffers backed by different allocators
-// can coexist and each always frees back into the allocator that created it.
+// Demonstrates safe owned allocation: a Linear heap buffer owns its
+// `A: Allocator` and `Memory` handle, with zero `unsafe` in `TrackingAllocator`.
 
 import unsafe
 import std.alloc
 
-struct TrackingAllocator : Linear {
+struct TrackingAllocator : Linear + Allocator {
   inner: SystemAllocator,
   live_allocs: usize,
   live_bytes: usize,
@@ -21,35 +20,27 @@ struct TrackingAllocator : Linear {
     }
   }
 
-  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult {
-    match unsafe self.inner.alloc(size, align) {
-      Ok { ptr } => {
-        self.live_allocs = self.live_allocs + 1
-        self.live_bytes = self.live_bytes + size
-        return AllocResult.Ok { ptr: ptr }
-      }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    let old_size = mem.size()
+    if !self.inner.resize(mem, new_size, align) {
+      return false
     }
+    if old_size == 0 && mem.size() > 0 {
+      self.live_allocs = self.live_allocs + 1
+    } else if old_size > 0 && mem.size() == 0 {
+      self.live_allocs = self.live_allocs - 1
+    }
+    self.live_bytes = self.live_bytes - old_size + mem.size()
+    return true
   }
 
-  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
-    match unsafe self.inner.realloc(ptr, old_size, new_size, align) {
-      Ok { ptr as next } => {
-        self.live_bytes = self.live_bytes - old_size + new_size
-        return AllocResult.Ok { ptr: next }
-      }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
+  fn free(&!self, mem: Memory) {
+    let sz = mem.size()
+    if sz > 0 {
+      self.live_allocs = self.live_allocs - 1
+      self.live_bytes = self.live_bytes - sz
     }
-  }
-
-  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize) {
-    unsafe self.inner.free(ptr, size, align)
-    self.live_allocs = self.live_allocs - 1
-    self.live_bytes = self.live_bytes - size
+    self.inner.free(mem)
   }
 
   fn destroy(a: TrackingAllocator) {
@@ -64,47 +55,36 @@ struct TrackingAllocator : Linear {
 
 struct HeapBuf<A: Allocator> : Linear {
   alloc: A,
-  ptr: RawPtr,
-  len: usize,
+  mem: Memory,
 
   fn new(alloc: A, len: usize) -> HeapBuf<A> {
     var a = alloc
-    var p = RawPtr.null()
-    match unsafe a.alloc(len, 8) {
-      Ok { ptr } => { p = ptr }
-      OutOfMemory => { assert(false) }
-    }
-    return HeapBuf { alloc: a, ptr: p, len: len }
+    var m = Memory.nil()
+    assert(a.resize(m, len, 8))
+    return HeapBuf { alloc: a, mem: m }
   }
 
   fn write(&!self, idx: usize, val: u8) {
-    assert(idx < self.len)
-    unsafe self.ptr.write_u8(idx, val)
+    assert(idx < self.mem.size())
+    let p = unsafe self.mem.as_raw()
+    unsafe p.write_u8(idx, val)
   }
 
   fn read(&self, idx: usize) -> u8 {
-    assert(idx < self.len)
-    return unsafe self.ptr.read_u8(idx)
+    assert(idx < self.mem.size())
+    let p = unsafe self.mem.as_raw()
+    return unsafe p.read_u8(idx)
   }
 
   fn grow(&!self, new_len: usize) -> bool {
-    match unsafe self.alloc.realloc(self.ptr, self.len, new_len, 8) {
-      Ok { ptr } => {
-        self.ptr = ptr
-        self.len = new_len
-        return true
-      }
-      OutOfMemory => {
-        return false
-      }
-    }
+    return self.alloc.resize(self.mem, new_len, 8)
   }
 
   fn release(buf: HeapBuf<A>) -> A {
     match buf {
-      HeapBuf { alloc, ptr, len } => {
+      HeapBuf { alloc, mem } => {
         var a = alloc
-        unsafe a.free(ptr, len, 8)
+        a.free(mem)
         return a
       }
     }

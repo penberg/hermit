@@ -1,11 +1,10 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: vec reserve and oom pass
 
-import unsafe
 import std.alloc
 import std.vec
 
-struct CountingAllocator {
+struct CountingAllocator : Allocator {
   inner: SystemAllocator,
   limit: usize,
   total_allocs: usize,
@@ -22,43 +21,33 @@ struct CountingAllocator {
     }
   }
 
-  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult {
-    if self.total_allocs >= self.limit {
-      return AllocResult.OutOfMemory
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+    let old_size = mem.size()
+    if new_size > 0 && self.total_allocs >= self.limit {
+      return false
     }
-    match unsafe self.inner.alloc(size, align) {
-      Ok { ptr } => {
-        self.total_allocs = self.total_allocs + 1
-        self.live_allocs = self.live_allocs + 1
-        self.live_bytes = self.live_bytes + size
-        return AllocResult.Ok { ptr: ptr }
-      }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
+    if !self.inner.resize(mem, new_size, align) {
+      return false
     }
+    if new_size > 0 {
+      self.total_allocs = self.total_allocs + 1
+    }
+    if old_size == 0 && mem.size() > 0 {
+      self.live_allocs = self.live_allocs + 1
+    } else if old_size > 0 && mem.size() == 0 {
+      self.live_allocs = self.live_allocs - 1
+    }
+    self.live_bytes = self.live_bytes - old_size + mem.size()
+    return true
   }
 
-  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult {
-    if self.total_allocs >= self.limit {
-      return AllocResult.OutOfMemory
+  fn free(&!self, mem: Memory) {
+    let sz = mem.size()
+    if sz > 0 {
+      self.live_allocs = self.live_allocs - 1
+      self.live_bytes = self.live_bytes - sz
     }
-    match unsafe self.inner.realloc(ptr, old_size, new_size, align) {
-      Ok { ptr as next } => {
-        self.total_allocs = self.total_allocs + 1
-        self.live_bytes = self.live_bytes - old_size + new_size
-        return AllocResult.Ok { ptr: next }
-      }
-      OutOfMemory => {
-        return AllocResult.OutOfMemory
-      }
-    }
-  }
-
-  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize) {
-    unsafe self.inner.free(ptr, size, align)
-    self.live_allocs = self.live_allocs - 1
-    self.live_bytes = self.live_bytes - size
+    self.inner.free(mem)
   }
 }
 
@@ -74,7 +63,7 @@ fn main() {
   assert(zero.live_allocs == 0)
   assert(zero.live_bytes == 0)
 
-  // Budget = 1: first alloc (cap 4) succeeds; 5th push hits OOM on realloc,
+  // Budget = 1: first alloc (cap 4) succeeds; 5th push hits OOM on resize,
   // preserving existing 4 elements and freeing cleanly.
   var v1: Vec<i32, CountingAllocator> = Vec.new(CountingAllocator.new(1))
   assert(v1.push(10))

@@ -2,8 +2,8 @@
 // CHECK: 'Allocator' is an interface, not an effect
 // CHECK: exit=1
 
-fn helper() uses Allocator -> AllocResult {
-  return AllocResult.OutOfMemory
+fn helper() uses Allocator -> bool {
+  return false
 }
 
 fn main() {

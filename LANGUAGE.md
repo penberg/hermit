@@ -1616,34 +1616,38 @@ Primitive `bool`, primitive integer types (`i8`..`isize`, `u8`..`usize`), and C 
 
 ### Allocator interface (`prelude/allocator.hm`)
 
-The prelude also brings the fallible memory allocation interface and its result type into scope from `prelude/allocator.hm`:
+The prelude also brings the safe fallible memory allocation interface and its linear allocation handle `Memory` into scope from `prelude/allocator.hm`:
 
 ```hermit
-enum AllocResult {
-  Ok { ptr: RawPtr },
-  OutOfMemory,
+struct Memory : Linear {
+  fn nil() -> Memory
+  fn size(&self) -> usize
+
+  unsafe fn as_raw(&self) -> RawPtr
+  unsafe fn into_raw(m: Memory) -> RawPtr
+  unsafe fn replace_raw(&!self, ptr: RawPtr, size: usize)
 }
 
 interface Allocator {
-  unsafe fn alloc(&!self, size: usize, align: usize) -> AllocResult
-  unsafe fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) -> AllocResult
-  unsafe fn free(&!self, ptr: RawPtr, size: usize, align: usize)
+  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool
+  fn free(&!self, mem: Memory)
 }
 ```
 
-`Allocator` is a structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations, preventing accidental cross-allocator frees. Because `&self` satisfies `&!self` in interface conformance, both stateless allocators (`SystemAllocator` with `&self` methods) and stateful allocators (with `&!self` methods) implement `Allocator`. Because its methods work on untyped `RawPtr` values, they are `unsafe fn`s: calling them directly requires `import unsafe` and `unsafe` calls, while safe data structures encapsulate those calls internally.
+`Memory` is an opaque `Linear` struct whose private fields hold `(ptr, size)`. Because `Memory` is `Linear` and cannot be constructed or destructured outside `prelude/allocator.hm`, safe code cannot leak, double-free, use after free, or forge the size of an allocation. Only raw allocator and container implementations with `import unsafe` cross between `Memory` and `RawPtr` using `as_raw`, `into_raw`, and `replace_raw`.
 
-- `alloc(&!self, size, align)` returns `AllocResult.Ok { ptr }` on success or `AllocResult.OutOfMemory` on failure.
-- `realloc(&!self, ptr, old_size, new_size, align)` resizes a live allocation, preserving `min(old_size, new_size)` bytes. On `AllocResult.OutOfMemory`, `ptr` remains valid and untouched.
-- `free(&!self, ptr, size, align)` releases a live allocation and is infallible.
+`Allocator` is a safe structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations. Because `&self` satisfies `&!self` in interface conformance, both stateless allocators (`SystemAllocator` with `&self` methods) and stateful allocators (with `&!self` methods) implement `Allocator`, and composable wrapper allocators (such as counting or quota allocators) require no `unsafe`.
+
+- `resize(&!self, mem, new_size, align)` allocates (from `Memory.nil()`), grows, or shrinks `mem` in place to `new_size` bytes with `align`-byte alignment, preserving `min(old_size, new_size)` bytes. Returns `true` on success; on `false` (OOM or invalid alignment), `mem` remains valid and untouched.
+- `free(&!self, mem)` consumes and releases `mem` (no-op when `mem.size() == 0`) and is infallible.
 
 ### Standard library modules
 
 - `std.alloc` — provides `SystemAllocator`, a stateless implementation of `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
-- `std.vec` — provides `struct Vec<T: Free, A: Allocator> : Linear`, a growable contiguous array that owns its `A` allocator instance so every growth and free goes back to the exact allocator that created its buffer. Operations:
+- `std.vec` — provides `struct Vec<T: Free, A: Allocator> : Linear`, a growable contiguous array owning its `A` allocator and `Memory` handle so every growth and free goes safely through `Allocator` and `Memory` (with `unsafe` confined to typed element reads and writes). Operations:
   - `Vec.new(alloc: A) -> Vec<T, A>` — creates an empty vector owning `alloc` without allocating.
   - `v.len(&self) -> usize`, `v.capacity(&self) -> usize`, `v.is_empty(&self) -> bool` — inspect length and capacity.
-  - `v.reserve(&!self, additional: usize) -> bool` — ensures space for at least `additional` more elements; returns `false` on `AllocResult.OutOfMemory` or capacity overflow without modifying `v`.
+  - `v.reserve(&!self, additional: usize) -> bool` — ensures space for at least `additional` more elements; returns `false` on allocation failure or capacity overflow without modifying `v`.
   - `v.push(&!self, value: T) -> bool` — appends `value`, growing through the owned allocator if needed; returns `false` on allocation failure without modifying `v`.
   - `v.pop(&!self) -> T` — removes and returns the last element; aborts if empty.
   - `v.get(&self, index: usize) -> T` — returns a copy of the element at `index`; aborts if `index >= v.len()`.
