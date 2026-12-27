@@ -1,0 +1,5 @@
+// RUN: %hermit help && %hermit --help >/dev/null && %hermit -h >/dev/null
+// CHECK: usage: hermit <command> [arguments]
+
+fn main() {
+}

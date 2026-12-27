@@ -1,0 +1,2011 @@
+// C17 backend matching hc/target-c.c byte-for-byte.
+
+import std.alloc
+import std.vec
+import compiler.text
+import compiler.ast
+import compiler.runtime
+
+export {
+  emit_module,
+}
+
+enum BindingKind : Eq {
+  Let,
+  Var,
+  Param,
+  BorrowImmut,
+  BorrowMut,
+  SelfImmut,
+  SelfMut,
+}
+
+struct Symbol {
+  name: Slice<u8, Static>,
+  c_name: Slice<u8, Static>,
+  ty: TypeRef,
+  is_pointer: bool,
+  kind: BindingKind,
+}
+
+struct BitcastPair {
+  from_c: Slice<u8, Static>,
+  to_c: Slice<u8, Static>,
+}
+
+struct ShiftHelper {
+  is_right: bool,
+  kind: TypeKind,
+}
+
+struct LoopFrame {
+  id: i32,
+  has_break: bool,
+}
+
+struct Emitter : Linear {
+  mod: Module,
+  out: StrBuf,
+  is_main: bool,
+  locals: Vec<Symbol, SystemAllocator>,
+  next_local_id: i32,
+  loops: Vec<LoopFrame, SystemAllocator>,
+  next_loop_id: i32,
+  bitcasts: Vec<BitcastPair, SystemAllocator>,
+  shifts: Vec<ShiftHelper, SystemAllocator>,
+
+  invariant self.next_local_id >= 0
+  invariant self.next_loop_id >= 0
+
+  fn make(mod: Module) -> Emitter {
+    return Emitter {
+      mod: mod,
+      out: StrBuf.make(),
+      is_main: false,
+      locals: Vec.new(SystemAllocator.new()),
+      next_local_id: 0,
+      loops: Vec.new(SystemAllocator.new()),
+      next_loop_id: 0,
+      bitcasts: Vec.new(SystemAllocator.new()),
+      shifts: Vec.new(SystemAllocator.new()),
+    }
+  }
+
+  fn emit_str(&!self, s: Slice<u8, Static>) {
+    self.out.push_str(s)
+  }
+
+  fn emit_byte(&!self, b: u8) {
+    self.out.push_byte(b)
+  }
+
+  fn emit_indent(&!self, indent: i32) {
+    var i = 0
+    while i < indent {
+      self.emit_byte('\t')
+      i = i + 1
+    }
+  }
+
+  fn push_local(&!self, name: Slice<u8, Static>, c_name: Slice<u8, Static>, ty: TypeRef, is_pointer: bool, kind: BindingKind) {
+    assert(self.locals.push(Symbol {
+      name: name,
+      c_name: c_name,
+      ty: ty,
+      is_pointer: is_pointer,
+      kind: kind,
+    }))
+  }
+
+  fn pop_locals_to(&!self, mark: usize)
+    requires mark <= self.locals.len()
+    ensures self.locals.len() == mark
+  {
+    while self.locals.len() > mark
+      invariant self.locals.len() >= mark
+    {
+      let _s = self.locals.pop()
+    }
+  }
+
+  fn next_local(&!self) -> id: i32
+    ensures id >= 0
+    ensures self.next_local_id == old(self.next_local_id) + 1
+  {
+    let id = self.next_local_id
+    self.next_local_id = self.next_local_id + 1
+    return id
+  }
+
+  fn lookup_local(&self, name: Slice<u8, Static>) -> idx: i64
+    ensures idx == -1 || (idx >= 0 && (idx as usize) < self.locals.len())
+  {
+    var i = self.locals.len()
+    while i > 0
+      invariant i <= self.locals.len()
+    {
+      i = i - 1
+      if str_eq(self.locals.get(i).name, name) && i <= 9223372036854775807 {
+        return i as i64
+      }
+    }
+    return -1
+  }
+
+  fn ident_is_pointer(&self, expr_id: i32) -> bool {
+    let e = self.mod.exprs.get(expr_id as usize)
+    if e.kind != ExprKind.Ident {
+      return false
+    }
+    let idx = self.lookup_local(e.text)
+    return idx >= 0 && self.locals.get(idx as usize).is_pointer
+  }
+
+  fn expr_is_lvalue(&self, expr_id: i32) -> bool {
+    let e = self.mod.exprs.get(expr_id as usize)
+    match e.kind {
+      Ident         => { return self.lookup_local(e.text) >= 0 || mod_find_top_const(self.mod, e.text) >= 0 }
+      StructLiteral => { return true }
+      FieldAccess   => { return self.expr_is_lvalue(e.left) }
+      _             => { return false }
+    }
+    return false
+  }
+
+  fn lvalue_root_local(&self, expr_id: i32) -> i64 {
+    var cur = expr_id
+    while self.mod.exprs.get(cur as usize).kind == ExprKind.FieldAccess {
+      cur = self.mod.exprs.get(cur as usize).left
+    }
+    let e = self.mod.exprs.get(cur as usize)
+    if e.kind != ExprKind.Ident {
+      return -1
+    }
+    return self.lookup_local(e.text)
+  }
+
+  // ---- Type inference for C emission ----
+
+  fn infer_method_call_return(&self, call_id: i32) -> TypeRef {
+    let call = self.mod.exprs.get(call_id as usize)
+    let callee = self.mod.exprs.get(call.left as usize)
+    let recv_id = callee.left
+    let recv = self.mod.exprs.get(recv_id as usize)
+    let method_name = callee.text
+
+    if recv.kind == ExprKind.Ident {
+      let sym = self.lookup_local(recv.text)
+      if sym < 0 {
+        let bsig = builtin_op_sig(recv.text, method_name)
+        if bsig.found {
+          if bsig.ret.kind == TypeKind.Struct &&
+             str_eq(bsig.ret.name, "Slice<u8,Static>") &&
+             mod_get_slice_u8_type(self.mod).len() > 0 {
+            return type_named(mod_get_slice_u8_type(self.mod))
+          }
+          return bsig.ret
+        }
+        if str_eq(recv.text, "C") {
+          if str_eq(method_name, "malloc") || str_eq(method_name, "aligned_alloc") || str_eq(method_name, "realloc") {
+            return type_named("RawPtr")
+          }
+          if str_eq(method_name, "free") {
+            return type_prim(TypeKind.Void)
+          }
+        }
+        let eid = mod_find_top_effect(self.mod, recv.text)
+        if eid >= 0 {
+          let op_id = mod_effect_lookup_op(self.mod, eid, method_name)
+          if op_id >= 0 {
+            return self.mod.functions.get(op_id as usize).return_type
+          }
+          return type_prim(TypeKind.U64)
+        }
+        let tid = mod_find_top_type(self.mod, recv.text)
+        if tid >= 0 {
+          let mid = mod_type_lookup_method(self.mod, tid, method_name)
+          if mid >= 0 {
+            let m = self.mod.functions.get(mid as usize)
+            if !m.has_self {
+              return m.return_type
+            }
+          }
+        }
+      }
+    }
+
+    let rt = self.infer_type(recv_id)
+    if rt.kind != TypeKind.Struct && str_eq(method_name, "eq") && type_is_primitive_eq(rt) {
+      return type_prim(TypeKind.Bool)
+    }
+    if rt.kind == TypeKind.Struct {
+      let tid = mod_find_top_type(self.mod, rt.name)
+      if tid >= 0 {
+        let mid = mod_type_lookup_method(self.mod, tid, method_name)
+        if mid >= 0 {
+          let m = self.mod.functions.get(mid as usize)
+          if m.has_self {
+            return m.return_type
+          }
+        }
+      }
+    }
+    return type_prim(TypeKind.U64)
+  }
+
+  fn infer_type(&self, expr_id: i32) -> TypeRef {
+    let e = self.mod.exprs.get(expr_id as usize)
+    match e.kind {
+      Integer => { return type_prim(TypeKind.I32) }
+      Bool    => { return type_prim(TypeKind.Bool) }
+      String  => {
+        if mod_get_slice_u8_type(self.mod).len() > 0 {
+          return type_named(mod_get_slice_u8_type(self.mod))
+        }
+        return type_prim(TypeKind.CChar)
+      }
+      Ident   => {
+        let idx = self.lookup_local(e.text)
+        if idx >= 0 {
+          return self.locals.get(idx as usize).ty
+        }
+        let cid = mod_find_top_const(self.mod, e.text)
+        if cid >= 0 {
+          return self.mod.consts.get(cid as usize).ty
+        }
+        return type_prim(TypeKind.U64)
+      }
+      StructLiteral   => { return type_named(e.text) }
+      EnumConstructor => { return type_named(e.text) }
+      FieldAccess     => {
+        let obj = self.mod.exprs.get(e.left as usize)
+        if obj.kind == ExprKind.Ident && self.lookup_local(obj.text) < 0 {
+          let etid = mod_find_top_enum(self.mod, obj.text)
+          if etid >= 0 {
+            return type_named(self.mod.types.get(etid as usize).name)
+          }
+        }
+        let ot = self.infer_type(e.left)
+        if ot.kind == TypeKind.Struct {
+          let stid = mod_find_top_struct(self.mod, ot.name)
+          if stid >= 0 {
+            let body = self.mod.variants.get(self.mod.types.get(stid as usize).variants_start)
+            let fdi = mod_variant_find_field(self.mod, body, e.text)
+            if fdi >= 0 {
+              return self.mod.field_decls.get(fdi as usize).ty
+            }
+          }
+        }
+        return type_prim(TypeKind.U64)
+      }
+      Call => {
+        if e.is_bitcast {
+          return e.bitcast_to
+        }
+        if e.is_forget {
+          return type_prim(TypeKind.Void)
+        }
+        let callee = self.mod.exprs.get(e.left as usize)
+        if callee.kind == ExprKind.Ident {
+          let fid = mod_find_top_function(self.mod, callee.text)
+          if fid >= 0 {
+            return self.mod.functions.get(fid as usize).return_type
+          }
+          return type_prim(TypeKind.U64)
+        }
+        if callee.kind == ExprKind.FieldAccess {
+          return self.infer_method_call_return(expr_id)
+        }
+        return type_prim(TypeKind.U64)
+      }
+      Binary => {
+        let op = e.text
+        if str_eq(op, "==") || str_eq(op, "!=") || str_eq(op, "<") || str_eq(op, "<=") ||
+           str_eq(op, ">") || str_eq(op, ">=") || str_eq(op, "&&") || str_eq(op, "||") {
+          return type_prim(TypeKind.Bool)
+        }
+        if e.has_op_type {
+          return e.op_type
+        }
+        return self.infer_type(e.left)
+      }
+      Unary => {
+        if str_eq(e.text, "!") {
+          return type_prim(TypeKind.Bool)
+        }
+        if e.has_op_type {
+          return e.op_type
+        }
+        return self.infer_type(e.left)
+      }
+      Cast => { return e.cast_type }
+      Old  => { return self.infer_type(e.left) }
+    }
+    return type_prim(TypeKind.U64)
+  }
+
+  // ---- Bitcast and shift helper collection ----
+
+  fn find_bitcast(&self, from_c: Slice<u8, Static>, to_c: Slice<u8, Static>) -> i64 {
+    var i: usize = 0
+    while i < self.bitcasts.len() {
+      let b = self.bitcasts.get(i)
+      if str_eq(b.from_c, from_c) && str_eq(b.to_c, to_c) {
+        return i as i64
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  fn add_bitcast(&!self, from_c: Slice<u8, Static>, to_c: Slice<u8, Static>) {
+    if self.find_bitcast(from_c, to_c) >= 0 {
+      return
+    }
+    assert(self.bitcasts.push(BitcastPair { from_c: from_c, to_c: to_c }))
+  }
+
+  fn add_shift(&!self, is_right: bool, kind: TypeKind) {
+    var i: usize = 0
+    while i < self.shifts.len() {
+      let sh = self.shifts.get(i)
+      if sh.is_right == is_right && sh.kind == kind {
+        return
+      }
+      i = i + 1
+    }
+    assert(self.shifts.push(ShiftHelper { is_right: is_right, kind: kind }))
+  }
+
+  fn collect_helpers_expr(&!self, expr_id: i32) uses Process {
+    if expr_id < 0 {
+      return
+    }
+    let e = self.mod.exprs.get(expr_id as usize)
+    match e.kind {
+      Unary => { self.collect_helpers_expr(e.left) }
+      Cast  => { self.collect_helpers_expr(e.left) }
+      Old   => { self.collect_helpers_expr(e.left) }
+      Binary => {
+        if e.has_op_type && (str_eq(e.text, "<<") || str_eq(e.text, ">>")) {
+          self.add_shift(str_eq(e.text, ">>"), e.op_type.kind)
+        }
+        self.collect_helpers_expr(e.left)
+        self.collect_helpers_expr(e.right)
+      }
+      Call => {
+        if e.is_bitcast {
+          self.add_bitcast(type_c_name(e.bitcast_from), type_c_name(e.bitcast_to))
+        }
+        self.collect_helpers_expr(e.left)
+        var i: usize = 0
+        while i < e.args_len {
+          self.collect_helpers_expr(self.mod.ids.get(e.args_start + i))
+          i = i + 1
+        }
+      }
+      StructLiteral => {
+        var i: usize = 0
+        while i < e.fields_len {
+          self.collect_helpers_expr(self.mod.field_inits.get(e.fields_start + i).value)
+          i = i + 1
+        }
+      }
+      EnumConstructor => {
+        var i: usize = 0
+        while i < e.fields_len {
+          self.collect_helpers_expr(self.mod.field_inits.get(e.fields_start + i).value)
+          i = i + 1
+        }
+      }
+      FieldAccess => { self.collect_helpers_expr(e.left) }
+      _           => {}
+    }
+  }
+
+  fn collect_helpers_stmts(&!self, start: usize, len: usize) uses Process {
+    var i: usize = 0
+    while i < len {
+      let s = self.mod.stmts.get(self.mod.ids.get(start + i) as usize)
+      match s.kind {
+        Let      => { self.collect_helpers_expr(s.expr) }
+        Var      => { self.collect_helpers_expr(s.expr) }
+        Assign   => {
+          self.collect_helpers_expr(s.expr)
+          self.collect_helpers_expr(s.rhs)
+        }
+        If => {
+          self.collect_helpers_expr(s.expr)
+          self.collect_helpers_stmts(s.body_start, s.body_len)
+          if s.has_else {
+            self.collect_helpers_stmts(s.else_start, s.else_len)
+          }
+        }
+        While => {
+          self.collect_helpers_expr(s.expr)
+          self.collect_helpers_stmts(s.body_start, s.body_len)
+        }
+        Match => {
+          self.collect_helpers_expr(s.expr)
+          var j: usize = 0
+          while j < s.arms_len {
+            let arm = self.mod.match_arms.get(s.arms_start + j)
+            self.collect_helpers_stmts(arm.body_start, arm.body_len)
+            j = j + 1
+          }
+        }
+        With     => { self.collect_helpers_stmts(s.body_start, s.body_len) }
+        Return   => { self.collect_helpers_expr(s.expr) }
+        ExprStmt => { self.collect_helpers_expr(s.expr) }
+        _        => {}
+      }
+      i = i + 1
+    }
+  }
+
+  fn emit_shift_helper(&!self, sh: ShiftHelper) uses Process {
+    let ty = type_c_name(type_prim(sh.kind))
+    let uty = type_unsigned_c_name(sh.kind)
+    let suffix = type_helper_suffix(sh.kind)
+    if !sh.is_right {
+      self.emit_str(str_concat5("static ", ty, " hermit_shl_", suffix, str_concat3("(", ty, " lhs, uint64_t rhs)\n{\n")))
+      self.emit_str(str_concat3("\tif (rhs >= sizeof(", ty, ") * 8) {\n\t\treturn 0;\n\t}\n"))
+      self.emit_str(str_concat5("\treturn (", ty, ")((uint64_t)(", uty, ")lhs << rhs);\n}\n\n"))
+      return
+    }
+    self.emit_str(str_concat5("static ", ty, " hermit_shr_", suffix, str_concat3("(", ty, " lhs, uint64_t rhs)\n{\n")))
+    if !type_is_signed_int(sh.kind) {
+      self.emit_str(str_concat3("\tif (rhs >= sizeof(", ty, ") * 8) {\n\t\treturn 0;\n\t}\n"))
+      self.emit_str(str_concat3("\treturn (", ty, ")((uint64_t)lhs >> rhs);\n}\n\n"))
+      return
+    }
+    self.emit_str(str_concat3("\tif (rhs >= sizeof(", ty, ") * 8) {\n"))
+    self.emit_str(str_concat5("\t\treturn lhs < 0 ? (", ty, ")-1 : (", ty, ")0;\n\t}\n"))
+    self.emit_str("\tif (lhs < 0) {\n")
+    self.emit_str(str_concat5("\t\t", uty, " u = (", uty, str_concat3(")(~(", uty, ")lhs);\n")))
+    self.emit_str(str_concat5("\t\treturn (", ty, ")(~(", uty, ")((uint64_t)u >> rhs));\n\t}\n"))
+    self.emit_str(str_concat5("\treturn (", ty, ")((uint64_t)(", uty, ")lhs >> rhs);\n}\n\n"))
+  }
+
+  // ---- Handler parameters & arguments ----
+
+  fn emit_handler_params(&!self, fn_id: i32, first: bool) -> bool {
+    let f = self.mod.functions.get(fn_id as usize)
+    var is_first = first
+    var i: usize = 0
+    while i < f.effects_len {
+      let ename = self.mod.effects.get(f.effects_start + i).name
+      if effect_is_builtin(ename) {
+        i = i + 1
+        continue
+      }
+      if !is_first {
+        self.emit_str(", ")
+      }
+      self.emit_str(str_concat5("const ", ename, "__handler *", ename, "__h"))
+      is_first = false
+      i = i + 1
+    }
+    return is_first
+  }
+
+  fn emit_handler_args(&!self, fn_id: i32, first: bool) -> bool {
+    let f = self.mod.functions.get(fn_id as usize)
+    var is_first = first
+    var i: usize = 0
+    while i < f.effects_len {
+      let ename = self.mod.effects.get(f.effects_start + i).name
+      if effect_is_builtin(ename) {
+        i = i + 1
+        continue
+      }
+      if !is_first {
+        self.emit_str(", ")
+      }
+      self.emit_str(str_concat(ename, "__h"))
+      is_first = false
+      i = i + 1
+    }
+    return is_first
+  }
+
+  fn emit_param_decl(&!self, p: Param) uses Process {
+    if p.is_borrow {
+      if !p.is_mut {
+        self.emit_str("const ")
+      }
+      self.emit_str(str_concat3(type_c_name(p.ty), " *", p.name))
+    } else {
+      self.emit_str(str_concat3(type_c_name(p.ty), " ", p.name))
+    }
+  }
+
+  fn emit_function_signature(&!self, fn_id: i32) uses Process {
+    let f = self.mod.functions.get(fn_id as usize)
+    let is_method = f.self_type.len() > 0
+    if str_eq(f.name, "main") && !is_method {
+      self.emit_str("int main(int argc, char **argv)")
+      return
+    }
+    var first = true
+    if is_method {
+      self.emit_str(str_concat5(type_c_name(f.return_type), " ", f.self_type, "__", str_concat(f.name, "(")))
+      if f.has_self {
+        if !f.self_mut {
+          self.emit_str("const ")
+        }
+        self.emit_str(str_concat(f.self_type, " *self"))
+        first = false
+      }
+    } else {
+      self.emit_str(str_concat4(type_c_name(f.return_type), " hm_", f.name, "("))
+    }
+    first = self.emit_handler_params(fn_id, first)
+    var i: usize = 0
+    while i < f.params_len {
+      let p = self.mod.params.get(f.params_start + i)
+      if !first {
+        self.emit_str(", ")
+      }
+      self.emit_param_decl(p)
+      first = false
+      i = i + 1
+    }
+    if first {
+      self.emit_str("void")
+    }
+    self.emit_byte(')')
+  }
+
+  // ---- Expressions ----
+
+  fn emit_borrow_arg(&!self, expr_id: i32, param_type: TypeRef) uses Process {
+    if self.ident_is_pointer(expr_id) {
+      let e = self.mod.exprs.get(expr_id as usize)
+      let idx = self.lookup_local(e.text)
+      self.emit_str(self.locals.get(idx as usize).c_name)
+    } else if self.expr_is_lvalue(expr_id) {
+      self.emit_byte('&')
+      self.emit_expression(expr_id)
+    } else {
+      self.emit_str(str_concat3("&((", type_c_name(param_type), "[]){"))
+      self.emit_expression(expr_id)
+      self.emit_str("})[0]")
+    }
+  }
+
+  fn emit_call_arg(&!self, arg_id: i32, fn_id: i32, idx: usize) uses Process {
+    if fn_id >= 0 {
+      let f = self.mod.functions.get(fn_id as usize)
+      if idx < f.params_len {
+        let p = self.mod.params.get(f.params_start + idx)
+        if p.is_borrow {
+          self.emit_borrow_arg(arg_id, p.ty)
+          return
+        }
+      }
+    }
+    self.emit_expression(arg_id)
+  }
+
+  fn emit_method_call(&!self, expr_id: i32) uses Process {
+    let expr = self.mod.exprs.get(expr_id as usize)
+    let callee = self.mod.exprs.get(expr.left as usize)
+    let recv_id = callee.left
+    let recv = self.mod.exprs.get(recv_id as usize)
+    let method_name = callee.text
+
+    if recv.kind == ExprKind.Ident {
+      let sym = self.lookup_local(recv.text)
+      if sym < 0 {
+        let bsig = builtin_op_sig(recv.text, method_name)
+        if bsig.found {
+          if str_eq(recv.text, "Process") && str_eq(method_name, "run") {
+            self.emit_str("hc_process_run_slice(")
+          } else {
+            var prefix: Slice<u8, Static> = "process"
+            if str_eq(recv.text, "Fs") {
+              prefix = "fs"
+            }
+            self.emit_str(str_concat5("hc_", prefix, "_", method_name, "("))
+          }
+          var i: usize = 0
+          while i < expr.args_len {
+            if i > 0 {
+              self.emit_str(", ")
+            }
+            self.emit_expression(self.mod.ids.get(expr.args_start + i))
+            i = i + 1
+          }
+          self.emit_byte(')')
+          return
+        }
+        if str_eq(recv.text, "C") {
+          if str_eq(method_name, "malloc") {
+            self.emit_str("malloc(")
+            self.emit_expression(self.mod.ids.get(expr.args_start))
+            self.emit_byte(')')
+            return
+          }
+          if str_eq(method_name, "aligned_alloc") {
+            self.emit_str("aligned_alloc(")
+            self.emit_expression(self.mod.ids.get(expr.args_start))
+            self.emit_str(", ")
+            self.emit_expression(self.mod.ids.get(expr.args_start + 1))
+            self.emit_byte(')')
+            return
+          }
+          if str_eq(method_name, "realloc") {
+            self.emit_str("realloc(")
+            self.emit_expression(self.mod.ids.get(expr.args_start))
+            self.emit_str(", ")
+            self.emit_expression(self.mod.ids.get(expr.args_start + 1))
+            self.emit_byte(')')
+            return
+          }
+          if str_eq(method_name, "free") {
+            self.emit_str("free(")
+            self.emit_expression(self.mod.ids.get(expr.args_start))
+            self.emit_byte(')')
+            return
+          }
+          fatal(str_concat("unknown C operation: ", method_name))
+        }
+        let eid = mod_find_top_effect(self.mod, recv.text)
+        if eid >= 0 {
+          let e = self.mod.effect_decls.get(eid as usize)
+          let op_id = mod_effect_lookup_op(self.mod, eid, method_name)
+          self.emit_str(str_concat5(e.name, "__h->", method_name, "(", str_concat(e.name, "__h->__hc_self")))
+          var i: usize = 0
+          while i < expr.args_len {
+            self.emit_str(", ")
+            self.emit_call_arg(self.mod.ids.get(expr.args_start + i), op_id, i)
+            i = i + 1
+          }
+          self.emit_byte(')')
+          return
+        }
+        let tid = mod_find_top_type(self.mod, recv.text)
+        if tid >= 0 {
+          let mid = mod_type_lookup_method(self.mod, tid, method_name)
+          if mid >= 0 && !self.mod.functions.get(mid as usize).has_self {
+            let tname = self.mod.types.get(tid as usize).name
+            self.emit_str(str_concat4(tname, "__", method_name, "("))
+            var first = self.emit_handler_args(mid, true)
+            var i: usize = 0
+            while i < expr.args_len {
+              if !first {
+                self.emit_str(", ")
+              }
+              self.emit_call_arg(self.mod.ids.get(expr.args_start + i), mid, i)
+              first = false
+              i = i + 1
+            }
+            self.emit_byte(')')
+            return
+          }
+        }
+      }
+    }
+
+    let rt = self.infer_type(recv_id)
+    if rt.kind != TypeKind.Struct && str_eq(method_name, "eq") && type_is_primitive_eq(rt) {
+      self.emit_str("((")
+      self.emit_expression(recv_id)
+      self.emit_str(") == (")
+      self.emit_expression(self.mod.ids.get(expr.args_start))
+      self.emit_str("))")
+      return
+    }
+    if rt.kind != TypeKind.Struct {
+      fatal(str_concat("method call receiver has no resolved type: .", method_name))
+    }
+    let tid = mod_find_top_type(self.mod, rt.name)
+    if tid < 0 {
+      fatal(str_concat("unknown type for method call: ", rt.name))
+    }
+    let t = self.mod.types.get(tid as usize)
+    let mid = mod_type_lookup_method(self.mod, tid, method_name)
+    if mid < 0 || !self.mod.functions.get(mid as usize).has_self {
+      fatal(str_concat4("unknown instance method ", method_name, " on ", t.name))
+    }
+    let m = self.mod.functions.get(mid as usize)
+    if m.self_mut {
+      let ri = self.lvalue_root_local(recv_id)
+      if ri < 0 {
+        fatal(str_concat5("cannot call mutating method '", t.name, ".", method_name, "' on a non-lvalue receiver"))
+      }
+      let root = self.locals.get(ri as usize)
+      match root.kind {
+        Let => {
+          fatal(str_concat5("cannot call mutating method '", t.name, ".", method_name, str_concat3("' on let binding '", root.name, "'")))
+        }
+        Param => {
+          fatal(str_concat5("cannot call mutating method '", t.name, ".", method_name, str_concat3("' on value parameter '", root.name, "'")))
+        }
+        BorrowImmut => {
+          fatal(str_concat5("cannot call mutating method '", t.name, ".", method_name, str_concat3("' through immutable borrow '", root.name, "'")))
+        }
+        SelfImmut => {
+          fatal(str_concat5("cannot call mutating method '", t.name, ".", method_name, "' through immutable '&self' receiver"))
+        }
+        _ => {}
+      }
+    }
+
+    self.emit_str(str_concat4(t.name, "__", method_name, "("))
+    self.emit_borrow_arg(recv_id, rt)
+    let _f = self.emit_handler_args(mid, false)
+    var i: usize = 0
+    while i < expr.args_len {
+      self.emit_str(", ")
+      self.emit_call_arg(self.mod.ids.get(expr.args_start + i), mid, i)
+      i = i + 1
+    }
+    self.emit_byte(')')
+  }
+
+  fn emit_expression(&!self, expr_id: i32) uses Process {
+    let e = self.mod.exprs.get(expr_id as usize)
+    match e.kind {
+      Ident => {
+        let name = e.text
+        let idx = self.lookup_local(name)
+        if idx >= 0 {
+          let sym = self.locals.get(idx as usize)
+          if sym.is_pointer {
+            self.emit_str(str_concat3("(*", sym.c_name, ")"))
+          } else {
+            self.emit_str(sym.c_name)
+          }
+          return
+        }
+        let cid = mod_find_top_const(self.mod, name)
+        if cid >= 0 {
+          self.emit_str(str_concat("hc_const__", self.mod.consts.get(cid as usize).name))
+          return
+        }
+        if str_eq(name, "print") {
+          self.emit_str("hermit_print")
+          return
+        }
+        if str_eq(name, "eprint") {
+          self.emit_str("hermit_eprint")
+          return
+        }
+        if str_eq(name, "assert") {
+          self.emit_str("hermit_assert")
+          return
+        }
+        if !str_eq(name, "main") && mod_find_top_function(self.mod, name) >= 0 {
+          self.emit_str(str_concat("hm_", name))
+          return
+        }
+        self.emit_str(name)
+      }
+      String => {
+        self.emit_str(str_concat3("(", mod_get_slice_u8_type(self.mod), "){ .ptr = (void *)\""))
+        var i: usize = 0
+        while i < e.text.len() {
+          let ch = e.text.get(i)
+          if ch == '\n' {
+            self.emit_str("\\n")
+          } else if ch == '\t' {
+            self.emit_str("\\t")
+          } else if ch == '\r' {
+            self.emit_str("\\r")
+          } else if ch == '\\' {
+            self.emit_str("\\\\")
+          } else if ch == '"' {
+            self.emit_str("\\\"")
+          } else {
+            self.emit_byte(ch)
+          }
+          i = i + 1
+        }
+        self.emit_str(str_concat3("\", .len = ", text_from_u64(e.text.len() as u64), "ULL }"))
+      }
+      Integer => {
+        self.emit_str(text_from_u64(e.int_value))
+        if e.int_value > 9223372036854775807 {
+          self.emit_str("ULL")
+        }
+      }
+      Bool => {
+        if e.bool_value {
+          self.emit_byte('1')
+        } else {
+          self.emit_byte('0')
+        }
+      }
+      Unary => {
+        if str_eq(e.text, "~") && e.has_op_type {
+          let ty = type_c_name(e.op_type)
+          self.emit_str(str_concat5("((", ty, ")(~(", ty, ")("))
+          self.emit_expression(e.left)
+          self.emit_str(")))")
+          return
+        }
+        self.emit_str(str_concat("(", e.text))
+        self.emit_expression(e.left)
+        self.emit_byte(')')
+      }
+      Cast => {
+        self.emit_str(str_concat3("((", type_c_name(e.cast_type), ")"))
+        self.emit_expression(e.left)
+        self.emit_byte(')')
+      }
+      Binary => {
+        let op = e.text
+        if str_eq(op, "==") || str_eq(op, "!=") {
+          let lt = self.infer_type(e.left)
+          if lt.kind == TypeKind.Struct {
+            let td_id = mod_find_top_type(self.mod, lt.name)
+            if td_id >= 0 {
+              let td_name = self.mod.types.get(td_id as usize).name
+              let is_ne = str_eq(op, "!=")
+              if is_ne {
+                self.emit_str("(!")
+              }
+              self.emit_str(str_concat(td_name, "__eq("))
+              self.emit_borrow_arg(e.left, lt)
+              self.emit_str(", ")
+              self.emit_borrow_arg(e.right, lt)
+              self.emit_byte(')')
+              if is_ne {
+                self.emit_byte(')')
+              }
+              return
+            }
+          }
+        }
+        if (str_eq(op, "&") || str_eq(op, "|") || str_eq(op, "^")) && e.has_op_type {
+          let ty = type_c_name(e.op_type)
+          self.emit_str(str_concat5("((", ty, ")((", ty, ")("))
+          self.emit_expression(e.left)
+          self.emit_str(str_concat5(") ", op, " (", ty, ")("))
+          self.emit_expression(e.right)
+          self.emit_str(")))")
+          return
+        }
+        if (str_eq(op, "<<") || str_eq(op, ">>")) && e.has_op_type {
+          var sname: Slice<u8, Static> = "shl"
+          if str_eq(op, ">>") {
+            sname = "shr"
+          }
+          let suffix = type_helper_suffix(e.op_type.kind)
+          self.emit_str(str_concat5("hermit_", sname, "_", suffix, "(("))
+          self.emit_expression(e.left)
+          self.emit_str("), (uint64_t)(")
+          self.emit_expression(e.right)
+          self.emit_str("))")
+          return
+        }
+        self.emit_byte('(')
+        self.emit_expression(e.left)
+        self.emit_str(str_concat3(" ", op, " "))
+        self.emit_expression(e.right)
+        self.emit_byte(')')
+      }
+      Call => {
+        if e.is_bitcast {
+          let id = self.find_bitcast(type_c_name(e.bitcast_from), type_c_name(e.bitcast_to))
+          if id < 0 {
+            fatal("internal error: missing bitcast helper")
+          }
+          self.emit_str(str_concat3("hermit_bitcast_", text_from_int(id), "("))
+          self.emit_expression(self.mod.ids.get(e.args_start))
+          self.emit_byte(')')
+          return
+        }
+        if e.is_forget {
+          self.emit_str("((void)(")
+          self.emit_expression(self.mod.ids.get(e.args_start))
+          self.emit_str("))")
+          return
+        }
+        let callee = self.mod.exprs.get(e.left as usize)
+        if callee.kind == ExprKind.FieldAccess {
+          self.emit_method_call(expr_id)
+          return
+        }
+        self.emit_expression(e.left)
+        self.emit_byte('(')
+        var first = true
+        var fid: i32 = -1
+        if callee.kind == ExprKind.Ident && self.lookup_local(callee.text) < 0 {
+          fid = mod_find_top_function(self.mod, callee.text)
+          if fid >= 0 {
+            first = self.emit_handler_args(fid, first)
+          }
+        }
+        var i: usize = 0
+        while i < e.args_len {
+          if !first {
+            self.emit_str(", ")
+          }
+          self.emit_call_arg(self.mod.ids.get(e.args_start + i), fid, i)
+          first = false
+          i = i + 1
+        }
+        self.emit_byte(')')
+      }
+      StructLiteral => {
+        if e.fields_len == 0 {
+          self.emit_str(str_concat3("((", e.text, "){0})"))
+          return
+        }
+        self.emit_str(str_concat3("((", e.text, "){"))
+        var i: usize = 0
+        while i < e.fields_len {
+          let fi = self.mod.field_inits.get(e.fields_start + i)
+          self.emit_str(str_concat3(".", fi.name, " = "))
+          self.emit_expression(fi.value)
+          if i + 1 < e.fields_len {
+            self.emit_str(", ")
+          }
+          i = i + 1
+        }
+        self.emit_str("})")
+      }
+      EnumConstructor => {
+        let ename = e.text
+        let vname = e.second
+        if self.lookup_local(ename) >= 0 {
+          fatal(str_concat3("local '", ename, "' shadows enum type"))
+        }
+        let etid = mod_find_top_enum(self.mod, ename)
+        if etid < 0 {
+          fatal(str_concat3("unknown enum '", ename, "' in constructor"))
+        }
+        let idx = mod_type_variant_index(self.mod, etid, vname)
+        if idx < 0 {
+          fatal(str_concat5("unknown variant '", vname, "' in enum '", ename, "'"))
+        }
+        self.emit_str(str_concat5("((", ename, "){.tag = ", ename, str_concat("__", vname)))
+        if e.fields_len > 0 {
+          self.emit_str(str_concat3(", .payload.", vname, " = {"))
+          var i: usize = 0
+          while i < e.fields_len {
+            let fi = self.mod.field_inits.get(e.fields_start + i)
+            self.emit_str(str_concat3(".", fi.name, " = "))
+            self.emit_expression(fi.value)
+            if i + 1 < e.fields_len {
+              self.emit_str(", ")
+            }
+            i = i + 1
+          }
+          self.emit_byte('}')
+        }
+        self.emit_str("})")
+      }
+      FieldAccess => {
+        let obj = self.mod.exprs.get(e.left as usize)
+        if obj.kind == ExprKind.Ident {
+          let etid = mod_find_top_enum(self.mod, obj.text)
+          if etid >= 0 && self.lookup_local(obj.text) >= 0 {
+            fatal(str_concat3("local '", obj.text, "' shadows enum type"))
+          }
+          if etid >= 0 {
+            let et = self.mod.types.get(etid as usize)
+            let idx = mod_type_variant_index(self.mod, etid, e.text)
+            if idx < 0 {
+              fatal(str_concat5("unknown variant '", e.text, "' in enum '", et.name, "'"))
+            }
+            if self.mod.variants.get(et.variants_start + (idx as usize)).has_payload {
+              fatal(str_concat5("variant '", e.text, "' of enum '", et.name, "' requires payload fields"))
+            }
+            self.emit_str(str_concat5("((", et.name, "){.tag = ", et.name, str_concat3("__", e.text, "})")))
+            return
+          }
+        }
+        if self.ident_is_pointer(e.left) {
+          let idx = self.lookup_local(obj.text)
+          self.emit_str(str_concat3(self.locals.get(idx as usize).c_name, "->", e.text))
+          return
+        }
+        self.emit_expression(e.left)
+        self.emit_byte('.')
+        self.emit_str(e.text)
+      }
+      Old => {
+        self.emit_expression(e.left)
+      }
+    }
+  }
+
+  // ---- Statements ----
+
+  fn emit_struct_match(&!self, s: Stmt, stid: i32, indent: i32) uses Process {
+    let t = self.mod.types.get(stid as usize)
+    let arm = self.mod.match_arms.get(s.arms_start)
+    let v = self.mod.variants.get(t.variants_start)
+
+    if s.arms_len != 1 || !str_eq(arm.variant_name, t.name) {
+      fatal(str_concat5("match on struct '", t.name, "' takes exactly one arm, with pattern '", t.name, " { ... }'"))
+    }
+    if !arm.has_bindings {
+      fatal(str_concat3("struct pattern '", t.name, "' needs braces: write '{ .. }' to ignore or '{ field, ... }' to bind"))
+    }
+    if arm.bindings_len == 0 && !arm.has_rest && v.fields_len > 0 {
+      fatal(str_concat3("empty pattern braces for struct '", t.name, "': use '{ .. }' to ignore all fields or list bindings"))
+    }
+    if !arm.has_rest {
+      var j: usize = 0
+      while j < v.fields_len {
+        let fname = self.mod.field_decls.get(v.fields_start + j).name
+        var bound = false
+        var k: usize = 0
+        while k < arm.bindings_len {
+          if str_eq(self.mod.field_bindings.get(arm.bindings_start + k).field_name, fname) {
+            bound = true
+            break
+          }
+          k = k + 1
+        }
+        if !bound {
+          fatal(str_concat5("missing field '", fname, "' of struct '", t.name, "' in pattern: bind it or add '..'"))
+        }
+        j = j + 1
+      }
+    }
+
+    let is_ptr = self.ident_is_pointer(s.expr)
+    var deref: Slice<u8, Static> = "."
+    if is_ptr {
+      deref = "->"
+    }
+    self.emit_str("{\n")
+    self.emit_indent(indent + 1)
+    if is_ptr {
+      let se = self.mod.exprs.get(s.expr as usize)
+      let sym = self.locals.get(self.lookup_local(se.text) as usize)
+      self.emit_str(str_concat5("const ", t.name, " *__hc_match = ", sym.c_name, ";\n"))
+    } else {
+      self.emit_str(str_concat(t.name, " __hc_match = "))
+      self.emit_expression(s.expr)
+      self.emit_str(";\n")
+    }
+
+    let saved = self.locals.len()
+    var j: usize = 0
+    while j < arm.bindings_len {
+      let b = self.mod.field_bindings.get(arm.bindings_start + j)
+      let fdi = mod_variant_find_field(self.mod, v, b.field_name)
+      if fdi < 0 {
+        fatal(str_concat5("unknown field '", b.field_name, "' in struct '", t.name, "'"))
+      }
+      let fty = self.mod.field_decls.get(fdi as usize).ty
+      let cname = str_concat3(b.binding_name, "__l", text_from_int(self.next_local() as i64))
+      self.emit_indent(indent + 1)
+      self.emit_str(str_concat5("__auto_type ", cname, " = __hc_match", deref, str_concat(b.field_name, ";\n")))
+      self.push_local(b.binding_name, cname, fty, false, BindingKind.Let)
+      j = j + 1
+    }
+
+    self.emit_stmt_list(arm.body_start, arm.body_len, indent + 1)
+    self.pop_locals_to(saved)
+    self.emit_indent(indent)
+    self.emit_str("}\n")
+  }
+
+  fn emit_stmt_list(&!self, start: usize, len: usize, indent: i32) uses Process {
+    var i: usize = 0
+    while i < len {
+      self.emit_statement(self.mod.ids.get(start + i), indent)
+      i = i + 1
+    }
+  }
+
+  fn emit_statement(&!self, sid: i32, indent: i32) uses Process {
+    let s = self.mod.stmts.get(sid as usize)
+    self.emit_indent(indent)
+
+    match s.kind {
+      Let => {
+        var ty = s.binding_type
+        if !s.has_type {
+          ty = self.infer_type(s.expr)
+        }
+        let cname = str_concat3(s.name, "__l", text_from_int(self.next_local() as i64))
+        if s.has_type {
+          self.emit_str(str_concat4(type_c_name(ty), " ", cname, " = "))
+        } else {
+          self.emit_str(str_concat3("__auto_type ", cname, " = "))
+        }
+        self.emit_expression(s.expr)
+        self.emit_str(";\n")
+        self.push_local(s.name, cname, ty, false, BindingKind.Let)
+      }
+      Var => {
+        var ty = s.binding_type
+        if !s.has_type {
+          ty = self.infer_type(s.expr)
+        }
+        let cname = str_concat3(s.name, "__l", text_from_int(self.next_local() as i64))
+        if s.has_type {
+          self.emit_str(str_concat4(type_c_name(ty), " ", cname, " = "))
+        } else {
+          self.emit_str(str_concat3("__auto_type ", cname, " = "))
+        }
+        self.emit_expression(s.expr)
+        self.emit_str(";\n")
+        self.push_local(s.name, cname, ty, false, BindingKind.Var)
+      }
+      Assign => {
+        var root_id = s.expr
+        while self.mod.exprs.get(root_id as usize).kind == ExprKind.FieldAccess {
+          root_id = self.mod.exprs.get(root_id as usize).left
+        }
+        let root_e = self.mod.exprs.get(root_id as usize)
+        if root_e.kind != ExprKind.Ident {
+          fatal_line(mod_get_path(self.mod), s.line, "left-hand side is not an lvalue")
+        }
+        let ri = self.lookup_local(root_e.text)
+        if ri < 0 {
+          fatal_line(mod_get_path(self.mod), s.line, "left-hand side is not an lvalue")
+        }
+        let sym = self.locals.get(ri as usize)
+        let root_is_bare = s.expr == root_id
+        match sym.kind {
+          Let         => { fatal_line(mod_get_path(self.mod), s.line, str_concat3("cannot assign to let binding '", sym.name, "'")) }
+          Param       => { fatal_line(mod_get_path(self.mod), s.line, str_concat3("cannot assign to value parameter '", sym.name, "'")) }
+          BorrowImmut => { fatal_line(mod_get_path(self.mod), s.line, str_concat3("cannot assign through immutable borrow '", sym.name, "'")) }
+          SelfImmut   => { fatal_line(mod_get_path(self.mod), s.line, "cannot assign through immutable '&self' receiver") }
+          SelfMut     => {
+            if root_is_bare {
+              fatal_line(mod_get_path(self.mod), s.line, "cannot assign to receiver 'self'; assign to a field instead")
+            }
+          }
+          BorrowMut   => {}
+          Var         => {}
+        }
+        self.emit_expression(s.expr)
+        self.emit_str(" = ")
+        self.emit_expression(s.rhs)
+        self.emit_str(";\n")
+      }
+      If => {
+        self.emit_str("if (")
+        self.emit_expression(s.expr)
+        self.emit_str(") {\n")
+        let saved = self.locals.len()
+        self.emit_stmt_list(s.body_start, s.body_len, indent + 1)
+        self.pop_locals_to(saved)
+        self.emit_indent(indent)
+        if s.has_else {
+          self.emit_str("} else {\n")
+          self.emit_stmt_list(s.else_start, s.else_len, indent + 1)
+          self.pop_locals_to(saved)
+          self.emit_indent(indent)
+        }
+        self.emit_str("}\n")
+      }
+      While => {
+        let lid = self.next_loop_id
+        self.next_loop_id = self.next_loop_id + 1
+        assert(self.loops.push(LoopFrame { id: lid, has_break: false }))
+
+        self.emit_str("while (")
+        self.emit_expression(s.expr)
+        self.emit_str(") {\n")
+        let saved = self.locals.len()
+        self.emit_stmt_list(s.body_start, s.body_len, indent + 1)
+        self.pop_locals_to(saved)
+        self.emit_indent(indent)
+        self.emit_str("}\n")
+
+        let lf = self.loops.pop()
+        if lf.has_break {
+          self.emit_indent(indent)
+          self.emit_str(str_concat3("__hc_break_", text_from_int(lf.id as i64), ":;\n"))
+        }
+      }
+      Break => {
+        if self.loops.len() == 0 {
+          fatal("'break' outside of a loop")
+        }
+        let top = self.loops.len() - 1
+        var lf = self.loops.get(top)
+        lf.has_break = true
+        self.loops.set(top, lf)
+        self.emit_str(str_concat3("goto __hc_break_", text_from_int(lf.id as i64), ";\n"))
+      }
+      Continue => {
+        self.emit_str("continue;\n")
+      }
+      Match => {
+        let st = self.infer_type(s.expr)
+        if st.kind != TypeKind.Struct {
+          fatal("match subject is not an enum or struct type")
+        }
+        let stid = mod_find_top_struct(self.mod, st.name)
+        if stid >= 0 {
+          self.emit_struct_match(s, stid, indent)
+          return
+        }
+        let etid = mod_find_top_enum(self.mod, st.name)
+        if etid < 0 {
+          fatal(str_concat("match subject is not an enum or struct type: ", st.name))
+        }
+        let e = self.mod.types.get(etid as usize)
+        let is_ptr = self.ident_is_pointer(s.expr)
+
+        var seen: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+        var vi: usize = 0
+        while vi < e.variants_len {
+          assert(seen.push(false))
+          vi = vi + 1
+        }
+        var has_wildcard = false
+        var i: usize = 0
+        while i < s.arms_len {
+          let arm = self.mod.match_arms.get(s.arms_start + i)
+          if str_eq(arm.variant_name, "_") {
+            if arm.has_bindings {
+              fatal("the wildcard arm '_' takes no pattern braces")
+            }
+            if i + 1 != s.arms_len {
+              fatal("the wildcard arm '_' must be the last arm of the match")
+            }
+            has_wildcard = true
+            i = i + 1
+            continue
+          }
+          let idx = mod_type_variant_index(self.mod, etid, arm.variant_name)
+          if idx < 0 {
+            fatal(str_concat5("unknown variant '", arm.variant_name, "' in match on enum '", e.name, "'"))
+          }
+          if seen.get(idx as usize) {
+            fatal(str_concat3("duplicate match arm for variant '", arm.variant_name, "'"))
+          }
+          let v = self.mod.variants.get(e.variants_start + (idx as usize))
+          if arm.has_bindings && !v.has_payload {
+            fatal(str_concat5("unit variant '", arm.variant_name, "' of enum '", e.name,
+              str_concat3("' takes no pattern braces — write '", arm.variant_name, "' instead")))
+          }
+          if v.has_payload && !arm.has_bindings {
+            fatal(str_concat5("variant '", arm.variant_name, "' of enum '", e.name,
+              "' has a payload: write '{ .. }' to ignore or '{ field, ... }' to bind"))
+          }
+          if arm.has_bindings && v.has_payload && arm.bindings_len == 0 && !arm.has_rest {
+            fatal(str_concat5("empty pattern braces for record variant '", arm.variant_name, "' of enum '",
+              e.name, "': use '{ .. }' to ignore all fields or list bindings"))
+          }
+          if arm.has_bindings && v.has_payload && !arm.has_rest {
+            var j: usize = 0
+            while j < v.fields_len {
+              let fname = self.mod.field_decls.get(v.fields_start + j).name
+              var bound = false
+              var k: usize = 0
+              while k < arm.bindings_len {
+                if str_eq(self.mod.field_bindings.get(arm.bindings_start + k).field_name, fname) {
+                  bound = true
+                  break
+                }
+                k = k + 1
+              }
+              if !bound {
+                fatal(str_concat5("missing field '", fname, "' of variant '", arm.variant_name,
+                  "' in pattern: bind it or add '..'"))
+              }
+              j = j + 1
+            }
+          }
+          seen.set(idx as usize, true)
+          i = i + 1
+        }
+        vi = 0
+        while vi < e.variants_len {
+          if !seen.get(vi) && !has_wildcard {
+            let vn = self.mod.variants.get(e.variants_start + vi).name
+            fatal(str_concat5("non-exhaustive match: missing variant '", vn, "' of enum '", e.name, "'"))
+          }
+          vi = vi + 1
+        }
+        Vec.free(seen)
+
+        var deref: Slice<u8, Static> = "."
+        if is_ptr {
+          deref = "->"
+        }
+        self.emit_str("{\n")
+        self.emit_indent(indent + 1)
+        if is_ptr {
+          let se = self.mod.exprs.get(s.expr as usize)
+          let sym = self.locals.get(self.lookup_local(se.text) as usize)
+          self.emit_str(str_concat5("const ", e.name, " *__hc_match = ", sym.c_name, ";\n"))
+        } else {
+          self.emit_str(str_concat(e.name, " __hc_match = "))
+          self.emit_expression(s.expr)
+          self.emit_str(";\n")
+        }
+
+        self.emit_indent(indent + 1)
+        self.emit_str(str_concat3("switch (__hc_match", deref, "tag) {\n"))
+
+        i = 0
+        while i < s.arms_len {
+          let arm = self.mod.match_arms.get(s.arms_start + i)
+          let is_wc = str_eq(arm.variant_name, "_")
+          var idx = 0
+          if !is_wc {
+            idx = mod_type_variant_index(self.mod, etid, arm.variant_name)
+          }
+          let v = self.mod.variants.get(e.variants_start + (idx as usize))
+
+          self.emit_indent(indent + 1)
+          if is_wc {
+            self.emit_str("default: {\n")
+          } else {
+            self.emit_str(str_concat5("case ", e.name, "__", v.name, ": {\n"))
+          }
+
+          let saved = self.locals.len()
+          var j: usize = 0
+          while j < arm.bindings_len {
+            let b = self.mod.field_bindings.get(arm.bindings_start + j)
+            let fdi = mod_variant_find_field(self.mod, v, b.field_name)
+            if fdi < 0 {
+              fatal(str_concat5("unknown field '", b.field_name, "' in variant '", v.name, str_concat3("' of enum '", e.name, "'")))
+            }
+            let fty = self.mod.field_decls.get(fdi as usize).ty
+            let cname = str_concat3(b.binding_name, "__l", text_from_int(self.next_local() as i64))
+            self.emit_indent(indent + 2)
+            self.emit_str(str_concat5("__auto_type ", cname, " = __hc_match", deref,
+              str_concat5("payload.", v.name, ".", b.field_name, ";\n")))
+            self.push_local(b.binding_name, cname, fty, false, BindingKind.Let)
+            j = j + 1
+          }
+
+          self.emit_stmt_list(arm.body_start, arm.body_len, indent + 2)
+          self.pop_locals_to(saved)
+          self.emit_indent(indent + 2)
+          self.emit_str("break;\n")
+          self.emit_indent(indent + 1)
+          self.emit_str("}\n")
+          i = i + 1
+        }
+
+        self.emit_indent(indent + 1)
+        if has_wildcard {
+          self.emit_str(";\n")
+        } else {
+          self.emit_str("default: abort();\n")
+        }
+        self.emit_indent(indent + 1)
+        self.emit_str("}\n")
+        self.emit_indent(indent)
+        self.emit_str("}\n")
+      }
+      With => {
+        self.emit_str("{\n")
+        var i: usize = 0
+        while i < s.handlers_len {
+          let h = self.mod.handlers.get(s.handlers_start + i)
+          let eid = mod_find_top_effect(self.mod, h.effect_name)
+          let si = self.lookup_local(h.binding)
+          if eid < 0 || si < 0 || self.locals.get(si as usize).ty.kind != TypeKind.Struct {
+            fatal(str_concat5("cannot resolve handler '", h.binding, "' for effect '", h.effect_name, "'"))
+          }
+          let e = self.mod.effect_decls.get(eid as usize)
+          let sym = self.locals.get(si as usize)
+          let tid = mod_find_top_type(self.mod, sym.ty.name)
+          if tid < 0 || !mod_type_handles(self.mod, tid, eid) {
+            fatal(str_concat5("type '", sym.ty.name, "' is not a handler for effect '", h.effect_name, "'"))
+          }
+          let t = self.mod.types.get(tid as usize)
+          self.emit_indent(indent + 1)
+          var addr: Slice<u8, Static> = "&"
+          if sym.is_pointer {
+            addr = ""
+          }
+          self.emit_str(str_concat5("const ", e.name, "__handler *", e.name,
+            str_concat5("__h = &(", e.name, "__handler){ .__hc_self = (void *)", addr, sym.c_name)))
+          var j: usize = 0
+          while j < e.ops_len {
+            let op_name = self.mod.functions.get(self.mod.ids.get(e.ops_start + j) as usize).name
+            self.emit_str(str_concat5(", .", op_name, " = ", e.name,
+              str_concat4("__", t.name, "__", op_name)))
+            j = j + 1
+          }
+          self.emit_str(" };\n")
+          i = i + 1
+        }
+        let saved = self.locals.len()
+        var bc_names: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+        var bc_types: Vec<TypeRef, SystemAllocator> = Vec.new(SystemAllocator.new())
+        i = 0
+        while i < s.borrows_len {
+          let bb = self.mod.borrows.get(s.borrows_start + i)
+          var bty = bb.ty
+          if bty.kind == TypeKind.Unknown {
+            bty = self.infer_type(bb.target)
+          }
+          let bcname = str_concat3(bb.name, "__l", text_from_int(self.next_local() as i64))
+          assert(bc_names.push(bcname))
+          assert(bc_types.push(bty))
+          self.emit_indent(indent + 1)
+          if !bb.is_mut {
+            self.emit_str("const ")
+          }
+          self.emit_str(str_concat4(type_c_name(bty), " *", bcname, " = "))
+          self.emit_borrow_arg(bb.target, bty)
+          self.emit_str(";\n")
+          i = i + 1
+        }
+        i = 0
+        while i < s.borrows_len {
+          let bb = self.mod.borrows.get(s.borrows_start + i)
+          var bkind = BindingKind.BorrowImmut
+          if bb.is_mut {
+            bkind = BindingKind.BorrowMut
+          }
+          self.push_local(bb.name, bc_names.get(i), bc_types.get(i), true, bkind)
+          i = i + 1
+        }
+        Vec.free(bc_names)
+        Vec.free(bc_types)
+        self.emit_stmt_list(s.body_start, s.body_len, indent + 1)
+        self.pop_locals_to(saved)
+        self.emit_indent(indent)
+        self.emit_str("}\n")
+      }
+      Return => {
+        if s.expr < 0 {
+          if self.is_main {
+            self.emit_str("return 0;\n")
+          } else {
+            self.emit_str("return;\n")
+          }
+          return
+        }
+        self.emit_str("return ")
+        self.emit_expression(s.expr)
+        self.emit_str(";\n")
+      }
+      ExprStmt => {
+        self.emit_expression(s.expr)
+        self.emit_str(";\n")
+      }
+    }
+  }
+
+  // ---- Intrinsics, functions, types, effects, consts ----
+
+  fn ptr_elem_c_name(&self, fn_id: i32) uses Process -> Slice<u8, Static> {
+    let f = self.mod.functions.get(fn_id as usize)
+    let tid = mod_find_top_type(self.mod, f.self_type)
+    if tid < 0 || self.mod.types.get(tid as usize).type_args_len < 1 {
+      fatal(str_concat3("internal error: missing element type for '", f.self_type, "'"))
+    }
+    let ta = self.mod.type_refs.get(self.mod.types.get(tid as usize).type_args_start)
+    return type_c_name(ta)
+  }
+
+  fn emit_intrinsic_body(&!self, fn_id: i32) uses Process {
+    let intr = self.mod.functions.get(fn_id as usize).intrinsic
+    if str_eq(intr, "rawptr_null") {
+      self.emit_str("\treturn NULL;\n")
+    } else if str_eq(intr, "rawptr_from_addr") {
+      self.emit_str("\treturn (void *)addr;\n")
+    } else if str_eq(intr, "rawptr_copy") {
+      self.emit_str("\tif (len > 0) {\n\t\tmemmove(dst, src, (size_t)len);\n\t}\n")
+    } else if str_eq(intr, "rawptr_is_null") {
+      self.emit_str("\treturn *self == NULL;\n")
+    } else if str_eq(intr, "rawptr_eq") {
+      self.emit_str("\treturn (*self) == (*other);\n")
+    } else if str_eq(intr, "rawptr_addr") {
+      self.emit_str("\treturn (uintptr_t)(*self);\n")
+    } else if str_eq(intr, "rawptr_add") {
+      self.emit_str("\treturn offset == 0 ? *self : (void *)((uint8_t *)(*self) + offset);\n")
+    } else if str_eq(intr, "rawptr_read_u8") {
+      self.emit_str("\treturn ((const uint8_t *)(*self))[offset];\n")
+    } else if str_eq(intr, "rawptr_write_u8") {
+      self.emit_str("\t((uint8_t *)(*self))[offset] = value;\n")
+    } else if str_eq(intr, "ptr_null") {
+      self.emit_str("\treturn NULL;\n")
+    } else if str_eq(intr, "ptr_from_raw") {
+      self.emit_str("\treturn raw;\n")
+    } else if str_eq(intr, "ptr_to_raw") {
+      self.emit_str("\treturn *self;\n")
+    } else if str_eq(intr, "ptr_is_null") {
+      self.emit_str("\treturn *self == NULL;\n")
+    } else if str_eq(intr, "ptr_eq") {
+      self.emit_str("\treturn (*self) == (*other);\n")
+    } else if str_eq(intr, "ptr_elem_size") {
+      let elem = self.ptr_elem_c_name(fn_id)
+      self.emit_str("\t(void)self;\n")
+      self.emit_str(str_concat3("\treturn sizeof(", elem, ");\n"))
+    } else if str_eq(intr, "ptr_elem_align") {
+      let elem = self.ptr_elem_c_name(fn_id)
+      self.emit_str("\t(void)self;\n")
+      self.emit_str(str_concat3("\treturn _Alignof(", elem, ");\n"))
+    } else if str_eq(intr, "ptr_read") {
+      let elem = self.ptr_elem_c_name(fn_id)
+      self.emit_str(str_concat3("\t", elem, " value;\n"))
+      self.emit_str(str_concat5("\tmemcpy(&value, (const uint8_t *)(*self) + index * sizeof(", elem, "), sizeof(", elem, "));\n"))
+      self.emit_str("\treturn value;\n")
+    } else if str_eq(intr, "ptr_write") {
+      let elem = self.ptr_elem_c_name(fn_id)
+      self.emit_str(str_concat5("\tmemcpy((uint8_t *)(*self) + index * sizeof(", elem, "), &value, sizeof(", elem, "));\n"))
+    } else if str_eq(intr, "derive_eq") {
+      let f = self.mod.functions.get(fn_id as usize)
+      let oid = mod_find_top_type(self.mod, f.self_type)
+      if oid < 0 {
+        fatal(str_concat3("internal error: missing owner type '", f.self_type, "' for derive_eq"))
+      }
+      let owner = self.mod.types.get(oid as usize)
+      self.emit_str("\t(void)self;\n\t(void)other;\n")
+      if owner.kind == TypeDeclKind.Struct {
+        let body = self.mod.variants.get(owner.variants_start)
+        var i: usize = 0
+        while i < body.fields_len {
+          let fd = self.mod.field_decls.get(body.fields_start + i)
+          if fd.ty.kind == TypeKind.Struct {
+            self.emit_str(str_concat5("\tif (!", fd.ty.name, "__eq(&self->", fd.name,
+              str_concat3(", &other->", fd.name, ")) return 0;\n")))
+          } else {
+            self.emit_str(str_concat5("\tif (self->", fd.name, " != other->", fd.name, ") return 0;\n"))
+          }
+          i = i + 1
+        }
+        self.emit_str("\treturn 1;\n")
+      } else {
+        self.emit_str("\tif (self->tag != other->tag) return 0;\n")
+        if mod_enum_has_any_payload(self.mod, oid) {
+          self.emit_str("\tswitch (self->tag) {\n")
+          var v: usize = 0
+          while v < owner.variants_len {
+            let vr = self.mod.variants.get(owner.variants_start + v)
+            self.emit_str(str_concat5("\tcase ", owner.name, "__", vr.name, ":\n"))
+            var i: usize = 0
+            while i < vr.fields_len {
+              let fd = self.mod.field_decls.get(vr.fields_start + i)
+              let path_a = str_concat4("self->payload.", vr.name, ".", fd.name)
+              let path_b = str_concat4("other->payload.", vr.name, ".", fd.name)
+              if fd.ty.kind == TypeKind.Struct {
+                self.emit_str(str_concat5("\t\tif (!", fd.ty.name, "__eq(&", path_a, str_concat3(", &", path_b, ")) return 0;\n")))
+              } else {
+                self.emit_str(str_concat5("\t\tif (", path_a, " != ", path_b, ") return 0;\n"))
+              }
+              i = i + 1
+            }
+            self.emit_str("\t\treturn 1;\n")
+            v = v + 1
+          }
+          self.emit_str("\tdefault:\n\t\tabort();\n")
+          self.emit_str("\t}\n")
+        } else {
+          self.emit_str("\treturn 1;\n")
+        }
+      }
+    } else {
+      fatal(str_concat3("unknown compiler intrinsic '", intr, "'"))
+    }
+  }
+
+  fn emit_function(&!self, fn_id: i32) uses Process {
+    let f = self.mod.functions.get(fn_id as usize)
+    self.emit_function_signature(fn_id)
+    self.emit_str("\n{\n")
+    if f.intrinsic.len() > 0 {
+      self.emit_intrinsic_body(fn_id)
+      self.emit_str("}\n\n")
+      return
+    }
+
+    self.locals.clear()
+    self.next_local_id = 0
+    self.loops.clear()
+    self.next_loop_id = 0
+    self.is_main = str_eq(f.name, "main") && f.self_type.len() == 0
+
+    if f.has_self {
+      var kind = BindingKind.SelfImmut
+      if f.self_mut {
+        kind = BindingKind.SelfMut
+      }
+      self.push_local("self", "self", type_named(f.self_type), true, kind)
+    }
+    var i: usize = 0
+    while i < f.params_len {
+      let p = self.mod.params.get(f.params_start + i)
+      var kind = BindingKind.Param
+      if p.is_borrow {
+        if p.is_mut {
+          kind = BindingKind.BorrowMut
+        } else {
+          kind = BindingKind.BorrowImmut
+        }
+      }
+      self.push_local(p.name, p.name, p.ty, p.is_borrow, kind)
+      i = i + 1
+    }
+
+    if self.is_main {
+      self.emit_str("\thc_argc = argc;\n\thc_argv = argv;\n")
+    }
+
+    self.emit_stmt_list(f.body_start, f.body_len, 1)
+
+    if !self.is_main && f.return_type.kind == TypeKind.Void {
+      // No return needed.
+    } else if self.is_main || f.return_type.kind != TypeKind.Struct {
+      self.emit_str("\treturn 0;\n")
+    } else {
+      self.emit_str(str_concat3("\treturn (", f.return_type.name, "){0};\n"))
+    }
+    self.emit_str("}\n\n")
+  }
+
+  fn emit_struct_decl(&!self, tid: i32) uses Process {
+    let t = self.mod.types.get(tid as usize)
+    let body = self.mod.variants.get(t.variants_start)
+    self.emit_str(str_concat3("typedef struct ", t.name, " {\n"))
+    if body.fields_len == 0 {
+      self.emit_str("\tchar _unused;\n")
+    }
+    var i: usize = 0
+    while i < body.fields_len {
+      let fd = self.mod.field_decls.get(body.fields_start + i)
+      self.emit_str(str_concat5("\t", type_c_name(fd.ty), " ", fd.name, ";\n"))
+      i = i + 1
+    }
+    self.emit_str(str_concat3("} ", t.name, ";\n\n"))
+  }
+
+  fn emit_enum_decl(&!self, tid: i32) uses Process {
+    let e = self.mod.types.get(tid as usize)
+    var i: usize = 0
+    while i < e.variants_len {
+      let v = self.mod.variants.get(e.variants_start + i)
+      if v.has_payload {
+        self.emit_str(str_concat5("typedef struct ", e.name, "__", v.name, "_payload {\n"))
+        if v.fields_len == 0 {
+          self.emit_str("\tchar _unused;\n")
+        }
+        var j: usize = 0
+        while j < v.fields_len {
+          let fd = self.mod.field_decls.get(v.fields_start + j)
+          self.emit_str(str_concat5("\t", type_c_name(fd.ty), " ", fd.name, ";\n"))
+          j = j + 1
+        }
+        self.emit_str(str_concat5("} ", e.name, "__", v.name, "_payload;\n"))
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < e.variants_len {
+      let v = self.mod.variants.get(e.variants_start + i)
+      self.emit_str(str_concat5("#define ", e.name, "__", v.name, str_concat3(" ", text_from_u64(i as u64), "\n")))
+      i = i + 1
+    }
+    self.emit_str(str_concat3("typedef struct ", e.name, " {\n\tint tag;\n"))
+    if mod_enum_has_any_payload(self.mod, tid) {
+      self.emit_str("\tunion {\n")
+      i = 0
+      while i < e.variants_len {
+        let v = self.mod.variants.get(e.variants_start + i)
+        if v.has_payload {
+          self.emit_str(str_concat5("\t\t", e.name, "__", v.name, str_concat3("_payload ", v.name, ";\n")))
+        }
+        i = i + 1
+      }
+      self.emit_str("\t} payload;\n")
+    }
+    self.emit_str(str_concat3("} ", e.name, ";\n\n"))
+  }
+
+  fn emit_effect_decl(&!self, eid: i32) uses Process {
+    let e = self.mod.effect_decls.get(eid as usize)
+    self.emit_str(str_concat3("typedef struct ", e.name, "__handler {\n\tvoid *__hc_self;\n"))
+    var i: usize = 0
+    while i < e.ops_len {
+      let op = self.mod.functions.get(self.mod.ids.get(e.ops_start + i) as usize)
+      self.emit_str(str_concat5("\t", type_c_name(op.return_type), " (*", op.name, ")(void *__hc_self"))
+      var j: usize = 0
+      while j < op.params_len {
+        let p = self.mod.params.get(op.params_start + j)
+        self.emit_str(", ")
+        self.emit_param_decl(p)
+        j = j + 1
+      }
+      self.emit_str(");\n")
+      i = i + 1
+    }
+    self.emit_str(str_concat3("} ", e.name, "__handler;\n\n"))
+  }
+
+  fn emit_handler_thunks(&!self, eid: i32, tid: i32) uses Process {
+    let e = self.mod.effect_decls.get(eid as usize)
+    let t = self.mod.types.get(tid as usize)
+    var i: usize = 0
+    while i < e.ops_len {
+      let op = self.mod.functions.get(self.mod.ids.get(e.ops_start + i) as usize)
+      self.emit_str(str_concat5("static ", type_c_name(op.return_type), " ", e.name,
+        str_concat5("__", t.name, "__", op.name, "(void *__hc_self")))
+      var j: usize = 0
+      while j < op.params_len {
+        let p = self.mod.params.get(op.params_start + j)
+        self.emit_str(", ")
+        self.emit_param_decl(p)
+        j = j + 1
+      }
+      var ret_prefix: Slice<u8, Static> = "return "
+      if op.return_type.kind == TypeKind.Void {
+        ret_prefix = ""
+      }
+      self.emit_str(str_concat5(")\n{\n\t", ret_prefix, t.name, "__",
+        str_concat5(op.name, "((", t.name, " *)__hc_self", "")))
+      j = 0
+      while j < op.params_len {
+        let p = self.mod.params.get(op.params_start + j)
+        self.emit_str(str_concat(", ", p.name))
+        j = j + 1
+      }
+      self.emit_str(");\n}\n\n")
+      i = i + 1
+    }
+  }
+
+  fn emit_const_val(&!self, val_id: i32, ty: TypeRef) uses Process {
+    if val_id < 0 {
+      fatal("internal error: unevaluated const value")
+    }
+    let val = self.mod.const_vals.get(val_id as usize)
+    match val.kind {
+      Bool => {
+        if val.bool_val {
+          self.emit_byte('1')
+        } else {
+          self.emit_byte('0')
+        }
+      }
+      Int => {
+        let c_ty = type_c_name(ty)
+        if val.is_signed {
+          if val.i64_val == -9223372036854775807 - 1 {
+            self.emit_str(str_concat3("((", c_ty, ")(-9223372036854775807LL - 1))"))
+          } else {
+            self.emit_str(str_concat5("((", c_ty, ")", text_from_int(val.i64_val), "LL)"))
+          }
+        } else {
+          self.emit_str(str_concat5("((", c_ty, ")", text_from_u64(val.u64_val), "ULL)"))
+        }
+      }
+      Float => {
+        let c_ty = type_c_name(ty)
+        if val.is_signed {
+          self.emit_str(str_concat5("((", c_ty, ")", text_from_int(val.i64_val), ")"))
+        } else {
+          self.emit_str(str_concat5("((", c_ty, ")", text_from_u64(val.u64_val), ")"))
+        }
+      }
+      Struct => {
+        if val.fields_len == 0 {
+          self.emit_str("{0}")
+          return
+        }
+        let td = self.mod.types.get(val.type_id as usize)
+        let body = self.mod.variants.get(td.variants_start)
+        self.emit_byte('{')
+        var i: usize = 0
+        while i < val.fields_len {
+          if i > 0 {
+            self.emit_str(", ")
+          }
+          let fd = self.mod.field_decls.get(body.fields_start + i)
+          self.emit_str(str_concat3(".", fd.name, " = "))
+          self.emit_const_val(self.mod.ids.get(val.fields_start + i), fd.ty)
+          i = i + 1
+        }
+        self.emit_byte('}')
+      }
+      Enum => {
+        let e = self.mod.types.get(val.type_id as usize)
+        let v = self.mod.variants.get(e.variants_start + (val.variant_idx as usize))
+        self.emit_str(str_concat4("{.tag = ", e.name, "__", v.name))
+        if val.fields_len > 0 {
+          self.emit_str(str_concat3(", .payload.", v.name, " = {"))
+          var i: usize = 0
+          while i < val.fields_len {
+            if i > 0 {
+              self.emit_str(", ")
+            }
+            let fd = self.mod.field_decls.get(v.fields_start + i)
+            self.emit_str(str_concat3(".", fd.name, " = "))
+            self.emit_const_val(self.mod.ids.get(val.fields_start + i), fd.ty)
+            i = i + 1
+          }
+          self.emit_byte('}')
+        }
+        self.emit_byte('}')
+      }
+      None => {
+        fatal("internal error: unevaluated const value")
+      }
+    }
+  }
+
+  fn emit_const_decl(&!self, cid: i32) uses Process {
+    let cd = self.mod.consts.get(cid as usize)
+    self.emit_str(str_concat5("const ", type_c_name(cd.ty), " hc_const__", cd.name, " = "))
+    self.emit_const_val(cd.val_id, cd.ty)
+    self.emit_str(";\n")
+  }
+
+  fn emit_all(&!self) uses Process {
+    let core = runtime_core()
+    var i: usize = 0
+    while i < core.len() {
+      self.emit_str(core.get(i))
+      self.emit_byte('\n')
+      i = i + 1
+    }
+    Vec.free(core)
+    self.emit_byte('\n')
+
+    i = 0
+    while i < self.mod.top_types.len() {
+      let t = self.mod.types.get(self.mod.top_types.get(i) as usize)
+      if str_eq(t.intrinsic, "rawptr") || str_eq(t.intrinsic, "ptr") {
+        self.emit_str(str_concat3("typedef void *", t.name, ";\n"))
+      } else {
+        self.emit_str(str_concat5("typedef struct ", t.name, " ", t.name, ";\n"))
+      }
+      i = i + 1
+    }
+    if self.mod.top_types.len() > 0 {
+      self.emit_byte('\n')
+    }
+
+    i = 0
+    while i < self.mod.top_types.len() {
+      let tid = self.mod.top_types.get(i)
+      let t = self.mod.types.get(tid as usize)
+      if t.intrinsic.len() == 0 {
+        if t.kind == TypeDeclKind.Enum {
+          self.emit_enum_decl(tid)
+        } else {
+          self.emit_struct_decl(tid)
+        }
+      }
+      i = i + 1
+    }
+
+    if mod_get_slice_u8_type(self.mod).len() > 0 {
+      self.emit_str(str_concat3("typedef ", mod_get_slice_u8_type(self.mod), " hc_bytes;\n\n"))
+      let host = runtime_host()
+      i = 0
+      while i < host.len() {
+        self.emit_str(host.get(i))
+        self.emit_byte('\n')
+        i = i + 1
+      }
+      Vec.free(host)
+      self.emit_byte('\n')
+      if mod_get_slice_slice_u8_type(self.mod).len() > 0 {
+        self.emit_str(str_concat3("static HC_UNUSED int32_t hc_process_run_slice(",
+          mod_get_slice_slice_u8_type(self.mod), " argv, hc_bytes input)\n{\n"))
+        self.emit_str("\treturn hc_process_run(argv.ptr, (size_t)argv.len, input);\n}\n\n")
+      }
+    }
+
+    i = 0
+    while i < self.mod.top_effects.len() {
+      let eid = self.mod.top_effects.get(i)
+      self.emit_effect_decl(eid)
+      i = i + 1
+    }
+
+    i = 0
+    while i < self.mod.top_consts.len() {
+      self.emit_const_decl(self.mod.top_consts.get(i))
+      i = i + 1
+    }
+    if self.mod.top_consts.len() > 0 {
+      self.emit_byte('\n')
+    }
+
+    i = 0
+    while i < self.mod.top_functions.len() {
+      self.emit_function_signature(self.mod.top_functions.get(i))
+      self.emit_str(";\n")
+      i = i + 1
+    }
+    i = 0
+    while i < self.mod.top_types.len() {
+      let t = self.mod.types.get(self.mod.top_types.get(i) as usize)
+      var j: usize = 0
+      while j < t.methods_len {
+        self.emit_function_signature(self.mod.ids.get(t.methods_start + j))
+        self.emit_str(";\n")
+        j = j + 1
+      }
+      i = i + 1
+    }
+    self.emit_byte('\n')
+
+    i = 0
+    while i < self.mod.top_effects.len() {
+      let eid = self.mod.top_effects.get(i)
+      var j: usize = 0
+      while j < self.mod.top_types.len() {
+        let tid = self.mod.top_types.get(j)
+        if mod_type_handles(self.mod, tid, eid) {
+          self.emit_handler_thunks(eid, tid)
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+
+    i = 0
+    while i < self.mod.top_types.len() {
+      let t = self.mod.types.get(self.mod.top_types.get(i) as usize)
+      var j: usize = 0
+      while j < t.methods_len {
+        let m = self.mod.functions.get(self.mod.ids.get(t.methods_start + j) as usize)
+        self.collect_helpers_stmts(m.body_start, m.body_len)
+        j = j + 1
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < self.mod.top_functions.len() {
+      let f = self.mod.functions.get(self.mod.top_functions.get(i) as usize)
+      self.collect_helpers_stmts(f.body_start, f.body_len)
+      i = i + 1
+    }
+    i = 0
+    while i < self.shifts.len() {
+      self.emit_shift_helper(self.shifts.get(i))
+      i = i + 1
+    }
+    i = 0
+    while i < self.bitcasts.len() {
+      let bc = self.bitcasts.get(i)
+      self.emit_str(str_concat5("static ", bc.to_c, " hermit_bitcast_", text_from_u64(i as u64),
+        str_concat3("(", bc.from_c, " src)\n{\n")))
+      self.emit_str(str_concat5("\t_Static_assert(sizeof(", bc.from_c, ") == sizeof(", bc.to_c,
+        "), \"bitcast requires types of equal size\");\n"))
+      self.emit_str(str_concat3("\t", bc.to_c, " dst;\n"))
+      self.emit_str("\tmemcpy(&dst, &src, sizeof(dst));\n")
+      self.emit_str("\treturn dst;\n}\n\n")
+      i = i + 1
+    }
+
+    i = 0
+    while i < self.mod.top_types.len() {
+      let t = self.mod.types.get(self.mod.top_types.get(i) as usize)
+      var j: usize = 0
+      while j < t.methods_len {
+        self.emit_function(self.mod.ids.get(t.methods_start + j))
+        j = j + 1
+      }
+      i = i + 1
+    }
+
+    i = 0
+    while i < self.mod.top_functions.len() {
+      self.emit_function(self.mod.top_functions.get(i))
+      i = i + 1
+    }
+  }
+}
+
+fn emit_module(mod: Module) uses Process -> Slice<u8, Static> {
+  var e = Emitter.make(mod)
+  e.emit_all()
+  match e {
+    Emitter { mod, out, locals, loops, bitcasts, shifts, .. } => {
+      mod_free(mod)
+      Vec.free(locals)
+      Vec.free(loops)
+      Vec.free(bitcasts)
+      Vec.free(shifts)
+      return StrBuf.finish(out)
+    }
+  }
+}

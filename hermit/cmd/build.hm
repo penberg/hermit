@@ -1,0 +1,574 @@
+// `hermit build`: compiles a program to an executable, C, or JSON IR.
+
+import std.alloc
+import std.vec
+import compiler.text
+import compiler.ast
+import compiler.parser
+import compiler.check
+import compiler.emit
+import compiler.ir
+
+export {
+  cmd_build,
+}
+
+enum BuildMode : Eq {
+  Exe,
+  EmitC,
+  DumpIr,
+}
+
+struct BuildOptions {
+  input: Slice<u8, Static>,
+  output: Slice<u8, Static>,
+  has_output: bool,
+  mode: BuildMode,
+}
+
+struct Loader : Linear {
+  root: Slice<u8, Static>,
+  exe_dir: Slice<u8, Static>,
+  mod: Module,
+  loaded: Vec<Slice<u8, Static>, SystemAllocator>,
+  loading: Vec<Slice<u8, Static>, SystemAllocator>,
+  import_pool: Vec<Slice<u8, Static>, SystemAllocator>,
+
+  fn make(root: Slice<u8, Static>, exe_dir: Slice<u8, Static>) -> Loader {
+    return Loader {
+      root: root,
+      exe_dir: exe_dir,
+      mod: mod_make(),
+      loaded: Vec.new(SystemAllocator.new()),
+      loading: Vec.new(SystemAllocator.new()),
+      import_pool: Vec.new(SystemAllocator.new()),
+    }
+  }
+
+  fn is_loaded(&self, path: Slice<u8, Static>) -> bool {
+    var i: usize = 0
+    while i < self.loaded.len()
+      invariant i <= self.loaded.len()
+    {
+      if str_eq(self.loaded.get(i), path) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  fn is_loading(&self, path: Slice<u8, Static>) -> bool {
+    var i: usize = 0
+    while i < self.loading.len()
+      invariant i <= self.loading.len()
+    {
+      if str_eq(self.loading.get(i), path) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  fn resolve_bundled(
+    &self,
+    env_var: Slice<u8, Static>,
+    dir_name: Slice<u8, Static>,
+    sub: Slice<u8, Static>
+  ) uses Process, Fs -> Slice<u8, Static> {
+    let env_dir = Process.env(env_var)
+    if env_dir.len() > 0 {
+      let cand = str_concat4(env_dir, "/", sub, ".hm")
+      if Fs.exists(cand) {
+        return cand
+      }
+    }
+    if self.exe_dir.len() > 0 {
+      let c1 = str_concat5(self.exe_dir, "/../", dir_name, str_concat("/", sub), ".hm")
+      if Fs.exists(c1) {
+        return c1
+      }
+      let c2 = str_concat5(self.exe_dir, "/../share/hermit/", dir_name, str_concat("/", sub), ".hm")
+      if Fs.exists(c2) {
+        return c2
+      }
+    }
+    return ""
+  }
+
+  fn resolve_import(&self, name: Slice<u8, Static>) uses Process, Fs -> Slice<u8, Static> {
+    if text_starts_with(name, "std.") {
+      let sub = text_replace_byte(name.slice(4, name.len()), '.', '/')
+      return self.resolve_bundled("HERMIT_STD", "std", sub)
+    }
+    let cand = str_concat4(self.root, "/", text_replace_byte(name, '.', '/'), ".hm")
+    if Fs.exists(cand) {
+      return cand
+    }
+    return ""
+  }
+}
+
+fn resolve_module_exports(
+  mod: &!Module,
+  path: Slice<u8, Static>,
+  exports: &Vec<ExportItem, SystemAllocator>,
+  type_ids: &Vec<i32, SystemAllocator>,
+  effect_ids: &Vec<i32, SystemAllocator>,
+  interface_ids: &Vec<i32, SystemAllocator>,
+  fn_ids: &Vec<i32, SystemAllocator>,
+  const_ids: &Vec<i32, SystemAllocator>
+) uses Process {
+  // Reject duplicate export entries.
+  var i: usize = 0
+  while i < exports.len() {
+    let a = exports.get(i)
+    var j: usize = 0
+    while j < i {
+      let b = exports.get(j)
+      if str_eq(a.name, b.name) && str_eq(a.member, b.member) {
+        if a.member.len() > 0 {
+          fatal_at(path, a.line, a.column, str_concat5("duplicate export '", a.name, ".", a.member, "'"))
+        }
+        fatal_at(path, a.line, a.column, str_concat3("duplicate export '", a.name, "'"))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  // First pass: bare `Name` exports (functions, types, effects, interfaces, consts).
+  i = 0
+  while i < exports.len() {
+    let item = exports.get(i)
+    if item.member.len() > 0 {
+      i = i + 1
+      continue
+    }
+    var found = false
+    var j: usize = 0
+    while j < fn_ids.len() {
+      let fid = fn_ids.get(j)
+      var f = mod.functions.get(fid as usize)
+      if str_eq(f.name, item.name) {
+        f.exported = true
+        mod.functions.set(fid as usize, f)
+        found = true
+      }
+      j = j + 1
+    }
+    j = 0
+    while j < type_ids.len() {
+      let tid = type_ids.get(j)
+      var t = mod.types.get(tid as usize)
+      if str_eq(t.name, item.name) {
+        var user_methods = t.methods_len
+        if t.derives_eq && user_methods > 0 {
+          user_methods = user_methods - 1
+        }
+        if t.kind == TypeDeclKind.Struct && user_methods == 0 &&
+           t.universe_explicit && t.universe == Universe.Linear {
+          fatal_at(path, item.line, item.column,
+            str_concat3("cannot export methodless struct '", t.name,
+              "' with explicit ':Linear' universe; add methods so its fields are private"))
+        }
+        t.exported = true
+        mod.types.set(tid as usize, t)
+        if t.derives_eq {
+          var k: usize = 0
+          while k < t.methods_len {
+            let mid = mod.ids.get(t.methods_start + k)
+            var m = mod.functions.get(mid as usize)
+            if str_eq(m.intrinsic, "derive_eq") {
+              m.exported = true
+              mod.functions.set(mid as usize, m)
+            }
+            k = k + 1
+          }
+        }
+        found = true
+      }
+      j = j + 1
+    }
+    j = 0
+    while j < effect_ids.len() {
+      let eid = effect_ids.get(j)
+      var e = mod.effect_decls.get(eid as usize)
+      if str_eq(e.name, item.name) {
+        e.exported = true
+        mod.effect_decls.set(eid as usize, e)
+        found = true
+      }
+      j = j + 1
+    }
+    j = 0
+    while j < interface_ids.len() {
+      let iid = interface_ids.get(j)
+      var iface = mod.interface_decls.get(iid as usize)
+      if str_eq(iface.name, item.name) {
+        iface.exported = true
+        mod.interface_decls.set(iid as usize, iface)
+        found = true
+      }
+      j = j + 1
+    }
+    j = 0
+    while j < const_ids.len() {
+      let cid = const_ids.get(j)
+      var cd = mod.consts.get(cid as usize)
+      if str_eq(cd.name, item.name) {
+        cd.exported = true
+        mod.consts.set(cid as usize, cd)
+        found = true
+      }
+      j = j + 1
+    }
+    if !found {
+      fatal_at(path, item.line, item.column,
+        str_concat3("cannot export '", item.name, "': not declared in this module"))
+    }
+    i = i + 1
+  }
+
+  // Second pass: dotted `Type.method` exports.
+  i = 0
+  while i < exports.len() {
+    let item = exports.get(i)
+    if item.member.len() == 0 {
+      i = i + 1
+      continue
+    }
+    var j: usize = 0
+    while j < effect_ids.len() {
+      let eid = effect_ids.get(j)
+      if str_eq(mod.effect_decls.get(eid as usize).name, item.name) {
+        fatal_at(path, item.line, item.column,
+          str_concat5("cannot export operation '", item.name, ".", item.member,
+            str_concat3("': exporting effect '", item.name, "' exports all its operations")))
+      }
+      j = j + 1
+    }
+    j = 0
+    while j < interface_ids.len() {
+      let iid = interface_ids.get(j)
+      if str_eq(mod.interface_decls.get(iid as usize).name, item.name) {
+        fatal_at(path, item.line, item.column,
+          str_concat5("cannot export method '", item.name, ".", item.member,
+            str_concat3("': exporting interface '", item.name, "' exports all its methods")))
+      }
+      j = j + 1
+    }
+    j = 0
+    while j < const_ids.len() {
+      let cid = const_ids.get(j)
+      if str_eq(mod.consts.get(cid as usize).name, item.name) {
+        fatal_at(path, item.line, item.column,
+          str_concat5("cannot export '", item.name, ".", item.member,
+            str_concat3("': '", item.name, "' is a const, not a type")))
+      }
+      j = j + 1
+    }
+    var found_tid: i32 = -1
+    j = 0
+    while j < type_ids.len() {
+      let tid = type_ids.get(j)
+      if str_eq(mod.types.get(tid as usize).name, item.name) {
+        found_tid = tid
+        break
+      }
+      j = j + 1
+    }
+    if found_tid < 0 {
+      fatal_at(path, item.line, item.column,
+        str_concat5("cannot export '", item.name, ".", item.member,
+          str_concat3("': type '", item.name, "' is not declared in this module")))
+    }
+    let t = mod.types.get(found_tid as usize)
+    if !t.exported {
+      fatal_at(path, item.line, item.column,
+        str_concat5("cannot export method '", item.name, ".", item.member,
+          str_concat3("' without exporting type '", item.name, "'")))
+    }
+    var found_mid: i32 = -1
+    j = 0
+    while j < t.methods_len {
+      let mid = mod.ids.get(t.methods_start + j)
+      if str_eq(mod.functions.get(mid as usize).name, item.member) {
+        found_mid = mid
+        break
+      }
+      j = j + 1
+    }
+    if found_mid < 0 {
+      fatal_at(path, item.line, item.column,
+        str_concat5("cannot export '", item.name, ".", item.member,
+          str_concat5("': type '", t.name, "' has no method '", item.member, "'")))
+    }
+    var m = mod.functions.get(found_mid as usize)
+    m.exported = true
+    mod.functions.set(found_mid as usize, m)
+    i = i + 1
+  }
+}
+
+fn load_imports(
+  loader: Loader,
+  path: Slice<u8, Static>,
+  start: usize,
+  len: usize,
+  idx: usize
+) uses Process, Fs -> Loader {
+  if idx >= len {
+    return loader
+  }
+  let imp = loader.import_pool.get(start + idx)
+  let target = loader.resolve_import(imp)
+  if target.len() == 0 {
+    fatal(str_concat4(path, ": failed to resolve import '", imp, "'"))
+  }
+  let next = load_module(loader, target, false, false)
+  return load_imports(next, path, start, len, idx + 1)
+}
+
+fn load_module(
+  loader: Loader,
+  path: Slice<u8, Static>,
+  is_prelude: bool,
+  is_unsafe_prelude: bool
+) uses Process, Fs -> Loader {
+  if loader.is_loaded(path) {
+    return loader
+  }
+  if loader.is_loading(path) {
+    fatal(str_concat("circular import detected at ", path))
+  }
+  if !Fs.exists(path) {
+    fatal(str_concat("failed to open input file: ", path))
+  }
+
+  let src = Fs.read(path)
+  match loader {
+    Loader { root, exe_dir, mod, loaded, loading, import_pool } => {
+      var l_loading = loading
+      assert(l_loading.push(path))
+      let res = parse_file(mod, path, src, is_prelude, is_unsafe_prelude)
+      match res {
+        ParseResult { mod as parsed_mod, imports, exports, type_ids, effect_ids, interface_ids, fn_ids, const_ids } => {
+          var pmod = parsed_mod
+          resolve_module_exports(pmod, path, exports, type_ids, effect_ids, interface_ids, fn_ids, const_ids)
+          Vec.free(exports)
+
+          var pool = import_pool
+          let imp_start = pool.len()
+          let imp_len = imports.len()
+          var ii: usize = 0
+          while ii < imp_len {
+            assert(pool.push(imports.get(ii)))
+            ii = ii + 1
+          }
+          Vec.free(imports)
+
+          let before = Loader {
+            root: root,
+            exe_dir: exe_dir,
+            mod: pmod,
+            loaded: loaded,
+            loading: l_loading,
+            import_pool: pool,
+          }
+          var cur = load_imports(before, path, imp_start, imp_len, 0)
+
+          // Merge this module's declarations after its imports.
+          var i: usize = 0
+          while i < type_ids.len() {
+            let tid = type_ids.get(i)
+            let tname = cur.mod.types.get(tid as usize).name
+            if mod_find_top_type(cur.mod, tname) >= 0 {
+              fatal(str_concat4("duplicate type '", tname, "' while importing ", path))
+            }
+            assert(cur.mod.top_types.push(tid))
+            i = i + 1
+          }
+          i = 0
+          while i < effect_ids.len() {
+            let eid = effect_ids.get(i)
+            let ename = cur.mod.effect_decls.get(eid as usize).name
+            if mod_find_top_effect(cur.mod, ename) >= 0 {
+              fatal(str_concat4("duplicate effect '", ename, "' while importing ", path))
+            }
+            assert(cur.mod.top_effects.push(eid))
+            i = i + 1
+          }
+          i = 0
+          while i < interface_ids.len() {
+            let iid = interface_ids.get(i)
+            let iname = cur.mod.interface_decls.get(iid as usize).name
+            if mod_find_top_interface(cur.mod, iname) >= 0 {
+              fatal(str_concat4("duplicate interface '", iname, "' while importing ", path))
+            }
+            assert(cur.mod.top_interfaces.push(iid))
+            i = i + 1
+          }
+          i = 0
+          while i < fn_ids.len() {
+            let fid = fn_ids.get(i)
+            let fname = cur.mod.functions.get(fid as usize).name
+            if mod_find_top_function(cur.mod, fname) >= 0 {
+              fatal(str_concat4("duplicate function '", fname, "' while importing ", path))
+            }
+            assert(cur.mod.top_functions.push(fid))
+            i = i + 1
+          }
+          i = 0
+          while i < const_ids.len() {
+            let cid = const_ids.get(i)
+            let cname = cur.mod.consts.get(cid as usize).name
+            if mod_find_top_const(cur.mod, cname) >= 0 {
+              fatal(str_concat4("duplicate const '", cname, "' while importing ", path))
+            }
+            assert(cur.mod.top_consts.push(cid))
+            i = i + 1
+          }
+
+          Vec.free(type_ids)
+          Vec.free(effect_ids)
+          Vec.free(interface_ids)
+          Vec.free(fn_ids)
+          Vec.free(const_ids)
+          let _popped = cur.loading.pop()
+          assert(cur.loaded.push(path))
+          return cur
+        }
+      }
+    }
+  }
+}
+
+fn load_program(path: Slice<u8, Static>) uses Process, Fs -> Module {
+  let exe = Process.exe_path()
+  var exe_dir: Slice<u8, Static> = ""
+  if exe.len() > 0 {
+    exe_dir = text_dirname(exe)
+  }
+  let l0 = Loader.make(text_dirname(path), exe_dir)
+
+  let p_unsafe = l0.resolve_bundled("HERMIT_PRELUDE", "prelude", "unsafe")
+  if p_unsafe.len() == 0 {
+    fatal("failed to locate prelude/unsafe.hm (set HERMIT_PRELUDE if needed)")
+  }
+  let l1 = load_module(l0, p_unsafe, true, true)
+
+  let p_alloc = l1.resolve_bundled("HERMIT_PRELUDE", "prelude", "allocator")
+  if p_alloc.len() == 0 {
+    fatal("failed to locate prelude/allocator.hm (set HERMIT_PRELUDE if needed)")
+  }
+  let l2 = load_module(l1, p_alloc, true, false)
+
+  let p_eq = l2.resolve_bundled("HERMIT_PRELUDE", "prelude", "eq")
+  if p_eq.len() == 0 {
+    fatal("failed to locate prelude/eq.hm (set HERMIT_PRELUDE if needed)")
+  }
+  let l3 = load_module(l2, p_eq, true, false)
+
+  let p_slice = l3.resolve_bundled("HERMIT_PRELUDE", "prelude", "slice")
+  if p_slice.len() == 0 {
+    fatal("failed to locate prelude/slice.hm (set HERMIT_PRELUDE if needed)")
+  }
+  let l4 = load_module(l3, p_slice, true, false)
+
+  let l5 = load_module(l4, path, false, false)
+  match l5 {
+    Loader { mod, loaded, loading, import_pool, .. } => {
+      Vec.free(loaded)
+      Vec.free(loading)
+      Vec.free(import_pool)
+      var m = mod
+      m.path = path
+      return m
+    }
+  }
+}
+
+fn parse_build_options(start_arg: usize, argc: usize) uses Process -> BuildOptions {
+  var opts = BuildOptions { input: "", output: "a.out", has_output: false, mode: BuildMode.Exe }
+  var i = start_arg
+  while i < argc {
+    let arg = Process.arg(i)
+    if str_eq(arg, "-E") || str_eq(arg, "--emit-c") {
+      opts.mode = BuildMode.EmitC
+    } else if str_eq(arg, "--dump-ir") {
+      opts.mode = BuildMode.DumpIr
+    } else if str_eq(arg, "-o") {
+      if i + 1 >= argc {
+        fatal("missing output path after -o")
+      }
+      i = i + 1
+      opts.output = Process.arg(i)
+      opts.has_output = true
+    } else if text_starts_with(arg, "-") {
+      fatal(str_concat("unknown option: ", arg))
+    } else if opts.input.len() > 0 {
+      fatal("multiple input files are not supported")
+    } else {
+      opts.input = arg
+    }
+    i = i + 1
+  }
+  if opts.input.len() == 0 {
+    fatal("no input file")
+  }
+  return opts
+}
+
+fn cmd_build(start_arg: usize, argc: usize) uses Process, Fs {
+  let opts = parse_build_options(start_arg, argc)
+  let program = load_program(opts.input)
+
+  if opts.mode == BuildMode.DumpIr {
+    let checked = check_module_no_lower(program)
+    let ir_json = dump_ir_module(checked)
+    if opts.has_output {
+      if !Fs.write(opts.output, ir_json) {
+        fatal(str_concat("failed to open output file: ", opts.output))
+      }
+    } else {
+      print(ir_json)
+    }
+    return
+  }
+
+  let checked = check_module(program)
+  let c_source = emit_module(checked)
+
+  if opts.mode == BuildMode.EmitC {
+    if opts.has_output {
+      if !Fs.write(opts.output, c_source) {
+        fatal(str_concat("failed to open output file: ", opts.output))
+      }
+    } else {
+      print(c_source)
+    }
+    return
+  }
+
+  var cc = Process.env("CC")
+  if cc.len() == 0 {
+    cc = "cc"
+  }
+  var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(argv.push(cc))
+  assert(argv.push("-x"))
+  assert(argv.push("c"))
+  assert(argv.push("-"))
+  assert(argv.push("-o"))
+  assert(argv.push(opts.output))
+  var status: i32 = 0
+  with r = &argv {
+    status = Process.run(r.as_slice(), c_source)
+  }
+  Vec.free(argv)
+  if status != 0 {
+    fatal(str_concat3(cc, " failed with exit code ", text_from_int(status as i64)))
+  }
+}

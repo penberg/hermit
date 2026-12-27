@@ -1,0 +1,31 @@
+// The `hermit` command-line tool.
+
+import compiler.text
+import cmd.build
+
+fn usage_text() -> Slice<u8, Static> {
+  return str_concat(
+    "usage: hermit <command> [arguments]\n\ncommands:\n",
+    "  build <file.hm> [-o <output>] [-E|--emit-c] [--dump-ir]\n"
+  )
+}
+
+fn main() {
+  let argc = Process.argc()
+  if argc < 2 {
+    eprint(usage_text())
+    Process.exit(2)
+  }
+  let cmd = Process.arg(1)
+  if str_eq(cmd, "help") || str_eq(cmd, "-h") || str_eq(cmd, "--help") {
+    print(usage_text())
+    return
+  }
+  if str_eq(cmd, "build") {
+    cmd_build(2, argc)
+    return
+  }
+  eprint(str_concat3("hermit: unknown command: ", cmd, "\n"))
+  eprint(usage_text())
+  Process.exit(2)
+}

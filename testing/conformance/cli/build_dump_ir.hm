@@ -1,0 +1,16 @@
+// RUN: %hermit build --dump-ir %s | grep -c '"version":1'
+// RUN: %hermit build --dump-ir %s | grep -c '"name":"double_pos"'
+// CHECK: 1
+// CHECK: 1
+
+// --dump-ir writes the checked module IR as JSON to standard output.
+fn double_pos(x: i32) -> r: i32
+  requires x >= 0
+  ensures r == x + x
+{
+  return x + x
+}
+
+fn main() {
+  assert(double_pos(21) == 42)
+}

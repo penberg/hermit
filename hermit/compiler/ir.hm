@@ -1,0 +1,699 @@
+// JSON IR dumper (`--dump-ir`), matching hc/ir.c byte-for-byte.
+
+import std.alloc
+import std.vec
+import compiler.text
+import compiler.ast
+
+export {
+  dump_ir_module,
+}
+
+fn hex_nibble(n: u8) -> ch: u8
+  requires n < 16
+  ensures (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+{
+  if n < 10 {
+    return n + '0'
+  }
+  return (n - 10) + 'a'
+}
+
+struct IrDumper : Linear {
+  mod: Module,
+  out: StrBuf,
+
+  fn make(mod: Module) -> IrDumper {
+    return IrDumper { mod: mod, out: StrBuf.make() }
+  }
+
+  fn push_str(&!self, s: Slice<u8, Static>) {
+    self.out.push_str(s)
+  }
+
+  fn push_byte(&!self, b: u8) {
+    self.out.push_byte(b)
+  }
+
+  fn push_i32(&!self, n: i32) {
+    self.out.push_str(text_from_int(n as i64))
+  }
+
+  fn push_u64(&!self, n: u64) {
+    self.out.push_str(text_from_u64(n))
+  }
+
+  fn push_bool(&!self, v: bool) {
+    if v {
+      self.out.push_str("true")
+    } else {
+      self.out.push_str("false")
+    }
+  }
+
+  fn json_string(&!self, s: Slice<u8, Static>) {
+    self.out.push_byte('"')
+    var i: usize = 0
+    while i < s.len()
+      invariant i <= s.len()
+    {
+      let b = s.get(i)
+      if b == '"' {
+        self.out.push_str("\\\"")
+      } else if b == '\\' {
+        self.out.push_str("\\\\")
+      } else if b == 8 {
+        self.out.push_str("\\b")
+      } else if b == 12 {
+        self.out.push_str("\\f")
+      } else if b == '\n' {
+        self.out.push_str("\\n")
+      } else if b == '\r' {
+        self.out.push_str("\\r")
+      } else if b == '\t' {
+        self.out.push_str("\\t")
+      } else if b < 32 {
+        self.out.push_str("\\u00")
+        self.out.push_byte(hex_nibble(b / 16))
+        self.out.push_byte(hex_nibble(b % 16))
+      } else {
+        self.out.push_byte(b)
+      }
+      i = i + 1
+    }
+    self.out.push_byte('"')
+  }
+
+  fn dump_expr_array(&!self, start: usize, len: usize) {
+    self.push_byte('[')
+    var i: usize = 0
+    while i < len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      self.dump_expr(self.mod.ids.get(start + i))
+      i = i + 1
+    }
+    self.push_byte(']')
+  }
+
+  fn dump_field_inits(&!self, start: usize, len: usize) {
+    self.push_byte('[')
+    var i: usize = 0
+    while i < len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      let fi = self.mod.field_inits.get(start + i)
+      self.push_str("{\"name\":")
+      self.json_string(fi.name)
+      self.push_str(",\"value\":")
+      self.dump_expr(fi.value)
+      self.push_byte('}')
+      i = i + 1
+    }
+    self.push_byte(']')
+  }
+
+  fn dump_expr(&!self, expr_id: i32) {
+    if expr_id < 0 {
+      self.push_str("null")
+      return
+    }
+    let e = self.mod.exprs.get(expr_id as usize)
+    self.push_str("{\"line\":")
+    self.push_i32(e.line)
+    self.push_str(",\"column\":")
+    self.push_i32(e.column)
+    self.push_byte(',')
+    match e.kind {
+      Ident => {
+        self.push_str("\"kind\":\"ident\",\"name\":")
+        self.json_string(e.text)
+      }
+      String => {
+        self.push_str("\"kind\":\"string\",\"value\":")
+        self.json_string(e.text)
+      }
+      Integer => {
+        self.push_str("\"kind\":\"integer\",\"value\":")
+        self.push_u64(e.int_value)
+      }
+      Bool => {
+        self.push_str("\"kind\":\"bool\",\"value\":")
+        self.push_bool(e.bool_value)
+      }
+      Unary => {
+        self.push_str("\"kind\":\"unary\",\"op\":")
+        self.json_string(e.text)
+        if e.has_op_type {
+          self.push_str(",\"op_type\":")
+          self.json_string(type_ir_name(e.op_type))
+        }
+        self.push_str(",\"operand\":")
+        self.dump_expr(e.left)
+      }
+      Cast => {
+        self.push_str("\"kind\":\"cast\",\"type\":")
+        self.json_string(type_ir_name(e.cast_type))
+        self.push_str(",\"operand\":")
+        self.dump_expr(e.left)
+      }
+      Binary => {
+        self.push_str("\"kind\":\"binary\",\"op\":")
+        self.json_string(e.text)
+        if e.has_op_type {
+          self.push_str(",\"op_type\":")
+          self.json_string(type_ir_name(e.op_type))
+        }
+        self.push_str(",\"left\":")
+        self.dump_expr(e.left)
+        self.push_str(",\"right\":")
+        self.dump_expr(e.right)
+      }
+      Call => {
+        self.push_str("\"kind\":\"call\",\"callee\":")
+        self.dump_expr(e.left)
+        self.push_str(",\"is_unsafe\":")
+        self.push_bool(e.is_unsafe)
+        self.push_str(",\"is_bitcast\":")
+        self.push_bool(e.is_bitcast)
+        self.push_str(",\"is_forget\":")
+        self.push_bool(e.is_forget)
+        self.push_str(",\"args\":[")
+        var i: usize = 0
+        while i < e.args_len {
+          if i > 0 {
+            self.push_byte(',')
+          }
+          self.dump_expr(self.mod.ids.get(e.args_start + i))
+          i = i + 1
+        }
+        self.push_byte(']')
+      }
+      StructLiteral => {
+        self.push_str("\"kind\":\"struct_literal\",\"type\":")
+        self.json_string(e.text)
+        self.push_str(",\"fields\":")
+        self.dump_field_inits(e.fields_start, e.fields_len)
+      }
+      EnumConstructor => {
+        self.push_str("\"kind\":\"enum_constructor\",\"enum\":")
+        self.json_string(e.text)
+        self.push_str(",\"variant\":")
+        self.json_string(e.second)
+        self.push_str(",\"fields\":")
+        self.dump_field_inits(e.fields_start, e.fields_len)
+      }
+      FieldAccess => {
+        self.push_str("\"kind\":\"field_access\",\"object\":")
+        self.dump_expr(e.left)
+        self.push_str(",\"field\":")
+        self.json_string(e.text)
+      }
+      Old => {
+        self.push_str("\"kind\":\"old\",\"operand\":")
+        self.dump_expr(e.left)
+      }
+    }
+    self.push_byte('}')
+  }
+
+  fn dump_stmt(&!self, stmt_id: i32) {
+    let s = self.mod.stmts.get(stmt_id as usize)
+    self.push_str("{\"line\":")
+    self.push_i32(s.line)
+    self.push_str(",\"column\":")
+    self.push_i32(s.column)
+    self.push_byte(',')
+    match s.kind {
+      Let => {
+        self.push_str("\"kind\":\"let\",\"name\":")
+        self.json_string(s.name)
+        self.push_str(",\"type\":")
+        if s.has_type {
+          self.json_string(type_ir_name(s.binding_type))
+        } else {
+          self.push_str("null")
+        }
+        self.push_str(",\"initializer\":")
+        self.dump_expr(s.expr)
+      }
+      Var => {
+        self.push_str("\"kind\":\"var\",\"name\":")
+        self.json_string(s.name)
+        self.push_str(",\"type\":")
+        if s.has_type {
+          self.json_string(type_ir_name(s.binding_type))
+        } else {
+          self.push_str("null")
+        }
+        self.push_str(",\"initializer\":")
+        self.dump_expr(s.expr)
+      }
+      Assign => {
+        self.push_str("\"kind\":\"assign\",\"lhs\":")
+        self.dump_expr(s.expr)
+        self.push_str(",\"rhs\":")
+        self.dump_expr(s.rhs)
+      }
+      If => {
+        self.push_str("\"kind\":\"if\",\"condition\":")
+        self.dump_expr(s.expr)
+        self.push_str(",\"then\":")
+        self.dump_stmt_list(s.body_start, s.body_len)
+        self.push_str(",\"else\":")
+        if s.has_else {
+          self.dump_stmt_list(s.else_start, s.else_len)
+        } else {
+          self.push_str("[]")
+        }
+      }
+      While => {
+        self.push_str("\"kind\":\"while\",\"condition\":")
+        self.dump_expr(s.expr)
+        self.push_str(",\"invariants\":")
+        self.dump_expr_array(s.invariants_start, s.invariants_len)
+        self.push_str(",\"body\":")
+        self.dump_stmt_list(s.body_start, s.body_len)
+      }
+      Break => {
+        self.push_str("\"kind\":\"break\"")
+      }
+      Continue => {
+        self.push_str("\"kind\":\"continue\"")
+      }
+      Match => {
+        self.push_str("\"kind\":\"match\",\"subject\":")
+        self.dump_expr(s.expr)
+        self.push_str(",\"arms\":[")
+        var i: usize = 0
+        while i < s.arms_len {
+          if i > 0 {
+            self.push_byte(',')
+          }
+          let arm = self.mod.match_arms.get(s.arms_start + i)
+          self.push_str("{\"variant\":")
+          self.json_string(arm.variant_name)
+          self.push_str(",\"has_bindings\":")
+          self.push_bool(arm.has_bindings)
+          self.push_str(",\"has_rest\":")
+          self.push_bool(arm.has_rest)
+          self.push_str(",\"bindings\":[")
+          var j: usize = 0
+          while j < arm.bindings_len {
+            if j > 0 {
+              self.push_byte(',')
+            }
+            let fb = self.mod.field_bindings.get(arm.bindings_start + j)
+            self.push_str("{\"field\":")
+            self.json_string(fb.field_name)
+            self.push_str(",\"binding\":")
+            self.json_string(fb.binding_name)
+            self.push_byte('}')
+            j = j + 1
+          }
+          self.push_str("],\"body\":")
+          self.dump_stmt_list(arm.body_start, arm.body_len)
+          self.push_byte('}')
+          i = i + 1
+        }
+        self.push_byte(']')
+      }
+      With => {
+        self.push_str("\"kind\":\"with\",\"handlers\":[")
+        var i: usize = 0
+        while i < s.handlers_len {
+          if i > 0 {
+            self.push_byte(',')
+          }
+          let h = self.mod.handlers.get(s.handlers_start + i)
+          self.push_str("{\"effect\":")
+          self.json_string(h.effect_name)
+          self.push_str(",\"binding\":")
+          self.json_string(h.binding)
+          self.push_byte('}')
+          i = i + 1
+        }
+        self.push_str("],\"borrows\":[")
+        i = 0
+        while i < s.borrows_len {
+          if i > 0 {
+            self.push_byte(',')
+          }
+          let bb = self.mod.borrows.get(s.borrows_start + i)
+          self.push_str("{\"name\":")
+          self.json_string(bb.name)
+          self.push_str(",\"is_mut\":")
+          self.push_bool(bb.is_mut)
+          self.push_str(",\"type\":")
+          self.json_string(type_ir_name(bb.ty))
+          self.push_str(",\"target\":")
+          self.dump_expr(bb.target)
+          self.push_byte('}')
+          i = i + 1
+        }
+        self.push_str("],\"body\":")
+        self.dump_stmt_list(s.body_start, s.body_len)
+      }
+      Return => {
+        self.push_str("\"kind\":\"return\",\"expr\":")
+        self.dump_expr(s.expr)
+      }
+      ExprStmt => {
+        self.push_str("\"kind\":\"expr\",\"expr\":")
+        self.dump_expr(s.expr)
+      }
+    }
+    self.push_byte('}')
+  }
+
+  fn dump_stmt_list(&!self, start: usize, len: usize) {
+    self.push_byte('[')
+    var i: usize = 0
+    while i < len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      self.dump_stmt(self.mod.ids.get(start + i))
+      i = i + 1
+    }
+    self.push_byte(']')
+  }
+
+  fn dump_type_params(&!self, start: usize, len: usize) {
+    self.push_byte('[')
+    var i: usize = 0
+    while i < len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      let tp = self.mod.type_params.get(start + i)
+      self.push_str("{\"name\":")
+      self.json_string(tp.name)
+      self.push_str(",\"is_region\":")
+      self.push_bool(tp.is_region)
+      self.push_str(",\"bound\":")
+      self.json_string(universe_name(tp.bound))
+      self.push_str(",\"interfaces\":[")
+      var j: usize = 0
+      while j < tp.ifaces_len {
+        if j > 0 {
+          self.push_byte(',')
+        }
+        self.json_string(self.mod.iface_bounds.get(tp.ifaces_start + j).name)
+        j = j + 1
+      }
+      self.push_str("]}")
+      i = i + 1
+    }
+    self.push_byte(']')
+  }
+
+  fn dump_function(&!self, fn_id: i32) {
+    let f = self.mod.functions.get(fn_id as usize)
+    self.push_str("{\"name\":")
+    self.json_string(f.name)
+    self.push_str(",\"path\":")
+    self.json_string(f.path)
+    self.push_str(",\"line\":")
+    self.push_i32(f.line)
+    self.push_str(",\"column\":")
+    self.push_i32(f.column)
+    self.push_str(",\"is_unsafe\":")
+    self.push_bool(f.is_unsafe)
+    self.push_str(",\"has_self\":")
+    self.push_bool(f.has_self)
+    self.push_str(",\"self_mut\":")
+    self.push_bool(f.self_mut)
+    self.push_str(",\"is_instance\":")
+    self.push_bool(f.is_instance)
+    self.push_str(",\"self_type\":")
+    self.json_string(f.self_type)
+    self.push_str(",\"self_region\":")
+    self.json_string(f.self_region)
+    self.push_str(",\"intrinsic\":")
+    self.json_string(f.intrinsic)
+    self.push_str(",\"type_params\":")
+    self.dump_type_params(f.type_params_start, f.type_params_len)
+    self.push_str(",\"params\":[")
+    var i: usize = 0
+    while i < f.params_len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      let p = self.mod.params.get(f.params_start + i)
+      self.push_str("{\"name\":")
+      self.json_string(p.name)
+      self.push_str(",\"type\":")
+      self.json_string(type_ir_name(p.ty))
+      self.push_str(",\"region\":")
+      self.json_string(p.region)
+      self.push_str(",\"is_borrow\":")
+      self.push_bool(p.is_borrow)
+      self.push_str(",\"is_mut\":")
+      self.push_bool(p.is_mut)
+      self.push_str(",\"line\":")
+      self.push_i32(p.line)
+      self.push_str(",\"column\":")
+      self.push_i32(p.column)
+      self.push_byte('}')
+      i = i + 1
+    }
+    self.push_str("],\"return_type\":")
+    self.json_string(type_ir_name(f.return_type))
+    self.push_str(",\"return_name\":")
+    self.json_string(f.return_name)
+    self.push_str(",\"effects\":[")
+    i = 0
+    while i < f.effects_len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      self.json_string(self.mod.effects.get(f.effects_start + i).name)
+      i = i + 1
+    }
+    self.push_str("],\"requires\":")
+    self.dump_expr_array(f.requires_start, f.requires_len)
+    self.push_str(",\"ensures\":")
+    self.dump_expr_array(f.ensures_start, f.ensures_len)
+    self.push_str(",\"body\":")
+    if f.body_len > 0 {
+      self.dump_stmt_list(f.body_start, f.body_len)
+    } else {
+      self.push_str("null")
+    }
+    self.push_byte('}')
+  }
+
+  fn dump_type(&!self, type_id: i32) {
+    let t = self.mod.types.get(type_id as usize)
+    self.push_str("{\"name\":")
+    self.json_string(t.name)
+    self.push_str(",\"path\":")
+    self.json_string(t.path)
+    self.push_str(",\"line\":")
+    self.push_i32(t.line)
+    self.push_str(",\"column\":")
+    self.push_i32(t.column)
+    self.push_str(",\"kind\":")
+    if t.kind == TypeDeclKind.Enum {
+      self.push_str("\"enum\"")
+    } else {
+      self.push_str("\"struct\"")
+    }
+    self.push_str(",\"universe\":")
+    self.json_string(universe_name(t.universe))
+    self.push_str(",\"intrinsic\":")
+    self.json_string(t.intrinsic)
+    self.push_str(",\"generic\":")
+    if t.generic_id >= 0 {
+      self.json_string(self.mod.types.get(t.generic_id as usize).name)
+    } else {
+      self.json_string("")
+    }
+    self.push_str(",\"type_params\":")
+    self.dump_type_params(t.type_params_start, t.type_params_len)
+    self.push_str(",\"type_args\":[")
+    var i: usize = 0
+    while i < t.type_args_len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      self.json_string(type_ir_name(self.mod.type_refs.get(t.type_args_start + i)))
+      i = i + 1
+    }
+    self.push_str("],\"variants\":[")
+    i = 0
+    while i < t.variants_len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      let vr = self.mod.variants.get(t.variants_start + i)
+      self.push_str("{\"name\":")
+      self.json_string(vr.name)
+      self.push_str(",\"has_payload\":")
+      self.push_bool(vr.has_payload)
+      self.push_str(",\"fields\":[")
+      var j: usize = 0
+      while j < vr.fields_len {
+        if j > 0 {
+          self.push_byte(',')
+        }
+        let fd = self.mod.field_decls.get(vr.fields_start + j)
+        self.push_str("{\"name\":")
+        self.json_string(fd.name)
+        self.push_str(",\"type\":")
+        self.json_string(type_ir_name(fd.ty))
+        self.push_str(",\"line\":")
+        self.push_i32(fd.line)
+        self.push_str(",\"column\":")
+        self.push_i32(fd.column)
+        self.push_byte('}')
+        j = j + 1
+      }
+      self.push_str("]}")
+      i = i + 1
+    }
+    self.push_str("],\"invariants\":")
+    self.dump_expr_array(t.invariants_start, t.invariants_len)
+    self.push_str(",\"methods\":[")
+    i = 0
+    while i < t.methods_len {
+      if i > 0 {
+        self.push_byte(',')
+      }
+      self.dump_function(self.mod.ids.get(t.methods_start + i))
+      i = i + 1
+    }
+    self.push_str("]}")
+  }
+
+  fn run(&!self) {
+    self.push_str("{\"version\":1,\"entry\":")
+    self.json_string(mod_get_path(self.mod))
+
+    self.push_str(",\"types\":[")
+    var first = true
+    var i: usize = 0
+    while i < self.mod.top_types.len() {
+      let tid = self.mod.top_types.get(i)
+      let t = self.mod.types.get(tid as usize)
+      if t.scope_id != 0 || t.is_region {
+        i = i + 1
+        continue
+      }
+      if !first {
+        self.push_byte(',')
+      }
+      first = false
+      self.dump_type(tid)
+      i = i + 1
+    }
+
+    self.push_str("],\"functions\":[")
+    first = true
+    i = 0
+    while i < self.mod.top_functions.len() {
+      let fid = self.mod.top_functions.get(i)
+      let f = self.mod.functions.get(fid as usize)
+      if f.scope_id != 0 {
+        i = i + 1
+        continue
+      }
+      if !first {
+        self.push_byte(',')
+      }
+      first = false
+      self.dump_function(fid)
+      i = i + 1
+    }
+
+    self.push_str("],\"effects\":[")
+    i = 0
+    while i < self.mod.top_effects.len() {
+      let eid = self.mod.top_effects.get(i)
+      let e = self.mod.effect_decls.get(eid as usize)
+      if i > 0 {
+        self.push_byte(',')
+      }
+      self.push_str("{\"name\":")
+      self.json_string(e.name)
+      self.push_str(",\"path\":")
+      self.json_string(e.path)
+      self.push_str(",\"operations\":[")
+      var j: usize = 0
+      while j < e.ops_len {
+        if j > 0 {
+          self.push_byte(',')
+        }
+        self.dump_function(self.mod.ids.get(e.ops_start + j))
+        j = j + 1
+      }
+      self.push_str("]}")
+      i = i + 1
+    }
+
+    self.push_str("],\"interfaces\":[")
+    i = 0
+    while i < self.mod.top_interfaces.len() {
+      let iid = self.mod.top_interfaces.get(i)
+      let iface = self.mod.interface_decls.get(iid as usize)
+      if i > 0 {
+        self.push_byte(',')
+      }
+      self.push_str("{\"name\":")
+      self.json_string(iface.name)
+      self.push_str(",\"path\":")
+      self.json_string(iface.path)
+      self.push_str(",\"methods\":[")
+      var j: usize = 0
+      while j < iface.methods_len {
+        if j > 0 {
+          self.push_byte(',')
+        }
+        self.dump_function(self.mod.ids.get(iface.methods_start + j))
+        j = j + 1
+      }
+      self.push_str("]}")
+      i = i + 1
+    }
+
+    self.push_str("],\"consts\":[")
+    i = 0
+    while i < self.mod.top_consts.len() {
+      let cid = self.mod.top_consts.get(i)
+      let cd = self.mod.consts.get(cid as usize)
+      if i > 0 {
+        self.push_byte(',')
+      }
+      self.push_str("{\"name\":")
+      self.json_string(cd.name)
+      self.push_str(",\"path\":")
+      self.json_string(cd.path)
+      self.push_str(",\"line\":")
+      self.push_i32(cd.line)
+      self.push_str(",\"column\":")
+      self.push_i32(cd.column)
+      self.push_str(",\"type\":")
+      self.json_string(type_ir_name(cd.ty))
+      self.push_str(",\"initializer\":")
+      self.dump_expr(cd.initializer)
+      self.push_byte('}')
+      i = i + 1
+    }
+
+    self.push_str("]}\n")
+  }
+}
+
+fn dump_ir_module(mod: Module) -> Slice<u8, Static> {
+  var d = IrDumper.make(mod)
+  d.run()
+  match d {
+    IrDumper { mod, out } => {
+      mod_free(mod)
+      return StrBuf.finish(out)
+    }
+  }
+}

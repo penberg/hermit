@@ -56,7 +56,7 @@ verifiable code.
 
 ## Getting Started
 
-Install the `hc` compiler in `$HOME/bin`:
+Build and install `hermit` (and the `hc` bootstrap compiler) in `$HOME/bin`:
 
 ```console
 make install
@@ -65,17 +65,22 @@ make install
 Compile a Hermit program into an executable and run it:
 
 ```console
-hc hello.hm -o hello
+hermit build hello.hm -o hello
 ./hello
 ```
 
-Without `-o`, the executable is written to `a.out`. `hc` currently compiles via
-C using the system C compiler (`cc`, or `$CC` if set); pass `-E` to inspect the
-generated C:
+Without `-o`, the executable is written to `a.out`. The compiler currently
+compiles via C using the system C compiler (`cc`, or `$CC` if set); pass `-E`
+to inspect the generated C:
 
 ```console
-hc -E hello.hm
+hermit build -E hello.hm
 ```
+
+`hc` (in `hc/`) is the bootstrap compiler written in C; `hermit` (in
+`hermit/`) is the self-hosted compiler written in Hermit. `make bootstrap`
+verifies that `hermit` compiles itself to a fixed point and generates the same
+C as `hc`.
 
 Verify contracts (`invariant`, `requires`, `ensures`) statically with Z3:
 

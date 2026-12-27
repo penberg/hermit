@@ -1,0 +1,6 @@
+// RUN: ( %hermit build %S/no_such_file.hm >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: hermit: failed to open input file:
+// CHECK: exit=1
+
+fn main() {
+}

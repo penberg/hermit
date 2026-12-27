@@ -1,0 +1,2684 @@
+// Recursive-descent parser matching hc/parse.c.
+
+import std.alloc
+import std.vec
+import compiler.text
+import compiler.ast
+import compiler.lexer
+
+export {
+  Span,
+  ParseResult,
+  parse_file,
+}
+
+struct Span {
+  start: usize,
+  len: usize,
+}
+
+struct ParseResult {
+  mod: Module,
+  imports: Vec<Slice<u8, Static>, SystemAllocator>,
+  exports: Vec<ExportItem, SystemAllocator>,
+  type_ids: Vec<i32, SystemAllocator>,
+  effect_ids: Vec<i32, SystemAllocator>,
+  interface_ids: Vec<i32, SystemAllocator>,
+  fn_ids: Vec<i32, SystemAllocator>,
+  const_ids: Vec<i32, SystemAllocator>,
+}
+
+fn is_reserved_ident(name: Slice<u8, Static>) -> bool {
+  return str_eq(name, "fn") || str_eq(name, "import") || str_eq(name, "export") ||
+    str_eq(name, "unsafe") || str_eq(name, "if") || str_eq(name, "else") ||
+    str_eq(name, "while") || str_eq(name, "break") || str_eq(name, "continue") ||
+    str_eq(name, "let") || str_eq(name, "var") || str_eq(name, "const") ||
+    str_eq(name, "return") || str_eq(name, "struct") || str_eq(name, "enum") ||
+    str_eq(name, "match") || str_eq(name, "effect") || str_eq(name, "interface") ||
+    str_eq(name, "uses") || str_eq(name, "with") ||
+    str_eq(name, "requires") || str_eq(name, "ensures") || str_eq(name, "invariant") ||
+    str_eq(name, "as") || str_eq(name, "true") || str_eq(name, "false") ||
+    str_eq(name, "Self")
+}
+
+fn is_builtin_region_name(name: Slice<u8, Static>) -> bool {
+  return str_eq(name, "Region") || str_eq(name, "Static")
+}
+
+struct PrimLookup {
+  found: bool,
+  kind: TypeKind,
+}
+
+fn token_to_primitive_type(tok: Token) -> PrimLookup {
+  if tok.kind != TokenKind.Ident {
+    return PrimLookup { found: false, kind: TypeKind.Unknown }
+  }
+  let v = tok.value
+  if str_eq(v, "bool")  { return PrimLookup { found: true, kind: TypeKind.Bool } }
+  if str_eq(v, "i8")    { return PrimLookup { found: true, kind: TypeKind.I8 } }
+  if str_eq(v, "i16")   { return PrimLookup { found: true, kind: TypeKind.I16 } }
+  if str_eq(v, "i32")   { return PrimLookup { found: true, kind: TypeKind.I32 } }
+  if str_eq(v, "i64")   { return PrimLookup { found: true, kind: TypeKind.I64 } }
+  if str_eq(v, "isize") { return PrimLookup { found: true, kind: TypeKind.Isize } }
+  if str_eq(v, "u8")    { return PrimLookup { found: true, kind: TypeKind.U8 } }
+  if str_eq(v, "u16")   { return PrimLookup { found: true, kind: TypeKind.U16 } }
+  if str_eq(v, "u32")   { return PrimLookup { found: true, kind: TypeKind.U32 } }
+  if str_eq(v, "u64")   { return PrimLookup { found: true, kind: TypeKind.U64 } }
+  if str_eq(v, "usize") { return PrimLookup { found: true, kind: TypeKind.Usize } }
+  return PrimLookup { found: false, kind: TypeKind.Unknown }
+}
+
+fn token_to_c_abi_type(tok: Token) -> PrimLookup {
+  if tok.kind != TokenKind.Ident {
+    return PrimLookup { found: false, kind: TypeKind.Unknown }
+  }
+  let v = tok.value
+  if str_eq(v, "Char")     { return PrimLookup { found: true, kind: TypeKind.CChar } }
+  if str_eq(v, "SChar")    { return PrimLookup { found: true, kind: TypeKind.CSChar } }
+  if str_eq(v, "UChar")    { return PrimLookup { found: true, kind: TypeKind.CUChar } }
+  if str_eq(v, "Short")    { return PrimLookup { found: true, kind: TypeKind.CShort } }
+  if str_eq(v, "UShort")   { return PrimLookup { found: true, kind: TypeKind.CUShort } }
+  if str_eq(v, "Int")      { return PrimLookup { found: true, kind: TypeKind.CInt } }
+  if str_eq(v, "UInt")     { return PrimLookup { found: true, kind: TypeKind.CUInt } }
+  if str_eq(v, "Long")     { return PrimLookup { found: true, kind: TypeKind.CLong } }
+  if str_eq(v, "ULong")    { return PrimLookup { found: true, kind: TypeKind.CULong } }
+  if str_eq(v, "LongLong") { return PrimLookup { found: true, kind: TypeKind.CLongLong } }
+  if str_eq(v, "ULongLong") { return PrimLookup { found: true, kind: TypeKind.CULongLong } }
+  if str_eq(v, "SizeT")    { return PrimLookup { found: true, kind: TypeKind.CSizeT } }
+  if str_eq(v, "PtrDiffT") { return PrimLookup { found: true, kind: TypeKind.CPtrDiffT } }
+  if str_eq(v, "Float")    { return PrimLookup { found: true, kind: TypeKind.CFloat } }
+  if str_eq(v, "Double")   { return PrimLookup { found: true, kind: TypeKind.CDouble } }
+  return PrimLookup { found: false, kind: TypeKind.Unknown }
+}
+
+fn int_digit_value(ch: u8) -> d: i32
+  ensures d >= -1 && d <= 15
+{
+  if ch >= '0' && ch <= '9' {
+    return (ch - '0') as i32
+  }
+  if ch >= 'a' && ch <= 'f' {
+    return (ch - 'a') as i32 + 10
+  }
+  if ch >= 'A' && ch <= 'F' {
+    return (ch - 'A') as i32 + 10
+  }
+  return -1
+}
+
+struct ParsedInt {
+  ok: bool,
+  value: u64,
+}
+
+fn parse_integer_value(text: Slice<u8, Static>) -> ParsedInt {
+  var base: u64 = 10
+  var start: usize = 0
+  if text.len() >= 2 && text.get(0) == '0' {
+    let p = text.get(1)
+    if p == 'x' {
+      base = 16
+      start = 2
+    } else if p == 'o' {
+      base = 8
+      start = 2
+    } else if p == 'b' {
+      base = 2
+      start = 2
+    }
+  }
+  let max_u64: u64 = -1 as u64
+  var acc: u64 = 0
+  var saw = false
+  var i = start
+  while i < text.len()
+    invariant i <= text.len()
+    invariant base == 2 || base == 8 || base == 10 || base == 16
+  {
+    let ch = text.get(i)
+    if ch == '_' {
+      i = i + 1
+      continue
+    }
+    let d = int_digit_value(ch)
+    if d < 0 || (d as u64) >= base {
+      return ParsedInt { ok: false, value: 0 }
+    }
+    saw = true
+    let du = d as u64
+    if acc > (max_u64 - du) / base {
+      return ParsedInt { ok: false, value: 0 }
+    }
+    acc = acc * base + du
+    i = i + 1
+  }
+  if !saw {
+    return ParsedInt { ok: false, value: 0 }
+  }
+  return ParsedInt { ok: true, value: acc }
+}
+
+struct Parser : Linear {
+  path: Slice<u8, Static>,
+  lexer: Lexer,
+  nr_lookahead: i32,
+  la0: Token,
+  la1: Token,
+  import_c: bool,
+  import_unsafe: bool,
+  is_prelude: bool,
+  is_unsafe_prelude: bool,
+  has_export: bool,
+  no_struct_literal: bool,
+  in_contract: bool,
+  in_ensures: bool,
+  in_old: bool,
+  loop_depth: i32,
+  fn_returns_value: bool,
+  self_type: Slice<u8, Static>,
+  in_interface: bool,
+  mod: Module,
+  imports: Vec<Slice<u8, Static>, SystemAllocator>,
+  exports: Vec<ExportItem, SystemAllocator>,
+  type_ids: Vec<i32, SystemAllocator>,
+  effect_ids: Vec<i32, SystemAllocator>,
+  interface_ids: Vec<i32, SystemAllocator>,
+  fn_ids: Vec<i32, SystemAllocator>,
+  const_ids: Vec<i32, SystemAllocator>,
+
+  invariant self.nr_lookahead >= 0 && self.nr_lookahead <= 2
+  invariant self.loop_depth >= 0
+
+  fn make(
+    mod: Module,
+    path: Slice<u8, Static>,
+    src: Slice<u8, Static>,
+    is_prelude: bool,
+    is_unsafe_prelude: bool
+  ) -> Parser {
+    let eof = Token { kind: TokenKind.Eof, line: 1, column: 1, value: "" }
+    return Parser {
+      path: path,
+      lexer: Lexer.make(path, src),
+      nr_lookahead: 0,
+      la0: eof,
+      la1: eof,
+      import_c: false,
+      import_unsafe: is_unsafe_prelude,
+      is_prelude: is_prelude,
+      is_unsafe_prelude: is_unsafe_prelude,
+      has_export: false,
+      no_struct_literal: false,
+      in_contract: false,
+      in_ensures: false,
+      in_old: false,
+      loop_depth: 0,
+      fn_returns_value: false,
+      self_type: "",
+      in_interface: false,
+      mod: mod,
+      imports: Vec.new(SystemAllocator.new()),
+      exports: Vec.new(SystemAllocator.new()),
+      type_ids: Vec.new(SystemAllocator.new()),
+      effect_ids: Vec.new(SystemAllocator.new()),
+      interface_ids: Vec.new(SystemAllocator.new()),
+      fn_ids: Vec.new(SystemAllocator.new()),
+      const_ids: Vec.new(SystemAllocator.new()),
+    }
+  }
+
+  fn fail(&self, tok: Token, msg: Slice<u8, Static>) uses Process {
+    fatal_at(self.path, tok.line, tok.column, msg)
+  }
+
+  fn next(&!self) uses Process -> Token {
+    if self.nr_lookahead == 2 {
+      self.nr_lookahead = 1
+      return self.la1
+    }
+    if self.nr_lookahead == 1 {
+      self.nr_lookahead = 0
+      return self.la0
+    }
+    return self.lexer.next_token()
+  }
+
+  fn peek(&!self) uses Process -> Token {
+    if self.nr_lookahead == 0 {
+      self.la0 = self.lexer.next_token()
+      self.nr_lookahead = 1
+      return self.la0
+    }
+    if self.nr_lookahead == 1 {
+      return self.la0
+    }
+    return self.la1
+  }
+
+  fn unget(&!self, tok: Token) uses Process {
+    if self.nr_lookahead == 0 {
+      self.la0 = tok
+      self.nr_lookahead = 1
+      return
+    }
+    if self.nr_lookahead == 1 {
+      self.la1 = tok
+      self.nr_lookahead = 2
+      return
+    }
+    fatal("internal error: parser lookahead overflow")
+  }
+
+  // ---- Type annotations, type arguments, type parameters ----
+
+  fn parse_type_args(&!self, base: Token) uses Process -> TypeRef {
+    var buf = StrBuf.make()
+    buf.push_str(base.value)
+    buf.push_byte('<')
+
+    while true {
+      let arg = self.parse_type_annotation()
+      let arg_name = type_display(arg)
+      let sep = self.next()
+      let more = tok_is_op(sep, ",")
+      let close = tok_is_op(sep, ">") || tok_is_op(sep, ">=") || tok_is_op(sep, ">>")
+      if !more && !close {
+        self.fail(sep, "expected ',' or '>' in type arguments")
+      }
+      if buf.len() + arg_name.len() + 2 > 256 {
+        self.fail(base, "type arguments nest too deeply")
+      }
+      buf.push_str(arg_name)
+      if more {
+        buf.push_byte(',')
+        continue
+      }
+      buf.push_byte('>')
+      if tok_is_op(sep, ">=") {
+        self.unget(Token { kind: TokenKind.Op, line: sep.line, column: sep.column + 1, value: "=" })
+      } else if tok_is_op(sep, ">>") {
+        self.unget(Token { kind: TokenKind.Op, line: sep.line, column: sep.column + 1, value: ">" })
+      }
+      break
+    }
+    return type_named(StrBuf.finish(buf))
+  }
+
+  fn parse_type(&!self, allow_args: bool) uses Process -> TypeRef {
+    let tok = self.next()
+    let prim = token_to_primitive_type(tok)
+    if prim.found {
+      return type_prim(prim.kind)
+    }
+    if tok_is_ident(tok, "C") {
+      let dot = self.next()
+      if !tok_is_op(dot, ".") {
+        self.fail(dot, "expected '.' after 'C'")
+      }
+      if !self.import_c {
+        self.fail(tok, "C ABI types require 'import C'")
+      }
+      let name = self.next()
+      let cty = token_to_c_abi_type(name)
+      if !cty.found {
+        self.fail(name, "unknown C ABI type")
+      }
+      return type_prim(cty.kind)
+    }
+    if tok.kind == TokenKind.Ident && str_eq(tok.value, "Self") {
+      let open = self.peek()
+      if tok_is_op(open, "<") {
+        self.fail(open, "'Self' takes no type arguments")
+      }
+      if self.in_interface {
+        return type_named("Self")
+      }
+      if self.self_type.len() > 0 {
+        return type_named(self.self_type)
+      }
+      self.fail(tok, "'Self' can only be used inside a struct, enum, or interface")
+    }
+    if tok.kind == TokenKind.Ident && !is_reserved_ident(tok.value) {
+      let open = self.peek()
+      if allow_args && tok_is_op(open, "<") {
+        self.next()
+        return self.parse_type_args(tok)
+      }
+      return type_named(tok.value)
+    }
+    self.fail(tok, "expected type annotation")
+    return type_prim(TypeKind.Unknown)
+  }
+
+  fn parse_type_annotation(&!self) uses Process -> TypeRef {
+    return self.parse_type(true)
+  }
+
+  fn parse_type_params(&!self) uses Process -> Span {
+    let peek = self.peek()
+    if !tok_is_op(peek, "<") {
+      return Span { start: 0, len: 0 }
+    }
+    self.next()
+
+    var params: Vec<TypeParam, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let name = self.next()
+      if params.len() > 0 && tok_is_op(name, ">") {
+        break
+      }
+      if name.kind != TokenKind.Ident || is_reserved_ident(name.value) {
+        self.fail(name, "expected type parameter name")
+      }
+      if token_to_primitive_type(name).found || str_eq(name.value, "C") ||
+         is_builtin_region_name(name.value) {
+        self.fail(name, "a type parameter cannot have the name of a built-in type")
+      }
+      if params.len() >= 8 {
+        self.fail(name, "too many type parameters")
+      }
+      var dup_i: usize = 0
+      while dup_i < params.len() {
+        if str_eq(params.get(dup_i).name, name.value) {
+          self.fail(name, "duplicate type parameter name")
+        }
+        dup_i = dup_i + 1
+      }
+
+      var is_region = false
+      var bound_univ = Universe.Linear
+      var ifaces: Vec<IfaceBound, SystemAllocator> = Vec.new(SystemAllocator.new())
+
+      var sep = self.next()
+      if tok_is_op(sep, ":") {
+        var saw_universe = false
+        while true {
+          let bound = self.next()
+          if bound.kind != TokenKind.Ident || is_reserved_ident(bound.value) {
+            self.fail(bound, "expected 'Free', 'Region', or interface name in bound")
+          }
+          if token_to_primitive_type(bound).found || str_eq(bound.value, "C") ||
+             str_eq(bound.value, "Static") {
+            self.fail(bound, "a built-in type cannot be used as a bound")
+          }
+          if str_eq(bound.value, "Region") {
+            if is_region {
+              self.fail(bound, "duplicate 'Region' bound on parameter")
+            }
+            if saw_universe || ifaces.len() > 0 {
+              self.fail(bound, "'Region' cannot be combined with universe or interface bounds")
+            }
+            is_region = true
+            bound_univ = Universe.Free
+          } else if is_region {
+            self.fail(bound, "'Region' cannot be combined with universe or interface bounds")
+          } else if str_eq(bound.value, "Free") {
+            if saw_universe {
+              self.fail(bound, "duplicate universe bound on type parameter")
+            }
+            bound_univ = Universe.Free
+            saw_universe = true
+          } else if str_eq(bound.value, "Linear") {
+            self.fail(bound, "a type parameter without a bound already accepts a Linear type; remove ': Linear'")
+          } else {
+            var ii: usize = 0
+            while ii < ifaces.len() {
+              if str_eq(ifaces.get(ii).name, bound.value) {
+                self.fail(bound, "duplicate interface bound on type parameter")
+              }
+              ii = ii + 1
+            }
+            if ifaces.len() >= 8 {
+              self.fail(bound, "too many interface bounds on type parameter")
+            }
+            assert(ifaces.push(IfaceBound { name: bound.value, line: bound.line, column: bound.column }))
+          }
+          sep = self.next()
+          if !tok_is_op(sep, "+") {
+            break
+          }
+        }
+      }
+      let ilen = ifaces.len()
+      let istart = mod_commit_iface_bounds(self.mod, ifaces)
+      assert(params.push(TypeParam {
+        name: name.value,
+        is_region: is_region,
+        bound: bound_univ,
+        ifaces_start: istart,
+        ifaces_len: ilen,
+        line: name.line,
+        column: name.column,
+      }))
+      if tok_is_op(sep, ">") {
+        break
+      }
+      if !tok_is_op(sep, ",") {
+        self.fail(sep, "expected ',' or '>' in type parameters")
+      }
+    }
+    let plen = params.len()
+    let pstart = mod_commit_type_params(self.mod, params)
+    return Span { start: pstart, len: plen }
+  }
+
+  fn check_identity_name(&self, at: Token, base: Slice<u8, Static>, tp: Span) uses Process {
+    if mod_identity_name(self.mod, base, tp.start, tp.len).len() == 0 {
+      self.fail(at, str_concat3("the type parameter names of '", base,
+        "' are too long: with its name they may take 255 characters"))
+    }
+  }
+
+  // ---- Expressions ----
+
+  fn parse_field_init_list(&!self) uses Process -> Span {
+    var fields: Vec<FieldInit, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let first = self.peek()
+    if tok_is_op(first, "}") {
+      self.next()
+      Vec.free(fields)
+      return Span { start: 0, len: 0 }
+    }
+    while true {
+      let name = self.next()
+      if name.kind != TokenKind.Ident {
+        self.fail(name, "expected field name")
+      }
+      if is_reserved_ident(name.value) {
+        self.fail(name, "invalid field name")
+      }
+      let colon = self.next()
+      if !tok_is_op(colon, ":") {
+        self.fail(colon, "expected ':' after field name")
+      }
+      if fields.len() >= 64 {
+        self.fail(name, "too many fields in initializer list")
+      }
+      var i: usize = 0
+      while i < fields.len() {
+        if str_eq(fields.get(i).name, name.value) {
+          self.fail(name, "duplicate field in initializer list")
+        }
+        i = i + 1
+      }
+      let saved_no_struct = self.no_struct_literal
+      self.no_struct_literal = false
+      let value = self.parse_expression()
+      self.no_struct_literal = saved_no_struct
+      assert(fields.push(FieldInit { name: name.value, value: value }))
+
+      let sep = self.next()
+      if tok_is_op(sep, "}") {
+        break
+      }
+      if !tok_is_op(sep, ",") {
+        self.fail(sep, "expected ',' or '}'")
+      }
+      let after = self.peek()
+      if tok_is_op(after, "}") {
+        self.next()
+        break
+      }
+    }
+    let flen = fields.len()
+    let fstart = mod_commit_field_inits(self.mod, fields)
+    return Span { start: fstart, len: flen }
+  }
+
+  fn parse_struct_literal(&!self, type_tok: Token) uses Process -> i32 {
+    let fields = self.parse_field_init_list()
+    var e = expr_make(ExprKind.StructLiteral, type_tok.line, type_tok.column)
+    e.text = type_tok.value
+    e.fields_start = fields.start
+    e.fields_len = fields.len
+    return mod_add_expr(self.mod, e)
+  }
+
+  fn parse_primary(&!self) uses Process -> i32 {
+    let tok = self.next()
+    if tok.kind == TokenKind.Ident {
+      if str_eq(tok.value, "true") || str_eq(tok.value, "false") {
+        var e = expr_make(ExprKind.Bool, tok.line, tok.column)
+        e.bool_value = str_eq(tok.value, "true")
+        return mod_add_expr(self.mod, e)
+      }
+      if is_reserved_ident(tok.value) {
+        self.fail(tok, "expected expression")
+      }
+      if self.in_contract && str_eq(tok.value, "old") {
+        let maybe_paren = self.peek()
+        if tok_is_op(maybe_paren, "(") {
+          if !self.in_ensures {
+            self.fail(tok, "'old()' is only allowed inside 'ensures' clauses")
+          }
+          self.next()
+          if self.in_old {
+            self.fail(tok, "nested 'old()' is not allowed")
+          }
+          let saved_in_old = self.in_old
+          let saved_no_struct = self.no_struct_literal
+          self.in_old = true
+          self.no_struct_literal = false
+          let inner = self.parse_expression()
+          self.in_old = saved_in_old
+          self.no_struct_literal = saved_no_struct
+          let close = self.next()
+          if !tok_is_op(close, ")") {
+            self.fail(close, "'old()' takes exactly one argument")
+          }
+          var oe = expr_make(ExprKind.Old, tok.line, tok.column)
+          oe.left = inner
+          return mod_add_expr(self.mod, oe)
+        }
+      }
+      if !self.no_struct_literal {
+        let maybe_brace = self.peek()
+        if tok_is_op(maybe_brace, "{") {
+          self.next()
+          return self.parse_struct_literal(tok)
+        }
+      }
+      var e = expr_make(ExprKind.Ident, tok.line, tok.column)
+      e.text = tok.value
+      return mod_add_expr(self.mod, e)
+    }
+    if tok.kind == TokenKind.String {
+      var e = expr_make(ExprKind.String, tok.line, tok.column)
+      e.text = tok.value
+      return mod_add_expr(self.mod, e)
+    }
+    if tok.kind == TokenKind.Integer {
+      let parsed = parse_integer_value(tok.value)
+      if !parsed.ok {
+        self.fail(tok, "invalid integer literal")
+      }
+      var e = expr_make(ExprKind.Integer, tok.line, tok.column)
+      e.int_value = parsed.value
+      return mod_add_expr(self.mod, e)
+    }
+    if tok_is_op(tok, "(") {
+      let saved_no_struct = self.no_struct_literal
+      self.no_struct_literal = false
+      let inner = self.parse_expression()
+      self.no_struct_literal = saved_no_struct
+      let close = self.next()
+      if !tok_is_op(close, ")") {
+        self.fail(close, "expected ')'")
+      }
+      return inner
+    }
+    self.fail(tok, "expected expression")
+    return -1
+  }
+
+  fn parse_call(&!self, callee_id: i32) uses Process -> i32 {
+    let callee = self.mod.exprs.get(callee_id as usize)
+    var args: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+
+    let first = self.peek()
+    if tok_is_op(first, ")") {
+      self.next()
+    } else {
+      while true {
+        let saved_no_struct = self.no_struct_literal
+        self.no_struct_literal = false
+        let arg = self.parse_expression()
+        self.no_struct_literal = saved_no_struct
+        if args.len() >= 16 {
+          self.fail(callee_tok_at(callee), "too many arguments")
+        }
+        assert(args.push(arg))
+        let sep = self.next()
+        if tok_is_op(sep, ")") {
+          break
+        }
+        if !tok_is_op(sep, ",") {
+          self.fail(sep, "expected ',' or ')'")
+        }
+        let after = self.peek()
+        if tok_is_op(after, ")") {
+          self.next()
+          break
+        }
+      }
+    }
+    let alen = args.len()
+    let astart = mod_commit_ids(self.mod, args)
+    var e = expr_make(ExprKind.Call, callee.line, callee.column)
+    e.left = callee_id
+    e.args_start = astart
+    e.args_len = alen
+    return mod_add_expr(self.mod, e)
+  }
+
+  fn parse_postfix(&!self) uses Process -> i32 {
+    var expr_id = self.parse_primary()
+    while true {
+      let tok = self.next()
+      if tok_is_op(tok, "(") {
+        expr_id = self.parse_call(expr_id)
+        continue
+      }
+      if tok_is_op(tok, ".") {
+        let name = self.next()
+        if name.kind != TokenKind.Ident {
+          self.fail(name, "expected field name after '.'")
+        }
+        if is_reserved_ident(name.value) {
+          self.fail(name, "invalid field name")
+        }
+        let cur = self.mod.exprs.get(expr_id as usize)
+        if !self.no_struct_literal && cur.kind == ExprKind.Ident {
+          let maybe_brace = self.peek()
+          if tok_is_op(maybe_brace, "{") {
+            self.next()
+            let fields = self.parse_field_init_list()
+            var ctor = expr_make(ExprKind.EnumConstructor, cur.line, cur.column)
+            ctor.text = cur.text
+            ctor.second = name.value
+            ctor.fields_start = fields.start
+            ctor.fields_len = fields.len
+            expr_id = mod_add_expr(self.mod, ctor)
+            continue
+          }
+        }
+        var acc = expr_make(ExprKind.FieldAccess, cur.line, cur.column)
+        acc.left = expr_id
+        acc.text = name.value
+        expr_id = mod_add_expr(self.mod, acc)
+        continue
+      }
+      self.unget(tok)
+      break
+    }
+    return expr_id
+  }
+
+  fn parse_unary(&!self) uses Process -> i32 {
+    let tok = self.next()
+    if tok_is_op(tok, "!") || tok_is_op(tok, "+") || tok_is_op(tok, "-") || tok_is_op(tok, "~") {
+      let operand = self.parse_unary()
+      var e = expr_make(ExprKind.Unary, tok.line, tok.column)
+      e.text = tok.value
+      e.left = operand
+      return mod_add_expr(self.mod, e)
+    }
+    if tok_is_ident(tok, "unsafe") {
+      let sub_id = self.parse_postfix()
+      var sub = self.mod.exprs.get(sub_id as usize)
+      if sub.kind != ExprKind.Call {
+        self.fail(tok, "'unsafe' must precede a function or method call")
+      }
+      sub.is_unsafe = true
+      sub.line = tok.line
+      sub.column = tok.column
+      self.mod.exprs.set(sub_id as usize, sub)
+      return sub_id
+    }
+    self.unget(tok)
+    return self.parse_postfix()
+  }
+
+  fn parse_cast(&!self) uses Process -> i32 {
+    var operand = self.parse_unary()
+    while true {
+      let tok = self.peek()
+      if !tok_is_ident(tok, "as") {
+        break
+      }
+      self.next()
+      let target = self.parse_type(false)
+      var e = expr_make(ExprKind.Cast, tok.line, tok.column)
+      e.left = operand
+      e.cast_type = target
+      operand = mod_add_expr(self.mod, e)
+    }
+    return operand
+  }
+
+  fn parse_multiplicative(&!self) uses Process -> i32 {
+    var left = self.parse_cast()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "*") && !tok_is_op(tok, "/") && !tok_is_op(tok, "%") {
+        self.unget(tok)
+        break
+      }
+      let right = self.parse_cast()
+      let le = self.mod.exprs.get(left as usize)
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  fn parse_additive(&!self) uses Process -> i32 {
+    var left = self.parse_multiplicative()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "+") && !tok_is_op(tok, "-") {
+        self.unget(tok)
+        break
+      }
+      let right = self.parse_multiplicative()
+      let le = self.mod.exprs.get(left as usize)
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  fn parse_shift(&!self) uses Process -> i32 {
+    var left = self.parse_additive()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "<<") && !tok_is_op(tok, ">>") {
+        self.unget(tok)
+        break
+      }
+      let right = self.parse_additive()
+      let le = self.mod.exprs.get(left as usize)
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  fn parse_bitwise_and(&!self) uses Process -> i32 {
+    var left = self.parse_shift()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "&") {
+        self.unget(tok)
+        break
+      }
+      let right = self.parse_shift()
+      let le = self.mod.exprs.get(left as usize)
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  fn parse_bitwise_xor(&!self) uses Process -> i32 {
+    var left = self.parse_bitwise_and()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "^") {
+        self.unget(tok)
+        break
+      }
+      let right = self.parse_bitwise_and()
+      let le = self.mod.exprs.get(left as usize)
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  fn parse_bitwise_or(&!self) uses Process -> i32 {
+    var left = self.parse_bitwise_xor()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "|") {
+        self.unget(tok)
+        break
+      }
+      let right = self.parse_bitwise_xor()
+      let le = self.mod.exprs.get(left as usize)
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  fn parse_comparison(&!self) uses Process -> i32 {
+    var left = self.parse_bitwise_or()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "==") && !tok_is_op(tok, "!=") && !tok_is_op(tok, "<") &&
+         !tok_is_op(tok, "<=") && !tok_is_op(tok, ">") && !tok_is_op(tok, ">=") {
+        self.unget(tok)
+        break
+      }
+      let le = self.mod.exprs.get(left as usize)
+      if tok_is_op(tok, "<") && le.kind == ExprKind.Ident {
+        let arg = self.peek()
+        if token_to_primitive_type(arg).found || tok_is_ident(arg, "C") {
+          self.fail(tok, "type arguments are not written in an expression; they are inferred from the operands and from the type expected of the expression")
+        }
+      }
+      let right = self.parse_bitwise_or()
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  fn parse_logical_and(&!self) uses Process -> i32 {
+    var left = self.parse_comparison()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "&&") {
+        self.unget(tok)
+        break
+      }
+      let right = self.parse_comparison()
+      let le = self.mod.exprs.get(left as usize)
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  fn parse_expression(&!self) uses Process -> i32 {
+    var left = self.parse_logical_and()
+    while true {
+      let tok = self.next()
+      if !tok_is_op(tok, "||") {
+        self.unget(tok)
+        break
+      }
+      let right = self.parse_logical_and()
+      let le = self.mod.exprs.get(left as usize)
+      var b = expr_make(ExprKind.Binary, le.line, le.column)
+      b.text = tok.value
+      b.left = left
+      b.right = right
+      left = mod_add_expr(self.mod, b)
+    }
+    return left
+  }
+
+  // ---- Statements ----
+
+  fn parse_binding(&!self, kind: StmtKind, keyword: Slice<u8, Static>) uses Process -> i32 {
+    let name = self.next()
+    if name.kind != TokenKind.Ident {
+      self.fail(name, str_concat3("expected identifier after '", keyword, "'"))
+    }
+    if is_reserved_ident(name.value) {
+      self.fail(name, str_concat3("invalid identifier in ", keyword, " declaration"))
+    }
+    var has_type = false
+    var btype = type_prim(TypeKind.Unknown)
+    let maybe_colon = self.peek()
+    if tok_is_op(maybe_colon, ":") {
+      self.next()
+      btype = self.parse_type_annotation()
+      has_type = true
+    }
+    let eq = self.next()
+    if !tok_is_op(eq, "=") {
+      self.fail(eq, str_concat3("expected '=' in ", keyword, " declaration"))
+    }
+    let init = self.parse_expression()
+    let semi = self.peek()
+    if tok_is_op(semi, ";") {
+      self.next()
+    }
+    var s = stmt_make(kind, name.line, name.column)
+    s.name = name.value
+    s.has_type = has_type
+    s.binding_type = btype
+    s.expr = init
+    return mod_add_stmt(self.mod, s)
+  }
+
+  fn parse_return_statement(&!self) uses Process -> i32 {
+    let tok = self.peek()
+    if !self.fn_returns_value {
+      if tok_is_op(tok, ";") {
+        self.next()
+      } else if !tok_is_op(tok, "}") && tok.kind != TokenKind.Eof {
+        self.fail(tok, "expected '}' after 'return': a function without a return type returns no value")
+      }
+      var s = stmt_make(StmtKind.Return, tok.line, tok.column)
+      return mod_add_stmt(self.mod, s)
+    }
+    if tok_is_op(tok, ";") || tok_is_op(tok, "}") || tok.kind == TokenKind.Eof {
+      self.fail(tok, "'return' needs a value: the function declares a return type")
+    }
+    let val = self.parse_expression()
+    let semi = self.peek()
+    if tok_is_op(semi, ";") {
+      self.next()
+    }
+    var s = stmt_make(StmtKind.Return, tok.line, tok.column)
+    s.expr = val
+    return mod_add_stmt(self.mod, s)
+  }
+
+  fn parse_if_statement(&!self) uses Process -> i32 {
+    let saved = self.no_struct_literal
+    self.no_struct_literal = true
+    let cond = self.parse_expression()
+    self.no_struct_literal = saved
+
+    let then_body = self.parse_block()
+    var has_else = false
+    var else_body = Span { start: 0, len: 0 }
+
+    let peek = self.peek()
+    if tok_is_ident(peek, "else") {
+      self.next()
+      has_else = true
+      let after = self.peek()
+      if tok_is_ident(after, "if") {
+        let if_kw = self.next()
+        let nested_id = self.parse_if_statement()
+        var nested = self.mod.stmts.get(nested_id as usize)
+        nested.line = if_kw.line
+        nested.column = if_kw.column
+        self.mod.stmts.set(nested_id as usize, nested)
+        var one: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+        assert(one.push(nested_id))
+        let es = mod_commit_ids(self.mod, one)
+        else_body = Span { start: es, len: 1 }
+      } else {
+        else_body = self.parse_block()
+      }
+    }
+
+    var s = stmt_make(StmtKind.If, 0, 0)
+    s.expr = cond
+    s.body_start = then_body.start
+    s.body_len = then_body.len
+    s.has_else = has_else
+    s.else_start = else_body.start
+    s.else_len = else_body.len
+    return mod_add_stmt(self.mod, s)
+  }
+
+  fn parse_while_statement(&!self) uses Process -> i32 {
+    let saved = self.no_struct_literal
+    self.no_struct_literal = true
+    let cond = self.parse_expression()
+
+    var invs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let p = self.peek()
+      if !tok_is_ident(p, "invariant") {
+        break
+      }
+      self.next()
+      if invs.len() >= 16 {
+        self.fail(p, "too many 'invariant' clauses on while loop")
+      }
+      let saved_in_contract = self.in_contract
+      self.in_contract = true
+      let inv = self.parse_expression()
+      self.in_contract = saved_in_contract
+      assert(invs.push(inv))
+    }
+    self.no_struct_literal = saved
+
+    self.loop_depth = self.loop_depth + 1
+    let body = self.parse_block()
+    self.loop_depth = self.loop_depth - 1
+
+    let ilen = invs.len()
+    let istart = mod_commit_ids(self.mod, invs)
+    var s = stmt_make(StmtKind.While, 0, 0)
+    s.expr = cond
+    s.invariants_start = istart
+    s.invariants_len = ilen
+    s.body_start = body.start
+    s.body_len = body.len
+    return mod_add_stmt(self.mod, s)
+  }
+
+  fn parse_loop_exit(&!self, kw: Token, kind: StmtKind) uses Process -> i32 {
+    if self.loop_depth == 0 {
+      self.fail(kw, str_concat3("'", kw.value, "' outside of a loop"))
+    }
+    let semi = self.peek()
+    if tok_is_op(semi, ";") {
+      self.next()
+    }
+    return mod_add_stmt(self.mod, stmt_make(kind, kw.line, kw.column))
+  }
+
+  fn parse_match_statement(&!self) uses Process -> i32 {
+    let saved = self.no_struct_literal
+    self.no_struct_literal = true
+    let subject = self.parse_expression()
+    self.no_struct_literal = saved
+
+    let open = self.next()
+    if !tok_is_op(open, "{") {
+      self.fail(open, "expected '{' after match subject")
+    }
+
+    var arms: Vec<MatchArm, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let tok = self.next()
+      if tok_is_op(tok, "}") {
+        break
+      }
+      if tok.kind != TokenKind.Ident {
+        self.fail(tok, "expected variant name")
+      }
+      if is_reserved_ident(tok.value) {
+        self.fail(tok, "invalid variant name")
+      }
+
+      var has_bindings = false
+      var has_rest = false
+      var bindings: Vec<FieldBinding, SystemAllocator> = Vec.new(SystemAllocator.new())
+
+      let maybe_brace = self.peek()
+      if tok_is_op(maybe_brace, "{") {
+        self.next()
+        has_bindings = true
+        let next_tok = self.peek()
+        if tok_is_op(next_tok, "}") {
+          self.next()
+        } else {
+          while true {
+            let fname = self.next()
+            if tok_is_op(fname, "..") {
+              has_rest = true
+              let close = self.next()
+              if !tok_is_op(close, "}") {
+                self.fail(close, "expected '}' after '..'")
+              }
+              break
+            }
+            if fname.kind != TokenKind.Ident {
+              self.fail(fname, "expected field name")
+            }
+            if is_reserved_ident(fname.value) {
+              self.fail(fname, "invalid field name")
+            }
+            var bi: usize = 0
+            while bi < bindings.len() {
+              if str_eq(bindings.get(bi).field_name, fname.value) {
+                self.fail(fname, "duplicate field in pattern")
+              }
+              bi = bi + 1
+            }
+            var bname = fname.value
+            let after_f = self.peek()
+            if tok_is_ident(after_f, "as") {
+              self.next()
+              let alias = self.next()
+              if alias.kind != TokenKind.Ident {
+                self.fail(alias, "expected identifier after 'as'")
+              }
+              if is_reserved_ident(alias.value) {
+                self.fail(alias, "invalid identifier after 'as'")
+              }
+              bname = alias.value
+            }
+            bi = 0
+            while bi < bindings.len() {
+              if str_eq(bindings.get(bi).binding_name, bname) {
+                self.fail(fname, "duplicate binding name in pattern")
+              }
+              bi = bi + 1
+            }
+            assert(bindings.push(FieldBinding { field_name: fname.value, binding_name: bname }))
+
+            let sep = self.next()
+            if tok_is_op(sep, "}") {
+              break
+            }
+            if !tok_is_op(sep, ",") {
+              self.fail(sep, "expected ',' or '}'")
+            }
+            let after_comma = self.peek()
+            if tok_is_op(after_comma, "}") {
+              self.next()
+              break
+            }
+          }
+        }
+      }
+
+      let arrow = self.next()
+      if !tok_is_op(arrow, "=>") {
+        self.fail(arrow, "expected '=>' in match arm")
+      }
+      let body = self.parse_block()
+      let blen = bindings.len()
+      let bstart = mod_commit_field_bindings(self.mod, bindings)
+      assert(arms.push(MatchArm {
+        variant_name: tok.value,
+        has_bindings: has_bindings,
+        has_rest: has_rest,
+        bindings_start: bstart,
+        bindings_len: blen,
+        body_start: body.start,
+        body_len: body.len,
+      }))
+    }
+    if arms.len() == 0 {
+      self.fail(open, "match must have at least one arm")
+    }
+    let alen = arms.len()
+    let astart = mod_commit_match_arms(self.mod, arms)
+    var s = stmt_make(StmtKind.Match, 0, 0)
+    s.expr = subject
+    s.arms_start = astart
+    s.arms_len = alen
+    return mod_add_stmt(self.mod, s)
+  }
+
+  fn parse_with_statement(&!self) uses Process -> i32 {
+    var handlers: Vec<HandlerBinding, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var borrows: Vec<BorrowBinding, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let lhs = self.next()
+      if lhs.kind != TokenKind.Ident || is_reserved_ident(lhs.value) {
+        self.fail(lhs, "expected effect or borrow name after 'with'")
+      }
+      let eq = self.next()
+      if !tok_is_op(eq, "=") {
+        self.fail(eq, "expected '=' after effect name or borrow name")
+      }
+      let rhs_peek = self.peek()
+      if tok_is_op(rhs_peek, "&") {
+        self.next()
+        if is_builtin_region_name(lhs.value) || str_eq(lhs.value, "self") {
+          self.fail(lhs, "invalid borrow name in 'with' statement")
+        }
+        var is_mut = false
+        if tok_is_op(self.peek(), "!") {
+          self.next()
+          is_mut = true
+        }
+        let root = self.next()
+        if root.kind != TokenKind.Ident || is_reserved_ident(root.value) {
+          self.fail(root, "expected binding name after '&' in 'with' statement")
+        }
+        var re = expr_make(ExprKind.Ident, root.line, root.column)
+        re.text = root.value
+        var target_id = mod_add_expr(self.mod, re)
+        while tok_is_op(self.peek(), ".") {
+          self.next()
+          let field = self.next()
+          if field.kind != TokenKind.Ident || is_reserved_ident(field.value) {
+            self.fail(field, "expected field name after '.'")
+          }
+          var fa = expr_make(ExprKind.FieldAccess, field.line, field.column)
+          fa.left = target_id
+          fa.text = field.value
+          target_id = mod_add_expr(self.mod, fa)
+        }
+        if borrows.len() >= 16 {
+          self.fail(lhs, "too many borrows in 'with' statement")
+        }
+        var bi: usize = 0
+        while bi < borrows.len() {
+          if str_eq(borrows.get(bi).name, lhs.value) {
+            self.fail(lhs, "borrow name is named twice in 'with' statement")
+          }
+          bi = bi + 1
+        }
+        assert(borrows.push(BorrowBinding {
+          name: lhs.value,
+          is_mut: is_mut,
+          target: target_id,
+          ty: type_prim(TypeKind.Unknown),
+          line: lhs.line,
+          column: lhs.column,
+        }))
+      } else {
+        let binding = self.next()
+        if binding.kind != TokenKind.Ident || is_reserved_ident(binding.value) {
+          self.fail(binding, "expected handler binding name after '='")
+        }
+        if handlers.len() >= 16 {
+          self.fail(lhs, "too many effects in 'with' statement")
+        }
+        var i: usize = 0
+        while i < handlers.len() {
+          if str_eq(handlers.get(i).effect_name, lhs.value) {
+            self.fail(lhs, "effect is named twice in 'with' statement")
+          }
+          i = i + 1
+        }
+        assert(handlers.push(HandlerBinding {
+          effect_name: lhs.value,
+          binding: binding.value,
+          line: lhs.line,
+          column: lhs.column,
+        }))
+      }
+      let sep = self.peek()
+      if !tok_is_op(sep, ",") {
+        break
+      }
+      self.next()
+    }
+    let body = self.parse_block()
+    let hlen = handlers.len()
+    let hstart = mod_commit_handlers(self.mod, handlers)
+    let blen = borrows.len()
+    let bstart = mod_commit_borrows(self.mod, borrows)
+    var s = stmt_make(StmtKind.With, 0, 0)
+    s.handlers_start = hstart
+    s.handlers_len = hlen
+    s.borrows_start = bstart
+    s.borrows_len = blen
+    s.body_start = body.start
+    s.body_len = body.len
+    return mod_add_stmt(self.mod, s)
+  }
+
+  fn parse_statement(&!self) uses Process -> i32 {
+    let first = self.next()
+    var stmt_id = -1
+    if tok_is_ident(first, "let") {
+      stmt_id = self.parse_binding(StmtKind.Let, "let")
+    } else if tok_is_ident(first, "var") {
+      stmt_id = self.parse_binding(StmtKind.Var, "var")
+    } else if tok_is_ident(first, "const") {
+      self.fail(first, "const declarations are only allowed at module level")
+    } else if tok_is_ident(first, "if") {
+      stmt_id = self.parse_if_statement()
+    } else if tok_is_ident(first, "while") {
+      stmt_id = self.parse_while_statement()
+    } else if tok_is_ident(first, "break") {
+      stmt_id = self.parse_loop_exit(first, StmtKind.Break)
+    } else if tok_is_ident(first, "continue") {
+      stmt_id = self.parse_loop_exit(first, StmtKind.Continue)
+    } else if tok_is_ident(first, "match") {
+      stmt_id = self.parse_match_statement()
+    } else if tok_is_ident(first, "with") {
+      stmt_id = self.parse_with_statement()
+    } else if tok_is_ident(first, "return") {
+      stmt_id = self.parse_return_statement()
+    }
+    if stmt_id >= 0 {
+      var st = self.mod.stmts.get(stmt_id as usize)
+      st.line = first.line
+      st.column = first.column
+      self.mod.stmts.set(stmt_id as usize, st)
+      return stmt_id
+    }
+
+    self.unget(first)
+    let expr = self.parse_expression()
+    let maybe_eq = self.peek()
+    if tok_is_op(maybe_eq, "=") {
+      self.next()
+      let rhs = self.parse_expression()
+      let semi = self.peek()
+      if tok_is_op(semi, ";") {
+        self.next()
+      }
+      var s = stmt_make(StmtKind.Assign, maybe_eq.line, maybe_eq.column)
+      s.expr = expr
+      s.rhs = rhs
+      return mod_add_stmt(self.mod, s)
+    }
+
+    let semi = self.peek()
+    if tok_is_op(semi, ";") {
+      self.next()
+    }
+    let e = self.mod.exprs.get(expr as usize)
+    var s = stmt_make(StmtKind.ExprStmt, e.line, e.column)
+    s.expr = expr
+    return mod_add_stmt(self.mod, s)
+  }
+
+  fn parse_block(&!self) uses Process -> Span {
+    let open = self.next()
+    if !tok_is_op(open, "{") {
+      self.fail(open, "expected '{'")
+    }
+    var stmts: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let tok = self.peek()
+      if tok.kind == TokenKind.Eof {
+        self.fail(tok, "expected '}'")
+      }
+      if tok_is_op(tok, "}") {
+        self.next()
+        break
+      }
+      assert(stmts.push(self.parse_statement()))
+    }
+    let slen = stmts.len()
+    let sstart = mod_commit_ids(self.mod, stmts)
+    return Span { start: sstart, len: slen }
+  }
+
+  // ---- Declarations ----
+
+  fn parse_effect_clause(&!self) uses Process -> Span {
+    let kw = self.peek()
+    if !tok_is_ident(kw, "uses") {
+      return Span { start: 0, len: 0 }
+    }
+    self.next()
+    var effs: Vec<EffectRef, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let eff = self.next()
+      if eff.kind != TokenKind.Ident || is_reserved_ident(eff.value) {
+        self.fail(eff, "expected effect name in effect clause")
+      }
+      if effs.len() >= 16 {
+        self.fail(eff, "too many effects in effect clause")
+      }
+      var i: usize = 0
+      while i < effs.len() {
+        if str_eq(effs.get(i).name, eff.value) {
+          self.fail(eff, "effect is named twice in effect clause")
+        }
+        i = i + 1
+      }
+      assert(effs.push(EffectRef { name: eff.value, line: eff.line, column: eff.column }))
+      let sep = self.peek()
+      if !tok_is_op(sep, ",") {
+        break
+      }
+      self.next()
+    }
+    let elen = effs.len()
+    let estart = mod_commit_effects(self.mod, effs)
+    return Span { start: estart, len: elen }
+  }
+
+  fn parse_optional_intrinsic(&!self) uses Process -> Slice<u8, Static> {
+    let peek = self.peek()
+    if !tok_is_op(peek, "=") {
+      return ""
+    }
+    self.next()
+    if !self.is_prelude {
+      self.fail(peek, "intrinsic declarations are only allowed in the prelude")
+    }
+    let kw = self.next()
+    if !tok_is_ident(kw, "intrinsic") {
+      self.fail(kw, "expected 'intrinsic' after '='")
+    }
+    let open = self.next()
+    if !tok_is_op(open, "(") {
+      self.fail(open, "expected '(' after 'intrinsic'")
+    }
+    let name = self.next()
+    if name.kind != TokenKind.String || name.value.len() == 0 {
+      self.fail(name, "expected intrinsic name string")
+    }
+    let close = self.next()
+    if !tok_is_op(close, ")") {
+      self.fail(close, "expected ')' after intrinsic name")
+    }
+    return name.value
+  }
+
+  fn parse_param_list(&!self) uses Process -> Span {
+    var params: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let pname = self.next()
+      if pname.kind != TokenKind.Ident {
+        self.fail(pname, "expected parameter name")
+      }
+      if is_reserved_ident(pname.value) {
+        self.fail(pname, "invalid parameter name")
+      }
+      let colon = self.next()
+      if !tok_is_op(colon, ":") {
+        self.fail(colon, "expected ':' after parameter name")
+      }
+      var is_borrow = false
+      var is_mut = false
+      let p_amp = self.peek()
+      if tok_is_op(p_amp, "&") {
+        self.next()
+        is_borrow = true
+        let p_bang = self.peek()
+        if tok_is_op(p_bang, "!") {
+          self.next()
+          is_mut = true
+        }
+      }
+      let ty = self.parse_type_annotation()
+      var reg: Slice<u8, Static> = ""
+      if is_borrow && tok_is_ident(self.peek(), "in") {
+        self.next()
+        let rtok = self.next()
+        if rtok.kind != TokenKind.Ident || is_reserved_ident(rtok.value) {
+          self.fail(rtok, "expected region name after 'in'")
+        }
+        reg = rtok.value
+      }
+      if params.len() >= 16 {
+        self.fail(pname, "too many parameters")
+      }
+      assert(params.push(Param {
+        name: pname.value,
+        ty: ty,
+        is_borrow: is_borrow,
+        is_mut: is_mut,
+        region: reg,
+        line: pname.line,
+        column: pname.column,
+      }))
+      let sep = self.next()
+      if tok_is_op(sep, ")") {
+        break
+      }
+      if !tok_is_op(sep, ",") {
+        self.fail(sep, "expected ',' or ')'")
+      }
+      let after = self.peek()
+      if tok_is_op(after, ")") {
+        self.next()
+        break
+      }
+    }
+    let plen = params.len()
+    let pstart = mod_commit_params(self.mod, params)
+    return Span { start: pstart, len: plen }
+  }
+
+  fn parse_optional_return_type(&!self, f: FunctionDecl) uses Process -> FunctionDecl {
+    var out = f
+    let maybe_arrow = self.peek()
+    if !tok_is_op(maybe_arrow, "-") {
+      return out
+    }
+    self.next()
+    let gt = self.next()
+    if !tok_is_op(gt, ">") {
+      self.fail(gt, "expected '>' after '-' in return type")
+    }
+    let first = self.next()
+    let second = self.peek()
+    if tok_is_op(second, ":") {
+      if first.kind != TokenKind.Ident || is_reserved_ident(first.value) ||
+         token_to_primitive_type(first).found ||
+         str_eq(first.value, "C") || str_eq(first.value, "self") {
+        self.fail(first, "invalid return binding name")
+      }
+      var i: usize = 0
+      while i < out.params_len {
+        if str_eq(self.mod.params.get(out.params_start + i).name, first.value) {
+          self.fail(first, "return binding name collides with parameter name")
+        }
+        i = i + 1
+      }
+      self.next()
+      out.return_name = first.value
+      out.return_name_line = first.line
+      out.return_name_column = first.column
+    } else {
+      self.unget(first)
+    }
+    out.return_type = self.parse_type_annotation()
+    return out
+  }
+
+  fn parse_contract_clauses(&!self, f: FunctionDecl, is_main: bool) uses Process -> FunctionDecl {
+    var out = f
+    var reqs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var enss: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let p = self.peek()
+      if !tok_is_ident(p, "requires") && !tok_is_ident(p, "ensures") {
+        break
+      }
+      let is_ensures = tok_is_ident(p, "ensures")
+      self.next()
+      if !is_ensures && is_main {
+        self.fail(p, "main function cannot have a 'requires' clause")
+      }
+      let saved_no_struct = self.no_struct_literal
+      let saved_in_contract = self.in_contract
+      let saved_in_ensures = self.in_ensures
+      self.no_struct_literal = true
+      self.in_contract = true
+      self.in_ensures = is_ensures
+      let expr = self.parse_expression()
+      self.no_struct_literal = saved_no_struct
+      self.in_contract = saved_in_contract
+      self.in_ensures = saved_in_ensures
+      if is_ensures {
+        if enss.len() >= 16 {
+          self.fail(p, "too many 'ensures' clauses")
+        }
+        assert(enss.push(expr))
+      } else {
+        if reqs.len() >= 16 {
+          self.fail(p, "too many 'requires' clauses")
+        }
+        assert(reqs.push(expr))
+      }
+    }
+    let rlen = reqs.len()
+    out.requires_start = mod_commit_ids(self.mod, reqs)
+    out.requires_len = rlen
+    let elen = enss.len()
+    out.ensures_start = mod_commit_ids(self.mod, enss)
+    out.ensures_len = elen
+    return out
+  }
+
+  fn parse_function(&!self, is_unsafe: bool) uses Process -> i32 {
+    let name = self.next()
+    if name.kind != TokenKind.Ident {
+      self.fail(name, "expected function name")
+    }
+    if is_reserved_ident(name.value) {
+      self.fail(name, "invalid function name")
+    }
+    var f = fn_decl_make(name.value, self.path, name.line, name.column)
+    f.import_c = self.import_c
+    f.is_unsafe = is_unsafe
+    let is_main = str_eq(name.value, "main")
+    if is_unsafe && is_main {
+      self.fail(name, "main function cannot be declared 'unsafe'")
+    }
+
+    let tp = self.parse_type_params()
+    f.type_params_start = tp.start
+    f.type_params_len = tp.len
+    if is_main && tp.len > 0 {
+      self.fail(name, "main function cannot have type parameters")
+    }
+
+    let open = self.next()
+    if !tok_is_op(open, "(") {
+      self.fail(open, "expected '('")
+    }
+    let peek = self.peek()
+    if tok_is_op(peek, ")") {
+      self.next()
+    } else {
+      let ps = self.parse_param_list()
+      f.params_start = ps.start
+      f.params_len = ps.len
+    }
+    if is_main && f.params_len > 0 {
+      self.fail(name, "main function cannot have parameters")
+    }
+
+    let effs = self.parse_effect_clause()
+    f.effects_start = effs.start
+    f.effects_len = effs.len
+    if is_main && effs.len > 0 {
+      self.fail(name, "main function cannot have an effect clause; every built-in effect is available in it")
+    }
+
+    f = self.parse_optional_return_type(f)
+    let after_ret = self.peek()
+    if tok_is_ident(after_ret, "uses") {
+      self.fail(after_ret, "effect clause must appear before return type ('uses ... -> ...')")
+    }
+    f = self.parse_contract_clauses(f, is_main)
+    let after_c = self.peek()
+    if tok_is_ident(after_c, "uses") {
+      self.fail(after_c, "effect clause must appear before return type and contracts")
+    }
+
+    let intr = self.parse_optional_intrinsic()
+    if intr.len() > 0 {
+      f.intrinsic = intr
+      return mod_add_fn(self.mod, f)
+    }
+
+    self.fn_returns_value = f.return_type.kind != TypeKind.Void
+    let body = self.parse_block()
+    f.body_start = body.start
+    f.body_len = body.len
+    return mod_add_fn(self.mod, f)
+  }
+
+  fn parse_method(&!self, type_name: Slice<u8, Static>, is_unsafe: bool) uses Process -> i32 {
+    let name = self.next()
+    if name.kind != TokenKind.Ident {
+      self.fail(name, "expected method name")
+    }
+    if is_reserved_ident(name.value) {
+      self.fail(name, "invalid method name")
+    }
+    var f = fn_decl_make(name.value, self.path, name.line, name.column)
+    f.self_type = type_name
+    f.import_c = self.import_c
+    f.is_unsafe = is_unsafe
+
+    let p0 = self.peek()
+    if tok_is_op(p0, "<") {
+      let tp = self.parse_type_params()
+      var i: usize = 0
+      while i < tp.len {
+        if !self.mod.type_params.get(tp.start + i).is_region {
+          self.fail(p0, "a method declares no type parameters; it uses those of its type")
+        }
+        i = i + 1
+      }
+      f.type_params_start = tp.start
+      f.type_params_len = tp.len
+    }
+    let open = self.next()
+    if !tok_is_op(open, "(") {
+      self.fail(open, "expected '('")
+    }
+
+    let peek = self.peek()
+    var params_done = false
+    if tok_is_op(peek, "&") {
+      self.next()
+      let maybe_bang = self.peek()
+      if tok_is_op(maybe_bang, "!") {
+        self.next()
+        f.self_mut = true
+      }
+      let self_tok = self.next()
+      if !tok_is_ident(self_tok, "self") {
+        if f.self_mut {
+          self.fail(self_tok, "expected 'self' after '&!'")
+        } else {
+          self.fail(self_tok, "expected 'self' after '&'")
+        }
+      }
+      f.has_self = true
+      if tok_is_ident(self.peek(), "in") {
+        self.next()
+        let rtok = self.next()
+        if rtok.kind != TokenKind.Ident || is_reserved_ident(rtok.value) {
+          self.fail(rtok, "expected region name after 'in'")
+        }
+        f.self_region = rtok.value
+      }
+      let after = self.next()
+      if tok_is_op(after, ")") {
+        params_done = true
+      } else if !tok_is_op(after, ",") {
+        self.fail(after, "expected ',' or ')' after receiver")
+      }
+    } else if tok_is_op(peek, ")") {
+      self.next()
+      params_done = true
+    }
+
+    if !params_done {
+      let ps = self.parse_param_list()
+      f.params_start = ps.start
+      f.params_len = ps.len
+    }
+
+    let effs = self.parse_effect_clause()
+    f.effects_start = effs.start
+    f.effects_len = effs.len
+
+    f = self.parse_optional_return_type(f)
+    let after_ret = self.peek()
+    if tok_is_ident(after_ret, "uses") {
+      self.fail(after_ret, "effect clause must appear before return type ('uses ... -> ...')")
+    }
+    f = self.parse_contract_clauses(f, false)
+    let after_c = self.peek()
+    if tok_is_ident(after_c, "uses") {
+      self.fail(after_c, "effect clause must appear before return type and contracts")
+    }
+
+    let intr = self.parse_optional_intrinsic()
+    if intr.len() > 0 {
+      f.intrinsic = intr
+      return mod_add_fn(self.mod, f)
+    }
+
+    self.fn_returns_value = f.return_type.kind != TypeKind.Void
+    let body = self.parse_block()
+    f.body_start = body.start
+    f.body_len = body.len
+    return mod_add_fn(self.mod, f)
+  }
+
+  fn parse_effect_decl(&!self) uses Process -> i32 {
+    let name = self.next()
+    if name.kind != TokenKind.Ident || is_reserved_ident(name.value) ||
+       is_builtin_region_name(name.value) {
+      self.fail(name, "expected effect name")
+    }
+    let open = self.next()
+    if !tok_is_op(open, "{") {
+      self.fail(open, "expected '{' after effect name")
+    }
+
+    var ops: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let tok = self.next()
+      if tok.kind == TokenKind.Eof {
+        self.fail(tok, "expected operation or '}'")
+      }
+      if tok_is_op(tok, "}") {
+        break
+      }
+      var op_unsafe = false
+      if tok_is_ident(tok, "unsafe") {
+        op_unsafe = true
+        let fn_tok = self.next()
+        if !tok_is_ident(fn_tok, "fn") {
+          self.fail(fn_tok, "expected 'fn' after 'unsafe'")
+        }
+      } else if !tok_is_ident(tok, "fn") {
+        self.fail(tok, "expected 'fn' to start an operation")
+      }
+      let op_name = self.next()
+      if op_name.kind != TokenKind.Ident || is_reserved_ident(op_name.value) {
+        self.fail(op_name, "expected operation name")
+      }
+      var i: usize = 0
+      while i < ops.len() {
+        if str_eq(self.mod.functions.get(ops.get(i) as usize).name, op_name.value) {
+          self.fail(op_name, "duplicate operation name in effect")
+        }
+        i = i + 1
+      }
+      var op = fn_decl_make(op_name.value, self.path, op_name.line, op_name.column)
+      op.is_unsafe = op_unsafe
+      let open_p = self.next()
+      if !tok_is_op(open_p, "(") {
+        self.fail(open_p, "expected '('")
+      }
+      let p = self.peek()
+      if tok_is_op(p, ")") {
+        self.next()
+      } else {
+        let ps = self.parse_param_list()
+        op.params_start = ps.start
+        op.params_len = ps.len
+      }
+      let before_ret = self.peek()
+      if tok_is_ident(before_ret, "uses") {
+        self.fail(before_ret, "an operation cannot have an effect clause")
+      }
+      op = self.parse_optional_return_type(op)
+      let after_ret = self.peek()
+      if tok_is_ident(after_ret, "uses") {
+        self.fail(after_ret, "an operation cannot have an effect clause")
+      }
+      op = self.parse_contract_clauses(op, false)
+      let maybe_body = self.peek()
+      if tok_is_op(maybe_body, "{") {
+        self.fail(maybe_body, "an operation has no body")
+      }
+      assert(ops.push(mod_add_fn(self.mod, op)))
+    }
+    if ops.len() == 0 {
+      self.fail(name, "effect must declare at least one operation")
+    }
+    let olen = ops.len()
+    let ostart = mod_commit_ids(self.mod, ops)
+    return mod_add_effect(self.mod, EffectDecl {
+      name: name.value,
+      path: self.path,
+      line: name.line,
+      column: name.column,
+      import_unsafe: self.import_unsafe,
+      exported: false,
+      ops_start: ostart,
+      ops_len: olen,
+    })
+  }
+
+  fn parse_interface_decl(&!self) uses Process -> i32 {
+    let name = self.next()
+    if name.kind != TokenKind.Ident || is_reserved_ident(name.value) ||
+       is_builtin_region_name(name.value) {
+      self.fail(name, "expected interface name")
+    }
+    let open = self.next()
+    if !tok_is_op(open, "{") {
+      self.fail(open, "expected '{' after interface name")
+    }
+    self.in_interface = true
+    var methods: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let tok = self.next()
+      if tok.kind == TokenKind.Eof {
+        self.fail(tok, "expected method or '}'")
+      }
+      if tok_is_op(tok, "}") {
+        break
+      }
+      var m_unsafe = false
+      if tok_is_ident(tok, "unsafe") {
+        m_unsafe = true
+        let fn_tok = self.next()
+        if !tok_is_ident(fn_tok, "fn") {
+          self.fail(fn_tok, "expected 'fn' after 'unsafe'")
+        }
+      } else if !tok_is_ident(tok, "fn") {
+        self.fail(tok, "expected 'fn' to start an interface method")
+      }
+      let mname = self.next()
+      if mname.kind != TokenKind.Ident || is_reserved_ident(mname.value) {
+        self.fail(mname, "expected method name")
+      }
+      var i: usize = 0
+      while i < methods.len() {
+        if str_eq(self.mod.functions.get(methods.get(i) as usize).name, mname.value) {
+          self.fail(mname, "duplicate method name in interface")
+        }
+        i = i + 1
+      }
+      var m = fn_decl_make(mname.value, self.path, mname.line, mname.column)
+      m.is_unsafe = m_unsafe
+      let open_p = self.next()
+      if tok_is_op(open_p, "<") {
+        self.fail(open_p, "an interface method declares no type parameters")
+      }
+      if !tok_is_op(open_p, "(") {
+        self.fail(open_p, "expected '('")
+      }
+      let peek = self.peek()
+      var params_done = false
+      if tok_is_op(peek, "&") {
+        self.next()
+        let mb = self.peek()
+        if tok_is_op(mb, "!") {
+          self.next()
+          m.self_mut = true
+        }
+        let st = self.next()
+        if !tok_is_ident(st, "self") {
+          if m.self_mut {
+            self.fail(st, "expected 'self' after '&!'")
+          } else {
+            self.fail(st, "expected 'self' after '&'")
+          }
+        }
+        m.has_self = true
+        let after = self.next()
+        if tok_is_op(after, ")") {
+          params_done = true
+        } else if !tok_is_op(after, ",") {
+          self.fail(after, "expected ',' or ')' after receiver")
+        }
+      } else if tok_is_op(peek, ")") {
+        self.next()
+        params_done = true
+      }
+      if !params_done {
+        let ps = self.parse_param_list()
+        m.params_start = ps.start
+        m.params_len = ps.len
+      }
+      let effs = self.parse_effect_clause()
+      m.effects_start = effs.start
+      m.effects_len = effs.len
+      m = self.parse_optional_return_type(m)
+      let after_ret = self.peek()
+      if tok_is_ident(after_ret, "uses") {
+        self.fail(after_ret, "an interface method effect clause must appear before the return type")
+      }
+      m = self.parse_contract_clauses(m, false)
+      let after_c = self.peek()
+      if tok_is_op(after_c, "{") {
+        self.fail(after_c, "an interface method has no body")
+      }
+      assert(methods.push(mod_add_fn(self.mod, m)))
+    }
+    self.in_interface = false
+    if methods.len() == 0 {
+      self.fail(name, "interface must declare at least one method")
+    }
+    let mlen = methods.len()
+    let mstart = mod_commit_ids(self.mod, methods)
+    return mod_add_interface(self.mod, InterfaceDecl {
+      name: name.value,
+      path: self.path,
+      line: name.line,
+      column: name.column,
+      import_unsafe: self.import_unsafe,
+      exported: false,
+      methods_start: mstart,
+      methods_len: mlen,
+    })
+  }
+
+  fn parse_type_conformance(&!self, t: TypeDecl) uses Process -> TypeDecl {
+    var out = t
+    let peek = self.peek()
+    if !tok_is_op(peek, ":") {
+      return out
+    }
+    self.next()
+    var ifaces: Vec<IfaceBound, SystemAllocator> = Vec.new(SystemAllocator.new())
+    while true {
+      let item = self.next()
+      if item.kind != TokenKind.Ident || is_reserved_ident(item.value) {
+        self.fail(item, "expected 'Free', 'Linear', or interface name after ':'")
+      }
+      if token_to_primitive_type(item).found || str_eq(item.value, "C") {
+        self.fail(item, "a built-in type cannot be used in a ':' clause")
+      }
+      if str_eq(item.value, "Free") || str_eq(item.value, "Linear") {
+        if out.universe_explicit {
+          self.fail(item, "duplicate universe annotation on type")
+        }
+        if str_eq(item.value, "Free") {
+          out.universe = Universe.Free
+        } else {
+          out.universe = Universe.Linear
+        }
+        out.universe_explicit = true
+      } else {
+        var i: usize = 0
+        while i < ifaces.len() {
+          if str_eq(ifaces.get(i).name, item.value) {
+            self.fail(item, "duplicate interface in ':' clause")
+          }
+          i = i + 1
+        }
+        if ifaces.len() >= 8 {
+          self.fail(item, "too many interfaces in ':' clause")
+        }
+        assert(ifaces.push(IfaceBound { name: item.value, line: item.line, column: item.column }))
+      }
+      let next_tok = self.peek()
+      if !tok_is_op(next_tok, "+") {
+        break
+      }
+      self.next()
+    }
+    let ilen = ifaces.len()
+    out.ifaces_start = mod_commit_iface_bounds(self.mod, ifaces)
+    out.ifaces_len = ilen
+    return out
+  }
+
+  fn attach_synthesized_eq(
+    &!self,
+    at: Token,
+    t: TypeDecl,
+    self_name: Slice<u8, Static>,
+    methods: &!Vec<i32, SystemAllocator>,
+    vars: &Vec<VariantDecl, SystemAllocator>
+  ) uses Process -> TypeDecl {
+    var eq_idx: i64 = -1
+    var i: usize = 0
+    while i < t.ifaces_len {
+      if str_eq(self.mod.iface_bounds.get(t.ifaces_start + i).name, "Eq") {
+        eq_idx = i as i64
+        break
+      }
+      i = i + 1
+    }
+    if eq_idx < 0 {
+      return t
+    }
+    i = 0
+    while i < methods.len() {
+      if str_eq(self.mod.functions.get(methods.get(i) as usize).name, "eq") {
+        return t
+      }
+      i = i + 1
+    }
+    if t.kind == TypeDeclKind.Enum {
+      i = 0
+      while i < vars.len() {
+        if str_eq(vars.get(i).name, "eq") {
+          self.fail(at, "synthesized method 'eq' collides with variant name in enum")
+        }
+        i = i + 1
+      }
+    }
+    let ib = self.mod.iface_bounds.get(t.ifaces_start + (eq_idx as usize))
+    var out = t
+    out.derives_eq = true
+    out.derives_eq_line = ib.line
+    out.derives_eq_column = ib.column
+
+    var eq = fn_decl_make("eq", self.path, ib.line, ib.column)
+    eq.self_type = self_name
+    eq.has_self = true
+    eq.self_mut = false
+    var ps: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(ps.push(Param {
+      name: "other",
+      ty: type_named(self_name),
+      is_borrow: true,
+      is_mut: false,
+      region: "",
+      line: ib.line,
+      column: ib.column,
+    }))
+    eq.params_start = mod_commit_params(self.mod, ps)
+    eq.params_len = 1
+    eq.return_type = type_prim(TypeKind.Bool)
+    eq.intrinsic = "derive_eq"
+    let mid = mod_add_fn(self.mod, eq)
+    assert(methods.push(mid))
+    return out
+  }
+
+  fn parse_struct_decl(&!self) uses Process -> i32 {
+    let name = self.next()
+    if name.kind != TokenKind.Ident {
+      self.fail(name, "expected struct name")
+    }
+    if is_reserved_ident(name.value) || is_builtin_region_name(name.value) {
+      self.fail(name, "invalid struct name")
+    }
+    var t = type_decl_make(TypeDeclKind.Struct, name.value, self.path, name.line, name.column)
+    let tp = self.parse_type_params()
+    t.type_params_start = tp.start
+    t.type_params_len = tp.len
+    self.check_identity_name(name, t.name, tp)
+    let self_name = mod_identity_name(self.mod, t.name, tp.start, tp.len)
+    t = self.parse_type_conformance(t)
+    t.intrinsic = self.parse_optional_intrinsic()
+
+    let open = self.next()
+    if !tok_is_op(open, "{") {
+      self.fail(open, "expected '{' after struct name")
+    }
+
+    var fields: Vec<FieldDecl, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var invs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var methods: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var fields_done = false
+    var methods_started = false
+    let saved_self = self.self_type
+    self.self_type = self_name
+
+    while true {
+      let tok = self.next()
+      if tok.kind == TokenKind.Eof {
+        self.fail(tok, "expected field, invariant, method, or '}'")
+      }
+      if tok_is_op(tok, "}") {
+        break
+      }
+      if tok_is_ident(tok, "invariant") {
+        if methods_started {
+          self.fail(tok, "invariants must precede methods in struct")
+        }
+        if invs.len() >= 16 {
+          self.fail(tok, "too many 'invariant' clauses in struct")
+        }
+        let saved_no_struct = self.no_struct_literal
+        let saved_in_contract = self.in_contract
+        self.no_struct_literal = true
+        self.in_contract = true
+        let inv = self.parse_expression()
+        self.no_struct_literal = saved_no_struct
+        self.in_contract = saved_in_contract
+        assert(invs.push(inv))
+        fields_done = true
+        continue
+      }
+      if tok_is_ident(tok, "fn") || tok_is_ident(tok, "unsafe") {
+        var method_unsafe = false
+        if tok_is_ident(tok, "unsafe") {
+          method_unsafe = true
+          let fn_tok = self.next()
+          if !tok_is_ident(fn_tok, "fn") {
+            self.fail(fn_tok, "expected 'fn' after 'unsafe'")
+          }
+        }
+        let mid = self.parse_method(self_name, method_unsafe)
+        let mn = self.mod.functions.get(mid as usize).name
+        var mi: usize = 0
+        while mi < methods.len() {
+          if str_eq(self.mod.functions.get(methods.get(mi) as usize).name, mn) {
+            self.fail(tok, "duplicate method name in struct")
+          }
+          mi = mi + 1
+        }
+        assert(methods.push(mid))
+        fields_done = true
+        methods_started = true
+        continue
+      }
+      if fields_done {
+        self.fail(tok, "fields must precede invariants and methods in struct")
+      }
+      if t.intrinsic.len() > 0 {
+        self.fail(tok, "intrinsic struct cannot declare fields")
+      }
+      if tok.kind != TokenKind.Ident {
+        self.fail(tok, "expected field name")
+      }
+      if is_reserved_ident(tok.value) {
+        self.fail(tok, "invalid field name")
+      }
+      var fi: usize = 0
+      while fi < fields.len() {
+        if str_eq(fields.get(fi).name, tok.value) {
+          self.fail(tok, "duplicate field name in struct")
+        }
+        fi = fi + 1
+      }
+      let colon = self.next()
+      if !tok_is_op(colon, ":") {
+        self.fail(colon, "expected ':' after field name")
+      }
+      let fty = self.parse_type_annotation()
+      assert(fields.push(FieldDecl { name: tok.value, ty: fty, line: tok.line, column: tok.column }))
+      let sep = self.peek()
+      if tok_is_op(sep, ",") {
+        self.next()
+      } else if !tok_is_op(sep, "}") && !tok_is_ident(sep, "fn") &&
+                !tok_is_ident(sep, "unsafe") && !tok_is_ident(sep, "invariant") {
+        self.fail(sep, "expected ',' or '}'")
+      }
+    }
+
+    self.self_type = saved_self
+    let flen = fields.len()
+    let fstart = mod_commit_field_decls(self.mod, fields)
+    var vars: Vec<VariantDecl, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(vars.push(VariantDecl {
+      name: "",
+      has_payload: true,
+      fields_start: fstart,
+      fields_len: flen,
+    }))
+    t = self.attach_synthesized_eq(name, t, self_name, methods, vars)
+    t.variants_start = mod_commit_variants(self.mod, vars)
+    t.variants_len = 1
+    let ilen = invs.len()
+    t.invariants_start = mod_commit_ids(self.mod, invs)
+    t.invariants_len = ilen
+    let mlen = methods.len()
+    t.methods_start = mod_commit_ids(self.mod, methods)
+    t.methods_len = mlen
+    return mod_add_type(self.mod, t)
+  }
+
+  fn parse_enum_decl(&!self) uses Process -> i32 {
+    let name = self.next()
+    if name.kind != TokenKind.Ident {
+      self.fail(name, "expected enum name")
+    }
+    if is_reserved_ident(name.value) || is_builtin_region_name(name.value) {
+      self.fail(name, "invalid enum name")
+    }
+    var t = type_decl_make(TypeDeclKind.Enum, name.value, self.path, name.line, name.column)
+    let tp = self.parse_type_params()
+    t.type_params_start = tp.start
+    t.type_params_len = tp.len
+    self.check_identity_name(name, t.name, tp)
+    let self_name = mod_identity_name(self.mod, t.name, tp.start, tp.len)
+    t = self.parse_type_conformance(t)
+    t.intrinsic = self.parse_optional_intrinsic()
+
+    let open = self.next()
+    if !tok_is_op(open, "{") {
+      self.fail(open, "expected '{' after enum name")
+    }
+
+    var vars: Vec<VariantDecl, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var methods: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var saw_method = false
+    let saved_self = self.self_type
+    self.self_type = self_name
+
+    while true {
+      let tok = self.next()
+      if tok.kind == TokenKind.Eof {
+        self.fail(tok, "expected variant declaration, method, or '}'")
+      }
+      if tok_is_op(tok, "}") {
+        break
+      }
+      if tok_is_ident(tok, "fn") || tok_is_ident(tok, "unsafe") {
+        saw_method = true
+        var method_unsafe = false
+        if tok_is_ident(tok, "unsafe") {
+          method_unsafe = true
+          let fn_tok = self.next()
+          if !tok_is_ident(fn_tok, "fn") {
+            self.fail(fn_tok, "expected 'fn' after 'unsafe'")
+          }
+        }
+        let mid = self.parse_method(self_name, method_unsafe)
+        let mn = self.mod.functions.get(mid as usize).name
+        var vi: usize = 0
+        while vi < vars.len() {
+          if str_eq(vars.get(vi).name, mn) {
+            self.fail(tok, "method name collides with variant name")
+          }
+          vi = vi + 1
+        }
+        var mi: usize = 0
+        while mi < methods.len() {
+          if str_eq(self.mod.functions.get(methods.get(mi) as usize).name, mn) {
+            self.fail(tok, "duplicate method name in enum")
+          }
+          mi = mi + 1
+        }
+        assert(methods.push(mid))
+        continue
+      }
+      if saw_method {
+        self.fail(tok, "variants must precede methods in enum declaration")
+      }
+      if tok.kind != TokenKind.Ident {
+        self.fail(tok, "expected variant name")
+      }
+      if is_reserved_ident(tok.value) {
+        self.fail(tok, "invalid variant name")
+      }
+      var vi: usize = 0
+      while vi < vars.len() {
+        if str_eq(vars.get(vi).name, tok.value) {
+          self.fail(tok, "duplicate variant name in enum")
+        }
+        vi = vi + 1
+      }
+      var has_payload = false
+      var fstart: usize = 0
+      var flen: usize = 0
+      let maybe_brace = self.peek()
+      if tok_is_op(maybe_brace, "{") {
+        self.next()
+        has_payload = true
+        var fields: Vec<FieldDecl, SystemAllocator> = Vec.new(SystemAllocator.new())
+        while true {
+          let ftok = self.next()
+          if tok_is_op(ftok, "}") {
+            break
+          }
+          if ftok.kind != TokenKind.Ident {
+            self.fail(ftok, "expected field name")
+          }
+          if is_reserved_ident(ftok.value) {
+            self.fail(ftok, "invalid field name")
+          }
+          var fi: usize = 0
+          while fi < fields.len() {
+            if str_eq(fields.get(fi).name, ftok.value) {
+              self.fail(ftok, "duplicate field name in variant")
+            }
+            fi = fi + 1
+          }
+          let colon = self.next()
+          if !tok_is_op(colon, ":") {
+            self.fail(colon, "expected ':' after field name")
+          }
+          let fty = self.parse_type_annotation()
+          assert(fields.push(FieldDecl { name: ftok.value, ty: fty, line: ftok.line, column: ftok.column }))
+          let sep = self.next()
+          if tok_is_op(sep, "}") {
+            break
+          }
+          if !tok_is_op(sep, ",") {
+            self.fail(sep, "expected ',' or '}' after variant field")
+          }
+        }
+        flen = fields.len()
+        fstart = mod_commit_field_decls(self.mod, fields)
+      }
+      assert(vars.push(VariantDecl {
+        name: tok.value,
+        has_payload: has_payload,
+        fields_start: fstart,
+        fields_len: flen,
+      }))
+      let sep = self.peek()
+      if tok_is_op(sep, ",") {
+        self.next()
+      } else if !tok_is_op(sep, "}") && !tok_is_ident(sep, "fn") && !tok_is_ident(sep, "unsafe") {
+        self.fail(sep, "expected ',' or '}' after enum variant")
+      }
+    }
+
+    self.self_type = saved_self
+    if vars.len() == 0 {
+      self.fail(name, "enum must declare at least one variant")
+    }
+    t = self.attach_synthesized_eq(name, t, self_name, methods, vars)
+    let vlen = vars.len()
+    t.variants_start = mod_commit_variants(self.mod, vars)
+    t.variants_len = vlen
+    let mlen = methods.len()
+    t.methods_start = mod_commit_ids(self.mod, methods)
+    t.methods_len = mlen
+    return mod_add_type(self.mod, t)
+  }
+
+  fn parse_const_decl(&!self) uses Process -> i32 {
+    let name = self.next()
+    if name.kind != TokenKind.Ident || is_reserved_ident(name.value) {
+      self.fail(name, "expected constant name")
+    }
+    let colon = self.next()
+    if !tok_is_op(colon, ":") {
+      self.fail(colon, "expected ':' and type annotation in const declaration")
+    }
+    let cty = self.parse_type_annotation()
+    let eq = self.next()
+    if !tok_is_op(eq, "=") {
+      self.fail(eq, "expected '=' in const declaration")
+    }
+    let init = self.parse_expression()
+    if tok_is_op(self.peek(), ";") {
+      self.next()
+    }
+    var cd = const_decl_make(name.value, self.path, name.line, name.column)
+    cd.ty = cty
+    cd.initializer = init
+    return mod_add_const(self.mod, cd)
+  }
+
+  fn parse_export_decl(&!self, kw: Token) uses Process {
+    if self.has_export {
+      self.fail(kw, "duplicate 'export' declaration in module")
+    }
+    self.has_export = true
+    let open = self.next()
+    if !tok_is_op(open, "{") {
+      self.fail(open, "expected '{' after 'export'")
+    }
+    while true {
+      let tok = self.next()
+      if tok.kind == TokenKind.Eof {
+        self.fail(tok, "expected export item or '}'")
+      }
+      if tok_is_op(tok, "}") {
+        break
+      }
+      if tok.kind != TokenKind.Ident || is_reserved_ident(tok.value) {
+        self.fail(tok, "expected exported declaration name")
+      }
+      var member: Slice<u8, Static> = ""
+      let next_tok = self.peek()
+      if next_tok.kind == TokenKind.Eof {
+        self.fail(next_tok, "expected ',', '.', or '}'")
+      }
+      if tok_is_op(next_tok, ".") {
+        self.next()
+        let m = self.next()
+        if m.kind != TokenKind.Ident || is_reserved_ident(m.value) {
+          self.fail(m, "expected method name after '.'")
+        }
+        member = m.value
+      }
+      assert(self.exports.push(ExportItem {
+        name: tok.value,
+        member: member,
+        line: tok.line,
+        column: tok.column,
+      }))
+      let sep = self.next()
+      if tok_is_op(sep, "}") {
+        break
+      }
+      if !tok_is_op(sep, ",") {
+        self.fail(sep, "expected ',' or '}'")
+      }
+    }
+  }
+
+  fn has_local_type(&self, name: Slice<u8, Static>) -> bool {
+    var i: usize = 0
+    while i < self.type_ids.len() {
+      if str_eq(self.mod.types.get(self.type_ids.get(i) as usize).name, name) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  fn has_local_effect(&self, name: Slice<u8, Static>) -> bool {
+    var i: usize = 0
+    while i < self.effect_ids.len() {
+      if str_eq(self.mod.effect_decls.get(self.effect_ids.get(i) as usize).name, name) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  fn has_local_interface(&self, name: Slice<u8, Static>) -> bool {
+    var i: usize = 0
+    while i < self.interface_ids.len() {
+      if str_eq(self.mod.interface_decls.get(self.interface_ids.get(i) as usize).name, name) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  fn has_local_const(&self, name: Slice<u8, Static>) -> bool {
+    var i: usize = 0
+    while i < self.const_ids.len() {
+      if str_eq(self.mod.consts.get(self.const_ids.get(i) as usize).name, name) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  fn parse_all(&!self) uses Process {
+    while true {
+      let tok = self.next()
+      if tok.kind == TokenKind.Eof {
+        break
+      }
+      if tok_is_ident(tok, "fn") || tok_is_ident(tok, "unsafe") {
+        var fn_unsafe = false
+        if tok_is_ident(tok, "unsafe") {
+          fn_unsafe = true
+          let fn_tok = self.next()
+          if !tok_is_ident(fn_tok, "fn") {
+            self.fail(fn_tok, "expected 'fn' after 'unsafe'")
+          }
+        }
+        assert(self.fn_ids.push(self.parse_function(fn_unsafe)))
+        continue
+      }
+      if tok_is_ident(tok, "struct") {
+        let tid = self.parse_struct_decl()
+        let tname = self.mod.types.get(tid as usize).name
+        if self.has_local_type(tname) {
+          fatal(str_concat3("duplicate type '", tname, "'"))
+        }
+        assert(self.type_ids.push(tid))
+        continue
+      }
+      if tok_is_ident(tok, "enum") {
+        let tid = self.parse_enum_decl()
+        let tname = self.mod.types.get(tid as usize).name
+        if self.has_local_type(tname) {
+          fatal(str_concat3("duplicate type '", tname, "'"))
+        }
+        assert(self.type_ids.push(tid))
+        continue
+      }
+      if tok_is_ident(tok, "effect") {
+        let eid = self.parse_effect_decl()
+        let e = self.mod.effect_decls.get(eid as usize)
+        if self.has_local_effect(e.name) {
+          fatal_at(self.path, e.line, e.column, str_concat3("duplicate effect '", e.name, "'"))
+        }
+        assert(self.effect_ids.push(eid))
+        continue
+      }
+      if tok_is_ident(tok, "interface") {
+        let iid = self.parse_interface_decl()
+        let iface = self.mod.interface_decls.get(iid as usize)
+        if self.has_local_interface(iface.name) {
+          fatal_at(self.path, iface.line, iface.column, str_concat3("duplicate interface '", iface.name, "'"))
+        }
+        assert(self.interface_ids.push(iid))
+        continue
+      }
+      if tok_is_ident(tok, "const") {
+        let cid = self.parse_const_decl()
+        let cd = self.mod.consts.get(cid as usize)
+        if self.has_local_const(cd.name) {
+          fatal_at(self.path, cd.line, cd.column, str_concat3("duplicate const '", cd.name, "'"))
+        }
+        assert(self.const_ids.push(cid))
+        continue
+      }
+      if tok_is_ident(tok, "export") {
+        self.parse_export_decl(tok)
+        continue
+      }
+      if tok_is_ident(tok, "import") {
+        let first = self.next()
+        if first.kind != TokenKind.Ident {
+          self.fail(first, "expected module name after import")
+        }
+        if tok_is_ident(first, "unsafe") {
+          if tok_is_op(self.peek(), ".") {
+            self.fail(first, "'unsafe' is a built-in namespace and cannot have submodules")
+          }
+          self.import_unsafe = true
+          mod_set_import_unsafe(self.mod, true)
+          if tok_is_op(self.peek(), ";") {
+            self.next()
+          }
+          continue
+        }
+        if is_reserved_ident(first.value) {
+          self.fail(first, "expected module name after import")
+        }
+        var dotted = first.value
+        if dotted.len() >= 256 {
+          self.fail(first, "module name is too long")
+        }
+        while tok_is_op(self.peek(), ".") {
+          self.next()
+          let part = self.next()
+          if part.kind != TokenKind.Ident || is_reserved_ident(part.value) {
+            self.fail(part, "expected module name after '.'")
+          }
+          if dotted.len() + part.value.len() + 2 > 256 {
+            self.fail(part, "module name is too long")
+          }
+          dotted = str_concat3(dotted, ".", part.value)
+        }
+        if str_eq(dotted, "C") {
+          self.import_c = true
+          mod_set_import_c(self.mod, true)
+        } else if text_starts_with(dotted, "C.") {
+          self.fail(first, "'C' is a built-in namespace and cannot have submodules")
+        } else {
+          assert(self.imports.push(dotted))
+        }
+        if tok_is_op(self.peek(), ";") {
+          self.next()
+        }
+        continue
+      }
+      self.fail(tok, "expected top-level declaration")
+    }
+
+    // Stamp module-level import flags onto all declarations parsed from this file.
+    var i: usize = 0
+    while i < self.fn_ids.len() {
+      let fid = self.fn_ids.get(i)
+      var f = self.mod.functions.get(fid as usize)
+      f.import_c = self.import_c
+      f.import_unsafe = self.import_unsafe
+      f.requires_import_unsafe = self.is_unsafe_prelude
+      self.mod.functions.set(fid as usize, f)
+      i = i + 1
+    }
+    i = 0
+    while i < self.type_ids.len() {
+      let tid = self.type_ids.get(i)
+      var t = self.mod.types.get(tid as usize)
+      t.import_unsafe = self.import_unsafe
+      t.requires_import_unsafe = self.is_unsafe_prelude
+      self.mod.types.set(tid as usize, t)
+      var j: usize = 0
+      while j < t.methods_len {
+        let mid = self.mod.ids.get(t.methods_start + j)
+        var m = self.mod.functions.get(mid as usize)
+        m.import_c = self.import_c
+        m.import_unsafe = self.import_unsafe
+        self.mod.functions.set(mid as usize, m)
+        j = j + 1
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < self.effect_ids.len() {
+      let eid = self.effect_ids.get(i)
+      var e = self.mod.effect_decls.get(eid as usize)
+      e.import_unsafe = self.import_unsafe
+      self.mod.effect_decls.set(eid as usize, e)
+      i = i + 1
+    }
+    i = 0
+    while i < self.interface_ids.len() {
+      let iid = self.interface_ids.get(i)
+      var iface = self.mod.interface_decls.get(iid as usize)
+      iface.import_unsafe = self.import_unsafe
+      self.mod.interface_decls.set(iid as usize, iface)
+      i = i + 1
+    }
+    i = 0
+    while i < self.const_ids.len() {
+      let cid = self.const_ids.get(i)
+      var cd = self.mod.consts.get(cid as usize)
+      cd.import_c = self.import_c
+      cd.import_unsafe = self.import_unsafe
+      self.mod.consts.set(cid as usize, cd)
+      i = i + 1
+    }
+  }
+}
+
+fn callee_tok_at(e: Expr) -> Token {
+  return Token { kind: TokenKind.Ident, line: e.line, column: e.column, value: e.text }
+}
+
+fn parse_file(
+  mod: Module,
+  path: Slice<u8, Static>,
+  src: Slice<u8, Static>,
+  is_prelude: bool,
+  is_unsafe_prelude: bool
+) uses Process -> ParseResult {
+  var p = Parser.make(mod, path, src, is_prelude, is_unsafe_prelude)
+  p.parse_all()
+  match p {
+    Parser { mod, imports, exports, type_ids, effect_ids, interface_ids, fn_ids, const_ids, .. } => {
+      return ParseResult {
+        mod: mod,
+        imports: imports,
+        exports: exports,
+        type_ids: type_ids,
+        effect_ids: effect_ids,
+        interface_ids: interface_ids,
+        fn_ids: fn_ids,
+        const_ids: const_ids,
+      }
+    }
+  }
+}

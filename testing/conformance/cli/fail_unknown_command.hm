@@ -1,0 +1,7 @@
+// RUN: ( %hermit frobnicate >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 2 )
+// CHECK: hermit: unknown command: frobnicate
+// CHECK: usage: hermit <command> [arguments]
+// CHECK: exit=2
+
+fn main() {
+}

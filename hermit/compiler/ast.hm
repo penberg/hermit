@@ -1,0 +1,2296 @@
+// The abstract syntax tree, type representations, generic name helpers,
+// and flat arena-backed Module representation.
+
+import std.alloc
+import std.vec
+import compiler.text
+
+export {
+  TypeKind,
+  TypeRef,
+  type_prim,
+  type_named,
+  type_equals,
+  type_is_integer,
+  type_is_primitive_eq,
+  type_display,
+  type_ir_name,
+  type_c_name,
+  type_helper_suffix,
+  type_unsigned_c_name,
+  type_is_signed_int,
+  type_from_name,
+  Universe,
+  universe_rank,
+  universe_name,
+  universe_noun,
+  IfaceBound,
+  TypeParam,
+  is_type_name_char,
+  type_name_depth,
+  type_name_mentions,
+  type_name_base,
+  type_name_split_args,
+  type_name_subst_single,
+  type_subst_single,
+  ExprKind,
+  FieldInit,
+  Expr,
+  expr_make,
+  StmtKind,
+  FieldBinding,
+  MatchArm,
+  HandlerBinding,
+  BorrowBinding,
+  Stmt,
+  stmt_make,
+  Param,
+  EffectRef,
+  FunctionDecl,
+  fn_decl_make,
+  FieldDecl,
+  VariantDecl,
+  TypeDeclKind,
+  TypeDecl,
+  type_decl_make,
+  EffectDecl,
+  InterfaceDecl,
+  ConstValKind,
+  ConstVal,
+  const_val_none,
+  ConstDecl,
+  const_decl_make,
+  ExportItem,
+  BuiltinSig,
+  effect_is_builtin,
+  builtin_op_sig,
+  Module,
+  mod_make,
+  mod_free,
+  mod_get_path,
+  mod_get_import_c,
+  mod_set_import_c,
+  mod_get_import_unsafe,
+  mod_set_import_unsafe,
+  mod_get_has_export,
+  mod_set_has_export,
+  mod_get_slice_u8_type,
+  mod_set_slice_u8_type,
+  mod_get_slice_slice_u8_type,
+  mod_set_slice_slice_u8_type,
+  mod_add_export,
+  mod_add_expr,
+  mod_add_stmt,
+  mod_add_fn,
+  mod_add_type,
+  mod_add_effect,
+  mod_add_interface,
+  mod_add_const,
+  mod_add_const_val,
+  mod_commit_ids,
+  mod_commit_field_inits,
+  mod_commit_field_bindings,
+  mod_commit_match_arms,
+  mod_commit_handlers,
+  mod_commit_borrows,
+  mod_commit_params,
+  mod_commit_type_params,
+  mod_commit_iface_bounds,
+  mod_commit_type_refs,
+  mod_commit_effects,
+  mod_commit_field_decls,
+  mod_commit_variants,
+  mod_find_top_function,
+  mod_find_top_type,
+  mod_find_top_type_in_scope,
+  mod_find_top_function_in_scope,
+  mod_find_top_struct,
+  mod_find_top_enum,
+  mod_find_top_effect,
+  mod_find_top_interface,
+  mod_find_top_const,
+  mod_fn_has_effect,
+  mod_type_lookup_method,
+  mod_effect_lookup_op,
+  mod_interface_lookup_method,
+  mod_variant_find_field,
+  mod_type_variant_index,
+  mod_enum_has_any_payload,
+  mod_type_handler_method,
+  mod_type_handles,
+  mod_type_interface_method,
+  mod_type_implements,
+  mod_identity_name,
+  mod_subst_name_slices,
+  mod_subst_type_slices,
+  mod_clone_expr,
+  mod_clone_stmt,
+  mod_clone_stmt_list,
+  mod_instantiate_fn,
+}
+
+// Primitive types, C ABI types, named structs/enums, and checker-only sentinels.
+enum TypeKind : Eq {
+  Bool,
+  I8,
+  I16,
+  I32,
+  I64,
+  Isize,
+  U8,
+  U16,
+  U32,
+  U64,
+  Usize,
+  CChar,
+  CSChar,
+  CUChar,
+  CShort,
+  CUShort,
+  CInt,
+  CUInt,
+  CLong,
+  CULong,
+  CLongLong,
+  CULongLong,
+  CSizeT,
+  CPtrDiffT,
+  CFloat,
+  CDouble,
+  Struct,
+  Void,
+  Unknown,
+  IntLiteral,
+}
+
+struct TypeRef {
+  kind: TypeKind,
+  name: Slice<u8, Static>,
+}
+
+fn type_prim(kind: TypeKind) -> ty: TypeRef
+  ensures ty.kind == kind
+{
+  return TypeRef { kind: kind, name: "" }
+}
+
+fn type_named(name: Slice<u8, Static>) -> ty: TypeRef
+  ensures ty.kind == TypeKind.Struct
+{
+  return TypeRef { kind: TypeKind.Struct, name: name }
+}
+
+fn type_equals(a: TypeRef, b: TypeRef) -> bool {
+  if a.kind != b.kind {
+    return false
+  }
+  if a.kind == TypeKind.Struct {
+    return str_eq(a.name, b.name)
+  }
+  return true
+}
+
+fn type_is_integer(ty: TypeRef) -> bool {
+  return ty.kind == TypeKind.I8 || ty.kind == TypeKind.I16 ||
+    ty.kind == TypeKind.I32 || ty.kind == TypeKind.I64 || ty.kind == TypeKind.Isize ||
+    ty.kind == TypeKind.U8 || ty.kind == TypeKind.U16 ||
+    ty.kind == TypeKind.U32 || ty.kind == TypeKind.U64 || ty.kind == TypeKind.Usize ||
+    ty.kind == TypeKind.CChar || ty.kind == TypeKind.CSChar || ty.kind == TypeKind.CUChar ||
+    ty.kind == TypeKind.CShort || ty.kind == TypeKind.CUShort ||
+    ty.kind == TypeKind.CInt || ty.kind == TypeKind.CUInt ||
+    ty.kind == TypeKind.CLong || ty.kind == TypeKind.CULong ||
+    ty.kind == TypeKind.CLongLong || ty.kind == TypeKind.CULongLong ||
+    ty.kind == TypeKind.CSizeT || ty.kind == TypeKind.CPtrDiffT
+}
+
+fn type_is_primitive_eq(ty: TypeRef) -> bool {
+  return ty.kind == TypeKind.Bool || type_is_integer(ty)
+}
+
+fn type_display(ty: TypeRef) -> Slice<u8, Static> {
+  match ty.kind {
+    Bool       => { return "bool" }
+    I8         => { return "i8" }
+    I16        => { return "i16" }
+    I32        => { return "i32" }
+    I64        => { return "i64" }
+    Isize      => { return "isize" }
+    U8         => { return "u8" }
+    U16        => { return "u16" }
+    U32        => { return "u32" }
+    U64        => { return "u64" }
+    Usize      => { return "usize" }
+    CChar      => { return "C.Char" }
+    CSChar     => { return "C.SChar" }
+    CUChar     => { return "C.UChar" }
+    CShort     => { return "C.Short" }
+    CUShort    => { return "C.UShort" }
+    CInt       => { return "C.Int" }
+    CUInt      => { return "C.UInt" }
+    CLong      => { return "C.Long" }
+    CULong     => { return "C.ULong" }
+    CLongLong  => { return "C.LongLong" }
+    CULongLong => { return "C.ULongLong" }
+    CSizeT     => { return "C.SizeT" }
+    CPtrDiffT  => { return "C.PtrDiffT" }
+    CFloat     => { return "C.Float" }
+    CDouble    => { return "C.Double" }
+    Struct     => { return ty.name }
+    Void       => { return "no value" }
+    Unknown    => { return "unknown" }
+    IntLiteral => { return "integer literal" }
+  }
+  return "unknown"
+}
+
+fn type_ir_name(ty: TypeRef) -> Slice<u8, Static> {
+  if ty.kind == TypeKind.Void {
+    return "void"
+  }
+  return type_display(ty)
+}
+
+fn type_c_name(ty: TypeRef) uses Process -> Slice<u8, Static> {
+  match ty.kind {
+    Bool       => { return "int" }
+    I8         => { return "int8_t" }
+    I16        => { return "int16_t" }
+    I32        => { return "int32_t" }
+    I64        => { return "int64_t" }
+    Isize      => { return "intptr_t" }
+    U8         => { return "uint8_t" }
+    U16        => { return "uint16_t" }
+    U32        => { return "uint32_t" }
+    U64        => { return "uint64_t" }
+    Usize      => { return "uintptr_t" }
+    CChar      => { return "char" }
+    CSChar     => { return "signed char" }
+    CUChar     => { return "unsigned char" }
+    CShort     => { return "short" }
+    CUShort    => { return "unsigned short" }
+    CInt       => { return "int" }
+    CUInt      => { return "unsigned int" }
+    CLong      => { return "long" }
+    CULong     => { return "unsigned long" }
+    CLongLong  => { return "long long" }
+    CULongLong => { return "unsigned long long" }
+    CSizeT     => { return "size_t" }
+    CPtrDiffT  => { return "ptrdiff_t" }
+    CFloat     => { return "float" }
+    CDouble    => { return "double" }
+    Struct     => { return ty.name }
+    Void       => { return "void" }
+    _          => { fatal("internal error: c_name called with checker-only type") }
+  }
+  return ""
+}
+
+fn type_helper_suffix(kind: TypeKind) uses Process -> Slice<u8, Static> {
+  match kind {
+    I8         => { return "i8" }
+    I16        => { return "i16" }
+    I32        => { return "i32" }
+    I64        => { return "i64" }
+    Isize      => { return "isize" }
+    U8         => { return "u8" }
+    U16        => { return "u16" }
+    U32        => { return "u32" }
+    U64        => { return "u64" }
+    Usize      => { return "usize" }
+    CChar      => { return "c_char" }
+    CSChar     => { return "c_schar" }
+    CUChar     => { return "c_uchar" }
+    CShort     => { return "c_short" }
+    CUShort    => { return "c_ushort" }
+    CInt       => { return "c_int" }
+    CUInt      => { return "c_uint" }
+    CLong      => { return "c_long" }
+    CULong     => { return "c_ulong" }
+    CLongLong  => { return "c_longlong" }
+    CULongLong => { return "c_ulonglong" }
+    CSizeT     => { return "c_sizet" }
+    CPtrDiffT  => { return "c_ptrdifft" }
+    _          => { fatal("non-integer primitive type in shift helper") }
+  }
+  return ""
+}
+
+fn type_unsigned_c_name(kind: TypeKind) uses Process -> Slice<u8, Static> {
+  match kind {
+    I8         => { return "uint8_t" }
+    U8         => { return "uint8_t" }
+    I16        => { return "uint16_t" }
+    U16        => { return "uint16_t" }
+    I32        => { return "uint32_t" }
+    U32        => { return "uint32_t" }
+    I64        => { return "uint64_t" }
+    U64        => { return "uint64_t" }
+    Isize      => { return "uintptr_t" }
+    Usize      => { return "uintptr_t" }
+    CChar      => { return "unsigned char" }
+    CSChar     => { return "unsigned char" }
+    CUChar     => { return "unsigned char" }
+    CShort     => { return "unsigned short" }
+    CUShort    => { return "unsigned short" }
+    CInt       => { return "unsigned int" }
+    CUInt      => { return "unsigned int" }
+    CLong      => { return "unsigned long" }
+    CULong     => { return "unsigned long" }
+    CLongLong  => { return "unsigned long long" }
+    CULongLong => { return "unsigned long long" }
+    CSizeT     => { return "size_t" }
+    CPtrDiffT  => { return "size_t" }
+    _          => { fatal("non-integer primitive type in shift helper") }
+  }
+  return ""
+}
+
+fn type_is_signed_int(kind: TypeKind) -> bool {
+  return kind == TypeKind.I8 || kind == TypeKind.I16 ||
+    kind == TypeKind.I32 || kind == TypeKind.I64 || kind == TypeKind.Isize ||
+    kind == TypeKind.CChar || kind == TypeKind.CSChar || kind == TypeKind.CShort ||
+    kind == TypeKind.CInt || kind == TypeKind.CLong || kind == TypeKind.CLongLong ||
+    kind == TypeKind.CPtrDiffT
+}
+
+fn type_from_name(name: Slice<u8, Static>) -> TypeRef {
+  if str_eq(name, "bool")        { return type_prim(TypeKind.Bool) }
+  if str_eq(name, "i8")          { return type_prim(TypeKind.I8) }
+  if str_eq(name, "i16")         { return type_prim(TypeKind.I16) }
+  if str_eq(name, "i32")         { return type_prim(TypeKind.I32) }
+  if str_eq(name, "i64")         { return type_prim(TypeKind.I64) }
+  if str_eq(name, "isize")       { return type_prim(TypeKind.Isize) }
+  if str_eq(name, "u8")          { return type_prim(TypeKind.U8) }
+  if str_eq(name, "u16")         { return type_prim(TypeKind.U16) }
+  if str_eq(name, "u32")         { return type_prim(TypeKind.U32) }
+  if str_eq(name, "u64")         { return type_prim(TypeKind.U64) }
+  if str_eq(name, "usize")       { return type_prim(TypeKind.Usize) }
+  if str_eq(name, "C.Char")      { return type_prim(TypeKind.CChar) }
+  if str_eq(name, "C.SChar")     { return type_prim(TypeKind.CSChar) }
+  if str_eq(name, "C.UChar")     { return type_prim(TypeKind.CUChar) }
+  if str_eq(name, "C.Short")     { return type_prim(TypeKind.CShort) }
+  if str_eq(name, "C.UShort")    { return type_prim(TypeKind.CUShort) }
+  if str_eq(name, "C.Int")       { return type_prim(TypeKind.CInt) }
+  if str_eq(name, "C.UInt")      { return type_prim(TypeKind.CUInt) }
+  if str_eq(name, "C.Long")      { return type_prim(TypeKind.CLong) }
+  if str_eq(name, "C.ULong")     { return type_prim(TypeKind.CULong) }
+  if str_eq(name, "C.LongLong")  { return type_prim(TypeKind.CLongLong) }
+  if str_eq(name, "C.ULongLong") { return type_prim(TypeKind.CULongLong) }
+  if str_eq(name, "C.SizeT")     { return type_prim(TypeKind.CSizeT) }
+  if str_eq(name, "C.PtrDiffT")  { return type_prim(TypeKind.CPtrDiffT) }
+  if str_eq(name, "C.Float")     { return type_prim(TypeKind.CFloat) }
+  if str_eq(name, "C.Double")    { return type_prim(TypeKind.CDouble) }
+  return type_named(name)
+}
+
+enum Universe : Eq {
+  Free,
+  Linear,
+}
+
+fn universe_rank(u: Universe) -> r: i32
+  ensures r == 0 || r == 1
+{
+  match u {
+    Free   => { return 0 }
+    Linear => { return 1 }
+  }
+  return 0
+}
+
+fn universe_name(u: Universe) -> Slice<u8, Static> {
+  match u {
+    Free   => { return "Free" }
+    Linear => { return "Linear" }
+  }
+  return "Free"
+}
+
+fn universe_noun(u: Universe) -> Slice<u8, Static> {
+  match u {
+    Free   => { return "a Free" }
+    Linear => { return "a Linear" }
+  }
+  return "a Free"
+}
+
+struct IfaceBound {
+  name: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+}
+
+struct TypeParam {
+  name: Slice<u8, Static>,
+  is_region: bool,
+  bound: Universe,
+  ifaces_start: usize,
+  ifaces_len: usize,
+  line: i32,
+  column: i32,
+}
+
+// =========================================================================
+// Generic type name helpers (matching hc/generic.c)
+// =========================================================================
+
+fn is_type_name_char(b: u8) -> bool {
+  return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+    (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+fn type_name_depth(name: Slice<u8, Static>) -> d: i32
+  ensures d >= 0
+{
+  var depth: i32 = 0
+  var max_depth: i32 = 0
+  var i: usize = 0
+  while i < name.len()
+    invariant i <= name.len()
+    invariant max_depth >= 0
+  {
+    if name.get(i) == '<' {
+      depth = depth + 1
+      if depth > max_depth {
+        max_depth = depth
+      }
+    } else if name.get(i) == '>' {
+      depth = depth - 1
+    }
+    i = i + 1
+  }
+  return max_depth
+}
+
+fn type_name_mentions(name: Slice<u8, Static>, ident: Slice<u8, Static>) -> bool {
+  var i: usize = 0
+  while i < name.len()
+    invariant i <= name.len()
+  {
+    if !is_type_name_char(name.get(i)) {
+      i = i + 1
+      continue
+    }
+    let start = i
+    while i < name.len() && is_type_name_char(name.get(i))
+      invariant i >= start && i <= name.len()
+    {
+      i = i + 1
+    }
+    if str_eq(name.slice(start, i), ident) {
+      return true
+    }
+  }
+  return false
+}
+
+// Returns base of `Base<Args>`, or "" if not generic.
+fn type_name_base(name: Slice<u8, Static>) -> out: Slice<u8, Static>
+  ensures out.len() <= name.len()
+{
+  if name.len() == 0 || name.get(name.len() - 1) != '>' {
+    return ""
+  }
+  let open = text_find_byte(name, '<')
+  if open < 0 || (open as usize) >= name.len() {
+    return ""
+  }
+  return name.slice(0, open as usize)
+}
+
+// Splits top-level type arguments of `Base<A,B<C>>` into a new Vec.
+fn type_name_split_args(name: Slice<u8, Static>) -> Vec<Slice<u8, Static>, SystemAllocator> {
+  var res: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  if name.len() == 0 || name.get(name.len() - 1) != '>' {
+    return res
+  }
+  let open = text_find_byte(name, '<')
+  if open < 0 || (open as usize) + 1 >= name.len() {
+    return res
+  }
+  var depth = 0
+  var start: usize = (open as usize) + 1
+  var i: usize = start
+  let last_idx = name.len() - 1
+  while i <= last_idx {
+    let is_last = i == last_idx
+    if name.get(i) == '<' {
+      depth = depth + 1
+    } else if name.get(i) == '>' && !is_last {
+      depth = depth - 1
+    }
+    if (name.get(i) == ',' && depth == 0) || is_last {
+      assert(res.push(name.slice(start, i)))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  return res
+}
+
+fn type_name_subst_single(
+  src: Slice<u8, Static>,
+  param_name: Slice<u8, Static>,
+  arg_name: Slice<u8, Static>
+) -> Slice<u8, Static> {
+  var out = StrBuf.make()
+  var i: usize = 0
+  while i < src.len()
+    invariant i <= src.len()
+  {
+    let start = i
+    while i < src.len() && is_type_name_char(src.get(i))
+      invariant i >= start && i <= src.len()
+    {
+      i = i + 1
+    }
+    if i > start {
+      let piece = src.slice(start, i)
+      if str_eq(piece, param_name) {
+        out.push_str(arg_name)
+      } else {
+        out.push_str(piece)
+      }
+    } else {
+      out.push_byte(src.get(i))
+      i = i + 1
+    }
+  }
+  return StrBuf.finish(out)
+}
+
+fn type_subst_single(
+  ty: TypeRef,
+  param_name: Slice<u8, Static>,
+  arg_name: Slice<u8, Static>
+) -> TypeRef {
+  if ty.kind != TypeKind.Struct {
+    return ty
+  }
+  return type_from_name(type_name_subst_single(ty.name, param_name, arg_name))
+}
+
+// =========================================================================
+// Expressions, statements, declarations (all Free, referencing Module pools)
+// =========================================================================
+
+enum ExprKind : Eq {
+  Ident,
+  String,
+  Integer,
+  Bool,
+  Unary,
+  Cast,
+  Binary,
+  Call,
+  StructLiteral,
+  EnumConstructor,
+  FieldAccess,
+  Old,
+}
+
+struct FieldInit {
+  name: Slice<u8, Static>,
+  value: i32,
+}
+
+struct Expr {
+  kind: ExprKind,
+  line: i32,
+  column: i32,
+  text: Slice<u8, Static>,
+  second: Slice<u8, Static>,
+  int_value: u64,
+  bool_value: bool,
+  left: i32,
+  right: i32,
+  cast_type: TypeRef,
+  has_op_type: bool,
+  op_type: TypeRef,
+  args_start: usize,
+  args_len: usize,
+  fields_start: usize,
+  fields_len: usize,
+  is_unsafe: bool,
+  is_bitcast: bool,
+  is_forget: bool,
+  bitcast_from: TypeRef,
+  bitcast_to: TypeRef,
+}
+
+fn expr_make(kind: ExprKind, line: i32, column: i32) -> e: Expr
+  ensures e.kind == kind
+  ensures e.line == line
+  ensures e.column == column
+  ensures e.left == -1
+  ensures e.right == -1
+{
+  return Expr {
+    kind: kind,
+    line: line,
+    column: column,
+    text: "",
+    second: "",
+    int_value: 0,
+    bool_value: false,
+    left: -1,
+    right: -1,
+    cast_type: type_prim(TypeKind.Unknown),
+    has_op_type: false,
+    op_type: type_prim(TypeKind.Unknown),
+    args_start: 0,
+    args_len: 0,
+    fields_start: 0,
+    fields_len: 0,
+    is_unsafe: false,
+    is_bitcast: false,
+    is_forget: false,
+    bitcast_from: type_prim(TypeKind.Unknown),
+    bitcast_to: type_prim(TypeKind.Unknown),
+  }
+}
+
+enum StmtKind : Eq {
+  Let,
+  Var,
+  Assign,
+  If,
+  While,
+  Break,
+  Continue,
+  Match,
+  With,
+  Return,
+  ExprStmt,
+}
+
+struct FieldBinding {
+  field_name: Slice<u8, Static>,
+  binding_name: Slice<u8, Static>,
+}
+
+struct MatchArm {
+  variant_name: Slice<u8, Static>,
+  has_bindings: bool,
+  has_rest: bool,
+  bindings_start: usize,
+  bindings_len: usize,
+  body_start: usize,
+  body_len: usize,
+}
+
+struct HandlerBinding {
+  effect_name: Slice<u8, Static>,
+  binding: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+}
+
+struct BorrowBinding {
+  name: Slice<u8, Static>,
+  is_mut: bool,
+  target: i32,
+  ty: TypeRef,
+  line: i32,
+  column: i32,
+}
+
+struct Stmt {
+  kind: StmtKind,
+  line: i32,
+  column: i32,
+  name: Slice<u8, Static>,
+  has_type: bool,
+  binding_type: TypeRef,
+  expr: i32,
+  rhs: i32,
+  invariants_start: usize,
+  invariants_len: usize,
+  body_start: usize,
+  body_len: usize,
+  has_else: bool,
+  else_start: usize,
+  else_len: usize,
+  arms_start: usize,
+  arms_len: usize,
+  handlers_start: usize,
+  handlers_len: usize,
+  borrows_start: usize,
+  borrows_len: usize,
+}
+
+fn stmt_make(kind: StmtKind, line: i32, column: i32) -> s: Stmt
+  ensures s.kind == kind
+  ensures s.line == line
+  ensures s.column == column
+  ensures s.expr == -1
+  ensures s.rhs == -1
+{
+  return Stmt {
+    kind: kind,
+    line: line,
+    column: column,
+    name: "",
+    has_type: false,
+    binding_type: type_prim(TypeKind.Unknown),
+    expr: -1,
+    rhs: -1,
+    invariants_start: 0,
+    invariants_len: 0,
+    body_start: 0,
+    body_len: 0,
+    has_else: false,
+    else_start: 0,
+    else_len: 0,
+    arms_start: 0,
+    arms_len: 0,
+    handlers_start: 0,
+    handlers_len: 0,
+    borrows_start: 0,
+    borrows_len: 0,
+  }
+}
+
+struct Param {
+  name: Slice<u8, Static>,
+  ty: TypeRef,
+  is_borrow: bool,
+  is_mut: bool,
+  region: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+}
+
+struct EffectRef {
+  name: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+}
+
+struct FunctionDecl {
+  name: Slice<u8, Static>,
+  path: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+  self_type: Slice<u8, Static>,
+  has_self: bool,
+  self_mut: bool,
+  self_region: Slice<u8, Static>,
+  import_c: bool,
+  import_unsafe: bool,
+  is_unsafe: bool,
+  requires_import_unsafe: bool,
+  exported: bool,
+  intrinsic: Slice<u8, Static>,
+  type_params_start: usize,
+  type_params_len: usize,
+  params_start: usize,
+  params_len: usize,
+  effects_start: usize,
+  effects_len: usize,
+  return_type: TypeRef,
+  return_name: Slice<u8, Static>,
+  return_name_line: i32,
+  return_name_column: i32,
+  requires_start: usize,
+  requires_len: usize,
+  ensures_start: usize,
+  ensures_len: usize,
+  body_start: usize,
+  body_len: usize,
+  is_instance: bool,
+  checked: bool,
+  scope_id: i32,
+}
+
+fn fn_decl_make(
+  name: Slice<u8, Static>,
+  path: Slice<u8, Static>,
+  line: i32,
+  column: i32
+) -> f: FunctionDecl
+  ensures f.line == line
+  ensures f.column == column
+  ensures !f.has_self
+  ensures !f.is_unsafe
+  ensures f.scope_id == 0
+{
+  return FunctionDecl {
+    name: name,
+    path: path,
+    line: line,
+    column: column,
+    self_type: "",
+    has_self: false,
+    self_mut: false,
+    self_region: "",
+    import_c: false,
+    import_unsafe: false,
+    is_unsafe: false,
+    requires_import_unsafe: false,
+    exported: false,
+    intrinsic: "",
+    type_params_start: 0,
+    type_params_len: 0,
+    params_start: 0,
+    params_len: 0,
+    effects_start: 0,
+    effects_len: 0,
+    return_type: type_prim(TypeKind.Void),
+    return_name: "",
+    return_name_line: 0,
+    return_name_column: 0,
+    requires_start: 0,
+    requires_len: 0,
+    ensures_start: 0,
+    ensures_len: 0,
+    body_start: 0,
+    body_len: 0,
+    is_instance: false,
+    checked: false,
+    scope_id: 0,
+  }
+}
+
+struct FieldDecl {
+  name: Slice<u8, Static>,
+  ty: TypeRef,
+  line: i32,
+  column: i32,
+}
+
+struct VariantDecl {
+  name: Slice<u8, Static>,
+  has_payload: bool,
+  fields_start: usize,
+  fields_len: usize,
+}
+
+enum TypeDeclKind : Eq {
+  Struct,
+  Enum,
+}
+
+struct TypeDecl {
+  kind: TypeDeclKind,
+  name: Slice<u8, Static>,
+  path: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+  universe: Universe,
+  universe_explicit: bool,
+  import_unsafe: bool,
+  requires_import_unsafe: bool,
+  exported: bool,
+  derives_eq: bool,
+  derives_eq_line: i32,
+  derives_eq_column: i32,
+  intrinsic: Slice<u8, Static>,
+  type_params_start: usize,
+  type_params_len: usize,
+  type_args_start: usize,
+  type_args_len: usize,
+  is_param: bool,
+  is_region: bool,
+  generic_id: i32,
+  scope_id: i32,
+  checked: bool,
+  ifaces_start: usize,
+  ifaces_len: usize,
+  variants_start: usize,
+  variants_len: usize,
+  invariants_start: usize,
+  invariants_len: usize,
+  methods_start: usize,
+  methods_len: usize,
+}
+
+fn type_decl_make(
+  kind: TypeDeclKind,
+  name: Slice<u8, Static>,
+  path: Slice<u8, Static>,
+  line: i32,
+  column: i32
+) -> t: TypeDecl
+  ensures t.kind == kind
+  ensures t.line == line
+  ensures t.column == column
+  ensures t.generic_id == -1
+  ensures t.scope_id == 0
+{
+  return TypeDecl {
+    kind: kind,
+    name: name,
+    path: path,
+    line: line,
+    column: column,
+    universe: Universe.Free,
+    universe_explicit: false,
+    import_unsafe: false,
+    requires_import_unsafe: false,
+    exported: false,
+    derives_eq: false,
+    derives_eq_line: 0,
+    derives_eq_column: 0,
+    intrinsic: "",
+    type_params_start: 0,
+    type_params_len: 0,
+    type_args_start: 0,
+    type_args_len: 0,
+    is_param: false,
+    is_region: false,
+    generic_id: -1,
+    scope_id: 0,
+    checked: false,
+    ifaces_start: 0,
+    ifaces_len: 0,
+    variants_start: 0,
+    variants_len: 0,
+    invariants_start: 0,
+    invariants_len: 0,
+    methods_start: 0,
+    methods_len: 0,
+  }
+}
+
+struct EffectDecl {
+  name: Slice<u8, Static>,
+  path: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+  import_unsafe: bool,
+  exported: bool,
+  ops_start: usize,
+  ops_len: usize,
+}
+
+struct InterfaceDecl {
+  name: Slice<u8, Static>,
+  path: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+  import_unsafe: bool,
+  exported: bool,
+  methods_start: usize,
+  methods_len: usize,
+}
+
+enum ConstValKind : Eq {
+  None,
+  Bool,
+  Int,
+  Float,
+  Struct,
+  Enum,
+}
+
+struct ConstVal {
+  kind: ConstValKind,
+  bool_val: bool,
+  int_type: TypeKind,
+  u64_val: u64,
+  i64_val: i64,
+  is_signed: bool,
+  bits: i32,
+  type_id: i32,
+  variant_idx: i32,
+  fields_start: usize,
+  fields_len: usize,
+}
+
+fn const_val_none() -> v: ConstVal
+  ensures v.kind == ConstValKind.None
+  ensures v.type_id == -1
+{
+  return ConstVal {
+    kind: ConstValKind.None,
+    bool_val: false,
+    int_type: TypeKind.Unknown,
+    u64_val: 0,
+    i64_val: 0,
+    is_signed: false,
+    bits: 0,
+    type_id: -1,
+    variant_idx: 0,
+    fields_start: 0,
+    fields_len: 0,
+  }
+}
+
+struct ConstDecl {
+  name: Slice<u8, Static>,
+  path: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+  ty: TypeRef,
+  initializer: i32,
+  import_c: bool,
+  import_unsafe: bool,
+  exported: bool,
+  check_state: i32,
+  val_id: i32,
+}
+
+fn const_decl_make(
+  name: Slice<u8, Static>,
+  path: Slice<u8, Static>,
+  line: i32,
+  column: i32
+) -> cd: ConstDecl
+  ensures cd.line == line
+  ensures cd.column == column
+  ensures cd.initializer == -1
+  ensures cd.check_state == 0
+  ensures cd.val_id == -1
+{
+  return ConstDecl {
+    name: name,
+    path: path,
+    line: line,
+    column: column,
+    ty: type_prim(TypeKind.Unknown),
+    initializer: -1,
+    import_c: false,
+    import_unsafe: false,
+    exported: false,
+    check_state: 0,
+    val_id: -1,
+  }
+}
+
+struct ExportItem {
+  name: Slice<u8, Static>,
+  member: Slice<u8, Static>,
+  line: i32,
+  column: i32,
+}
+
+// =========================================================================
+// Built-in host operations
+// =========================================================================
+
+struct BuiltinSig {
+  found: bool,
+  nr_params: i32,
+  ret: TypeRef,
+}
+
+fn effect_is_builtin(name: Slice<u8, Static>) -> bool {
+  return str_eq(name, "Fs") || str_eq(name, "Process")
+}
+
+fn builtin_op_sig(eff_name: Slice<u8, Static>, op: Slice<u8, Static>) -> BuiltinSig {
+  let bytes_ty = type_named("Slice<u8,Static>")
+  if str_eq(eff_name, "Fs") {
+    if str_eq(op, "read")   { return BuiltinSig { found: true, nr_params: 1, ret: bytes_ty } }
+    if str_eq(op, "write")  { return BuiltinSig { found: true, nr_params: 2, ret: type_prim(TypeKind.Bool) } }
+    if str_eq(op, "exists") { return BuiltinSig { found: true, nr_params: 1, ret: type_prim(TypeKind.Bool) } }
+    return BuiltinSig { found: false, nr_params: 0, ret: type_prim(TypeKind.Unknown) }
+  }
+  if str_eq(eff_name, "Process") {
+    if str_eq(op, "argc")     { return BuiltinSig { found: true, nr_params: 0, ret: type_prim(TypeKind.Usize) } }
+    if str_eq(op, "arg")      { return BuiltinSig { found: true, nr_params: 1, ret: bytes_ty } }
+    if str_eq(op, "exe_path") { return BuiltinSig { found: true, nr_params: 0, ret: bytes_ty } }
+    if str_eq(op, "env")      { return BuiltinSig { found: true, nr_params: 1, ret: bytes_ty } }
+    if str_eq(op, "run")      { return BuiltinSig { found: true, nr_params: 2, ret: type_prim(TypeKind.I32) } }
+    if str_eq(op, "exit")     { return BuiltinSig { found: true, nr_params: 1, ret: type_prim(TypeKind.Void) } }
+    return BuiltinSig { found: false, nr_params: 0, ret: type_prim(TypeKind.Unknown) }
+  }
+  return BuiltinSig { found: false, nr_params: 0, ret: type_prim(TypeKind.Unknown) }
+}
+
+// =========================================================================
+// Arena-backed Module (virally Linear via Vec fields; methodless so fields
+// are accessible across compiler passes via `&Module` / `&!Module`).
+// =========================================================================
+
+struct Module {
+  path: Slice<u8, Static>,
+  import_c: bool,
+  import_unsafe: bool,
+  has_export: bool,
+  slice_u8_type: Slice<u8, Static>,
+  slice_slice_u8_type: Slice<u8, Static>,
+  exports: Vec<ExportItem, SystemAllocator>,
+  exprs: Vec<Expr, SystemAllocator>,
+  stmts: Vec<Stmt, SystemAllocator>,
+  ids: Vec<i32, SystemAllocator>,
+  field_inits: Vec<FieldInit, SystemAllocator>,
+  field_bindings: Vec<FieldBinding, SystemAllocator>,
+  match_arms: Vec<MatchArm, SystemAllocator>,
+  handlers: Vec<HandlerBinding, SystemAllocator>,
+  borrows: Vec<BorrowBinding, SystemAllocator>,
+  params: Vec<Param, SystemAllocator>,
+  type_params: Vec<TypeParam, SystemAllocator>,
+  iface_bounds: Vec<IfaceBound, SystemAllocator>,
+  type_refs: Vec<TypeRef, SystemAllocator>,
+  effects: Vec<EffectRef, SystemAllocator>,
+  field_decls: Vec<FieldDecl, SystemAllocator>,
+  variants: Vec<VariantDecl, SystemAllocator>,
+  functions: Vec<FunctionDecl, SystemAllocator>,
+  types: Vec<TypeDecl, SystemAllocator>,
+  effect_decls: Vec<EffectDecl, SystemAllocator>,
+  interface_decls: Vec<InterfaceDecl, SystemAllocator>,
+  consts: Vec<ConstDecl, SystemAllocator>,
+  const_vals: Vec<ConstVal, SystemAllocator>,
+  top_functions: Vec<i32, SystemAllocator>,
+  top_types: Vec<i32, SystemAllocator>,
+  top_effects: Vec<i32, SystemAllocator>,
+  top_interfaces: Vec<i32, SystemAllocator>,
+  top_consts: Vec<i32, SystemAllocator>,
+  subst_shadowed: Vec<Slice<u8, Static>, SystemAllocator>,
+}
+
+fn mod_make() -> Module {
+  return Module {
+    path: "",
+    import_c: false,
+    import_unsafe: false,
+    has_export: false,
+    slice_u8_type: "",
+    slice_slice_u8_type: "",
+    exports: Vec.new(SystemAllocator.new()),
+    exprs: Vec.new(SystemAllocator.new()),
+    stmts: Vec.new(SystemAllocator.new()),
+    ids: Vec.new(SystemAllocator.new()),
+    field_inits: Vec.new(SystemAllocator.new()),
+    field_bindings: Vec.new(SystemAllocator.new()),
+    match_arms: Vec.new(SystemAllocator.new()),
+    handlers: Vec.new(SystemAllocator.new()),
+    borrows: Vec.new(SystemAllocator.new()),
+    params: Vec.new(SystemAllocator.new()),
+    type_params: Vec.new(SystemAllocator.new()),
+    iface_bounds: Vec.new(SystemAllocator.new()),
+    type_refs: Vec.new(SystemAllocator.new()),
+    effects: Vec.new(SystemAllocator.new()),
+    field_decls: Vec.new(SystemAllocator.new()),
+    variants: Vec.new(SystemAllocator.new()),
+    functions: Vec.new(SystemAllocator.new()),
+    types: Vec.new(SystemAllocator.new()),
+    effect_decls: Vec.new(SystemAllocator.new()),
+    interface_decls: Vec.new(SystemAllocator.new()),
+    consts: Vec.new(SystemAllocator.new()),
+    const_vals: Vec.new(SystemAllocator.new()),
+    top_functions: Vec.new(SystemAllocator.new()),
+    top_types: Vec.new(SystemAllocator.new()),
+    top_effects: Vec.new(SystemAllocator.new()),
+    top_interfaces: Vec.new(SystemAllocator.new()),
+    top_consts: Vec.new(SystemAllocator.new()),
+    subst_shadowed: Vec.new(SystemAllocator.new()),
+  }
+}
+
+fn mod_free(m: Module) {
+  match m {
+    Module {
+      exports,
+      exprs,
+      stmts,
+      ids,
+      field_inits,
+      field_bindings,
+      match_arms,
+      handlers,
+      borrows,
+      params,
+      type_params,
+      iface_bounds,
+      type_refs,
+      effects,
+      field_decls,
+      variants,
+      functions,
+      types,
+      effect_decls,
+      interface_decls,
+      consts,
+      const_vals,
+      top_functions,
+      top_types,
+      top_effects,
+      top_interfaces,
+      top_consts,
+      subst_shadowed,
+      ..
+    } => {
+      Vec.free(exports)
+      Vec.free(exprs)
+      Vec.free(stmts)
+      Vec.free(ids)
+      Vec.free(field_inits)
+      Vec.free(field_bindings)
+      Vec.free(match_arms)
+      Vec.free(handlers)
+      Vec.free(borrows)
+      Vec.free(params)
+      Vec.free(type_params)
+      Vec.free(iface_bounds)
+      Vec.free(type_refs)
+      Vec.free(effects)
+      Vec.free(field_decls)
+      Vec.free(variants)
+      Vec.free(functions)
+      Vec.free(types)
+      Vec.free(effect_decls)
+      Vec.free(interface_decls)
+      Vec.free(consts)
+      Vec.free(const_vals)
+      Vec.free(top_functions)
+      Vec.free(top_types)
+      Vec.free(top_effects)
+      Vec.free(top_interfaces)
+      Vec.free(top_consts)
+      Vec.free(subst_shadowed)
+    }
+  }
+}
+
+fn mod_get_path(m: &Module) -> Slice<u8, Static> {
+  return m.path
+}
+
+fn mod_get_import_c(m: &Module) -> bool {
+  return m.import_c
+}
+
+fn mod_set_import_c(m: &!Module, v: bool) {
+  m.import_c = v
+}
+
+fn mod_get_import_unsafe(m: &Module) -> bool {
+  return m.import_unsafe
+}
+
+fn mod_set_import_unsafe(m: &!Module, v: bool) {
+  m.import_unsafe = v
+}
+
+fn mod_get_has_export(m: &Module) -> bool {
+  return m.has_export
+}
+
+fn mod_set_has_export(m: &!Module, v: bool) {
+  m.has_export = v
+}
+
+fn mod_get_slice_u8_type(m: &Module) -> Slice<u8, Static> {
+  return m.slice_u8_type
+}
+
+fn mod_set_slice_u8_type(m: &!Module, v: Slice<u8, Static>) {
+  m.slice_u8_type = v
+}
+
+fn mod_get_slice_slice_u8_type(m: &Module) -> Slice<u8, Static> {
+  return m.slice_slice_u8_type
+}
+
+fn mod_set_slice_slice_u8_type(m: &!Module, v: Slice<u8, Static>) {
+  m.slice_slice_u8_type = v
+}
+
+fn mod_add_export(m: &!Module, item: ExportItem) {
+  assert(m.exports.push(item))
+}
+
+fn mod_add_expr(m: &!Module, e: Expr) -> i32 {
+  let id = m.exprs.len() as i32
+  assert(m.exprs.push(e))
+  return id
+}
+
+fn mod_add_stmt(m: &!Module, s: Stmt) -> i32 {
+  let id = m.stmts.len() as i32
+  assert(m.stmts.push(s))
+  return id
+}
+
+fn mod_add_fn(m: &!Module, f: FunctionDecl) -> i32 {
+  let id = m.functions.len() as i32
+  assert(m.functions.push(f))
+  return id
+}
+
+fn mod_add_type(m: &!Module, t: TypeDecl) -> i32 {
+  let id = m.types.len() as i32
+  assert(m.types.push(t))
+  return id
+}
+
+fn mod_add_effect(m: &!Module, e: EffectDecl) -> i32 {
+  let id = m.effect_decls.len() as i32
+  assert(m.effect_decls.push(e))
+  return id
+}
+
+fn mod_add_interface(m: &!Module, iface: InterfaceDecl) -> i32 {
+  let id = m.interface_decls.len() as i32
+  assert(m.interface_decls.push(iface))
+  return id
+}
+
+fn mod_add_const(m: &!Module, cd: ConstDecl) -> i32 {
+  let id = m.consts.len() as i32
+  assert(m.consts.push(cd))
+  return id
+}
+
+fn mod_add_const_val(m: &!Module, cv: ConstVal) -> i32 {
+  let id = m.const_vals.len() as i32
+  assert(m.const_vals.push(cv))
+  return id
+}
+
+fn mod_commit_ids(m: &!Module, items: Vec<i32, SystemAllocator>) -> start: usize
+  ensures start == old(m.ids.len())
+  ensures m.ids.len() == old(m.ids.len()) + items.len()
+{
+  let start = m.ids.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.ids.len() == start + i
+  {
+    assert(m.ids.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_field_inits(m: &!Module, items: Vec<FieldInit, SystemAllocator>) -> start: usize
+  ensures start == old(m.field_inits.len())
+  ensures m.field_inits.len() == old(m.field_inits.len()) + items.len()
+{
+  let start = m.field_inits.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.field_inits.len() == start + i
+  {
+    assert(m.field_inits.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_field_bindings(m: &!Module, items: Vec<FieldBinding, SystemAllocator>) -> start: usize
+  ensures start == old(m.field_bindings.len())
+  ensures m.field_bindings.len() == old(m.field_bindings.len()) + items.len()
+{
+  let start = m.field_bindings.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.field_bindings.len() == start + i
+  {
+    assert(m.field_bindings.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_match_arms(m: &!Module, items: Vec<MatchArm, SystemAllocator>) -> start: usize
+  ensures start == old(m.match_arms.len())
+  ensures m.match_arms.len() == old(m.match_arms.len()) + items.len()
+{
+  let start = m.match_arms.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.match_arms.len() == start + i
+  {
+    assert(m.match_arms.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_handlers(m: &!Module, items: Vec<HandlerBinding, SystemAllocator>) -> start: usize
+  ensures start == old(m.handlers.len())
+  ensures m.handlers.len() == old(m.handlers.len()) + items.len()
+{
+  let start = m.handlers.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.handlers.len() == start + i
+  {
+    assert(m.handlers.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_borrows(m: &!Module, items: Vec<BorrowBinding, SystemAllocator>) -> start: usize
+  ensures start == old(m.borrows.len())
+  ensures m.borrows.len() == old(m.borrows.len()) + items.len()
+{
+  let start = m.borrows.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.borrows.len() == start + i
+  {
+    assert(m.borrows.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_params(m: &!Module, items: Vec<Param, SystemAllocator>) -> start: usize
+  ensures start == old(m.params.len())
+  ensures m.params.len() == old(m.params.len()) + items.len()
+{
+  let start = m.params.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.params.len() == start + i
+  {
+    assert(m.params.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_type_params(m: &!Module, items: Vec<TypeParam, SystemAllocator>) -> start: usize
+  ensures start == old(m.type_params.len())
+  ensures m.type_params.len() == old(m.type_params.len()) + items.len()
+{
+  let start = m.type_params.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.type_params.len() == start + i
+  {
+    assert(m.type_params.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_iface_bounds(m: &!Module, items: Vec<IfaceBound, SystemAllocator>) -> start: usize
+  ensures start == old(m.iface_bounds.len())
+  ensures m.iface_bounds.len() == old(m.iface_bounds.len()) + items.len()
+{
+  let start = m.iface_bounds.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.iface_bounds.len() == start + i
+  {
+    assert(m.iface_bounds.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_type_refs(m: &!Module, items: Vec<TypeRef, SystemAllocator>) -> start: usize
+  ensures start == old(m.type_refs.len())
+  ensures m.type_refs.len() == old(m.type_refs.len()) + items.len()
+{
+  let start = m.type_refs.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.type_refs.len() == start + i
+  {
+    assert(m.type_refs.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_effects(m: &!Module, items: Vec<EffectRef, SystemAllocator>) -> start: usize
+  ensures start == old(m.effects.len())
+  ensures m.effects.len() == old(m.effects.len()) + items.len()
+{
+  let start = m.effects.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.effects.len() == start + i
+  {
+    assert(m.effects.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_field_decls(m: &!Module, items: Vec<FieldDecl, SystemAllocator>) -> start: usize
+  ensures start == old(m.field_decls.len())
+  ensures m.field_decls.len() == old(m.field_decls.len()) + items.len()
+{
+  let start = m.field_decls.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.field_decls.len() == start + i
+  {
+    assert(m.field_decls.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+fn mod_commit_variants(m: &!Module, items: Vec<VariantDecl, SystemAllocator>) -> start: usize
+  ensures start == old(m.variants.len())
+  ensures m.variants.len() == old(m.variants.len()) + items.len()
+{
+  let start = m.variants.len()
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+    invariant m.variants.len() == start + i
+  {
+    assert(m.variants.push(items.get(i)))
+    i = i + 1
+  }
+  Vec.free(items)
+  return start
+}
+
+// ---- Lookup helpers (return pool index or -1) ----
+
+fn mod_find_top_function(m: &Module, name: Slice<u8, Static>) -> i32 {
+  var i: usize = 0
+  while i < m.top_functions.len() {
+    let id = m.top_functions.get(i)
+    if str_eq(m.functions.get(id as usize).name, name) {
+      return id
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_find_top_type(m: &Module, name: Slice<u8, Static>) -> i32 {
+  var i: usize = 0
+  while i < m.top_types.len() {
+    let id = m.top_types.get(i)
+    if str_eq(m.types.get(id as usize).name, name) {
+      return id
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_find_top_type_in_scope(m: &Module, name: Slice<u8, Static>, scope_id: i32) -> i32 {
+  var i: usize = 0
+  while i < m.top_types.len() {
+    let id = m.top_types.get(i)
+    let t = m.types.get(id as usize)
+    if str_eq(t.name, name) && (t.scope_id == 0 || t.scope_id == scope_id) {
+      return id
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_find_top_function_in_scope(m: &Module, name: Slice<u8, Static>, scope_id: i32) -> i32 {
+  var i: usize = 0
+  while i < m.top_functions.len() {
+    let id = m.top_functions.get(i)
+    let f = m.functions.get(id as usize)
+    if str_eq(f.name, name) && (f.scope_id == 0 || f.scope_id == scope_id) {
+      return id
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_find_top_struct(m: &Module, name: Slice<u8, Static>) -> i32 {
+  let id = mod_find_top_type(m, name)
+  if id >= 0 && m.types.get(id as usize).kind == TypeDeclKind.Struct {
+    return id
+  }
+  return -1
+}
+
+fn mod_find_top_enum(m: &Module, name: Slice<u8, Static>) -> i32 {
+  let id = mod_find_top_type(m, name)
+  if id >= 0 && m.types.get(id as usize).kind == TypeDeclKind.Enum {
+    return id
+  }
+  return -1
+}
+
+fn mod_find_top_effect(m: &Module, name: Slice<u8, Static>) -> i32 {
+  var i: usize = 0
+  while i < m.top_effects.len() {
+    let id = m.top_effects.get(i)
+    if str_eq(m.effect_decls.get(id as usize).name, name) {
+      return id
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_find_top_interface(m: &Module, name: Slice<u8, Static>) -> i32 {
+  var i: usize = 0
+  while i < m.top_interfaces.len() {
+    let id = m.top_interfaces.get(i)
+    if str_eq(m.interface_decls.get(id as usize).name, name) {
+      return id
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_find_top_const(m: &Module, name: Slice<u8, Static>) -> i32 {
+  var i: usize = 0
+  while i < m.top_consts.len() {
+    let id = m.top_consts.get(i)
+    if str_eq(m.consts.get(id as usize).name, name) {
+      return id
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_fn_has_effect(m: &Module, fn_id: i32, name: Slice<u8, Static>) -> bool {
+  let f = m.functions.get(fn_id as usize)
+  var i: usize = 0
+  while i < f.effects_len {
+    if str_eq(m.effects.get(f.effects_start + i).name, name) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn mod_type_lookup_method(m: &Module, type_id: i32, name: Slice<u8, Static>) -> i32 {
+  if type_id < 0 {
+    return -1
+  }
+  let t = m.types.get(type_id as usize)
+  var i: usize = 0
+  while i < t.methods_len {
+    let mid = m.ids.get(t.methods_start + i)
+    if str_eq(m.functions.get(mid as usize).name, name) {
+      return mid
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_effect_lookup_op(m: &Module, eff_id: i32, name: Slice<u8, Static>) -> i32 {
+  if eff_id < 0 {
+    return -1
+  }
+  let e = m.effect_decls.get(eff_id as usize)
+  var i: usize = 0
+  while i < e.ops_len {
+    let oid = m.ids.get(e.ops_start + i)
+    if str_eq(m.functions.get(oid as usize).name, name) {
+      return oid
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_interface_lookup_method(m: &Module, iface_id: i32, name: Slice<u8, Static>) -> i32 {
+  if iface_id < 0 {
+    return -1
+  }
+  let iface = m.interface_decls.get(iface_id as usize)
+  var i: usize = 0
+  while i < iface.methods_len {
+    let mid = m.ids.get(iface.methods_start + i)
+    if str_eq(m.functions.get(mid as usize).name, name) {
+      return mid
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_variant_find_field(m: &Module, v: VariantDecl, name: Slice<u8, Static>) -> i32 {
+  var i: usize = 0
+  while i < v.fields_len {
+    if str_eq(m.field_decls.get(v.fields_start + i).name, name) {
+      return (v.fields_start + i) as i32
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_type_variant_index(m: &Module, type_id: i32, name: Slice<u8, Static>) -> i32 {
+  let t = m.types.get(type_id as usize)
+  var i: usize = 0
+  while i < t.variants_len {
+    if str_eq(m.variants.get(t.variants_start + i).name, name) {
+      return i as i32
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mod_enum_has_any_payload(m: &Module, type_id: i32) -> bool {
+  let t = m.types.get(type_id as usize)
+  var i: usize = 0
+  while i < t.variants_len {
+    if m.variants.get(t.variants_start + i).has_payload {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn mod_type_handler_method(m: &Module, type_id: i32, op_id: i32) -> i32 {
+  let t = m.types.get(type_id as usize)
+  let op = m.functions.get(op_id as usize)
+  var i: usize = 0
+  while i < t.methods_len {
+    let mid = m.ids.get(t.methods_start + i)
+    let meth = m.functions.get(mid as usize)
+    if !str_eq(meth.name, op.name) {
+      i = i + 1
+      continue
+    }
+    if !meth.has_self || meth.self_region.len() > 0 || meth.type_params_len > 0 ||
+       meth.params_len != op.params_len || !type_equals(meth.return_type, op.return_type) {
+      return -1
+    }
+    if meth.is_unsafe && !op.is_unsafe {
+      return -1
+    }
+    if meth.effects_len > 0 {
+      return -1
+    }
+    var j: usize = 0
+    while j < meth.params_len {
+      let mp = m.params.get(meth.params_start + j)
+      let opp = m.params.get(op.params_start + j)
+      if mp.is_borrow != opp.is_borrow ||
+         (opp.is_borrow && !opp.is_mut && mp.is_mut) ||
+         !str_eq(mp.region, opp.region) ||
+         !type_equals(mp.ty, opp.ty) {
+        return -1
+      }
+      j = j + 1
+    }
+    return mid
+  }
+  return -1
+}
+
+fn mod_type_handles(m: &Module, type_id: i32, eff_id: i32) -> bool {
+  let e = m.effect_decls.get(eff_id as usize)
+  var i: usize = 0
+  while i < e.ops_len {
+    let oid = m.ids.get(e.ops_start + i)
+    if mod_type_handler_method(m, type_id, oid) < 0 {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn mod_type_interface_method(m: &Module, type_id: i32, im_id: i32) -> i32 {
+  let t = m.types.get(type_id as usize)
+  let im = m.functions.get(im_id as usize)
+  let expected_ret = type_subst_single(im.return_type, "Self", t.name)
+  var i: usize = 0
+  while i < t.methods_len {
+    let mid = m.ids.get(t.methods_start + i)
+    let meth = m.functions.get(mid as usize)
+    if !str_eq(meth.name, im.name) {
+      i = i + 1
+      continue
+    }
+    if meth.has_self != im.has_self ||
+       !str_eq(meth.self_region, im.self_region) ||
+       meth.type_params_len != im.type_params_len {
+      return -1
+    }
+    if im.has_self && !im.self_mut && meth.self_mut {
+      return -1
+    }
+    if meth.params_len != im.params_len || !type_equals(meth.return_type, expected_ret) {
+      return -1
+    }
+    if meth.is_unsafe && !im.is_unsafe {
+      return -1
+    }
+    var j: usize = 0
+    while j < meth.effects_len {
+      if !mod_fn_has_effect(m, im_id, m.effects.get(meth.effects_start + j).name) {
+        return -1
+      }
+      j = j + 1
+    }
+    j = 0
+    while j < meth.params_len {
+      let mp = m.params.get(meth.params_start + j)
+      let imp = m.params.get(im.params_start + j)
+      let expected_param = type_subst_single(imp.ty, "Self", t.name)
+      if mp.is_borrow != imp.is_borrow ||
+         (imp.is_borrow && !imp.is_mut && mp.is_mut) ||
+         !str_eq(mp.region, imp.region) ||
+         !type_equals(mp.ty, expected_param) {
+        return -1
+      }
+      j = j + 1
+    }
+    return mid
+  }
+  return -1
+}
+
+fn mod_type_implements(m: &Module, type_id: i32, iface_id: i32) -> bool {
+  let t = m.types.get(type_id as usize)
+  let iface = m.interface_decls.get(iface_id as usize)
+  if t.is_param {
+    var i: usize = 0
+    while i < t.ifaces_len {
+      if str_eq(m.iface_bounds.get(t.ifaces_start + i).name, iface.name) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+  var i: usize = 0
+  while i < iface.methods_len {
+    let imid = m.ids.get(iface.methods_start + i)
+    if mod_type_interface_method(m, type_id, imid) < 0 {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+// `Base<P1,P2>` for type params at [tp_start .. tp_start + tp_len).
+// Returns "" if the result would exceed 255 bytes.
+fn mod_identity_name(m: &Module, base: Slice<u8, Static>, tp_start: usize, tp_len: usize) -> Slice<u8, Static> {
+  var out = StrBuf.make()
+  out.push_str(base)
+  var i: usize = 0
+  while i < tp_len {
+    if i == 0 {
+      out.push_byte('<')
+    } else {
+      out.push_byte(',')
+    }
+    out.push_str(m.type_params.get(tp_start + i).name)
+    i = i + 1
+  }
+  if tp_len > 0 {
+    out.push_byte('>')
+  }
+  let s = StrBuf.finish(out)
+  if s.len() >= 256 {
+    return ""
+  }
+  return s
+}
+
+// Replaces type params [tp_start..+tp_len) with args [args_start..+tp_len) in `src`.
+fn mod_subst_name_slices(
+  m: &Module,
+  src: Slice<u8, Static>,
+  tp_start: usize,
+  args_start: usize,
+  n: usize
+) uses Process -> Slice<u8, Static> {
+  var out = StrBuf.make()
+  var i: usize = 0
+  while i < src.len() {
+    let start = i
+    while i < src.len() && is_type_name_char(src.get(i)) {
+      i = i + 1
+    }
+    if i > start {
+      let piece = src.slice(start, i)
+      var replaced = piece
+      var k: usize = 0
+      while k < n {
+        if str_eq(m.type_params.get(tp_start + k).name, piece) {
+          replaced = type_display(m.type_refs.get(args_start + k))
+          break
+        }
+        k = k + 1
+      }
+      out.push_str(replaced)
+    } else {
+      out.push_byte(src.get(i))
+      i = i + 1
+    }
+  }
+  let res = StrBuf.finish(out)
+  if res.len() >= 256 {
+    fatal(str_concat3("type arguments nest too deeply in '", src, "'"))
+  }
+  return res
+}
+
+fn mod_subst_type_slices(
+  m: &Module,
+  ty: TypeRef,
+  tp_start: usize,
+  args_start: usize,
+  n: usize
+) uses Process -> TypeRef {
+  if ty.kind != TypeKind.Struct {
+    return ty
+  }
+  let name = mod_subst_name_slices(m, ty.name, tp_start, args_start, n)
+  return type_from_name(name)
+}
+
+fn mod_subst_push_shadow(m: &!Module, tp_start: usize, n: usize, name: Slice<u8, Static>) {
+  var i: usize = 0
+  while i < n {
+    if str_eq(m.type_params.get(tp_start + i).name, name) {
+      assert(m.subst_shadowed.push(name))
+      return
+    }
+    i = i + 1
+  }
+}
+
+fn mod_subst_is_unshadowed_param(m: &Module, tp_start: usize, n: usize, name: Slice<u8, Static>) -> bool {
+  var is_param = false
+  var i: usize = 0
+  while i < n {
+    if str_eq(m.type_params.get(tp_start + i).name, name) {
+      is_param = true
+      break
+    }
+    i = i + 1
+  }
+  if !is_param {
+    return false
+  }
+  i = 0
+  while i < m.subst_shadowed.len() {
+    if str_eq(m.subst_shadowed.get(i), name) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn mod_subst_truncate_shadow(m: &!Module, saved: usize) {
+  while m.subst_shadowed.len() > saved {
+    let _popped = m.subst_shadowed.pop()
+  }
+}
+
+fn mod_clone_expr(m: &!Module, expr_id: i32, tp_start: usize, args_start: usize, n: usize) uses Process -> i32 {
+  if expr_id < 0 {
+    return -1
+  }
+  var c = m.exprs.get(expr_id as usize)
+  match c.kind {
+    Ident => {
+      if text_has_byte(c.text, '<') {
+        c.text = mod_subst_name_slices(m, c.text, tp_start, args_start, n)
+      }
+    }
+    String  => {}
+    Integer => {}
+    Bool    => {}
+    Unary   => {
+      c.left = mod_clone_expr(m, c.left, tp_start, args_start, n)
+    }
+    Cast    => {
+      c.left = mod_clone_expr(m, c.left, tp_start, args_start, n)
+      c.cast_type = mod_subst_type_slices(m, c.cast_type, tp_start, args_start, n)
+    }
+    Binary  => {
+      c.left = mod_clone_expr(m, c.left, tp_start, args_start, n)
+      c.right = mod_clone_expr(m, c.right, tp_start, args_start, n)
+    }
+    Call    => {
+      c.left = mod_clone_expr(m, c.left, tp_start, args_start, n)
+      if c.left >= 0 {
+        let callee = m.exprs.get(c.left as usize)
+        if callee.kind == ExprKind.FieldAccess && callee.left >= 0 {
+          var obj = m.exprs.get(callee.left as usize)
+          if obj.kind == ExprKind.Ident && !text_has_byte(obj.text, '<') &&
+             mod_subst_is_unshadowed_param(m, tp_start, n, obj.text) {
+            obj.text = mod_subst_name_slices(m, obj.text, tp_start, args_start, n)
+            m.exprs.set(callee.left as usize, obj)
+          }
+        }
+      }
+      var new_args: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var i: usize = 0
+      while i < c.args_len {
+        let aid = m.ids.get(c.args_start + i)
+        assert(new_args.push(mod_clone_expr(m, aid, tp_start, args_start, n)))
+        i = i + 1
+      }
+      let alen = new_args.len()
+      c.args_start = mod_commit_ids(m, new_args)
+      c.args_len = alen
+      if c.is_bitcast {
+        c.bitcast_from = mod_subst_type_slices(m, c.bitcast_from, tp_start, args_start, n)
+        c.bitcast_to = mod_subst_type_slices(m, c.bitcast_to, tp_start, args_start, n)
+      }
+    }
+    StructLiteral => {
+      c.text = mod_subst_name_slices(m, c.text, tp_start, args_start, n)
+      var new_fields: Vec<FieldInit, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var i: usize = 0
+      while i < c.fields_len {
+        let fi = m.field_inits.get(c.fields_start + i)
+        let nv = mod_clone_expr(m, fi.value, tp_start, args_start, n)
+        assert(new_fields.push(FieldInit { name: fi.name, value: nv }))
+        i = i + 1
+      }
+      let flen = new_fields.len()
+      c.fields_start = mod_commit_field_inits(m, new_fields)
+      c.fields_len = flen
+    }
+    EnumConstructor => {
+      c.text = mod_subst_name_slices(m, c.text, tp_start, args_start, n)
+      var new_fields: Vec<FieldInit, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var i: usize = 0
+      while i < c.fields_len {
+        let fi = m.field_inits.get(c.fields_start + i)
+        let nv = mod_clone_expr(m, fi.value, tp_start, args_start, n)
+        assert(new_fields.push(FieldInit { name: fi.name, value: nv }))
+        i = i + 1
+      }
+      let flen = new_fields.len()
+      c.fields_start = mod_commit_field_inits(m, new_fields)
+      c.fields_len = flen
+    }
+    FieldAccess => {
+      c.left = mod_clone_expr(m, c.left, tp_start, args_start, n)
+    }
+    Old => {
+      c.left = mod_clone_expr(m, c.left, tp_start, args_start, n)
+    }
+  }
+  return mod_add_expr(m, c)
+}
+
+fn mod_clone_stmt(m: &!Module, stmt_id: i32, tp_start: usize, args_start: usize, n: usize) uses Process -> i32 {
+  var c = m.stmts.get(stmt_id as usize)
+  match c.kind {
+    Let => {
+      c.expr = mod_clone_expr(m, c.expr, tp_start, args_start, n)
+      if c.has_type {
+        c.binding_type = mod_subst_type_slices(m, c.binding_type, tp_start, args_start, n)
+      }
+      mod_subst_push_shadow(m, tp_start, n, c.name)
+    }
+    Var => {
+      c.expr = mod_clone_expr(m, c.expr, tp_start, args_start, n)
+      if c.has_type {
+        c.binding_type = mod_subst_type_slices(m, c.binding_type, tp_start, args_start, n)
+      }
+      mod_subst_push_shadow(m, tp_start, n, c.name)
+    }
+    Assign => {
+      c.expr = mod_clone_expr(m, c.expr, tp_start, args_start, n)
+      c.rhs = mod_clone_expr(m, c.rhs, tp_start, args_start, n)
+    }
+    If => {
+      c.expr = mod_clone_expr(m, c.expr, tp_start, args_start, n)
+      c.body_start = mod_clone_stmt_list(m, c.body_start, c.body_len, tp_start, args_start, n)
+      if c.has_else {
+        c.else_start = mod_clone_stmt_list(m, c.else_start, c.else_len, tp_start, args_start, n)
+      }
+    }
+    While => {
+      c.expr = mod_clone_expr(m, c.expr, tp_start, args_start, n)
+      var new_invs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var ii: usize = 0
+      while ii < c.invariants_len {
+        let iid = m.ids.get(c.invariants_start + ii)
+        assert(new_invs.push(mod_clone_expr(m, iid, tp_start, args_start, n)))
+        ii = ii + 1
+      }
+      let ilen = new_invs.len()
+      c.invariants_start = mod_commit_ids(m, new_invs)
+      c.invariants_len = ilen
+      c.body_start = mod_clone_stmt_list(m, c.body_start, c.body_len, tp_start, args_start, n)
+    }
+    Break    => {}
+    Continue => {}
+    Match    => {
+      c.expr = mod_clone_expr(m, c.expr, tp_start, args_start, n)
+      var new_arms: Vec<MatchArm, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var i: usize = 0
+      while i < c.arms_len {
+        var arm = m.match_arms.get(c.arms_start + i)
+        if text_has_byte(arm.variant_name, '<') {
+          arm.variant_name = mod_subst_name_slices(m, arm.variant_name, tp_start, args_start, n)
+        }
+        let saved = m.subst_shadowed.len()
+        var j: usize = 0
+        while j < arm.bindings_len {
+          let bname = m.field_bindings.get(arm.bindings_start + j).binding_name
+          mod_subst_push_shadow(m, tp_start, n, bname)
+          j = j + 1
+        }
+        arm.body_start = mod_clone_stmt_list(m, arm.body_start, arm.body_len, tp_start, args_start, n)
+        mod_subst_truncate_shadow(m, saved)
+        assert(new_arms.push(arm))
+        i = i + 1
+      }
+      let alen = new_arms.len()
+      c.arms_start = mod_commit_match_arms(m, new_arms)
+      c.arms_len = alen
+    }
+    With => {
+      let saved = m.subst_shadowed.len()
+      var new_borrows: Vec<BorrowBinding, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var bi: usize = 0
+      while bi < c.borrows_len {
+        var bb = m.borrows.get(c.borrows_start + bi)
+        bb.target = mod_clone_expr(m, bb.target, tp_start, args_start, n)
+        bb.ty = mod_subst_type_slices(m, bb.ty, tp_start, args_start, n)
+        mod_subst_push_shadow(m, tp_start, n, bb.name)
+        assert(new_borrows.push(bb))
+        bi = bi + 1
+      }
+      let blen = new_borrows.len()
+      c.borrows_start = mod_commit_borrows(m, new_borrows)
+      c.borrows_len = blen
+      c.body_start = mod_clone_stmt_list(m, c.body_start, c.body_len, tp_start, args_start, n)
+      mod_subst_truncate_shadow(m, saved)
+    }
+    Return => {
+      c.expr = mod_clone_expr(m, c.expr, tp_start, args_start, n)
+    }
+    ExprStmt => {
+      c.expr = mod_clone_expr(m, c.expr, tp_start, args_start, n)
+    }
+  }
+  return mod_add_stmt(m, c)
+}
+
+fn mod_clone_stmt_list(m: &!Module, start: usize, len: usize, tp_start: usize, args_start: usize, n: usize) uses Process -> usize {
+  let saved = m.subst_shadowed.len()
+  var out: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var i: usize = 0
+  while i < len {
+    let sid = m.ids.get(start + i)
+    assert(out.push(mod_clone_stmt(m, sid, tp_start, args_start, n)))
+    i = i + 1
+  }
+  mod_subst_truncate_shadow(m, saved)
+  return mod_commit_ids(m, out)
+}
+
+fn mod_instantiate_fn(m: &!Module, fn_id: i32, tp_start: usize, args_start: usize, n: usize, with_body: bool) uses Process -> i32 {
+  let saved = m.subst_shadowed.len()
+  var c = m.functions.get(fn_id as usize)
+
+  // Keep any method-level region parameters that are not in [tp_start..+n).
+  var kept_tps: Vec<TypeParam, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ti: usize = 0
+  while ti < c.type_params_len {
+    let ftp = m.type_params.get(c.type_params_start + ti)
+    var substituted = false
+    var j: usize = 0
+    while j < n {
+      if str_eq(ftp.name, m.type_params.get(tp_start + j).name) {
+        substituted = true
+        break
+      }
+      j = j + 1
+    }
+    if !substituted {
+      assert(kept_tps.push(ftp))
+    }
+    ti = ti + 1
+  }
+  let ktlen = kept_tps.len()
+  c.type_params_start = mod_commit_type_params(m, kept_tps)
+  c.type_params_len = ktlen
+  c.checked = false
+  c.scope_id = 0
+
+  var new_params: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var i: usize = 0
+  while i < c.params_len {
+    var p = m.params.get(c.params_start + i)
+    p.ty = mod_subst_type_slices(m, p.ty, tp_start, args_start, n)
+    if p.region.len() > 0 {
+      p.region = mod_subst_name_slices(m, p.region, tp_start, args_start, n)
+    }
+    mod_subst_push_shadow(m, tp_start, n, p.name)
+    assert(new_params.push(p))
+    i = i + 1
+  }
+  let plen = new_params.len()
+  c.params_start = mod_commit_params(m, new_params)
+  c.params_len = plen
+
+  c.return_type = mod_subst_type_slices(m, c.return_type, tp_start, args_start, n)
+  if c.self_type.len() > 0 {
+    c.self_type = mod_subst_name_slices(m, c.self_type, tp_start, args_start, n)
+  }
+  if c.self_region.len() > 0 {
+    c.self_region = mod_subst_name_slices(m, c.self_region, tp_start, args_start, n)
+  }
+
+  var new_reqs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  i = 0
+  while i < c.requires_len {
+    let rid = m.ids.get(c.requires_start + i)
+    assert(new_reqs.push(mod_clone_expr(m, rid, tp_start, args_start, n)))
+    i = i + 1
+  }
+  let rlen = new_reqs.len()
+  c.requires_start = mod_commit_ids(m, new_reqs)
+  c.requires_len = rlen
+
+  if c.return_name.len() > 0 {
+    mod_subst_push_shadow(m, tp_start, n, c.return_name)
+  }
+
+  var new_enss: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  i = 0
+  while i < c.ensures_len {
+    let eid = m.ids.get(c.ensures_start + i)
+    assert(new_enss.push(mod_clone_expr(m, eid, tp_start, args_start, n)))
+    i = i + 1
+  }
+  let elen = new_enss.len()
+  c.ensures_start = mod_commit_ids(m, new_enss)
+  c.ensures_len = elen
+
+  if with_body {
+    c.body_start = mod_clone_stmt_list(m, c.body_start, c.body_len, tp_start, args_start, n)
+  } else {
+    c.body_start = 0
+    c.body_len = 0
+  }
+  mod_subst_truncate_shadow(m, saved)
+  return mod_add_fn(m, c)
+}

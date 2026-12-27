@@ -1,0 +1,584 @@
+// Lowering pass for generics: erases region arguments, deduplicates
+// region-erased instantiations, removes generic and scoped declarations,
+// orders types so each is defined before any type that holds it, and
+// renames instantiations (`Base<Args>`) to valid C identifiers (`Base__g<n>`).
+// Matches hc/generic.c.
+
+import std.alloc
+import std.vec
+import compiler.text
+import compiler.ast
+
+export {
+  lower_generics,
+}
+
+struct RegionMask {
+  base: Slice<u8, Static>,
+  flags_start: usize,
+  flags_len: usize,
+}
+
+struct RenameEntry {
+  from_name: Slice<u8, Static>,
+  to_name: Slice<u8, Static>,
+}
+
+struct Lowerer : Linear {
+  mod: Module,
+  masks: Vec<RegionMask, SystemAllocator>,
+  mask_flags: Vec<bool, SystemAllocator>,
+  renames: Vec<RenameEntry, SystemAllocator>,
+  order_state: Vec<i32, SystemAllocator>,
+  ordered_types: Vec<i32, SystemAllocator>,
+
+  fn make(mod: Module) -> Lowerer {
+    return Lowerer {
+      mod: mod,
+      masks: Vec.new(SystemAllocator.new()),
+      mask_flags: Vec.new(SystemAllocator.new()),
+      renames: Vec.new(SystemAllocator.new()),
+      order_state: Vec.new(SystemAllocator.new()),
+      ordered_types: Vec.new(SystemAllocator.new()),
+    }
+  }
+
+  fn add_mask(&!self, base: Slice<u8, Static>, tp_start: usize, tp_len: usize) {
+    if tp_len == 0 {
+      return
+    }
+    var i: usize = 0
+    while i < self.masks.len() {
+      if str_eq(self.masks.get(i).base, base) {
+        return
+      }
+      i = i + 1
+    }
+    let fstart = self.mask_flags.len()
+    i = 0
+    while i < tp_len {
+      assert(self.mask_flags.push(self.mod.type_params.get(tp_start + i).is_region))
+      i = i + 1
+    }
+    assert(self.masks.push(RegionMask { base: base, flags_start: fstart, flags_len: tp_len }))
+  }
+
+  fn find_mask(&self, base: Slice<u8, Static>) -> idx: i64
+    ensures idx == -1 || (idx >= 0 && (idx as usize) < self.masks.len())
+  {
+    var i: usize = 0
+    while i < self.masks.len()
+      invariant i <= self.masks.len()
+    {
+      if str_eq(self.masks.get(i).base, base) && i <= 9223372036854775807 {
+        return i as i64
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  fn erase_regions_name(&self, src: Slice<u8, Static>) -> Slice<u8, Static> {
+    let base = type_name_base(src)
+    if base.len() == 0 {
+      return src
+    }
+    let args = type_name_split_args(src)
+    let mask_idx = self.find_mask(base)
+    var kept: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var i: usize = 0
+    while i < args.len() {
+      var skip = false
+      if mask_idx >= 0 {
+        let m = self.masks.get(mask_idx as usize)
+        if i < m.flags_len && self.mask_flags.get(m.flags_start + i) {
+          skip = true
+        }
+      }
+      if !skip {
+        assert(kept.push(self.erase_regions_name(args.get(i))))
+      }
+      i = i + 1
+    }
+    Vec.free(args)
+    if kept.len() == 0 {
+      Vec.free(kept)
+      return base
+    }
+    var out = StrBuf.make()
+    out.push_str(base)
+    out.push_byte('<')
+    i = 0
+    while i < kept.len() {
+      if i > 0 {
+        out.push_byte(',')
+      }
+      out.push_str(kept.get(i))
+      i = i + 1
+    }
+    out.push_byte('>')
+    Vec.free(kept)
+    return StrBuf.finish(out)
+  }
+
+  fn lookup_rename(&self, erased: Slice<u8, Static>) -> Slice<u8, Static> {
+    var i: usize = 0
+    while i < self.renames.len()
+      invariant i <= self.renames.len()
+    {
+      let r = self.renames.get(i)
+      if str_eq(r.from_name, erased) {
+        return r.to_name
+      }
+      i = i + 1
+    }
+    return ""
+  }
+
+  fn add_rename(&!self, erased: Slice<u8, Static>, base: Slice<u8, Static>) -> Slice<u8, Static> {
+    let idx = self.renames.len()
+    let to_name = str_concat3(base, "__g", text_from_u64(idx as u64))
+    assert(self.renames.push(RenameEntry { from_name: erased, to_name: to_name }))
+    return to_name
+  }
+
+  fn rename_name(&self, name: Slice<u8, Static>) uses Process -> Slice<u8, Static> {
+    if !text_has_byte(name, '<') {
+      return name
+    }
+    let erased = self.erase_regions_name(name)
+    let to_name = self.lookup_rename(erased)
+    if to_name.len() > 0 {
+      return to_name
+    }
+    fatal(str_concat3("internal error: '", name, "' was never instantiated"))
+    return name
+  }
+
+  fn rename_type(&self, ty: TypeRef) uses Process -> TypeRef {
+    if ty.kind == TypeKind.Struct {
+      return type_named(self.rename_name(ty.name))
+    }
+    return ty
+  }
+
+  fn rename_expr(&!self, expr_id: i32) uses Process {
+    if expr_id < 0 {
+      return
+    }
+    var e = self.mod.exprs.get(expr_id as usize)
+    match e.kind {
+      Ident => {
+        e.text = self.rename_name(e.text)
+        self.mod.exprs.set(expr_id as usize, e)
+      }
+      String  => {}
+      Integer => {}
+      Bool    => {}
+      Unary   => {
+        self.rename_expr(e.left)
+      }
+      Cast    => {
+        self.rename_expr(e.left)
+        e.cast_type = self.rename_type(e.cast_type)
+        self.mod.exprs.set(expr_id as usize, e)
+      }
+      Binary  => {
+        self.rename_expr(e.left)
+        self.rename_expr(e.right)
+      }
+      Call    => {
+        self.rename_expr(e.left)
+        var i: usize = 0
+        while i < e.args_len {
+          let aid = self.mod.ids.get(e.args_start + i)
+          self.rename_expr(aid)
+          i = i + 1
+        }
+        if e.is_bitcast {
+          e.bitcast_from = self.rename_type(e.bitcast_from)
+          e.bitcast_to = self.rename_type(e.bitcast_to)
+          self.mod.exprs.set(expr_id as usize, e)
+        }
+      }
+      StructLiteral => {
+        e.text = self.rename_name(e.text)
+        self.mod.exprs.set(expr_id as usize, e)
+        var i: usize = 0
+        while i < e.fields_len {
+          let val = self.mod.field_inits.get(e.fields_start + i).value
+          self.rename_expr(val)
+          i = i + 1
+        }
+      }
+      EnumConstructor => {
+        e.text = self.rename_name(e.text)
+        self.mod.exprs.set(expr_id as usize, e)
+        var i: usize = 0
+        while i < e.fields_len {
+          let val = self.mod.field_inits.get(e.fields_start + i).value
+          self.rename_expr(val)
+          i = i + 1
+        }
+      }
+      FieldAccess => {
+        self.rename_expr(e.left)
+      }
+      Old => {
+        self.rename_expr(e.left)
+      }
+    }
+  }
+
+  fn rename_stmts(&!self, start: usize, len: usize) uses Process {
+    var i: usize = 0
+    while i < len {
+      let sid = self.mod.ids.get(start + i)
+      var s = self.mod.stmts.get(sid as usize)
+      match s.kind {
+        Let => {
+          self.rename_expr(s.expr)
+          if s.has_type {
+            s.binding_type = self.rename_type(s.binding_type)
+            self.mod.stmts.set(sid as usize, s)
+          }
+        }
+        Var => {
+          self.rename_expr(s.expr)
+          if s.has_type {
+            s.binding_type = self.rename_type(s.binding_type)
+            self.mod.stmts.set(sid as usize, s)
+          }
+        }
+        Assign => {
+          self.rename_expr(s.expr)
+          self.rename_expr(s.rhs)
+        }
+        If => {
+          self.rename_expr(s.expr)
+          self.rename_stmts(s.body_start, s.body_len)
+          if s.has_else {
+            self.rename_stmts(s.else_start, s.else_len)
+          }
+        }
+        While => {
+          self.rename_expr(s.expr)
+          var j: usize = 0
+          while j < s.invariants_len {
+            self.rename_expr(self.mod.ids.get(s.invariants_start + j))
+            j = j + 1
+          }
+          self.rename_stmts(s.body_start, s.body_len)
+        }
+        Break    => {}
+        Continue => {}
+        Match    => {
+          self.rename_expr(s.expr)
+          var j: usize = 0
+          while j < s.arms_len {
+            var arm = self.mod.match_arms.get(s.arms_start + j)
+            arm.variant_name = self.rename_name(arm.variant_name)
+            self.mod.match_arms.set(s.arms_start + j, arm)
+            self.rename_stmts(arm.body_start, arm.body_len)
+            j = j + 1
+          }
+        }
+        With => {
+          var j: usize = 0
+          while j < s.borrows_len {
+            var bb = self.mod.borrows.get(s.borrows_start + j)
+            self.rename_expr(bb.target)
+            bb.ty = self.rename_type(bb.ty)
+            self.mod.borrows.set(s.borrows_start + j, bb)
+            j = j + 1
+          }
+          self.rename_stmts(s.body_start, s.body_len)
+        }
+        Return => {
+          self.rename_expr(s.expr)
+        }
+        ExprStmt => {
+          self.rename_expr(s.expr)
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  fn rename_function(&!self, fn_id: i32) uses Process {
+    var f = self.mod.functions.get(fn_id as usize)
+    f.name = self.rename_name(f.name)
+    f.self_type = self.rename_name(f.self_type)
+    f.return_type = self.rename_type(f.return_type)
+    self.mod.functions.set(fn_id as usize, f)
+    var i: usize = 0
+    while i < f.params_len {
+      var p = self.mod.params.get(f.params_start + i)
+      p.ty = self.rename_type(p.ty)
+      self.mod.params.set(f.params_start + i, p)
+      i = i + 1
+    }
+    i = 0
+    while i < f.requires_len {
+      self.rename_expr(self.mod.ids.get(f.requires_start + i))
+      i = i + 1
+    }
+    i = 0
+    while i < f.ensures_len {
+      self.rename_expr(self.mod.ids.get(f.ensures_start + i))
+      i = i + 1
+    }
+    self.rename_stmts(f.body_start, f.body_len)
+  }
+
+  fn find_top_type_pos(&self, name: Slice<u8, Static>) -> idx: i64
+    ensures idx == -1 || (idx >= 0 && (idx as usize) < self.mod.top_types.len())
+  {
+    var i: usize = 0
+    while i < self.mod.top_types.len()
+      invariant i <= self.mod.top_types.len()
+    {
+      let tid = self.mod.top_types.get(i)
+      if tid >= 0 && (tid as usize) < self.mod.types.len() &&
+         str_eq(self.mod.types.get(tid as usize).name, name) && i <= 9223372036854775807 {
+        return i as i64
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  fn order_type(&!self, pos: usize) uses Process {
+    let tid = self.mod.top_types.get(pos)
+    let t = self.mod.types.get(tid as usize)
+    self.order_state.set(pos, 1)
+
+    var v: usize = 0
+    while v < t.variants_len {
+      let vr = self.mod.variants.get(t.variants_start + v)
+      var fi: usize = 0
+      while fi < vr.fields_len {
+        let fd = self.mod.field_decls.get(vr.fields_start + fi)
+        if fd.ty.kind == TypeKind.Struct {
+          let j = self.find_top_type_pos(fd.ty.name)
+          if j >= 0 {
+            let st = self.order_state.get(j as usize)
+            if st == 1 {
+              let tpath = t.path
+              var p = mod_get_path(self.mod)
+              if tpath.len() > 0 {
+                p = tpath
+              }
+              let jtid = self.mod.top_types.get(j as usize)
+              let jname = self.mod.types.get(jtid as usize).name
+              fatal(str_concat5(p, ": error: type '", jname, "' contains itself through field '", str_concat(fd.name, "'")))
+            }
+            if st == 0 {
+              self.order_type(j as usize)
+            }
+          }
+        }
+        fi = fi + 1
+      }
+      v = v + 1
+    }
+
+    self.order_state.set(pos, 2)
+    assert(self.ordered_types.push(tid))
+  }
+
+  fn run(&!self) uses Process {
+    // Record region masks before removing generic templates.
+    var i: usize = 0
+    while i < self.mod.top_types.len() {
+      let tid = self.mod.top_types.get(i)
+      let t = self.mod.types.get(tid as usize)
+      if t.type_params_len > 0 {
+        self.add_mask(t.name, t.type_params_start, t.type_params_len)
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < self.mod.top_functions.len() {
+      let fid = self.mod.top_functions.get(i)
+      let f = self.mod.functions.get(fid as usize)
+      if f.type_params_len > 0 {
+        self.add_mask(f.name, f.type_params_start, f.type_params_len)
+      }
+      i = i + 1
+    }
+
+    // Keep concrete, globally-scoped types; deduplicate region-erased names.
+    var kept_types: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    i = 0
+    while i < self.mod.top_types.len() {
+      let tid = self.mod.top_types.get(i)
+      var t = self.mod.types.get(tid as usize)
+      if t.type_params_len > 0 || t.scope_id != 0 {
+        i = i + 1
+        continue
+      }
+      let open = text_find_byte(t.name, '<')
+      if open >= 0 {
+        let erased = self.erase_regions_name(t.name)
+        if self.lookup_rename(erased).len() > 0 {
+          i = i + 1
+          continue
+        }
+        let c_name = self.add_rename(erased, t.name.slice(0, open as usize))
+        if str_eq(erased, "Slice<u8>") {
+          mod_set_slice_u8_type(self.mod, c_name)
+        }
+        if str_eq(erased, "Slice<Slice<u8>>") {
+          mod_set_slice_slice_u8_type(self.mod, c_name)
+        }
+      }
+      t.generic_id = -1
+      self.mod.types.set(tid as usize, t)
+      assert(kept_types.push(tid))
+      i = i + 1
+    }
+    self.mod.top_types.clear()
+    i = 0
+    while i < kept_types.len() {
+      assert(self.mod.top_types.push(kept_types.get(i)))
+      i = i + 1
+    }
+    Vec.free(kept_types)
+
+    var kept_fns: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    i = 0
+    while i < self.mod.top_functions.len() {
+      let fid = self.mod.top_functions.get(i)
+      let f = self.mod.functions.get(fid as usize)
+      if f.type_params_len > 0 || f.scope_id != 0 {
+        i = i + 1
+        continue
+      }
+      let open = text_find_byte(f.name, '<')
+      if open >= 0 {
+        let erased = self.erase_regions_name(f.name)
+        if self.lookup_rename(erased).len() > 0 {
+          i = i + 1
+          continue
+        }
+        let _c_name = self.add_rename(erased, f.name.slice(0, open as usize))
+      }
+      assert(kept_fns.push(fid))
+      i = i + 1
+    }
+    self.mod.top_functions.clear()
+    i = 0
+    while i < kept_fns.len() {
+      assert(self.mod.top_functions.push(kept_fns.get(i)))
+      i = i + 1
+    }
+    Vec.free(kept_fns)
+
+    if self.renames.len() > 0 {
+      i = 0
+      while i < self.mod.top_types.len() {
+        let tid = self.mod.top_types.get(i)
+        var t = self.mod.types.get(tid as usize)
+        t.name = self.rename_name(t.name)
+        self.mod.types.set(tid as usize, t)
+        var k: usize = 0
+        while k < t.type_args_len {
+          let ta = self.mod.type_refs.get(t.type_args_start + k)
+          self.mod.type_refs.set(t.type_args_start + k, self.rename_type(ta))
+          k = k + 1
+        }
+        var v: usize = 0
+        while v < t.variants_len {
+          let vr = self.mod.variants.get(t.variants_start + v)
+          var fi: usize = 0
+          while fi < vr.fields_len {
+            var fd = self.mod.field_decls.get(vr.fields_start + fi)
+            fd.ty = self.rename_type(fd.ty)
+            self.mod.field_decls.set(vr.fields_start + fi, fd)
+            fi = fi + 1
+          }
+          v = v + 1
+        }
+        k = 0
+        while k < t.invariants_len {
+          self.rename_expr(self.mod.ids.get(t.invariants_start + k))
+          k = k + 1
+        }
+        var j: usize = 0
+        while j < t.methods_len {
+          let mid = self.mod.ids.get(t.methods_start + j)
+          self.rename_function(mid)
+          j = j + 1
+        }
+        i = i + 1
+      }
+
+      i = 0
+      while i < self.mod.top_functions.len() {
+        let fid = self.mod.top_functions.get(i)
+        self.rename_function(fid)
+        i = i + 1
+      }
+
+      i = 0
+      while i < self.mod.top_effects.len() {
+        let eid = self.mod.top_effects.get(i)
+        let e = self.mod.effect_decls.get(eid as usize)
+        var j: usize = 0
+        while j < e.ops_len {
+          let oid = self.mod.ids.get(e.ops_start + j)
+          self.rename_function(oid)
+          j = j + 1
+        }
+        i = i + 1
+      }
+
+      i = 0
+      while i < self.mod.top_consts.len() {
+        let cid = self.mod.top_consts.get(i)
+        var cd = self.mod.consts.get(cid as usize)
+        cd.ty = self.rename_type(cd.ty)
+        self.mod.consts.set(cid as usize, cd)
+        self.rename_expr(cd.initializer)
+        i = i + 1
+      }
+    }
+
+    // Order types topologically after renaming so `Slice<u8>` matches its C name.
+    let ntypes = self.mod.top_types.len()
+    i = 0
+    while i < ntypes {
+      assert(self.order_state.push(0))
+      i = i + 1
+    }
+    i = 0
+    while i < ntypes {
+      if self.order_state.get(i) == 0 {
+        self.order_type(i)
+      }
+      i = i + 1
+    }
+    self.mod.top_types.clear()
+    i = 0
+    while i < self.ordered_types.len() {
+      assert(self.mod.top_types.push(self.ordered_types.get(i)))
+      i = i + 1
+    }
+  }
+}
+
+fn lower_generics(mod: Module) uses Process -> Module {
+  var l = Lowerer.make(mod)
+  l.run()
+  match l {
+    Lowerer { mod, masks, mask_flags, renames, order_state, ordered_types } => {
+      Vec.free(masks)
+      Vec.free(mask_flags)
+      Vec.free(renames)
+      Vec.free(order_state)
+      Vec.free(ordered_types)
+      return mod
+    }
+  }
+}

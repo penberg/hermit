@@ -1,0 +1,10 @@
+// RUN: CC=cc %hermit build %s -o %t && %t
+// RUN: ( CC=false %hermit build %s -o %t.x >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: ok
+// CHECK: hermit: false failed with exit code 1
+// CHECK: exit=1
+
+// The C compiler is taken from the CC environment variable.
+fn main() {
+  print("ok\n")
+}

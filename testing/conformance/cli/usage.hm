@@ -1,0 +1,8 @@
+// RUN: ( %hermit >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 2 )
+// CHECK: usage: hermit <command> [arguments]
+// CHECK: build <file.hm>
+// CHECK: exit=2
+
+// Running hermit with no command prints its usage and fails.
+fn main() {
+}

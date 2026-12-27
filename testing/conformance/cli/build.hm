@@ -1,0 +1,12 @@
+// RUN: %hermit build %s -o %t && %t
+// RUN: %hermit build -o %t.second %s && %t.second
+// RUN: cd %T && %hermit build %s && ./a.out
+// CHECK: built by hermit
+// CHECK: built by hermit
+// CHECK: built by hermit
+
+// The output path may come before or after the input, and defaults to
+// a.out in the current directory.
+fn main() {
+  print("built by hermit\n")
+}

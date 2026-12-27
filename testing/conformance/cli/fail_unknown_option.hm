@@ -1,0 +1,6 @@
+// RUN: ( %hermit build --fast %s >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: hermit: unknown option: --fast
+// CHECK: exit=1
+
+fn main() {
+}

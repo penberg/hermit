@@ -1,0 +1,372 @@
+// The lexer: turns source text into tokens.
+
+import std.alloc
+import std.vec
+import compiler.text
+
+export {
+  TokenKind,
+  Token,
+  tok_is_ident,
+  tok_is_op,
+  Lexer,
+  Lexer.make,
+  Lexer.next_token,
+}
+
+enum TokenKind : Eq {
+  Ident,
+  String,
+  Integer,
+  Op,
+  Eof,
+}
+
+struct Token {
+  kind: TokenKind,
+  line: i32,
+  column: i32,
+  value: Slice<u8, Static>,
+}
+
+fn tok_is_ident(t: &Token, name: Slice<u8, Static>) -> bool {
+  return t.kind == TokenKind.Ident && str_eq(t.value, name)
+}
+
+fn tok_is_op(t: &Token, op: Slice<u8, Static>) -> bool {
+  return t.kind == TokenKind.Op && str_eq(t.value, op)
+}
+
+fn is_space(ch: i32) -> bool {
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+fn is_ident_start(ch: i32) -> bool {
+  return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+fn is_digit(ch: i32) -> b: bool
+  ensures !b || (ch >= 48 && ch <= 57)
+{
+  return ch >= '0' && ch <= '9'
+}
+
+fn is_ident_continue(ch: i32) -> bool {
+  return is_ident_start(ch) || is_digit(ch)
+}
+
+fn is_op_char(ch: i32) -> bool {
+  return ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == ',' || ch == ';' ||
+    ch == '=' || ch == ':' || ch == '>' || ch == '<' || ch == '.' || ch == '^' || ch == '~'
+}
+
+fn is_hex_digit(ch: i32) -> b: bool
+  ensures !b || ((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102) || (ch >= 65 && ch <= 70))
+{
+  return is_digit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+}
+
+fn is_octal_digit(ch: i32) -> b: bool
+  ensures !b || (ch >= 48 && ch <= 55)
+{
+  return ch >= '0' && ch <= '7'
+}
+
+fn is_binary_digit(ch: i32) -> b: bool
+  ensures !b || (ch == 48 || ch == 49)
+{
+  return ch == '0' || ch == '1'
+}
+
+// Reads the source one byte at a time, tracking the position for
+// diagnostics. A byte is an `i32` here so that -1 can stand for EOF.
+struct Lexer {
+  path: Slice<u8, Static>,
+  src: Slice<u8, Static>,
+  pos: usize,
+  line: i32,
+  column: i32,
+
+  invariant self.pos <= self.src.len()
+  invariant self.line >= 1
+
+  fn make(path: Slice<u8, Static>, src: Slice<u8, Static>) -> lex: Lexer
+    ensures lex.pos == 0
+    ensures lex.line == 1
+    ensures lex.column == 1
+  {
+    return Lexer { path: path, src: src, pos: 0, line: 1, column: 1 }
+  }
+
+  fn getc(&!self) -> ch: i32
+    ensures ch >= -1 && ch <= 255
+    ensures self.pos >= old(self.pos)
+    ensures self.pos <= old(self.pos) + 1
+  {
+    var ch = -1
+    if self.pos < self.src.len() {
+      ch = self.src.get(self.pos) as i32
+      self.pos = self.pos + 1
+    }
+    if ch == '\n' {
+      self.line = self.line + 1
+      self.column = 1
+    } else {
+      self.column = self.column + 1
+    }
+    return ch
+  }
+
+  fn ungetc(&!self, ch: i32)
+    requires ch == -1 || self.pos > 0
+    requires ch != '\n' || self.line > 1
+  {
+    if ch == '\n' {
+      self.line = self.line - 1
+    }
+    self.column = self.column - 1
+    if ch != -1 {
+      self.pos = self.pos - 1
+    }
+  }
+
+  fn fail(&self, line: i32, column: i32, message: Slice<u8, Static>) uses Process {
+    fatal_at(self.path, line, column, message)
+  }
+
+  fn lex_integer(&!self, first_ch: i32, line: i32, column: i32) uses Process -> Token {
+    var text = StrBuf.make()
+    text.push_byte(first_ch as u8)
+
+    // 0x / 0o / 0b, lowercase only.
+    if first_ch == '0' {
+      let next = self.getc()
+      if next == 'x' || next == 'o' || next == 'b' {
+        text.push_byte(next as u8)
+        var saw_digit = false
+        while true {
+          let ch = self.getc()
+          if ch == -1 {
+            break
+          }
+          var valid = false
+          if ch == '_' {
+            valid = true
+          } else if next == 'x' {
+            valid = is_hex_digit(ch)
+          } else if next == 'o' {
+            valid = is_octal_digit(ch)
+          } else {
+            valid = is_binary_digit(ch)
+          }
+          if !valid {
+            self.ungetc(ch)
+            break
+          }
+          if ch != '_' {
+            saw_digit = true
+          }
+          text.push_byte(ch as u8)
+        }
+        if !saw_digit {
+          self.fail(line, column, "invalid integer literal")
+        }
+        return Token { kind: TokenKind.Integer, line: line, column: column, value: StrBuf.finish(text) }
+      }
+      if next == 'X' || next == 'O' || next == 'B' {
+        self.fail(line, column, "uppercase base prefixes are not supported")
+      }
+      if next != -1 {
+        self.ungetc(next)
+      }
+    }
+
+    // Decimal literal.
+    var ch = self.getc()
+    while ch != -1 && (is_digit(ch) || ch == '_') {
+      text.push_byte(ch as u8)
+      ch = self.getc()
+    }
+    if ch != -1 {
+      self.ungetc(ch)
+    }
+    return Token { kind: TokenKind.Integer, line: line, column: column, value: StrBuf.finish(text) }
+  }
+
+  fn op(line: i32, column: i32, value: Slice<u8, Static>) -> tok: Token
+    ensures tok.kind == TokenKind.Op
+    ensures tok.line == line
+    ensures tok.column == column
+  {
+    return Token { kind: TokenKind.Op, line: line, column: column, value: value }
+  }
+
+  fn next_token(&!self) uses Process -> Token {
+    var ch = self.getc()
+    while true {
+      if ch == -1 {
+        return Token { kind: TokenKind.Eof, line: self.line, column: self.column, value: "" }
+      }
+      if is_space(ch) {
+        ch = self.getc()
+        continue
+      }
+      if ch == '/' {
+        let next = self.getc()
+        if next == '/' {
+          ch = self.getc()
+          while ch != '\n' && ch != -1 {
+            ch = self.getc()
+          }
+          ch = self.getc()
+          continue
+        }
+        self.ungetc(next)
+        return Lexer.op(self.line, self.column - 1, "/")
+      }
+      break
+    }
+
+    let line = self.line
+    let column = self.column - 1
+
+    if ch == '"' {
+      var text = StrBuf.make()
+      ch = self.getc()
+      while ch != '"' && ch != -1 {
+        if ch == '\\' {
+          let next = self.getc()
+          if next == 'n' {
+            ch = '\n'
+          } else if next == 't' {
+            ch = '\t'
+          } else if next == 'r' {
+            ch = '\r'
+          } else if next == '\\' {
+            ch = '\\'
+          } else if next == '"' {
+            ch = '"'
+          } else {
+            ch = next
+          }
+        }
+        text.push_byte(ch as u8)
+        ch = self.getc()
+      }
+      if ch != '"' {
+        self.fail(line, column, "unterminated string literal")
+      }
+      return Token { kind: TokenKind.String, line: line, column: column, value: StrBuf.finish(text) }
+    }
+
+    if ch == '\'' {
+      var value = self.getc()
+      if value == '\\' {
+        let next = self.getc()
+        if next == 'n' {
+          value = '\n'
+        } else if next == 't' {
+          value = '\t'
+        } else if next == 'r' {
+          value = '\r'
+        } else if next == '0' {
+          value = 0
+        } else if next == '\\' || next == '\'' || next == '"' {
+          value = next
+        } else {
+          self.fail(line, column, "unknown escape in byte literal")
+        }
+      } else if value == '\'' || value == '\n' || value == -1 {
+        self.fail(line, column, "empty byte literal")
+      }
+      if self.getc() != '\'' {
+        self.fail(line, column, "unterminated byte literal")
+      }
+      return Token { kind: TokenKind.Integer, line: line, column: column, value: text_from_int((value & 255) as i64) }
+    }
+
+    if ch == '!' || ch == '=' || ch == '<' || ch == '>' {
+      let next = self.getc()
+      var text = StrBuf.make()
+      text.push_byte(ch as u8)
+      if next == '=' {
+        text.push_byte('=')
+      } else if ch == '=' && next == '>' {
+        text.push_byte('>')
+      } else if (ch == '<' || ch == '>') && next == ch {
+        text.push_byte(next as u8)
+      } else if next != -1 {
+        self.ungetc(next)
+      }
+      return Lexer.op(line, column, StrBuf.finish(text))
+    }
+
+    if ch == '+' {
+      return Lexer.op(line, column, "+")
+    }
+    if ch == '-' {
+      return Lexer.op(line, column, "-")
+    }
+    if ch == '*' {
+      return Lexer.op(line, column, "*")
+    }
+    if ch == '%' {
+      return Lexer.op(line, column, "%")
+    }
+
+    if ch == '&' || ch == '|' {
+      let next = self.getc()
+      if next == ch {
+        if ch == '&' {
+          return Lexer.op(line, column, "&&")
+        }
+        return Lexer.op(line, column, "||")
+      }
+      if next != -1 {
+        self.ungetc(next)
+      }
+      if ch == '&' {
+        return Lexer.op(line, column, "&")
+      }
+      return Lexer.op(line, column, "|")
+    }
+
+    if ch == '.' {
+      let next = self.getc()
+      if next == '.' {
+        return Lexer.op(line, column, "..")
+      }
+      if next != -1 {
+        self.ungetc(next)
+      }
+      return Lexer.op(line, column, ".")
+    }
+
+    if is_op_char(ch) {
+      var text = StrBuf.make()
+      text.push_byte(ch as u8)
+      return Lexer.op(line, column, StrBuf.finish(text))
+    }
+
+    if is_digit(ch) {
+      return self.lex_integer(ch, line, column)
+    }
+
+    if is_ident_start(ch) {
+      var text = StrBuf.make()
+      text.push_byte(ch as u8)
+      ch = self.getc()
+      while ch != -1 && is_ident_continue(ch) {
+        text.push_byte(ch as u8)
+        ch = self.getc()
+      }
+      if ch != -1 {
+        self.ungetc(ch)
+      }
+      return Token { kind: TokenKind.Ident, line: line, column: column, value: StrBuf.finish(text) }
+    }
+
+    self.fail(line, column, "unexpected character")
+    return Token { kind: TokenKind.Eof, line: line, column: column, value: "" }
+  }
+}

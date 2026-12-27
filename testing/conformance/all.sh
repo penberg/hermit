@@ -11,7 +11,8 @@
 #   %S   test source directory
 #   %t   temporary executable/output path
 #   %T   temporary directory path
-#   %hc  path to the hc compiler binary
+#   %hc      path to the hc compiler binary
+#   %hermit  path to the hermit compiler binary
 
 set -euo pipefail
 
@@ -34,6 +35,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$(dirname "$SCRIPT_DIR")")"
 HC="${HC:-$PROJECT_ROOT/hc/hc}"
+HERMIT="${HERMIT:-$PROJECT_ROOT/hermit/hermit}"
 
 PASSED=0
 FAILED=0
@@ -62,6 +64,7 @@ substitute_placeholders() {
 	text="${text//%S/$source_dir}"
 	text="${text//%t/$temp_path}"
 	text="${text//%T/$temp_dir}"
+	text="${text//%hermit/$HERMIT}"
 	text="${text//%hc/$HC}"
 	printf "%s" "$text"
 }
@@ -153,8 +156,8 @@ run_test() {
 	rm -rf "$temp_dir"
 }
 
-# Build hc once before running tests.
-make -s -C "$PROJECT_ROOT/hc"
+# Build hc and hermit once before running tests.
+make -s -C "$PROJECT_ROOT" hermit
 
 TEST_FILES=()
 while IFS= read -r test_file; do

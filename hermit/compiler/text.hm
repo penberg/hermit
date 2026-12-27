@@ -1,0 +1,350 @@
+// Small string and diagnostic helpers shared by the compiler.
+
+import unsafe
+import std.alloc
+import std.vec
+
+export {
+  str_eq,
+  str_ne,
+  str_concat,
+  str_concat3,
+  str_concat4,
+  str_concat5,
+  bytes_to_str,
+  StrBuf,
+  StrBuf.make,
+  StrBuf.push_byte,
+  StrBuf.push_str,
+  StrBuf.len,
+  StrBuf.finish,
+  StrBuf.free,
+  text_from_u64,
+  text_from_int,
+  text_dirname,
+  text_basename,
+  text_replace_byte,
+  text_starts_with,
+  text_has_byte,
+  text_find_byte,
+  fatal,
+  fatal_at,
+  fatal_line,
+}
+
+fn str_eq(a: Slice<u8, Static>, b: Slice<u8, Static>) -> eq: bool
+  ensures !eq || a.len() == b.len()
+{
+  return slice_eq(a, b)
+}
+
+fn str_ne(a: Slice<u8, Static>, b: Slice<u8, Static>) -> ne: bool
+  ensures ne || a.len() == b.len()
+{
+  return !slice_eq(a, b)
+}
+
+// Converts a byte Vec into an owned static byte slice and frees the Vec.
+fn bytes_to_str(buf: Vec<u8, SystemAllocator>) -> out: Slice<u8, Static>
+  ensures out.len() == buf.len()
+{
+  let n = buf.len()
+  if n == 0 {
+    Vec.free(buf)
+    return ""
+  }
+  let alloc = SystemAllocator.new()
+  var mem = Memory.nil()
+  assert(alloc.resize(mem, n, 1))
+  let dst = unsafe mem.as_raw()
+  let p: Ptr<u8> = Ptr.from_raw(dst)
+  with r = &buf {
+    let s = r.as_slice()
+    var i: usize = 0
+    while i < n
+      invariant i <= n
+    {
+      unsafe p.write(i, s.get(i))
+      i = i + 1
+    }
+  }
+  Vec.free(buf)
+  unsafe forget(mem)
+  return unsafe Slice.from_raw_parts(p, n)
+}
+
+// Growable byte buffer for building strings without quadratic concatenation.
+struct StrBuf : Linear {
+  bytes: Vec<u8, SystemAllocator>,
+
+  fn make() -> b: StrBuf
+    ensures b.bytes.len() == 0
+  {
+    return StrBuf { bytes: Vec.new(SystemAllocator.new()) }
+  }
+
+  fn push_byte(&!self, b: u8)
+    ensures self.bytes.len() == old(self.bytes.len()) + 1
+  {
+    assert(self.bytes.push(b))
+  }
+
+  fn push_str(&!self, s: Slice<u8, Static>)
+    ensures self.bytes.len() == old(self.bytes.len()) + s.len()
+  {
+    let start_len = self.bytes.len()
+    var i: usize = 0
+    while i < s.len()
+      invariant i <= s.len()
+      invariant self.bytes.len() == start_len + i
+    {
+      assert(self.bytes.push(s.get(i)))
+      i = i + 1
+    }
+  }
+
+  fn len(&self) -> n: usize
+    ensures n == self.bytes.len()
+  {
+    return self.bytes.len()
+  }
+
+  fn finish(buf: StrBuf) -> out: Slice<u8, Static>
+    ensures out.len() == buf.bytes.len()
+  {
+    match buf {
+      StrBuf { bytes } => {
+        return bytes_to_str(bytes)
+      }
+    }
+  }
+
+  fn free(buf: StrBuf) {
+    match buf {
+      StrBuf { bytes } => {
+        Vec.free(bytes)
+      }
+    }
+  }
+}
+
+fn str_concat(a: Slice<u8, Static>, b: Slice<u8, Static>) -> out: Slice<u8, Static>
+  ensures out.len() == a.len() + b.len()
+{
+  if a.len() == 0 {
+    return b
+  }
+  if b.len() == 0 {
+    return a
+  }
+  var sb = StrBuf.make()
+  sb.push_str(a)
+  sb.push_str(b)
+  return StrBuf.finish(sb)
+}
+
+fn str_concat3(a: Slice<u8, Static>, b: Slice<u8, Static>, c: Slice<u8, Static>) -> out: Slice<u8, Static>
+  ensures out.len() == a.len() + b.len() + c.len()
+{
+  var sb = StrBuf.make()
+  sb.push_str(a)
+  sb.push_str(b)
+  sb.push_str(c)
+  return StrBuf.finish(sb)
+}
+
+fn str_concat4(
+  a: Slice<u8, Static>,
+  b: Slice<u8, Static>,
+  c: Slice<u8, Static>,
+  d: Slice<u8, Static>
+) -> out: Slice<u8, Static>
+  ensures out.len() == a.len() + b.len() + c.len() + d.len()
+{
+  var sb = StrBuf.make()
+  sb.push_str(a)
+  sb.push_str(b)
+  sb.push_str(c)
+  sb.push_str(d)
+  return StrBuf.finish(sb)
+}
+
+fn str_concat5(
+  a: Slice<u8, Static>,
+  b: Slice<u8, Static>,
+  c: Slice<u8, Static>,
+  d: Slice<u8, Static>,
+  e: Slice<u8, Static>
+) -> out: Slice<u8, Static>
+  ensures out.len() == a.len() + b.len() + c.len() + d.len() + e.len()
+{
+  var sb = StrBuf.make()
+  sb.push_str(a)
+  sb.push_str(b)
+  sb.push_str(c)
+  sb.push_str(d)
+  sb.push_str(e)
+  return StrBuf.finish(sb)
+}
+
+// The decimal form of an unsigned integer.
+fn text_from_u64(n: u64) -> out: Slice<u8, Static>
+  ensures out.len() >= 1
+{
+  var digits: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var v = n
+  if v == 0 {
+    assert(digits.push('0'))
+  }
+  while v > 0
+    invariant digits.len() > 0 || v > 0
+  {
+    assert(digits.push((v % 10) as u8 + '0'))
+    v = v / 10
+  }
+  var out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var i = digits.len()
+  while i > 0
+    invariant i <= digits.len()
+    invariant out.len() == digits.len() - i
+  {
+    i = i - 1
+    assert(out.push(digits.get(i)))
+  }
+  Vec.free(digits)
+  return bytes_to_str(out)
+}
+
+// The decimal form of a signed integer.
+fn text_from_int(n: i64) -> out: Slice<u8, Static>
+  ensures out.len() >= 1
+{
+  if n < 0 {
+    if n == -9223372036854775807 - 1 {
+      return "-9223372036854775808"
+    }
+    return str_concat("-", text_from_u64((0 - n) as u64))
+  }
+  return text_from_u64(n as u64)
+}
+
+// The directory part of a path: everything before the last '/'.
+fn text_dirname(path: Slice<u8, Static>) -> out: Slice<u8, Static>
+  ensures out.len() >= 1
+{
+  var i = path.len()
+  while i > 0
+    invariant i <= path.len()
+  {
+    i = i - 1
+    if path.get(i) == '/' {
+      if i == 0 {
+        return "/"
+      }
+      return path.slice(0, i)
+    }
+  }
+  return "."
+}
+
+// The last component of a path.
+fn text_basename(path: Slice<u8, Static>) -> out: Slice<u8, Static>
+  ensures out.len() <= path.len()
+{
+  var i = path.len()
+  while i > 0
+    invariant i <= path.len()
+  {
+    i = i - 1
+    if path.get(i) == '/' {
+      return path.slice(i + 1, path.len())
+    }
+  }
+  return path
+}
+
+// A copy of `s` with every `from` byte replaced by `to`.
+fn text_replace_byte(s: Slice<u8, Static>, from: u8, to: u8) -> out: Slice<u8, Static>
+  ensures out.len() == s.len()
+{
+  var out = StrBuf.make()
+  var i: usize = 0
+  while i < s.len()
+    invariant i <= s.len()
+    invariant out.len() == i
+  {
+    if s.get(i) == from {
+      out.push_byte(to)
+    } else {
+      out.push_byte(s.get(i))
+    }
+    i = i + 1
+  }
+  return StrBuf.finish(out)
+}
+
+// Whether `s` begins with `prefix`.
+fn text_starts_with(s: Slice<u8, Static>, prefix: Slice<u8, Static>) -> ok: bool
+  ensures !ok || prefix.len() <= s.len()
+{
+  if prefix.len() > s.len() {
+    return false
+  }
+  return slice_eq(s.slice(0, prefix.len()), prefix)
+}
+
+// Whether `s` contains byte `ch`.
+fn text_has_byte(s: Slice<u8, Static>, ch: u8) -> bool {
+  var i: usize = 0
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    if s.get(i) == ch {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+// Index of first occurrence of `ch` in `s`, or -1 if absent.
+fn text_find_byte(s: Slice<u8, Static>, ch: u8) -> idx: i64
+  ensures idx == -1 || (idx >= 0 && (idx as usize) < s.len())
+{
+  var i: usize = 0
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    if s.get(i) == ch && i <= 9223372036854775807 {
+      return i as i64
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+// Prints a fatal diagnostic and exits with status 1.
+fn fatal(message: Slice<u8, Static>) uses Process {
+  eprint(str_concat3("hermit: ", message, "\n"))
+  Process.exit(1)
+}
+
+fn fatal_at(path: Slice<u8, Static>, line: i32, column: i32, message: Slice<u8, Static>) uses Process {
+  if line == 0 {
+    fatal(str_concat3(path, ": error: ", message))
+  } else {
+    var sb = StrBuf.make()
+    sb.push_str(path)
+    sb.push_byte(':')
+    sb.push_str(text_from_int(line as i64))
+    sb.push_byte(':')
+    sb.push_str(text_from_int(column as i64))
+    sb.push_str(": error: ")
+    sb.push_str(message)
+    fatal(StrBuf.finish(sb))
+  }
+}
+
+fn fatal_line(path: Slice<u8, Static>, line: i32, message: Slice<u8, Static>) uses Process {
+  fatal(str_concat4(path, ":", text_from_int(line as i64), str_concat(": error: ", message)))
+}

@@ -1,0 +1,12 @@
+// RUN: ( cd %S && %hermit build fail_diagnostic.hm -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: hermit: fail_diagnostic.hm:11:11: error: use of moved value 'b'
+// CHECK: exit=1
+
+// A diagnostic names the file as it was given on the command line.
+struct Buffer: Linear { size: i32 }
+
+fn main() {
+  let b = Buffer { size: 1 }
+  let c = b
+  let d = b
+}

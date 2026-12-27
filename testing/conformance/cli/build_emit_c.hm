@@ -1,0 +1,16 @@
+// RUN: %hermit build -E %s | grep -c 'int main(int argc, char \*\*argv)'
+// RUN: %hermit build --emit-c %s | grep -c 'hm_answer(void)'
+// RUN: %hermit build -E %s | cc -x c - -o %t && %t
+// CHECK: 2
+// CHECK: 2
+// CHECK: emitted
+
+// -E writes the generated C to standard output instead of compiling it.
+fn answer() -> i32 {
+  return 42
+}
+
+fn main() {
+  assert(answer() == 42)
+  print("emitted\n")
+}
