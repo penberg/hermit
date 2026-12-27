@@ -22,8 +22,8 @@
 #define MAX_STRING_LEN 1024
 #define MAX_ARGS 16
 #define MAX_FIELDS 64
-#define MAX_METHODS 32
-#define MAX_LOCALS 64
+#define MAX_METHODS 256
+#define MAX_LOCALS 256
 #define MAX_VARIANTS 32
 #define MAX_EFFECTS 16
 #define MAX_OPERATIONS 32

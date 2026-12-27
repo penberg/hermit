@@ -26,8 +26,8 @@
  * names must be used, and a `with` statement must name real handlers.
  */
 
-#define MAX_BINDINGS_PER_SCOPE 64
-#define MAX_TRACKED_BINDINGS   256
+#define MAX_BINDINGS_PER_SCOPE 256
+#define MAX_TRACKED_BINDINGS   512
 #define MAX_ARMS               MAX_VARIANTS
 /* How deeply type arguments may nest, which bounds runaway instantiation. */
 #define MAX_TYPE_DEPTH         16
