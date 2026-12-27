@@ -4592,6 +4592,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 	c->import_unsafe = func->import_unsafe;
 	c->c_env = func->c_env;
 	bool skip_opaque_check = c->in_instance && func->intrinsic[0] != '\0';
+	c->next_region_id = 0;
 	int saved_regions = c->nr_regions;
 	const void *saved_tscope = c->tscope;
 	if (self_type_name && func->nr_type_params > 0) {
