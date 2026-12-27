@@ -369,9 +369,22 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 		if (strcmp(m->name, op->name) != 0) {
 			continue;
 		}
-		if (!m->has_self || m->self_region[0] || m->nr_type_params > 0 ||
-		    m->nr_params != op->nr_params ||
-		    !type_ref__equal(&m->return_type, &op->return_type)) {
+		if (!m->has_self || m->self_region[0] ||
+		    m->nr_type_params != op->nr_type_params ||
+		    m->nr_params != op->nr_params) {
+			return NULL;
+		}
+		struct type_ref op_regs[MAX_TYPE_PARAMS];
+		for (int k = 0; k < m->nr_type_params; k++) {
+			if (!m->type_params[k].is_region || !op->type_params[k].is_region) {
+				return NULL;
+			}
+			op_regs[k] = type_ref__from_name(op->type_params[k].name);
+		}
+		struct type_ref m_ret = m->nr_type_params > 0
+			? type_ref__subst(&m->return_type, m->type_params, op_regs, m->nr_type_params)
+			: m->return_type;
+		if (!type_ref__equal(&m_ret, &op->return_type)) {
 			return NULL;
 		}
 		if (m->is_unsafe && !op->is_unsafe) {
@@ -381,10 +394,19 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 			return NULL;
 		}
 		for (int j = 0; j < m->nr_params; j++) {
+			struct type_ref m_pt = m->nr_type_params > 0
+				? type_ref__subst(&m->params[j].type, m->type_params, op_regs, m->nr_type_params)
+				: m->params[j].type;
+			char m_reg[MAX_IDENT_LEN];
+			snprintf(m_reg, sizeof(m_reg), "%s", m->params[j].region);
+			if (m_reg[0] && m->nr_type_params > 0) {
+				type_name__subst(m_reg, sizeof(m_reg), m_reg,
+				                 m->type_params, op_regs, m->nr_type_params);
+			}
 			if (m->params[j].is_borrow != op->params[j].is_borrow ||
 			    (op->params[j].is_borrow && !op->params[j].is_mut && m->params[j].is_mut) ||
-			    strcmp(m->params[j].region, op->params[j].region) != 0 ||
-			    !type_ref__equal(&m->params[j].type, &op->params[j].type)) {
+			    strcmp(m_reg, op->params[j].region) != 0 ||
+			    !type_ref__equal(&m_pt, &op->params[j].type)) {
 				return NULL;
 			}
 		}

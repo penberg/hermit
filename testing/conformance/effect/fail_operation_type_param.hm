@@ -1,0 +1,7 @@
+// RUN: ! %hc %s -o %t 2>&1 | grep -q "Region parameters"
+
+effect Bad {
+  fn id<T>(x: T) -> T
+}
+
+fn main() {}

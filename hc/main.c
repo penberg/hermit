@@ -274,6 +274,12 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 		e->path[sizeof(e->path) - 1] = '\0';
 		e->import_unsafe = mod->import_unsafe;
 		e->c_env = mod->c_env;
+		for (int j = 0; j < e->nr_operations; j++) {
+			strncpy(e->operations[j]->path, mod->path,
+			        sizeof(e->operations[j]->path) - 1);
+			e->operations[j]->path[sizeof(e->operations[j]->path) - 1] = '\0';
+			e->operations[j]->import_unsafe = mod->import_unsafe;
+		}
 	}
 	for (int i = 0; i < mod->nr_interfaces; i++) {
 		struct interface_decl *iface = mod->interfaces[i];
