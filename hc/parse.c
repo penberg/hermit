@@ -1979,6 +1979,47 @@ static bool parse_optional_intrinsic(struct parser *parser, char *out, size_t si
 	return true;
 }
 
+static void parse_param_list(struct parser *parser, struct function_decl *func)
+{
+	while (1) {
+		struct token param;
+		if (!parser_next(parser, &param) || param.type != TOKEN_IDENT) {
+			parse_error(parser, &param, "expected parameter name");
+		}
+		if (is_reserved_ident(param.value)) {
+			parse_error(parser, &param, "invalid parameter name");
+		}
+		if (func->nr_params >= MAX_ARGS) {
+			parse_error(parser, &param, "too many parameters");
+		}
+		strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
+		func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
+		func->params[func->nr_params].line = param.line;
+		func->params[func->nr_params].column = param.column;
+
+		struct token colon;
+		if (!parser_next(parser, &colon)) {
+			parse_error(parser, NULL, "expected ':' after parameter name");
+		}
+		if (!token_is_op(&colon, ":")) {
+			parse_error(parser, &colon, "expected ':' after parameter name");
+		}
+		func->params[func->nr_params].type = parse_type_annotation(parser);
+		func->nr_params++;
+
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parse_error(parser, NULL, "expected ',' or ')'");
+		}
+		if (token_is_op(&sep, ")")) {
+			return;
+		}
+		if (!token_is_op(&sep, ",")) {
+			parse_error(parser, &sep, "expected ',' or ')'");
+		}
+	}
+}
+
 static struct function_decl *parse_function(struct parser *parser)
 {
 	struct function_decl *func = function_decl__new();
@@ -2012,47 +2053,10 @@ static struct function_decl *parse_function(struct parser *parser)
 	if (!parser_peek(parser, &token)) {
 		parse_error(parser, NULL, "expected ')' or parameter");
 	}
-	if (!token_is_op(&token, ")")) {
-		while (1) {
-			struct token param;
-			if (!parser_next(parser, &param) || param.type != TOKEN_IDENT) {
-				parse_error(parser, &param, "expected parameter name");
-			}
-			if (is_reserved_ident(param.value)) {
-				parse_error(parser, &param, "invalid parameter name");
-			}
-			if (func->nr_params >= MAX_ARGS) {
-				parse_error(parser, &param, "too many parameters");
-			}
-			strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
-			func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
-			func->params[func->nr_params].line = param.line;
-			func->params[func->nr_params].column = param.column;
-			{
-				struct token colon;
-				if (!parser_next(parser, &colon)) {
-					parse_error(parser, NULL, "expected ':' after parameter name");
-				}
-				if (!token_is_op(&colon, ":")) {
-					parse_error(parser, &colon, "expected ':' after parameter name");
-				}
-				func->params[func->nr_params].type = parse_type_annotation(parser);
-			}
-
-			func->nr_params++;
-
-			if (!parser_next(parser, &token)) {
-				parse_error(parser, NULL, "expected ',' or ')'");
-			}
-			if (token_is_op(&token, ")")) {
-				break;
-			}
-			if (!token_is_op(&token, ",")) {
-				parse_error(parser, &token, "expected ',' or ')'");
-			}
-		}
-	} else {
+	if (token_is_op(&token, ")")) {
 		parser_next(parser, &token);
+	} else {
+		parse_param_list(parser, func);
 	}
 
 	if (strcmp(func->name, "main") == 0 && func->nr_params > 0) {
@@ -2094,47 +2098,6 @@ static struct function_decl *parse_function(struct parser *parser)
 	parser->fn_returns_value = func->return_type.primitive != TYPE_VOID;
 	func->body = parse_block(parser);
 	return func;
-}
-
-static void parse_param_list(struct parser *parser, struct function_decl *func)
-{
-	while (1) {
-		struct token param;
-		if (!parser_next(parser, &param) || param.type != TOKEN_IDENT) {
-			parse_error(parser, &param, "expected parameter name");
-		}
-		if (is_reserved_ident(param.value)) {
-			parse_error(parser, &param, "invalid parameter name");
-		}
-		if (func->nr_params >= MAX_ARGS) {
-			parse_error(parser, &param, "too many parameters");
-		}
-		strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
-		func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
-		func->params[func->nr_params].line = param.line;
-		func->params[func->nr_params].column = param.column;
-
-		struct token colon;
-		if (!parser_next(parser, &colon)) {
-			parse_error(parser, NULL, "expected ':' after parameter name");
-		}
-		if (!token_is_op(&colon, ":")) {
-			parse_error(parser, &colon, "expected ':' after parameter name");
-		}
-		func->params[func->nr_params].type = parse_type_annotation(parser);
-		func->nr_params++;
-
-		struct token sep;
-		if (!parser_next(parser, &sep)) {
-			parse_error(parser, NULL, "expected ',' or ')'");
-		}
-		if (token_is_op(&sep, ")")) {
-			return;
-		}
-		if (!token_is_op(&sep, ",")) {
-			parse_error(parser, &sep, "expected ',' or ')'");
-		}
-	}
 }
 
 static struct function_decl *parse_method(struct parser *parser, const char *type_name)
