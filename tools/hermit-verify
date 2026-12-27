@@ -1585,6 +1585,10 @@ class FunctionVerifier:
                         if lv is not None and lv[0] in env:
                             mut_targets.append((bname, lv[0], lv[1]))
                 post_env, pc = self.walk_block(s["body"], with_env, pc)
+                # Propagate mutations of outer bindings made inside the block.
+                for k_out in list(env.keys()):
+                    if k_out in post_env and all(k_out != b["name"] for b in borrows):
+                        env[k_out] = post_env[k_out]
                 # Write back any mutated `with` borrows into their target lvalues.
                 for bname, root, chain in mut_targets:
                     if bname in post_env and root in env:
@@ -1594,10 +1598,7 @@ class FunctionVerifier:
                         sym = self.fresh(f"{root}_post_borrow", root_ty)
                         self.z3.send(f"(assert (= {sym} {updated}))")
                         env[root] = (sym, root_ty)
-                # Propagate outer mutations and conservatively havoc any handlers on exit.
-                for k_out in list(env.keys()):
-                    if k_out in post_env and all(k_out != b["name"] for b in borrows):
-                        env[k_out] = post_env[k_out]
+                # Conservatively havoc any handlers on exit.
                 for h in s["handlers"]:
                     bname = h["binding"]
                     if bname in env:

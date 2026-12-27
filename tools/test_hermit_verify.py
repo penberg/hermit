@@ -316,6 +316,26 @@ fn oob_read() {
         self.assertIn("precondition", failed[0].message)
         self.assertEqual(failed[0].counterexample.get("xs.len"), "1")
 
+    def _statuses(self, src: str, **kwargs):
+        return {r.name: r.status for r in self._verify_source(src, **kwargs)}
+
+    def test_with_mut_borrow_writes_back(self):
+        src = """
+struct B { v: i32 }
+
+fn f() -> r: i32
+  ensures r == %d
+{
+  var b = B { v: 0 }
+  with m = &!b {
+    m.v = 5
+  }
+  return b.v
+}
+"""
+        self.assertEqual(self._statuses(src % 0)["f"], "failed")
+        self.assertEqual(self._statuses(src % 5)["f"], "proved")
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"
