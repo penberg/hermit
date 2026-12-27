@@ -1,0 +1,9 @@
+// RUN: ( %hc --freestanding --check %S/../../../std/fs.hm >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// RUN: ( %hc --freestanding --check %S/../../../std/process.hm >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: hosted intrinsic 'host_fs_open' is not available in --freestanding mode
+// CHECK: exit=1
+// CHECK: hosted intrinsic 'host_process_arg_count' is not available in --freestanding mode
+// CHECK: exit=1
+
+fn unused() {
+}

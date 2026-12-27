@@ -1,0 +1,7 @@
+// RUN: ( %hc --freestanding --check %s >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: print() is not available in --freestanding mode
+// CHECK: exit=1
+
+fn kmain() {
+  print("hello\n")
+}

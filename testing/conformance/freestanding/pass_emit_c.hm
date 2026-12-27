@@ -1,0 +1,40 @@
+// RUN: %hc --freestanding -E %s -o %t.c
+// RUN: grep -q '^#include <stdbool.h>$' %t.c
+// RUN: grep -q '^#include <stdint.h>$' %t.c
+// RUN: grep -q '^#include <stddef.h>$' %t.c
+// RUN: ! grep -E 'stdio\.h|stdlib\.h|string\.h|unistd\.h|fcntl\.h|abort\(|exit\(|fputs\(|fwrite\(|hermit_print' %t.c
+// RUN: cc -ffreestanding -fno-stack-protector -Wall -Wextra -Werror -c %t.c -o %t.o
+// RUN: test -z "$(nm -u %t.o)"
+// RUN: echo "emit c ok"
+// CHECK: emit c ok
+
+import unsafe
+
+enum Mode : Free + Eq {
+  Off,
+  Running { ticks: u64 },
+}
+
+fn step(m: Mode, divisor: u64) -> u64 {
+  assert(divisor != 0)
+  let tag_str = "ok"
+  assert(tag_str.len() == 2)
+  match m {
+    Off => {
+      let bits: u32 = unsafe bitcast(-1 as i32)
+      return (bits >> 16) as u64
+    }
+    Running { ticks } => {
+      return (ticks << 1) / divisor
+    }
+  }
+}
+
+fn copy_bytes(dst: RawPtr, src: RawPtr, n: usize) {
+  unsafe RawPtr.copy(dst, src, n)
+}
+
+fn read_write_u32(p: Ptr<u32>, v: u32) -> u32 {
+  unsafe p.write(0, v)
+  return unsafe p.read(0)
+}

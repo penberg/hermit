@@ -707,6 +707,7 @@ struct export_item {
 
 struct module {
 	char path[256];
+	bool freestanding;
 	bool import_c;
 	bool import_unsafe;
 	struct c_header_import *c_headers;

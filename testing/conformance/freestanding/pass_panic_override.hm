@@ -1,0 +1,13 @@
+// RUN: %hc --freestanding -c %s -o %t.o
+// RUN: cc %S/panic_harness.c %t.o -o %t_override && %t_override
+// RUN: cc %S/trap_harness.c %t.o -o %t_trap && ( %t_trap; code=$?; test $code -ne 0 )
+// CHECK: panic1=assertion failed
+// CHECK: panic2=division by zero
+
+fn fail_assert() {
+  assert(false)
+}
+
+fn fail_div(a: i32, b: i32) -> i32 {
+  return a / b
+}

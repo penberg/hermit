@@ -479,6 +479,13 @@ static void move_module_decls(struct module *dst, struct module *src)
 	src->nr_consts = 0;
 }
 
+static bool is_hosted_std_module(const char *import_name)
+{
+	return strcmp(import_name, "std.alloc") == 0 ||
+	       strcmp(import_name, "std.fs") == 0 ||
+	       strcmp(import_name, "std.process") == 0;
+}
+
 static void load_module_recursive(const char *path,
                                   bool is_prelude,
                                   bool is_unsafe_prelude,
@@ -523,6 +530,10 @@ static void load_module_recursive(const char *path,
 	}
 
 	for (int i = 0; i < mod->nr_imports; i++) {
+		if (amalgamated->freestanding && is_hosted_std_module(mod->imports[i].name)) {
+			error("%s: cannot import hosted module '%s' in --freestanding mode",
+			      mod->path, mod->imports[i].name);
+		}
 		char import_path[PATH_MAX];
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
@@ -657,7 +668,7 @@ static int build_with_cc(struct module *mod, const char *cc, const char *output_
 		}
 		close(pipe_fds[0]);
 
-		int max_args = 12 + cflags->nr_items + extra_inputs->nr_items + ldflags->nr_items;
+		int max_args = 14 + cflags->nr_items + extra_inputs->nr_items + ldflags->nr_items;
 		char **cc_argv = malloc(sizeof(char *) * max_args);
 		if (!cc_argv) {
 			_exit(127);
@@ -666,6 +677,9 @@ static int build_with_cc(struct module *mod, const char *cc, const char *output_
 		cc_argv[n++] = (char *)cc;
 		for (int i = 0; i < cflags->nr_items; i++) {
 			cc_argv[n++] = cflags->items[i];
+		}
+		if (mod->freestanding) {
+			cc_argv[n++] = "-fno-stack-protector";
 		}
 		if (compile_only) {
 			cc_argv[n++] = "-c";
@@ -683,6 +697,9 @@ static int build_with_cc(struct module *mod, const char *cc, const char *output_
 		cc_argv[n++] = "-o";
 		cc_argv[n++] = (char *)output_path;
 		if (!compile_only) {
+			if (mod->freestanding) {
+				cc_argv[n++] = "-nostdlib";
+			}
 			for (int i = 0; i < ldflags->nr_items; i++) {
 				cc_argv[n++] = ldflags->items[i];
 			}
@@ -725,12 +742,17 @@ int main(int argc, char *argv[])
 	const char *output_path = NULL;
 	const char *inspect_header = NULL;
 	const char *inspect_filter = NULL;
+	bool freestanding = false;
 	bool sanitizer_requested = false;
 	struct string_list cflags = {0};
 	struct string_list ldflags = {0};
 	struct string_list extra_inputs = {0};
 
 	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--freestanding") == 0) {
+			freestanding = true;
+			continue;
+		}
 		if (strcmp(argv[i], "-c") == 0) {
 			mode = MODE_COMPILE_OBJ;
 			continue;
@@ -866,6 +888,9 @@ int main(int argc, char *argv[])
 		input_file = argv[i];
 	}
 
+	if (freestanding) {
+		string_list_push(&cflags, "-ffreestanding");
+	}
 	if (sanitizer_requested) {
 		string_list_push(&cflags, "-g");
 	}
@@ -907,6 +932,7 @@ int main(int argc, char *argv[])
 	}
 
 	struct module *mod = module__new();
+	mod->freestanding = freestanding;
 	struct string_list loaded = {0};
 	struct string_list loading = {0};
 
