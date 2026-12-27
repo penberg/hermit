@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: unknown escape in string literal
+// CHECK: exit=1
+//
+// Only the escape sequences the specification lists are accepted.
+
+fn main() {
+  print("\x41")
+}

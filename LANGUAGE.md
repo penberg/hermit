@@ -1570,7 +1570,9 @@ fn is_digit(b: u8) -> bool {
 }
 ```
 
-A string literal is double-quoted text and has type `Slice<u8, Static>`. The escape sequences `\n`, `\t`, `\r`, `\\`, and `\"` are supported.
+A string literal is double-quoted text and has type `Slice<u8, Static>`. The escape sequences `\n`, `\t`, `\r`, `\\`, and `\"` are supported. Any other escape sequence is a compile error.
+
+An implementation may limit the length of an identifier or a literal and the depth to which expressions and blocks nest. A program that exceeds such a limit is rejected; it is never accepted with a name or a literal cut short.
 
 ### Operators
 
