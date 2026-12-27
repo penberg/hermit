@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: unknown identifier 'stdout'
+// CHECK: exit=1
+//
+// An identifier in an expression names a binding or a constant.
+
+fn main() {
+  let x = stdout
+}

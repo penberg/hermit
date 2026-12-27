@@ -2883,6 +2883,13 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 		}
 		check_function_visible(c, fn, expr->line, expr->column);
+		if (!fn && strcmp(callee->ident_expression.name, "assert") == 0 &&
+		    !lookup_binding(c, "assert")) {
+			check_unsafe_call(c, expr, false, "call to", "assert");
+			struct type_ref p = primitive_type_ref(TYPE_BOOL);
+			return check_builtin_call(c, expr, "assert", &p, 1,
+			                          primitive_type_ref(TYPE_VOID));
+		}
 		if (fn && strcmp(fn->intrinsic, "unsafe_forget") == 0) {
 			check_unsafe_call(c, expr, fn->is_unsafe, "call to", fn->name);
 			if (expr->call_expression.argc != 1) {
@@ -3057,11 +3064,20 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		}
 		return fn->return_type;
 	}
-	if (expr->call_expression.is_unsafe) {
-		check_unsafe_call(c, expr, false, "call to",
-		                  call_name[0] ? call_name : "function");
+	/* The callee did not resolve. Emitting the call anyway would let it
+	 * bind to any C function in scope of the generated translation unit. */
+	if (callee->type == EXPR_FIELD_ACCESS) {
+		check_error(c, expr->line, expr->column,
+		            "unknown method '%s'",
+		            callee->field_access_expression.field_name);
 	}
-	return free_type();
+	if (callee->type == EXPR_IDENT) {
+		check_error(c, expr->line, expr->column,
+		            "unknown function '%s'",
+		            callee->ident_expression.name);
+	}
+	check_error(c, expr->line, expr->column,
+	            "this expression is not a function and cannot be called");
 }
 
 static struct type_ref struct_type_ref(const char *name)
@@ -3330,9 +3346,12 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 				            "identifier '%s' is not a const; only compile-time constant expressions are allowed in const initializers",
 				            expr->ident_expression.name);
 			}
-			/* Unknown identifier — could be a type or function name.
-			 * Defer to the C backend. */
-			return free_type();
+			/* Nothing is deferred to the C backend: a name the checker
+			 * does not know would otherwise resolve against whatever
+			 * the generated C happens to declare. */
+			check_error(c, expr->line, expr->column,
+			            "unknown identifier '%s'",
+			            expr->ident_expression.name);
 		}
 		if (b->handling > 0) {
 			check_error(c, expr->line, expr->column,
@@ -3950,6 +3969,22 @@ static void check_match(struct checker *c, struct match_statement *m)
 		}
 
 		struct variant_decl *v = find_pattern_shape(subject_decl, arm->variant_name);
+		if (!v && strcmp(arm->variant_name, "_") != 0) {
+			/* Without a shape the pattern binds nothing, and the arm
+			 * body could not be checked against its bindings. */
+			if (!subject_decl) {
+				check_error(c, m->subject->line, m->subject->column,
+				            "match subject is not an enum or struct type");
+			}
+			if (subject_decl->kind == TYPE_KIND_STRUCT) {
+				check_error(c, m->subject->line, m->subject->column,
+				            "match on struct '%s' takes exactly one arm, with pattern '%s { ... }'",
+				            subject_decl->name, subject_decl->name);
+			}
+			check_error(c, m->subject->line, m->subject->column,
+			            "unknown variant '%s' in match on enum '%s'",
+			            arm->variant_name, subject_decl->name);
+		}
 		if (v && subject_decl->kind == TYPE_KIND_STRUCT) {
 			/* From here on the pattern names the instantiation itself. */
 			snprintf(arm->variant_name, sizeof(arm->variant_name), "%s", subject_decl->name);
@@ -3972,12 +4007,29 @@ static void check_match(struct checker *c, struct match_statement *m)
 				const char *bname = arm->bindings[j].binding_name[0]
 				                        ? arm->bindings[j].binding_name
 				                        : fname;
+				bool bound = false;
 				for (int k = 0; k < v->nr_fields; k++) {
 					if (strcmp(v->fields[k].name, fname) == 0) {
 						add_binding(c, bname, v->fields[k].type, false,
 						            m->subject->line, m->subject->column);
+						bound = true;
 						break;
 					}
+				}
+				if (!bound && subject_decl->kind == TYPE_KIND_STRUCT) {
+					check_error(c, m->subject->line, m->subject->column,
+					            "unknown field '%s' in struct '%s'",
+					            fname, subject_decl->name);
+				}
+				if (!bound && v->nr_fields == 0) {
+					check_error(c, m->subject->line, m->subject->column,
+					            "unit variant '%s' of enum '%s' takes no pattern braces — write '%s' instead",
+					            arm->variant_name, subject_decl->name, arm->variant_name);
+				}
+				if (!bound) {
+					check_error(c, m->subject->line, m->subject->column,
+					            "unknown field '%s' in variant '%s' of enum '%s'",
+					            fname, arm->variant_name, subject_decl->name);
 				}
 			}
 		}

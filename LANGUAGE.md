@@ -1669,6 +1669,8 @@ argument-list ::=
   argument-list ',' expression
 ```
 
+The callee must name a declared function, a method of the receiver's type, an operation of a declared effect, one of the C functions listed under [C ABI types](#c-abi-types), or a prelude function. A call to any other name is a compile error, and so is an identifier in an expression that names neither a binding nor a constant. No name is resolved outside the program.
+
 A call to an `unsafe` function, method, effect operation, or C function is written by prefixing the call with `unsafe`:
 
 ```hermit
