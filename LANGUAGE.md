@@ -544,10 +544,10 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? contract-clause* block
 
 instance-method-decl ::=
-  'unsafe'? 'fn' identifier type-params? '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' receiver (',' parameter-list)? ')' effect-clause? return-type? contract-clause* block
 
 receiver ::=
   '&self' ('in' identifier)?
@@ -1039,6 +1039,80 @@ The method's receiver may be `&self` or `&!self`. The type `T` may have other me
 
 **Not yet specified.** A handler method that itself uses effects and operations that do not return to their caller are not yet specified.
 
+## Contracts
+
+Hermit supports design-by-contract specifications via three clauses:
+
+- **`requires`** — preconditions on functions, methods, interface methods, and effect operations.
+- **`ensures`** — postconditions on functions, methods, interface methods, and effect operations, with optional named return bindings (`-> name: Type`) and `old(expr)` pre-state expressions.
+- **`invariant`** — data invariants on `struct` declarations (placed after fields and before methods) and loop invariants on `while` statements.
+
+```hermit
+struct Counter {
+  value: i32,
+  max: i32,
+
+  invariant self.value >= 0
+  invariant self.value <= self.max
+
+  fn new(max: i32) -> c: Counter
+    requires max >= 0
+    ensures c.value == 0
+    ensures c.max == max
+  {
+    return Counter { value: 0, max: max }
+  }
+
+  fn inc(&!self)
+    requires self.value < self.max
+    ensures self.value == old(self.value) + 1
+  {
+    self.value = self.value + 1
+  }
+}
+```
+
+### Contract expressions
+
+Every `requires`, `ensures`, and `invariant` clause takes a boolean expression resolved in the scope of the declaration it belongs to:
+
+- **Boolean type:** the expression must have type `bool`.
+- **Pure and safe:** the expression may not require any effect (even if the enclosing function declares `uses` or sits inside `with`), may not contain `unsafe` calls, and may not call `print`, `assert`, or `drop`.
+- **Read-only:** all bindings in scope (including `self`, parameters, return bindings, and enclosing locals) are treated as immutable borrows. Moving a value or calling a `&!self` method or `&!T` function inside a contract is a compile error.
+- **No bare struct literals:** as in `if` and `while` conditions, struct literals in contract expressions must be parenthesized.
+
+### Preconditions and postconditions
+
+`requires` and `ensures` clauses appear after the optional return type and before the function body (or at the end of an interface method or effect operation signature). The `main` function may not declare `requires`.
+
+```
+return-type ::=
+  '->' (identifier ':')? type-ref
+
+contract-clause ::=
+  'requires' expression
+  'ensures' expression
+```
+
+When a return type names its result (`-> r: T`), `r` is in scope as an immutable borrow inside `ensures` clauses (and may not collide with parameter names or `self`). Inside `ensures` clauses only, `old(expr)` evaluates `expr` in the state at function entry; `old(...)` may not be nested and may not reference the return binding.
+
+### Struct and loop invariants
+
+A `struct` declaration may include one or more `invariant` clauses after its fields and before its methods. Inside a struct invariant, `self` is in scope as an immutable borrow of the enclosing struct (including its type parameters if generic).
+
+A `while` statement may include one or more `invariant` clauses between its condition and its body block:
+
+```hermit
+while i < n
+  invariant i >= 0
+  invariant i <= n
+{
+  i = i + 1
+}
+```
+
+Whether contracts are verified statically (for example via an offline SMT verifier) or checked at run time is determined by the toolchain; `hc` validates contract syntax, typing, purity, and read-only rules and exports them via `--dump-ir`.
+
 ## Block items
 
 A function body is a block. A block is delimited by `{` and `}` and contains zero or more _block items_; semicolons are not required between them. Each block item is either a local declaration or a statement:
@@ -1192,7 +1266,7 @@ A `while` statement executes a block repeatedly for as long as a condition holds
 
 ```
 while-stmt ::=
-  'while' expression block
+  'while' expression invariant-decl* block
 ```
 
 The condition is evaluated before each execution of the block. If it is non-zero, the block is executed and the statement starts over; otherwise the statement ends. The block may therefore run zero times.
@@ -1806,7 +1880,7 @@ const-decl ::=
   'const' identifier ':' type-ref '=' expression
 
 function-decl ::=
-  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? contract-clause* block
 
 parameter-list ::=
   parameter
@@ -1821,7 +1895,11 @@ param-type ::=
   type-ref
 
 return-type ::=
-  '->' type-ref
+  '->' (identifier ':')? type-ref
+
+contract-clause ::=
+  'requires' expression
+  'ensures' expression
 
 effect-clause ::=
   'uses' effect-list
@@ -1834,17 +1912,20 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'unsafe'? 'fn' identifier '(' parameter-list? ')' return-type?
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' return-type? contract-clause*
 
 interface-decl ::=
   'interface' identifier '{' interface-method-decl+ '}'
 
 interface-method-decl ::=
-  'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type?
-  'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
+  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? contract-clause*
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type? contract-clause*
 
 struct-decl ::=
-  'struct' identifier type-params? conformance-clause? '{' field-list? method-decl* '}'
+  'struct' identifier type-params? conformance-clause? '{' field-list? invariant-decl* method-decl* '}'
+
+invariant-decl ::=
+  'invariant' expression
 
 conformance-clause ::=
   ':' conformance-list
@@ -1884,10 +1965,10 @@ method-decl ::=
   instance-method-decl
 
 type-method-decl ::=
-  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? contract-clause* block
 
 instance-method-decl ::=
-  'unsafe'? 'fn' identifier type-params? '(' receiver (',' parameter-list)? ')' effect-clause? return-type? block
+  'unsafe'? 'fn' identifier type-params? '(' receiver (',' parameter-list)? ')' effect-clause? return-type? contract-clause* block
 
 receiver ::=
   '&self' ('in' identifier)?
@@ -1991,7 +2072,7 @@ if-stmt ::=
   'if' expression block 'else' if-stmt
 
 while-stmt ::=
-  'while' expression block
+  'while' expression invariant-decl* block
 
 break-stmt ::=
   'break'
