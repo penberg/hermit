@@ -68,7 +68,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
 
   fn reserve(&!self, additional: usize) -> ok: bool
     ensures self.len == old(self.len)
-    ensures !ok || self.cap >= self.len + additional
+    ensures !ok || self.cap - self.len >= additional
     ensures additional > old(self.cap) - old(self.len) || (ok && self.cap == old(self.cap))
   {
     let max_usize: usize = -1 as usize
