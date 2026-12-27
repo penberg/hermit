@@ -464,6 +464,10 @@ class FunctionVerifier:
         self.declared_datatypes: set[str] = set()
         self.declared_funs: set[str] = set()
         self.pure_inlining_stack: set[str] = set()
+        # Set while encoding the body of an inlined callee: the condition
+        # under which that callee's precondition holds, and with it the
+        # preconditions of the calls its verified body makes.
+        self.inline_guard: str | None = None
 
         # Type parameters in scope of this function/method.
         self.type_params: set[str] = set()
@@ -1349,7 +1353,13 @@ class FunctionVerifier:
             if i < len(arg_vals):
                 pre_env[p["name"]] = arg_vals[i]
 
-        # 1. Check callee's `requires`.
+        # 1. Check callee's `requires`. Where no obligation can be raised,
+        # as in a contract expression, the precondition is not known to hold:
+        # `guard` is the condition under which it does, and the callee's
+        # postconditions are assumed only under it.
+        guard = "true"
+        outer_inline_guard = self.inline_guard
+        self.inline_guard = None
         if check_obligations:
             for req in callee_fn.get("requires", []):
                 req_smt, _, pc = self.encode_expr(req, pre_env, pc, check_obligations=False)
@@ -1358,6 +1368,15 @@ class FunctionVerifier:
                     f"precondition `{format_expr(req)}` of `{display_name}`",
                     call_expr["line"], call_expr["column"],
                 )
+        elif outer_inline_guard is not None:
+            guard = outer_inline_guard
+        else:
+            for req in callee_fn.get("requires", []):
+                req_smt, _, pc = self.encode_expr(req, pre_env, pc, check_obligations=False)
+                guard = self.and_bool(guard, req_smt)
+
+        def assume_post(pc: str, ens_smt: str) -> str:
+            return self.and_bool(pc, ens_smt if guard == "true" else f"(=> {guard} {ens_smt})")
 
         ret_ty = self.index.normalize_type(subst_type_name(callee_fn.get("return_type", "void"), mapping))
 
@@ -1366,7 +1385,9 @@ class FunctionVerifier:
         inline_key = f"{display_name}#{callee_fn.get('line', 0)}"
         if single_ret is not None and inline_key not in self.pure_inlining_stack:
             self.pure_inlining_stack.add(inline_key)
+            self.inline_guard = guard
             val_s, _, pc = self.encode_expr(single_ret, pre_env, pc, check_obligations=False, expected_ty=ret_ty)
+            self.inline_guard = None
             self.pure_inlining_stack.remove(inline_key)
             if ret_ty != "void":
                 # Also assume any declared `ensures` on the inlined result.
@@ -1377,8 +1398,9 @@ class FunctionVerifier:
                 self.old_env = pre_env
                 for ens in callee_fn.get("ensures", []):
                     ens_smt, _, pc = self.encode_expr(ens, post_env, pc, check_obligations=False)
-                    pc = self.and_bool(pc, ens_smt)
+                    pc = assume_post(pc, ens_smt)
                 self.old_env = saved_old
+            self.inline_guard = outer_inline_guard
             return val_s, ret_ty, pc
 
         # 3. Havoc mutated `&!self` and `&!T` arguments when in statement context.
@@ -1432,9 +1454,10 @@ class FunctionVerifier:
             self.old_env = pre_env
             for ens in callee_fn["ensures"]:
                 ens_smt, _, pc = self.encode_expr(ens, post_env, pc, check_obligations=False)
-                pc = self.and_bool(pc, ens_smt)
+                pc = assume_post(pc, ens_smt)
             self.old_env = saved_old
 
+        self.inline_guard = outer_inline_guard
         return ret_s, ret_ty, pc
 
     def _collect_mutated_roots(

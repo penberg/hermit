@@ -829,6 +829,67 @@ fn generic<T: Eq>(a: &T) -> r: bool
             "generic": "failed",
         })
 
+    def test_call_in_contract_does_not_assume_unchecked_postcondition(self):
+        res = self._statuses("""
+fn pos(x: i32) -> r: i32
+  requires x > 0
+  ensures r > 0
+{
+  return x
+}
+
+fn half(x: i32) -> r: i32
+  requires x >= 0
+  ensures r >= 0
+  ensures r <= x
+{
+  var y = x
+  y = y / 2
+  return y
+}
+
+fn in_ensures() -> r: i32
+  ensures pos(r) > 0
+  ensures r == 1000
+{
+  return -5
+}
+
+fn in_loop_invariant() -> r: i32
+  ensures r == 7
+{
+  var i = -5
+  while i < 0
+    invariant pos(i) > 0
+  {
+    i = i + 1
+  }
+  return i
+}
+
+fn precondition_holds(x: i32) -> r: i32
+  requires x >= 0
+  ensures half(x) >= 0
+  ensures r <= x
+{
+  return half(x)
+}
+
+fn precondition_unknown(x: i32) -> r: i32
+  ensures half(x) >= 0
+{
+  return 0
+}
+""")
+        self.assertEqual(res, {
+            "pos": "proved",
+            "half": "proved",
+            "in_ensures": "failed",
+            "in_loop_invariant": "failed",
+            "precondition_holds": "proved",
+            "precondition_unknown": "failed",
+        })
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"
