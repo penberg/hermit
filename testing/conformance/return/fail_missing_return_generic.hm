@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: function 'any' can reach the end of its body without returning a value of type 'T'
+// CHECK: exit=1
+//
+// An empty body would otherwise produce a value of any type from
+// nothing, including a Linear type with private fields.
+
+fn any<T>() -> T {
+}
+
+fn main() {
+  let n: i32 = any()
+}

@@ -464,6 +464,9 @@ class ProgramGenerator:
                 lines.append(f"fn {fn.name}() -> u64 {{")
             for stmt in fn.body:
                 lines.append(f"  {stmt}")
+            if fn.name != "main":
+                # A function with a return type returns on every path.
+                lines.append("  return 0")
             lines.append("}")
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"

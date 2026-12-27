@@ -1469,7 +1469,7 @@ Whether the expression is present is determined by the enclosing function:
 
 The second rule exists because statements are not separated by a terminator: an expression after `return` belongs to the `return`. Requiring a `return` without an expression to end its block keeps `return` followed by an expression from being read two ways, and rules out code that could never run.
 
-A function without a return type also returns when control reaches the end of its body.
+A function without a return type also returns when control reaches the end of its body. In a function with a return type, control must not be able to reach the end of the body; otherwise the function is a compile error. Control cannot reach the end of a body whose last statement is a `return`; an `if` with an `else` whose blocks both end this way; a `match` whose every arm does; a `with` statement whose block does; or a `while true` loop that contains no `break` of its own.
 
 ### Expression statement
 

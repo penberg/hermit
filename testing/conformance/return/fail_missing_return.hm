@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: function 'pick' can reach the end of its body without returning a value of type 'i32'
+// CHECK: exit=1
+//
+// A function with a return type returns a value on every path.
+
+fn pick(c: bool) -> i32 {
+  if c {
+    return 1
+  }
+}
+
+fn main() {
+  assert(pick(true) == 1)
+}

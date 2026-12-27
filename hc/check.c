@@ -1259,6 +1259,82 @@ static bool body_terminates(struct statement *stmt)
 	return stmt_terminates(last);
 }
 
+/* Whether `stmt` or a statement nested in it, outside any inner loop, is a `break`. */
+static bool body_breaks(struct statement *stmt)
+{
+	for (; stmt; stmt = stmt->next) {
+		switch (stmt->type) {
+		case STMT_BREAK:
+			return true;
+		case STMT_IF:
+			if (body_breaks(stmt->if_statement.then_body) ||
+			    body_breaks(stmt->if_statement.else_body)) {
+				return true;
+			}
+			break;
+		case STMT_WITH:
+			if (body_breaks(stmt->with_statement.body)) {
+				return true;
+			}
+			break;
+		case STMT_MATCH:
+			for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
+				if (body_breaks(stmt->match_statement.arms[i].body)) {
+					return true;
+				}
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether control can reach the end of a function body, where a function
+ * with a return type would have no value to return. Unlike
+ * body_terminates(), which is about what the next statement sees, this
+ * knows that `while true` without a `break` never falls through.
+ */
+static bool body_falls_through(struct statement *stmt)
+{
+	struct statement *last = NULL;
+	while (stmt) {
+		last = stmt;
+		stmt = stmt->next;
+	}
+	if (!last) {
+		return true;
+	}
+	switch (last->type) {
+	case STMT_RETURN:
+		return false;
+	case STMT_WHILE: {
+		struct expression *cond = last->while_statement.condition;
+		bool forever = cond->type == EXPR_BOOL && cond->bool_expression.value;
+		return !forever || body_breaks(last->while_statement.body);
+	}
+	case STMT_IF:
+		return !last->if_statement.else_body ||
+		       body_falls_through(last->if_statement.then_body) ||
+		       body_falls_through(last->if_statement.else_body);
+	case STMT_WITH:
+		return body_falls_through(last->with_statement.body);
+	case STMT_MATCH: {
+		struct match_statement *m = &last->match_statement;
+		for (int i = 0; i < m->nr_arms; i++) {
+			if (body_falls_through(m->arms[i].body)) {
+				return true;
+			}
+		}
+		return m->nr_arms == 0;
+	}
+	default:
+		return true;
+	}
+}
+
 static struct type_ref check_expr(struct checker *c, struct expression *expr);
 static struct type_ref check_expr_any(struct checker *c, struct expression *expr);
 static void check_block(struct checker *c, struct statement *stmt);
@@ -4777,6 +4853,11 @@ static void check_function(struct checker *c, struct function_decl *func,
 		snprintf(b->region, sizeof(b->region), "%s", param_reg_canon[i]);
 	}
 	check_block(c, func->body);
+	if (func->return_type.primitive != TYPE_VOID && body_falls_through(func->body)) {
+		check_error(c, func->line, func->column,
+		            "function '%s' can reach the end of its body without returning a value of type '%s'",
+		            func->name, type_ref_name(&func->return_type));
+	}
 	if (!body_terminates(func->body)) {
 		check_scope_exit(c);
 	}
