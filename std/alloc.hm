@@ -13,12 +13,16 @@ export {
 // `SystemAllocator.new()` and pass or store it wherever `A: Allocator` is
 // required.
 struct SystemAllocator : Allocator {
-  fn is_power_of_two(n: usize) -> bool {
+  fn is_power_of_two(n: usize) -> b: bool
+    ensures !b || n > 0
+  {
     if n == 0 {
       return false
     }
     var v = n
-    while v > 1 {
+    while v > 1
+      invariant v >= 1
+    {
       if v % 2 != 0 {
         return false
       }
@@ -31,7 +35,10 @@ struct SystemAllocator : Allocator {
     return SystemAllocator {}
   }
 
-  fn resize(&self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+  fn resize(&self, mem: &!Memory, new_size: usize, align: usize) -> ok: bool
+    ensures !ok || mem.size() == new_size
+    ensures ok || mem.size() == old(mem.size())
+  {
     if !SystemAllocator.is_power_of_two(align) {
       return false
     }
