@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: function and method calls are not allowed in const initializers
+// CHECK: exit=1
+
+fn helper() -> i32 {
+  return 42
+}
+
+const X: i32 = helper()
+
+fn main() {
+}

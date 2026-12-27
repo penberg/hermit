@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: const 'PRIVATE_BASE' is not exported from its defining module
+// CHECK: exit=1
+
+import lib
+
+fn main() {
+  let x = PRIVATE_BASE
+  assert(x == 8)
+}

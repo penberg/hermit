@@ -1,0 +1,43 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: const c abi pass
+//
+// Module-level const with C ABI types.
+
+import C
+
+const C_CHAR: C.Char = 65
+const C_SCHAR: C.SChar = -5
+const C_UCHAR: C.UChar = 200
+const C_SHORT: C.Short = -1000
+const C_USHORT: C.UShort = 50000
+const C_INT: C.Int = -100000
+const C_UINT: C.UInt = 300000
+const C_LONG: C.Long = -1000000
+const C_ULONG: C.ULong = 1000000
+const C_LL: C.LongLong = -1000000000
+const C_ULL: C.ULongLong = 1000000000
+const C_SZ: C.SizeT = 4096
+const C_PD: C.PtrDiffT = -64
+const C_FLT: C.Float = 3
+const C_DBL: C.Double = -7
+const C_MASK: C.UInt = (1 << 4) | (1 << 2)
+
+fn main() {
+  assert(C_CHAR == 65)
+  assert(C_SCHAR == -5)
+  assert(C_UCHAR == 200)
+  assert(C_SHORT == -1000)
+  assert(C_USHORT == 50000)
+  assert(C_INT == -100000)
+  assert(C_UINT == 300000)
+  assert(C_LONG == -1000000)
+  assert(C_ULONG == 1000000)
+  assert(C_LL == -1000000000)
+  assert(C_ULL == 1000000000)
+  assert(C_SZ == 4096)
+  assert(C_PD == -64)
+  assert(C_FLT > 2)
+  assert(C_DBL < 0)
+  assert(C_MASK == 20)
+  print("const c abi pass\n")
+}

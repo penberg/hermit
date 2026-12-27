@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: calls method 'eq', which is not allowed in a const initializer
+// CHECK: exit=1
+
+struct Point : Eq {
+  x: i32,
+  y: i32,
+}
+
+const P1: Point = Point { x: 1, y: 2 }
+const P2: Point = Point { x: 1, y: 2 }
+const SAME: bool = P1 == P2
+
+fn main() {
+}

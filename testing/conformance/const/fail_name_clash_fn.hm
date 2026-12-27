@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: const 'foo' has the same name as a function
+// CHECK: exit=1
+
+const foo: i32 = 1
+
+fn foo() -> i32 {
+  return 2
+}
+
+fn main() {
+}

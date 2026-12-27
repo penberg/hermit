@@ -483,6 +483,10 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		if (sym) {
 			return sym->type;
 		}
+		struct const_decl *cd = module__lookup_const(ctx->mod, expr->ident_expression.name);
+		if (cd) {
+			return cd->type;
+		}
 		return out;
 	}
 	case EXPR_STRUCT_LITERAL:
@@ -578,11 +582,12 @@ static bool expression_is_lvalue(struct expression *expr, struct emit_ctx *ctx)
 {
 	switch (expr->type) {
 	case EXPR_IDENT:
-		/* A bare identifier is an lvalue only if it names a local. Type
+		/* A bare identifier is an lvalue if it names a local or a const. Type
 		 * names (structs, enums) appearing in expression position produce
 		 * rvalues — e.g. `Light.Red` is a constructed enum value, not a
 		 * place. */
-		return ctx__lookup(ctx, expr->ident_expression.name) != NULL;
+		return ctx__lookup(ctx, expr->ident_expression.name) != NULL ||
+		       module__lookup_const(ctx->mod, expr->ident_expression.name) != NULL;
 	case EXPR_STRUCT_LITERAL:
 		return true;
 	case EXPR_FIELD_ACCESS:
@@ -971,11 +976,20 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			break;
 		}
 		struct symbol *sym = ctx__lookup(ctx, name);
-		if (sym && sym->is_pointer) {
-			fprintf(out, "(*%s)", sym->c_name);
-		} else {
-			fprintf(out, "%s", sym ? sym->c_name : name);
+		if (sym) {
+			if (sym->is_pointer) {
+				fprintf(out, "(*%s)", sym->c_name);
+			} else {
+				fprintf(out, "%s", sym->c_name);
+			}
+			break;
 		}
+		struct const_decl *cd = module__lookup_const(ctx->mod, name);
+		if (cd) {
+			fprintf(out, "hc_const__%s", cd->name);
+			break;
+		}
+		fprintf(out, "%s", name);
 		break;
 	}
 	case EXPR_STRING:
@@ -1937,6 +1951,75 @@ static void emit_handler_thunks(struct effect_decl *e, struct type_decl *t, FILE
 	}
 }
 
+static void emit_const_val(const struct const_val *val, const struct type_ref *ty, FILE *out)
+{
+	switch (val->kind) {
+	case CONST_VAL_BOOL:
+		fprintf(out, "%d", val->bool_val ? 1 : 0);
+		break;
+	case CONST_VAL_INT: {
+		const char *c_ty = type_ref_c_name(ty);
+		if (val->is_signed) {
+			if (val->i64 == INT64_MIN) {
+				fprintf(out, "((%s)(-9223372036854775807LL - 1))", c_ty);
+			} else {
+				fprintf(out, "((%s)%lldLL)", c_ty, (long long)val->i64);
+			}
+		} else {
+			fprintf(out, "((%s)%lluULL)", c_ty, (unsigned long long)val->u64);
+		}
+		break;
+	}
+	case CONST_VAL_FLOAT:
+		fprintf(out, "((%s)%.17g)", type_ref_c_name(ty), val->float_val);
+		break;
+	case CONST_VAL_STRUCT: {
+		if (val->nr_fields == 0) {
+			fprintf(out, "{0}");
+			break;
+		}
+		struct variant_decl *body = &val->type_decl->variants[0];
+		fprintf(out, "{");
+		for (int i = 0; i < val->nr_fields; i++) {
+			if (i > 0) {
+				fprintf(out, ", ");
+			}
+			fprintf(out, ".%s = ", body->fields[i].name);
+			emit_const_val(&val->fields[i], &body->fields[i].type, out);
+		}
+		fprintf(out, "}");
+		break;
+	}
+	case CONST_VAL_ENUM: {
+		struct type_decl *e = val->type_decl;
+		struct variant_decl *v = &e->variants[val->variant_idx];
+		fprintf(out, "{.tag = %s__%s", e->name, v->name);
+		if (val->nr_fields > 0) {
+			fprintf(out, ", .payload.%s = {", v->name);
+			for (int i = 0; i < val->nr_fields; i++) {
+				if (i > 0) {
+					fprintf(out, ", ");
+				}
+				fprintf(out, ".%s = ", v->fields[i].name);
+				emit_const_val(&val->fields[i], &v->fields[i].type, out);
+			}
+			fprintf(out, "}");
+		}
+		fprintf(out, "}");
+		break;
+	}
+	case CONST_VAL_NONE:
+		error("internal error: unevaluated const value");
+	}
+}
+
+static void emit_const_decl(const struct const_decl *cd, FILE *out)
+{
+	fprintf(out, "const %s hc_const__%s = ", type_ref_c_name(&cd->type), cd->name);
+	emit_const_val(&cd->val, &cd->type, out);
+	fprintf(out, ";\n");
+}
+
 void emit_module(struct module *mod, FILE *out)
 {
 	fprintf(out, "#include <stdio.h>\n");
@@ -1982,6 +2065,13 @@ void emit_module(struct module *mod, FILE *out)
 
 	for (int i = 0; i < mod->nr_effects; i++) {
 		emit_effect_decl(mod->effects[i], out);
+	}
+
+	for (int i = 0; i < mod->nr_consts; i++) {
+		emit_const_decl(mod->consts[i], out);
+	}
+	if (mod->nr_consts > 0) {
+		fprintf(out, "\n");
 	}
 
 	/* Forward-declare top-level functions and methods. */

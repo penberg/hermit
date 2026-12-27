@@ -1,7 +1,10 @@
 #include "hc.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +88,8 @@ struct checker {
 	bool is_main;
 	/* Whether func is an instantiation, or a method of one. */
 	bool in_instance;
+	/* Whether we are currently checking/evaluating a module-level const. */
+	bool in_const;
 	/* Which effects of func's effect clause a call has required so far. */
 	bool effect_used[MAX_EFFECTS];
 	/* Effects handled by the `with` statements enclosing the current point. */
@@ -328,6 +333,20 @@ static void check_interface_visible(struct checker *c, const struct interface_de
 		            "interface '%s' is not exported from its defining module", iface->name);
 	}
 }
+
+static void check_const_visible(struct checker *c, const struct const_decl *cd,
+                                int line, int column)
+{
+	if (c->in_instance || !cd) {
+		return;
+	}
+	if (!same_module(c->path, cd->path) && !cd->exported) {
+		check_error(c, line, column,
+		            "const '%s' is not exported from its defining module", cd->name);
+	}
+}
+
+static void check_const(struct checker *c, struct const_decl *cd);
 
 static void check_field_visible(struct checker *c, const struct type_decl *t,
                                 const char *field_name, int line, int column)
@@ -1771,6 +1790,13 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
 	struct binding *root = root_expr->type == EXPR_IDENT
 		? lookup_binding(c, root_expr->ident_expression.name) : NULL;
 	if (!root) {
+		struct const_decl *cd = root_expr->type == EXPR_IDENT
+			? module__lookup_const(c->mod, root_expr->ident_expression.name) : NULL;
+		if (cd) {
+			check_error(c, line, column,
+			            "cannot call mutating method '%s.%s' on const '%s'",
+			            type_name, method_name, cd->name);
+		}
 		check_error(c, line, column,
 		            "cannot call mutating method '%s.%s' on a non-lvalue receiver",
 		            type_name, method_name);
@@ -1808,6 +1834,13 @@ static void check_mut_borrow_arg(struct checker *c, struct expression *arg,
 	struct binding *root = root_expr->type == EXPR_IDENT
 		? lookup_binding(c, root_expr->ident_expression.name) : NULL;
 	if (!root) {
+		struct const_decl *cd = root_expr->type == EXPR_IDENT
+			? module__lookup_const(c->mod, root_expr->ident_expression.name) : NULL;
+		if (cd) {
+			check_error(c, line, column,
+			            "cannot pass const '%s' as mutable borrow parameter '%s' of '%s'",
+			            cd->name, param_name, callee_name);
+		}
 		check_error(c, line, column,
 		            "cannot pass non-lvalue as mutable borrow parameter '%s' of '%s'",
 		            param_name, callee_name);
@@ -2177,6 +2210,14 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		}
 	} else if (callee->type == EXPR_IDENT && !is_drop) {
 		fn = lookup_function(c, callee->ident_expression.name);
+		if (!fn && !lookup_binding(c, callee->ident_expression.name)) {
+			struct const_decl *cd = module__lookup_const(c->mod, callee->ident_expression.name);
+			if (cd) {
+				check_error(c, expr->line, expr->column,
+				            "cannot call const '%s': it is a constant, not a function",
+				            cd->name);
+			}
+		}
 		check_function_visible(c, fn, expr->line, expr->column);
 		if (fn && strcmp(fn->intrinsic, "unsafe_forget") == 0) {
 			check_unsafe_call(c, expr, fn->is_unsafe, "call to", fn->name);
@@ -2310,6 +2351,10 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 	if (!t && module__lookup_interface(c->mod, lit->type_name)) {
 		check_error(c, expr->line, expr->column,
 		            "interface '%s' is not a type and cannot be constructed", lit->type_name);
+	}
+	if (!t && module__lookup_const(c->mod, lit->type_name)) {
+		check_error(c, expr->line, expr->column,
+		            "const '%s' is not a type and cannot be constructed", lit->type_name);
 	}
 	check_type_visible(c, t, expr->line, expr->column);
 	if (t && t->intrinsic[0]) {
@@ -2473,6 +2518,11 @@ static struct type_ref check_eq_expr(struct checker *c, struct expression *expr)
 		            type_ref_name(&left), op);
 	}
 	if (left.primitive == TYPE_STRUCT) {
+		if (c->in_const) {
+			check_error(c, expr->line, expr->column,
+			            "operator '%s' on '%s' calls method 'eq', which is not allowed in a const initializer",
+			            op, type_ref_name(&left));
+		}
 		struct type_decl *td = lookup_type(c, left.struct_name);
 		if (td && !td->is_param) {
 			struct function_decl *eq_m = lookup_method(td, "eq");
@@ -2520,6 +2570,19 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 	case EXPR_IDENT: {
 		struct binding *b = lookup_binding(c, expr->ident_expression.name);
 		if (!b) {
+			struct const_decl *cd = module__lookup_const(c->mod, expr->ident_expression.name);
+			if (cd) {
+				check_const_visible(c, cd, expr->line, expr->column);
+				if (c->in_const) {
+					check_const(c, cd);
+				}
+				return cd->type;
+			}
+			if (c->in_const) {
+				check_error(c, expr->line, expr->column,
+				            "identifier '%s' is not a const; only compile-time constant expressions are allowed in const initializers",
+				            expr->ident_expression.name);
+			}
 			/* Unknown identifier — could be a type or function name.
 			 * Defer to the C backend. */
 			return free_type();
@@ -2540,6 +2603,10 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return b->type;
 	}
 	case EXPR_STRING:
+		if (c->in_const) {
+			check_error(c, expr->line, expr->column,
+			            "string literals are not supported in const initializers");
+		}
 		return free_type();
 	case EXPR_INTEGER:
 		return primitive_type_ref(TYPE_INT_LITERAL);
@@ -2772,6 +2839,10 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return free_type();
 	}
 	case EXPR_CALL:
+		if (c->in_const) {
+			check_error(c, expr->line, expr->column,
+			            "function and method calls are not allowed in const initializers");
+		}
 		return check_call(c, expr, expected);
 	case EXPR_STRUCT_LITERAL:
 		return check_struct_literal(c, expr, expected);
@@ -3093,6 +3164,10 @@ static void check_with(struct checker *c, struct with_statement *w)
 				check_error(c, h->line, h->column,
 				            "'%s' is an interface, not an effect", h->effect);
 			}
+			if (module__lookup_const(c->mod, h->effect)) {
+				check_error(c, h->line, h->column,
+				            "'%s' is a const, not an effect", h->effect);
+			}
 			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
 		}
 		check_effect_visible(c, effect, h->line, h->column);
@@ -3106,6 +3181,11 @@ static void check_with(struct checker *c, struct with_statement *w)
 			            "borrowed binding '%s' cannot be used as a handler", h->binding);
 		}
 		if (!b) {
+			if (module__lookup_const(c->mod, h->binding)) {
+				check_error(c, h->line, h->column,
+				            "const '%s' cannot be used as a handler; bind it to a local variable first",
+				            h->binding);
+			}
 			check_error(c, h->line, h->column,
 			            "unknown binding '%s' in 'with' statement; a handler must be a local binding or parameter",
 			            h->binding);
@@ -3288,6 +3368,13 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		}
 		if (root_expr->type == EXPR_IDENT) {
 			struct binding *root = lookup_binding(c, root_expr->ident_expression.name);
+			if (!root) {
+				struct const_decl *cd = module__lookup_const(c->mod, root_expr->ident_expression.name);
+				if (cd) {
+					check_error(c, lhs->line, lhs->column,
+					            "cannot assign to const '%s'", cd->name);
+				}
+			}
 			if (root && !root->is_var && root->is_borrow && root->is_param) {
 				check_error(c, lhs->line, lhs->column,
 				            "cannot assign through immutable borrow '%s'", root->name);
@@ -3471,6 +3558,8 @@ static void check_not_effect_type(struct checker *c, const char *path,
 		kind = "effect";
 	} else if (module__lookup_interface(c->mod, ty->struct_name)) {
 		kind = "interface";
+	} else if (module__lookup_const(c->mod, ty->struct_name)) {
+		kind = "const";
 	}
 	if (kind) {
 		if (line == 0) {
@@ -3618,6 +3707,10 @@ static void check_type_params(struct checker *c, const struct type_param *params
 		}
 		if (module__lookup_interface(c->mod, p->name)) {
 			check_error(c, p->line, p->column, "type parameter '%s' has the name of an interface",
+			            p->name);
+		}
+		if (module__lookup_const(c->mod, p->name)) {
+			check_error(c, p->line, p->column, "type parameter '%s' has the name of a const",
 			            p->name);
 		}
 		for (int j = 0; j < c->mod->nr_types; j++) {
@@ -3909,6 +4002,765 @@ static void check_declared_types(struct checker *c)
 	}
 }
 
+static bool is_builtin_or_primitive_name(const char *name)
+{
+	return strcmp(name, "print") == 0 ||
+	       strcmp(name, "assert") == 0 ||
+	       strcmp(name, "drop") == 0 ||
+	       strcmp(name, "C") == 0 ||
+	       strcmp(name, "bool") == 0 ||
+	       strcmp(name, "i8") == 0 ||
+	       strcmp(name, "i16") == 0 ||
+	       strcmp(name, "i32") == 0 ||
+	       strcmp(name, "i64") == 0 ||
+	       strcmp(name, "isize") == 0 ||
+	       strcmp(name, "u8") == 0 ||
+	       strcmp(name, "u16") == 0 ||
+	       strcmp(name, "u32") == 0 ||
+	       strcmp(name, "u64") == 0 ||
+	       strcmp(name, "usize") == 0;
+}
+
+/* Constants share the module-level namespace with types, functions, effects, and interfaces. */
+static void check_const_names(struct checker *c)
+{
+	for (int i = 0; i < c->mod->nr_consts; i++) {
+		struct const_decl *cd = c->mod->consts[i];
+		const char *path = cd->path[0] ? cd->path : c->mod->path;
+		if (is_builtin_or_primitive_name(cd->name)) {
+			error("%s:%d:%d: error: const '%s' uses a reserved built-in or primitive name",
+			      path, cd->line, cd->column, cd->name);
+		}
+		if (lookup_type(c, cd->name)) {
+			error("%s:%d:%d: error: const '%s' has the same name as a type",
+			      path, cd->line, cd->column, cd->name);
+		}
+		if (lookup_function(c, cd->name)) {
+			error("%s:%d:%d: error: const '%s' has the same name as a function",
+			      path, cd->line, cd->column, cd->name);
+		}
+		if (module__lookup_effect(c->mod, cd->name)) {
+			error("%s:%d:%d: error: const '%s' has the same name as an effect",
+			      path, cd->line, cd->column, cd->name);
+		}
+		if (module__lookup_interface(c->mod, cd->name)) {
+			error("%s:%d:%d: error: const '%s' has the same name as an interface",
+			      path, cd->line, cd->column, cd->name);
+		}
+	}
+}
+
+static bool int_type_info(enum primitive_type ty, int *bits, bool *is_signed)
+{
+	switch (ty) {
+	case TYPE_I8: *bits = 8; *is_signed = true; return true;
+	case TYPE_I16: *bits = 16; *is_signed = true; return true;
+	case TYPE_I32: *bits = 32; *is_signed = true; return true;
+	case TYPE_I64: *bits = 64; *is_signed = true; return true;
+	case TYPE_ISIZE: *bits = (int)(sizeof(intptr_t) * 8); *is_signed = true; return true;
+	case TYPE_U8: *bits = 8; *is_signed = false; return true;
+	case TYPE_U16: *bits = 16; *is_signed = false; return true;
+	case TYPE_U32: *bits = 32; *is_signed = false; return true;
+	case TYPE_U64: *bits = 64; *is_signed = false; return true;
+	case TYPE_USIZE: *bits = (int)(sizeof(uintptr_t) * 8); *is_signed = false; return true;
+	case TYPE_C_CHAR: *bits = (int)(sizeof(char) * 8); *is_signed = ((char)-1 < 0); return true;
+	case TYPE_C_SCHAR: *bits = (int)(sizeof(signed char) * 8); *is_signed = true; return true;
+	case TYPE_C_UCHAR: *bits = (int)(sizeof(unsigned char) * 8); *is_signed = false; return true;
+	case TYPE_C_SHORT: *bits = (int)(sizeof(short) * 8); *is_signed = true; return true;
+	case TYPE_C_USHORT: *bits = (int)(sizeof(unsigned short) * 8); *is_signed = false; return true;
+	case TYPE_C_INT: *bits = (int)(sizeof(int) * 8); *is_signed = true; return true;
+	case TYPE_C_UINT: *bits = (int)(sizeof(unsigned int) * 8); *is_signed = false; return true;
+	case TYPE_C_LONG: *bits = (int)(sizeof(long) * 8); *is_signed = true; return true;
+	case TYPE_C_ULONG: *bits = (int)(sizeof(unsigned long) * 8); *is_signed = false; return true;
+	case TYPE_C_LONGLONG: *bits = (int)(sizeof(long long) * 8); *is_signed = true; return true;
+	case TYPE_C_ULONGLONG: *bits = (int)(sizeof(unsigned long long) * 8); *is_signed = false; return true;
+	case TYPE_C_SIZET: *bits = (int)(sizeof(size_t) * 8); *is_signed = false; return true;
+	case TYPE_C_PTRDIFFT: *bits = (int)(sizeof(ptrdiff_t) * 8); *is_signed = true; return true;
+	default:
+		return false;
+	}
+}
+
+static struct const_val const_val_bool(bool b)
+{
+	struct const_val v = {0};
+	v.kind = CONST_VAL_BOOL;
+	v.bool_val = b;
+	return v;
+}
+
+static struct const_val const_val_from_bits(uint64_t raw, enum primitive_type ty)
+{
+	struct const_val v = {0};
+	int bits = 64;
+	bool is_signed = true;
+	if (!int_type_info(ty, &bits, &is_signed)) {
+		error("internal error: non-integer primitive type in const evaluator");
+	}
+	uint64_t mask = (bits == 64) ? ~0ULL : ((1ULL << bits) - 1ULL);
+	uint64_t masked = raw & mask;
+	v.kind = CONST_VAL_INT;
+	v.int_type = ty;
+	v.bits = bits;
+	v.is_signed = is_signed;
+	v.u64 = masked;
+	if (is_signed) {
+		if (bits == 64) {
+			v.i64 = (int64_t)masked;
+		} else if (masked & (1ULL << (bits - 1))) {
+			v.i64 = (int64_t)(masked | ~mask);
+		} else {
+			v.i64 = (int64_t)masked;
+		}
+	} else {
+		v.i64 = (int64_t)masked;
+	}
+	return v;
+}
+
+static struct const_val const_val_coerce(struct checker *c, struct const_val val,
+                                         const struct type_ref *target, int line, int column)
+{
+	if (target->primitive == TYPE_BOOL) {
+		if (val.kind != CONST_VAL_BOOL) {
+			check_error(c, line, column,
+			            "expected a constant value of type 'bool'");
+		}
+		return val;
+	}
+	if (target->primitive == TYPE_C_FLOAT || target->primitive == TYPE_C_DOUBLE) {
+		if (val.kind == CONST_VAL_FLOAT) {
+			return val;
+		}
+		if (val.kind == CONST_VAL_INT) {
+			struct const_val f = {0};
+			f.kind = CONST_VAL_FLOAT;
+			f.float_val = val.is_signed ? (double)val.i64 : (double)val.u64;
+			return f;
+		}
+		check_error(c, line, column, "expected a numeric constant for '%s'",
+		            type_ref_name(target));
+	}
+	if (type_is_integer(target)) {
+		if (val.kind != CONST_VAL_INT) {
+			check_error(c, line, column, "expected an integer constant for '%s'",
+			            type_ref_name(target));
+		}
+		if (val.int_type == TYPE_INT_LITERAL) {
+			unsigned long long max;
+			bool is_unsigned;
+			if (integer_type_range(target->primitive, &max, &is_unsigned)) {
+				if (is_unsigned) {
+					if (val.is_signed && val.i64 < 0) {
+						check_error(c, line, column,
+						            "constant value %lld cannot initialize unsigned type '%s'",
+						            (long long)val.i64, type_ref_name(target));
+					}
+					if (val.u64 > max) {
+						check_error(c, line, column,
+						            "constant value %llu does not fit '%s'",
+						            (unsigned long long)val.u64, type_ref_name(target));
+					}
+				} else {
+					int64_t min_val = -(int64_t)max - 1;
+					if (!val.is_signed) {
+						check_error(c, line, column,
+						            "constant value %llu does not fit '%s'",
+						            (unsigned long long)val.u64, type_ref_name(target));
+					}
+					if (val.i64 > (int64_t)max || val.i64 < min_val) {
+						check_error(c, line, column,
+						            "constant value %lld does not fit '%s'",
+						            (long long)val.i64, type_ref_name(target));
+					}
+				}
+			}
+			return const_val_from_bits(val.u64, target->primitive);
+		}
+		if (val.int_type != target->primitive) {
+			struct type_ref actual = primitive_type_ref(val.int_type);
+			check_error(c, line, column,
+			            "expected a constant value of type '%s', found '%s'",
+			            type_ref_name(target), type_ref_name(&actual));
+		}
+		return val;
+	}
+	if (target->primitive == TYPE_STRUCT) {
+		if ((val.kind != CONST_VAL_STRUCT && val.kind != CONST_VAL_ENUM) ||
+		    !val.type_decl || strcmp(val.type_decl->name, target->struct_name) != 0) {
+			check_error(c, line, column,
+			            "expected a constant value of type '%s'",
+			            type_ref_name(target));
+		}
+		return val;
+	}
+	return val;
+}
+
+static int const_cmp_int(const struct const_val *a, const struct const_val *b)
+{
+	if (a->is_signed && b->is_signed) {
+		return (a->i64 < b->i64) ? -1 : (a->i64 > b->i64 ? 1 : 0);
+	}
+	if (!a->is_signed && !b->is_signed) {
+		return (a->u64 < b->u64) ? -1 : (a->u64 > b->u64 ? 1 : 0);
+	}
+	if (a->is_signed && a->i64 < 0) {
+		return -1;
+	}
+	if (b->is_signed && b->i64 < 0) {
+		return 1;
+	}
+	uint64_t au = a->is_signed ? (uint64_t)a->i64 : a->u64;
+	uint64_t bu = b->is_signed ? (uint64_t)b->i64 : b->u64;
+	return (au < bu) ? -1 : (au > bu ? 1 : 0);
+}
+
+static struct const_val const_eval(struct checker *c, struct expression *expr);
+
+static void const_eval_fields(struct checker *c, struct variant_decl *shape,
+                              const char *owner, struct field_init *inits, int nr_inits,
+                              int line, int column, struct const_val **out_fields, int *out_nr)
+{
+	int nf = shape->nr_fields;
+	*out_nr = nf;
+	if (nf == 0) {
+		if (nr_inits > 0) {
+			check_error(c, inits[0].value->line, inits[0].value->column,
+			            "'%s' has no field '%s'", owner, inits[0].name);
+		}
+		*out_fields = NULL;
+		return;
+	}
+	struct const_val *vals = calloc((size_t)nf, sizeof(*vals));
+	bool seen[MAX_FIELDS] = {0};
+	if (!vals) {
+		error("out of memory");
+	}
+	for (int i = 0; i < nr_inits; i++) {
+		int idx = -1;
+		for (int k = 0; k < nf; k++) {
+			if (strcmp(shape->fields[k].name, inits[i].name) == 0) {
+				idx = k;
+				break;
+			}
+		}
+		if (idx < 0) {
+			for (int k = 0; k < nf; k++) {
+				const_val__free(&vals[k]);
+			}
+			free(vals);
+			check_error(c, inits[i].value->line, inits[i].value->column,
+			            "'%s' has no field '%s'", owner, inits[i].name);
+		}
+		if (seen[idx]) {
+			for (int k = 0; k < nf; k++) {
+				const_val__free(&vals[k]);
+			}
+			free(vals);
+			check_error(c, inits[i].value->line, inits[i].value->column,
+			            "duplicate field '%s' in '%s'", inits[i].name, owner);
+		}
+		seen[idx] = true;
+		struct const_val fv = const_eval(c, inits[i].value);
+		vals[idx] = const_val_coerce(c, fv, &shape->fields[idx].type,
+		                             inits[i].value->line, inits[i].value->column);
+	}
+	for (int k = 0; k < nf; k++) {
+		if (!seen[k]) {
+			for (int j = 0; j < nf; j++) {
+				const_val__free(&vals[j]);
+			}
+			free(vals);
+			check_error(c, line, column,
+			            "missing field '%s' in '%s'", shape->fields[k].name, owner);
+		}
+	}
+	*out_fields = vals;
+}
+
+static struct const_val const_eval(struct checker *c, struct expression *expr)
+{
+	switch (expr->type) {
+	case EXPR_BOOL:
+		return const_val_bool(expr->bool_expression.value);
+	case EXPR_INTEGER: {
+		struct const_val v = {0};
+		v.kind = CONST_VAL_INT;
+		v.int_type = TYPE_INT_LITERAL;
+		v.u64 = expr->integer_expression.value;
+		v.is_signed = (v.u64 <= (uint64_t)INT64_MAX);
+		v.i64 = (int64_t)v.u64;
+		v.bits = 64;
+		return v;
+	}
+	case EXPR_IDENT: {
+		struct const_decl *cd = module__lookup_const(c->mod, expr->ident_expression.name);
+		if (!cd || cd->check_state != 2) {
+			check_error(c, expr->line, expr->column,
+			            "identifier '%s' is not a const", expr->ident_expression.name);
+		}
+		return const_val__clone(&cd->val);
+	}
+	case EXPR_UNARY: {
+		const char *op = expr->unary_expression.op;
+		struct const_val v = const_eval(c, expr->unary_expression.operand);
+		if (strcmp(op, "!") == 0) {
+			if (v.kind == CONST_VAL_BOOL) {
+				return const_val_bool(!v.bool_val);
+			}
+			if (v.kind == CONST_VAL_INT) {
+				return const_val_bool(v.u64 == 0);
+			}
+			const_val__free(&v);
+			check_error(c, expr->line, expr->column,
+			            "operator '!' cannot be applied to this constant");
+		}
+		if (strcmp(op, "+") == 0) {
+			if (v.kind != CONST_VAL_INT && v.kind != CONST_VAL_FLOAT) {
+				const_val__free(&v);
+				check_error(c, expr->line, expr->column,
+				            "operator '+' requires a numeric operand");
+			}
+			return v;
+		}
+		if (strcmp(op, "-") == 0) {
+			if (v.kind == CONST_VAL_FLOAT) {
+				v.float_val = -v.float_val;
+				return v;
+			}
+			if (v.kind != CONST_VAL_INT) {
+				const_val__free(&v);
+				check_error(c, expr->line, expr->column,
+				            "operator '-' requires a numeric operand");
+			}
+			if (v.int_type == TYPE_INT_LITERAL) {
+				if (!v.is_signed) {
+					if (v.u64 == (uint64_t)INT64_MAX + 1ULL) {
+						v.is_signed = true;
+						v.i64 = INT64_MIN;
+						v.u64 = (uint64_t)INT64_MIN;
+						return v;
+					}
+					check_error(c, expr->line, expr->column,
+					            "negated integer literal -%llu overflows 64-bit signed integer",
+					            (unsigned long long)v.u64);
+				}
+				if (v.i64 == INT64_MIN) {
+					v.is_signed = false;
+					v.u64 = (uint64_t)INT64_MAX + 1ULL;
+					return v;
+				}
+				v.i64 = -v.i64;
+				v.u64 = (uint64_t)v.i64;
+				return v;
+			}
+			return const_val_from_bits(0ULL - v.u64, v.int_type);
+		}
+		if (strcmp(op, "~") == 0) {
+			if (v.kind != CONST_VAL_INT) {
+				const_val__free(&v);
+				check_error(c, expr->line, expr->column,
+				            "operator '~' requires an integer operand");
+			}
+			struct type_ref ty = expr->unary_expression.has_op_type
+				? expr->unary_expression.op_type
+				: primitive_type_ref(v.int_type == TYPE_INT_LITERAL ? TYPE_I32 : v.int_type);
+			v = const_val_coerce(c, v, &ty, expr->line, expr->column);
+			return const_val_from_bits(~v.u64, ty.primitive);
+		}
+		const_val__free(&v);
+		check_error(c, expr->line, expr->column,
+		            "unsupported unary operator '%s' in const initializer", op);
+	}
+	case EXPR_CAST: {
+		struct const_val v = const_eval(c, expr->cast_expression.operand);
+		if (v.kind != CONST_VAL_INT) {
+			const_val__free(&v);
+			check_error(c, expr->line, expr->column,
+			            "cannot cast non-integer constant");
+		}
+		uint64_t raw = v.is_signed ? (uint64_t)v.i64 : v.u64;
+		return const_val_from_bits(raw, expr->cast_expression.type.primitive);
+	}
+	case EXPR_BINARY: {
+		const char *op = expr->binary_expression.op;
+		struct expression *lhs = expr->binary_expression.left;
+		struct expression *rhs = expr->binary_expression.right;
+
+		if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+			struct const_val lv = const_eval(c, lhs);
+			if (lv.kind != CONST_VAL_BOOL && lv.kind != CONST_VAL_INT) {
+				const_val__free(&lv);
+				check_error(c, lhs->line, lhs->column,
+				            "operator '%s' requires boolean or integer operands", op);
+			}
+			bool lb = (lv.kind == CONST_VAL_BOOL) ? lv.bool_val : (lv.u64 != 0);
+			if (strcmp(op, "&&") == 0 && !lb) {
+				return const_val_bool(false);
+			}
+			if (strcmp(op, "||") == 0 && lb) {
+				return const_val_bool(true);
+			}
+			struct const_val rv = const_eval(c, rhs);
+			if (rv.kind != CONST_VAL_BOOL && rv.kind != CONST_VAL_INT) {
+				const_val__free(&rv);
+				check_error(c, rhs->line, rhs->column,
+				            "operator '%s' requires boolean or integer operands", op);
+			}
+			bool rb = (rv.kind == CONST_VAL_BOOL) ? rv.bool_val : (rv.u64 != 0);
+			return const_val_bool(rb);
+		}
+
+		struct const_val lv = const_eval(c, lhs);
+		struct const_val rv = const_eval(c, rhs);
+
+		if (strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0) {
+			if (lv.kind != CONST_VAL_INT || rv.kind != CONST_VAL_INT) {
+				const_val__free(&lv);
+				const_val__free(&rv);
+				check_error(c, expr->line, expr->column,
+				            "operator '%s' requires integer operands", op);
+			}
+			struct type_ref ty = expr->binary_expression.has_op_type
+				? expr->binary_expression.op_type
+				: primitive_type_ref(lv.int_type != TYPE_INT_LITERAL ? lv.int_type :
+				                     (rv.int_type != TYPE_INT_LITERAL ? rv.int_type : TYPE_I32));
+			lv = const_val_coerce(c, lv, &ty, lhs->line, lhs->column);
+			rv = const_val_coerce(c, rv, &ty, rhs->line, rhs->column);
+			uint64_t res = (op[0] == '&') ? (lv.u64 & rv.u64) :
+			               (op[0] == '|') ? (lv.u64 | rv.u64) : (lv.u64 ^ rv.u64);
+			return const_val_from_bits(res, ty.primitive);
+		}
+
+		if (strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) {
+			if (lv.kind != CONST_VAL_INT || rv.kind != CONST_VAL_INT) {
+				const_val__free(&lv);
+				const_val__free(&rv);
+				check_error(c, expr->line, expr->column,
+				            "operator '%s' requires integer operands", op);
+			}
+			struct type_ref ty = expr->binary_expression.has_op_type
+				? expr->binary_expression.op_type
+				: primitive_type_ref(lv.int_type != TYPE_INT_LITERAL ? lv.int_type : TYPE_I32);
+			lv = const_val_coerce(c, lv, &ty, lhs->line, lhs->column);
+			bool rhs_neg = rv.is_signed && rv.i64 < 0;
+			if (rhs_neg || rv.u64 >= (uint64_t)lv.bits) {
+				if (strcmp(op, "<<") == 0) {
+					return const_val_from_bits(0, ty.primitive);
+				}
+				return const_val_from_bits((lv.is_signed && lv.i64 < 0) ? ~0ULL : 0ULL,
+				                           ty.primitive);
+			}
+			uint64_t shift = rv.u64;
+			if (strcmp(op, "<<") == 0) {
+				return const_val_from_bits(lv.u64 << shift, ty.primitive);
+			}
+			if (lv.is_signed && lv.i64 < 0 && shift > 0) {
+				uint64_t mask = (lv.bits == 64) ? ~0ULL : ((1ULL << lv.bits) - 1ULL);
+				uint64_t fill = ~0ULL << (lv.bits - (int)shift);
+				return const_val_from_bits(((lv.u64 & mask) >> shift) | fill, ty.primitive);
+			}
+			return const_val_from_bits(lv.u64 >> shift, ty.primitive);
+		}
+
+		if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+		    strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+		    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+			bool is_eq = strcmp(op, "==") == 0 || strcmp(op, "!=") == 0;
+			if (lv.kind == CONST_VAL_BOOL && rv.kind == CONST_VAL_BOOL) {
+				if (!is_eq) {
+					check_error(c, expr->line, expr->column,
+					            "operator '%s' cannot be applied to 'bool'", op);
+				}
+				bool eq = (lv.bool_val == rv.bool_val);
+				return const_val_bool(strcmp(op, "==") == 0 ? eq : !eq);
+			}
+			if (lv.kind == CONST_VAL_INT && rv.kind == CONST_VAL_INT) {
+				if (lv.int_type != TYPE_INT_LITERAL && rv.int_type != TYPE_INT_LITERAL &&
+				    lv.int_type != rv.int_type) {
+					struct type_ref lt = primitive_type_ref(lv.int_type);
+					struct type_ref rt = primitive_type_ref(rv.int_type);
+					check_error(c, expr->line, expr->column,
+					            "cannot compare values of different types '%s' and '%s'",
+					            type_ref_name(&lt), type_ref_name(&rt));
+				}
+				int cmp = const_cmp_int(&lv, &rv);
+				if (strcmp(op, "==") == 0) return const_val_bool(cmp == 0);
+				if (strcmp(op, "!=") == 0) return const_val_bool(cmp != 0);
+				if (strcmp(op, "<") == 0) return const_val_bool(cmp < 0);
+				if (strcmp(op, "<=") == 0) return const_val_bool(cmp <= 0);
+				if (strcmp(op, ">") == 0) return const_val_bool(cmp > 0);
+				return const_val_bool(cmp >= 0);
+			}
+			const_val__free(&lv);
+			const_val__free(&rv);
+			check_error(c, expr->line, expr->column,
+			            "operator '%s' cannot be applied to these constant operands", op);
+		}
+
+		/* Arithmetic: +, -, *, /, % */
+		if (lv.kind != CONST_VAL_INT || rv.kind != CONST_VAL_INT) {
+			const_val__free(&lv);
+			const_val__free(&rv);
+			check_error(c, expr->line, expr->column,
+			            "operator '%s' requires integer operands in const initializer", op);
+		}
+		if (lv.int_type == TYPE_INT_LITERAL && rv.int_type == TYPE_INT_LITERAL) {
+			struct const_val out = {0};
+			out.kind = CONST_VAL_INT;
+			out.int_type = TYPE_INT_LITERAL;
+			out.bits = 64;
+			bool use_unsigned = (!lv.is_signed || !rv.is_signed) &&
+			                    (!lv.is_signed || lv.i64 >= 0) &&
+			                    (!rv.is_signed || rv.i64 >= 0);
+			if (use_unsigned) {
+				uint64_t a = lv.u64;
+				uint64_t b = rv.u64;
+				uint64_t res = 0;
+				if (op[0] == '+') res = a + b;
+				else if (op[0] == '-') res = a - b;
+				else if (op[0] == '*') res = a * b;
+				else {
+					if (b == 0) {
+						check_error(c, expr->line, expr->column,
+						            "%s by zero in const initializer",
+						            op[0] == '/' ? "division" : "modulo");
+					}
+					res = (op[0] == '/') ? (a / b) : (a % b);
+				}
+				out.u64 = res;
+				out.is_signed = (res <= (uint64_t)INT64_MAX);
+				out.i64 = (int64_t)res;
+				return out;
+			}
+			int64_t a = lv.i64;
+			int64_t b = rv.i64;
+			if (op[0] == '/' || op[0] == '%') {
+				if (b == 0) {
+					check_error(c, expr->line, expr->column,
+					            "%s by zero in const initializer",
+					            op[0] == '/' ? "division" : "modulo");
+				}
+				if (a == INT64_MIN && b == -1) {
+					check_error(c, expr->line, expr->column,
+					            "integer overflow in const %s",
+					            op[0] == '/' ? "division" : "modulo");
+				}
+				int64_t res = (op[0] == '/') ? (a / b) : (a % b);
+				out.is_signed = true;
+				out.i64 = res;
+				out.u64 = (uint64_t)res;
+				return out;
+			}
+			uint64_t res_u = 0;
+			if (op[0] == '+') res_u = (uint64_t)a + (uint64_t)b;
+			else if (op[0] == '-') res_u = (uint64_t)a - (uint64_t)b;
+			else res_u = (uint64_t)a * (uint64_t)b;
+			out.is_signed = true;
+			out.i64 = (int64_t)res_u;
+			out.u64 = res_u;
+			return out;
+		}
+		if (lv.int_type != TYPE_INT_LITERAL && rv.int_type != TYPE_INT_LITERAL &&
+		    lv.int_type != rv.int_type) {
+			struct type_ref lt = primitive_type_ref(lv.int_type);
+			struct type_ref rt = primitive_type_ref(rv.int_type);
+			check_error(c, expr->line, expr->column,
+			            "cannot apply operator '%s' to values of different types '%s' and '%s'",
+			            op, type_ref_name(&lt), type_ref_name(&rt));
+		}
+		enum primitive_type op_prim =
+			lv.int_type != TYPE_INT_LITERAL ? lv.int_type : rv.int_type;
+		struct type_ref op_ty = primitive_type_ref(op_prim);
+		lv = const_val_coerce(c, lv, &op_ty, lhs->line, lhs->column);
+		rv = const_val_coerce(c, rv, &op_ty, rhs->line, rhs->column);
+		if (op[0] == '+') return const_val_from_bits(lv.u64 + rv.u64, op_prim);
+		if (op[0] == '-') return const_val_from_bits(lv.u64 - rv.u64, op_prim);
+		if (op[0] == '*') return const_val_from_bits(lv.u64 * rv.u64, op_prim);
+		if (rv.u64 == 0) {
+			check_error(c, expr->line, expr->column,
+			            "%s by zero in const initializer",
+			            op[0] == '/' ? "division" : "modulo");
+		}
+		if (lv.is_signed) {
+			int64_t min_val = (lv.bits == 64) ? INT64_MIN : -(1LL << (lv.bits - 1));
+			if (lv.i64 == min_val && rv.i64 == -1) {
+				check_error(c, expr->line, expr->column,
+				            "integer overflow in const %s",
+				            op[0] == '/' ? "division" : "modulo");
+			}
+			int64_t res = (op[0] == '/') ? (lv.i64 / rv.i64) : (lv.i64 % rv.i64);
+			return const_val_from_bits((uint64_t)res, op_prim);
+		}
+		uint64_t res = (op[0] == '/') ? (lv.u64 / rv.u64) : (lv.u64 % rv.u64);
+		return const_val_from_bits(res, op_prim);
+	}
+	case EXPR_STRUCT_LITERAL: {
+		struct struct_literal_expression *lit = &expr->struct_literal_expression;
+		struct type_decl *t = lookup_type(c, lit->type_name);
+		if (!t || t->kind != TYPE_KIND_STRUCT) {
+			check_error(c, expr->line, expr->column,
+			            "unknown struct '%s' in const initializer", lit->type_name);
+		}
+		struct const_val v = {0};
+		v.kind = CONST_VAL_STRUCT;
+		v.type_decl = t;
+		v.variant_idx = 0;
+		const_eval_fields(c, &t->variants[0], t->name, lit->fields, lit->nr_fields,
+		                  expr->line, expr->column, &v.fields, &v.nr_fields);
+		return v;
+	}
+	case EXPR_ENUM_CONSTRUCTOR: {
+		struct enum_constructor_expression *ctor = &expr->enum_constructor_expression;
+		struct type_decl *e = lookup_type(c, ctor->enum_name);
+		if (!e || e->kind != TYPE_KIND_ENUM) {
+			check_error(c, expr->line, expr->column,
+			            "unknown enum '%s' in const initializer", ctor->enum_name);
+		}
+		int vidx = -1;
+		for (int i = 0; i < e->nr_variants; i++) {
+			if (strcmp(e->variants[i].name, ctor->variant_name) == 0) {
+				vidx = i;
+				break;
+			}
+		}
+		if (vidx < 0) {
+			check_error(c, expr->line, expr->column,
+			            "unknown variant '%s' in enum '%s'", ctor->variant_name, e->name);
+		}
+		struct const_val v = {0};
+		v.kind = CONST_VAL_ENUM;
+		v.type_decl = e;
+		v.variant_idx = vidx;
+		char owner[2 * MAX_TYPE_NAME];
+		snprintf(owner, sizeof(owner), "%s.%s", e->name, ctor->variant_name);
+		const_eval_fields(c, &e->variants[vidx], owner, ctor->fields, ctor->nr_fields,
+		                  expr->line, expr->column, &v.fields, &v.nr_fields);
+		return v;
+	}
+	case EXPR_FIELD_ACCESS: {
+		struct expression *obj = expr->field_access_expression.object;
+		const char *fname = expr->field_access_expression.field_name;
+		if (obj->type == EXPR_IDENT) {
+			struct type_decl *e = lookup_type(c, obj->ident_expression.name);
+			if (e && !e->is_param && e->kind == TYPE_KIND_ENUM) {
+				int vidx = -1;
+				for (int i = 0; i < e->nr_variants; i++) {
+					if (strcmp(e->variants[i].name, fname) == 0) {
+						vidx = i;
+						break;
+					}
+				}
+				if (vidx < 0) {
+					check_error(c, expr->line, expr->column,
+					            "unknown variant '%s' in enum '%s'", fname, e->name);
+				}
+				struct const_val v = {0};
+				v.kind = CONST_VAL_ENUM;
+				v.type_decl = e;
+				v.variant_idx = vidx;
+				return v;
+			}
+		}
+		struct const_val ov = const_eval(c, obj);
+		if (ov.kind != CONST_VAL_STRUCT || !ov.type_decl) {
+			const_val__free(&ov);
+			check_error(c, expr->line, expr->column,
+			            "cannot access field '%s' on non-struct constant", fname);
+		}
+		struct variant_decl *body = &ov.type_decl->variants[0];
+		for (int i = 0; i < body->nr_fields; i++) {
+			if (strcmp(body->fields[i].name, fname) == 0) {
+				struct const_val field_copy = const_val__clone(&ov.fields[i]);
+				const_val__free(&ov);
+				return field_copy;
+			}
+		}
+		const char *tname = ov.type_decl->name;
+		const_val__free(&ov);
+		check_error(c, expr->line, expr->column,
+		            "struct '%s' has no field '%s'", tname, fname);
+	}
+	case EXPR_STRING:
+	case EXPR_CALL:
+		check_error(c, expr->line, expr->column,
+		            "expression is not a compile-time constant");
+	}
+	check_error(c, expr->line, expr->column, "expression is not a compile-time constant");
+}
+
+static void check_const(struct checker *c, struct const_decl *cd)
+{
+	if (cd->check_state == 2) {
+		return;
+	}
+	if (cd->check_state == 1) {
+		check_error(c, cd->line, cd->column,
+		            "circular constant definition involving '%s'", cd->name);
+	}
+	cd->check_state = 1;
+
+	const char *saved_path = c->path;
+	bool saved_unsafe = c->import_unsafe;
+	bool saved_in_const = c->in_const;
+	struct scope *saved_scope = c->scope;
+	const void *saved_tscope = c->tscope;
+	const struct type_ref *saved_expected = c->expected;
+
+	c->path = cd->path[0] ? cd->path : c->mod->path;
+	c->import_unsafe = cd->import_unsafe;
+	c->in_const = true;
+	c->scope = NULL;
+	c->tscope = NULL;
+	c->expected = NULL;
+
+	check_not_effect_type(c, c->path, &cd->type, cd->line, cd->column);
+	if (cd->type.primitive == TYPE_STRUCT && !lookup_type(c, cd->type.struct_name)) {
+		check_error(c, cd->line, cd->column,
+		            "unknown type '%s' in const '%s'", cd->type.struct_name, cd->name);
+	}
+	check_type_ref(c, &cd->type, cd->line, cd->column);
+
+	enum universe u = type_universe(c, &cd->type);
+	if (u != UNIV_FREE) {
+		check_error(c, cd->line, cd->column,
+		            "const '%s' has %s type '%s'; constants must have a Free type",
+		            cd->name, universe_name(u), type_ref_name(&cd->type));
+	}
+
+	struct type_ref init_type = check_expr_expecting(c, cd->initializer, &cd->type);
+	if (init_type.primitive == TYPE_INT_LITERAL) {
+		if (cd->type.primitive == TYPE_BOOL || cd->type.primitive == TYPE_STRUCT) {
+			check_error(c, cd->initializer->line, cd->initializer->column,
+			            "const '%s' is annotated '%s' but its initializer is an integer",
+			            cd->name, type_ref_name(&cd->type));
+		}
+	} else if (init_type.primitive != TYPE_UNKNOWN && !type_ref__equal(&cd->type, &init_type)) {
+		check_error(c, cd->initializer->line, cd->initializer->column,
+		            "const '%s' is annotated '%s' but its initializer has type '%s'",
+		            cd->name, type_ref_name(&cd->type), type_ref_name(&init_type));
+	}
+
+	struct const_val raw = const_eval(c, cd->initializer);
+	cd->val = const_val_coerce(c, raw, &cd->type, cd->initializer->line, cd->initializer->column);
+	cd->check_state = 2;
+
+	c->path = saved_path;
+	c->import_unsafe = saved_unsafe;
+	c->in_const = saved_in_const;
+	c->scope = saved_scope;
+	c->tscope = saved_tscope;
+	c->expected = saved_expected;
+}
+
+static void check_all_consts(struct checker *c)
+{
+	for (int i = 0; i < c->mod->nr_consts; i++) {
+		check_const(c, c->mod->consts[i]);
+	}
+}
+
 void check_module(struct module *mod)
 {
 	struct checker c = { .mod = mod, .scope = NULL, .path = mod->path };
@@ -3932,8 +4784,10 @@ void check_module(struct module *mod)
 	c.path = mod->path;
 	check_effect_decls(&c);
 	check_interface_decls(&c);
+	check_const_names(&c);
 	finalize_universes(&c);
 	check_declared_types(&c);
+	check_all_consts(&c);
 
 	/* Generic declarations first, each once and whether or not it is used. */
 	int nr_types = mod->nr_types;

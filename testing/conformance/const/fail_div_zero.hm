@@ -1,0 +1,8 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: division by zero in const initializer
+// CHECK: exit=1
+
+const X: i32 = 10 / 0
+
+fn main() {
+}

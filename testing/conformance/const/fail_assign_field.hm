@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot assign to const 'ORIGIN'
+// CHECK: exit=1
+
+struct Point {
+  x: i32,
+  y: i32,
+}
+
+const ORIGIN: Point = Point { x: 0, y: 0 }
+
+fn main() {
+  ORIGIN.x = 5
+}

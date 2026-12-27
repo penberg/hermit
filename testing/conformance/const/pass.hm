@@ -1,0 +1,153 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: const pass
+//
+// Module-level const declarations for primitive types, bitflags, arithmetic,
+// casts, comparisons, logical ops, forward references, C macro name safety,
+// and local shadowing.
+
+// Forward reference to constants declared later.
+const DERIVED: i32 = BASE + 1
+const BASE: i32 = 41
+
+// Primitive boundary values and literals.
+const ENABLED: bool = true
+const DISABLED: bool = !ENABLED
+const BYTE_A: u8 = 'A'
+const BYTE_NL: u8 = '\n'
+const MIN_I8: i8 = -128
+const MAX_I8: i8 = 127
+const MIN_I16: i16 = -32768
+const MAX_I16: i16 = 32767
+const MIN_I32: i32 = -2147483648
+const MAX_I32: i32 = 2147483647
+const MIN_I64: i64 = -9223372036854775808
+const MAX_I64: i64 = 9223372036854775807
+const MAX_U8: u8 = 255
+const MAX_U16: u16 = 65535
+const MAX_U32: u32 = 4294967295
+const MAX_U64: u64 = 18446744073709551615
+const SZ_U: usize = 1024
+const SZ_I: isize = -512
+
+// Bitflags and shift expressions (DOOM-style constants).
+const FRACBITS: u32 = 16
+const FRACUNIT: i32 = 1 << 16
+const MF_SPECIAL: u32 = 1 << 0
+const MF_SOLID: u32 = 1 << 1
+const MF_SHOOTABLE: u32 = 1 << 2
+const MF_NOSECTOR: u32 = 1 << 3
+const MF_COMBINED: u32 = MF_SOLID | MF_SHOOTABLE
+const MF_MASK: u32 = ~MF_SOLID
+const HIGH_U32: u32 = 1 << 31
+const HIGH_U64: u64 = 1 << 40
+const SIGN_BIT_I32: i32 = 1 << 31
+const ARITH_SHR: i32 = (-8) >> 1
+const LOGIC_SHR: u32 = HIGH_U32 >> 1
+const SHIFT_OOB_L: u32 = 1 << 32
+const SHIFT_OOB_R_NEG: i32 = (-5) >> 32
+const SHIFT_OOB_R_POS: i32 = 5 >> 32
+const COMP_U8: u8 = ~0
+
+// Arithmetic, wrapping casts, comparisons, and short-circuit logical ops.
+const FOLD_U8: u8 = 300 / 2
+const WRAP_U8: u8 = 300 as u8
+const NEG_TO_U8: u8 = -1 as u8
+const SIGN_EXT_I64: i64 = (-1 as i8) as i64
+const SIGN_EXT_U64: u64 = (-1 as i8) as u64
+const ZERO_EXT_I64: i64 = (255 as u8) as i64
+const CMP_OK: bool = (BASE < DERIVED) && (MAX_U8 == 255) && (MIN_I8 != MAX_I8)
+const SHORT_AND: bool = false && (1 / 0 == 0)
+const SHORT_OR: bool = true || (1 / 0 == 0)
+
+// Unused constant (must not trigger -Wunused-const-variable in C).
+const UNUSED_CONST: u64 = 0xdead_beef
+
+// Names that collide with C standard library macros or keywords.
+const EOF: i32 = -1
+const NULL: usize = 0
+const BUFSIZ: usize = 8192
+const default: i32 = 99
+
+fn id<T: Free>(x: T) -> T {
+  return x
+}
+
+fn shadow_param(BASE: i32) -> i32 {
+  return BASE
+}
+
+fn main() {
+  assert(BASE == 41)
+  assert(DERIVED == 42)
+  assert(ENABLED)
+  assert(!DISABLED)
+  assert(BYTE_A == 65)
+  assert(BYTE_NL == 10)
+  assert(MIN_I8 == -128)
+  assert(MAX_I8 == 127)
+  assert(MIN_I16 == -32768)
+  assert(MAX_I16 == 32767)
+  assert(MIN_I32 == -2147483648)
+  assert(MAX_I32 == 2147483647)
+  assert(MIN_I64 == -9223372036854775807 - 1)
+  assert(MAX_I64 == 9223372036854775807)
+  assert(MAX_U8 == 255)
+  assert(MAX_U16 == 65535)
+  assert(MAX_U32 == 4294967295)
+  assert(MAX_U64 == 18446744073709551615)
+  assert(SZ_U == 1024)
+  assert(SZ_I == -512)
+
+  assert(FRACBITS == 16)
+  assert(FRACUNIT == 65536)
+  assert(MF_SPECIAL == 1)
+  assert(MF_SOLID == 2)
+  assert(MF_SHOOTABLE == 4)
+  assert(MF_NOSECTOR == 8)
+  assert(MF_COMBINED == 6)
+  assert((MF_COMBINED & MF_MASK) == MF_SHOOTABLE)
+  assert(HIGH_U32 == 0x8000_0000)
+  assert(HIGH_U64 == 1099511627776)
+  assert(SIGN_BIT_I32 == MIN_I32)
+  assert(ARITH_SHR == -4)
+  assert(LOGIC_SHR == 0x4000_0000)
+  assert(SHIFT_OOB_L == 0)
+  assert(SHIFT_OOB_R_NEG == -1)
+  assert(SHIFT_OOB_R_POS == 0)
+  assert(COMP_U8 == 255)
+
+  assert(FOLD_U8 == 150)
+  assert(WRAP_U8 == 44)
+  assert(NEG_TO_U8 == 255)
+  assert(SIGN_EXT_I64 == -1)
+  assert(SIGN_EXT_U64 == MAX_U64)
+  assert(ZERO_EXT_I64 == 255)
+  assert(CMP_OK)
+  assert(!SHORT_AND)
+  assert(SHORT_OR)
+
+  assert(EOF == -1)
+  assert(NULL == 0)
+  assert(BUFSIZ == 8192)
+  assert(default == 99)
+
+  // Type inference and mutable copies from const.
+  let inferred = MF_COMBINED
+  assert((inferred | MF_SPECIAL) == 7)
+  var copy = MF_SOLID
+  copy = copy | MF_NOSECTOR
+  assert(copy == 10)
+  assert(id(MF_SHOOTABLE) == 4)
+
+  // Local shadowing of const names.
+  assert(shadow_param(7) == 7)
+  let BASE = BASE + 10
+  assert(BASE == 51)
+  var DERIVED = 100
+  DERIVED = DERIVED + 1
+  assert(DERIVED == 101)
+
+  if ENABLED {
+    print("const pass\n")
+  }
+}

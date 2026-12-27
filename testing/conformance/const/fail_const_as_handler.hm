@@ -1,0 +1,23 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: const 'CLOCK' cannot be used as a handler; bind it to a local variable first
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64
+}
+
+struct FakeClock {
+  t: u64,
+
+  fn now(&self) -> u64 {
+    return self.t
+  }
+}
+
+const CLOCK: FakeClock = FakeClock { t: 100 }
+
+fn main() {
+  with Clock = CLOCK {
+    assert(Clock.now() == 100)
+  }
+}

@@ -741,5 +741,9 @@ void lower_generics(struct module *mod)
 			rename_function(&l, mod->effects[i]->operations[j]);
 		}
 	}
+	for (int i = 0; i < mod->nr_consts; i++) {
+		rename_type(&l, &mod->consts[i]->type);
+		rename_expression(&l, mod->consts[i]->initializer);
+	}
 	free(l.renames);
 }

@@ -35,12 +35,18 @@ void module__delete(struct module *mod)
 			interface_decl__delete(mod->interfaces[i]);
 		}
 	}
+	for (int i = 0; i < mod->nr_consts; i++) {
+		if (mod->consts[i]) {
+			const_decl__delete(mod->consts[i]);
+		}
+	}
 	free(mod->exports);
 	free(mod->imports);
 	free(mod->functions);
 	free(mod->types);
 	free(mod->effects);
 	free(mod->interfaces);
+	free(mod->consts);
 	free(mod);
 }
 
@@ -191,6 +197,76 @@ struct function_decl *interface_decl__lookup_method(struct interface_decl *iface
 		}
 	}
 	return NULL;
+}
+
+void module__add_const(struct module *mod, struct const_decl *cd)
+{
+	mod->consts = realloc(mod->consts,
+	                      sizeof(struct const_decl *) * (mod->nr_consts + 1));
+	if (!mod->consts) {
+		error("out of memory");
+	}
+	mod->consts[mod->nr_consts++] = cd;
+}
+
+struct const_decl *module__lookup_const(struct module *mod, const char *name)
+{
+	for (int i = 0; i < mod->nr_consts; i++) {
+		if (strcmp(mod->consts[i]->name, name) == 0) {
+			return mod->consts[i];
+		}
+	}
+	return NULL;
+}
+
+void const_val__free(struct const_val *val)
+{
+	if (!val) {
+		return;
+	}
+	for (int i = 0; i < val->nr_fields; i++) {
+		const_val__free(&val->fields[i]);
+	}
+	free(val->fields);
+	val->fields = NULL;
+	val->nr_fields = 0;
+}
+
+struct const_val const_val__clone(const struct const_val *val)
+{
+	struct const_val copy = *val;
+	if (val->nr_fields > 0) {
+		copy.fields = malloc(sizeof(struct const_val) * (size_t)val->nr_fields);
+		if (!copy.fields) {
+			error("out of memory");
+		}
+		for (int i = 0; i < val->nr_fields; i++) {
+			copy.fields[i] = const_val__clone(&val->fields[i]);
+		}
+	} else {
+		copy.fields = NULL;
+	}
+	return copy;
+}
+
+struct const_decl *const_decl__new(void)
+{
+	struct const_decl *cd = malloc(sizeof(*cd));
+	if (!cd) {
+		error("out of memory");
+	}
+	memset(cd, 0, sizeof(*cd));
+	return cd;
+}
+
+void const_decl__delete(struct const_decl *cd)
+{
+	if (!cd) {
+		return;
+	}
+	expression__delete(cd->initializer);
+	const_val__free(&cd->val);
+	free(cd);
 }
 
 bool type_ref__equal(const struct type_ref *a, const struct type_ref *b)
