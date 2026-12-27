@@ -1247,6 +1247,24 @@ fn bump_ten(w: &!Wide, c: bool)
             smt_size = (smt_dir / "bump_ten.smt2").stat().st_size
             self.assertLess(smt_size, 65536)
 
+    def test_string_literal_typed_as_slice(self):
+        res = self._statuses("""
+fn check_str(arg: Slice<u8, Static>) -> r: bool
+  ensures r == true
+{
+  let empty: Slice<u8, Static> = ""
+  let hi: Slice<u8, Static> = "hello"
+  if slice_eq(arg, "-o") {
+    return hi.len() == 5 && empty.len() == 0
+  }
+  if arg.len() > 0 && arg.get(0) == '-' {
+    return hi.len() == 5
+  }
+  return hi.len() == 5
+}
+""")
+        self.assertEqual(res["check_str"], "proved")
+
 
 if __name__ == "__main__":
     unittest.main()
