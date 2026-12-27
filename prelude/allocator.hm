@@ -1,21 +1,35 @@
-// Fallible memory allocation interface.
-//
-// Allocator is a structural interface rather than an effect so that
-// heap-owning data structures (such as `Vec<T, A: Allocator>`) own and pair
-// each allocation with the exact allocator that created it, preventing
-// accidental cross-allocator frees.
-//
-// Its methods manipulate raw pointers (`RawPtr`) and therefore require
-// `Unsafe`: calling them directly requires `Unsafe`, while safe data
-// structures encapsulate `with Unsafe { ... }` internally.
+//! The low-level memory allocator interface.
+//!
+//! `Allocator` is the interface for allocating, reallocating, and freeing
+//! memory blocks. It works with the unsafe `RawPtr` type.
+//!
+//! Heap-owning data structures (such as `Vec<T, A>`) own their allocator and
+//! use it for every allocation, so each block is freed by the allocator that
+//! created it.
+//!
+//! Allocation can fail. `alloc` and `realloc` return `AllocResult.OutOfMemory`
+//! rather than aborting; callers must handle the failure.
 
+/// Outcome of an allocation.
 enum AllocResult {
+  /// The allocation succeeded; `ptr` is live.
   Ok { ptr: RawPtr },
+
+  /// The request could not be satisfied.
   OutOfMemory,
 }
 
+/// Memory allocation interface.
+///
+/// Sizes and alignments are byte counts.
 interface Allocator {
+  /// Allocate `size` bytes with `align`-byte alignment.
   fn alloc(&!self, size: usize, align: usize) uses Unsafe -> AllocResult
+
+  /// Resize a live allocation, preserving `min(old_size, new_size)` bytes.
+  /// On failure `ptr` remains valid and untouched.
   fn realloc(&!self, ptr: RawPtr, old_size: usize, new_size: usize, align: usize) uses Unsafe -> AllocResult
+
+  /// Release a live allocation. Always succeeds.
   fn free(&!self, ptr: RawPtr, size: usize, align: usize) uses Unsafe
 }
