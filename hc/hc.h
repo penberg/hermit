@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #define MAX_IDENT_LEN 64
 /*
@@ -32,6 +33,16 @@
 #define MAX_CONTRACTS 16
 
 _Noreturn void error(const char *fmt, ...);
+
+static inline void copy_str(char *dst, size_t size, const char *src)
+{
+	if (size == 0) {
+		return;
+	}
+	size_t len = strnlen(src, size - 1);
+	memcpy(dst, src, len);
+	dst[len] = '\0';
+}
 
 enum primitive_type {
 	TYPE_BOOL,

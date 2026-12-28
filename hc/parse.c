@@ -64,16 +64,6 @@ static void parse_error(struct parser *parser, struct token *token, const char *
 	error("%s:%d:%d: error: %s", parser->stream->path, line, column, msg);
 }
 
-static void copy_str(char *dst, size_t size, const char *src)
-{
-	if (size == 0) {
-		return;
-	}
-	size_t len = strnlen(src, size - 1);
-	memcpy(dst, src, len);
-	dst[len] = '\0';
-}
-
 static bool is_space(int ch)
 {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
