@@ -102,7 +102,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   var has_output = false
   var emit_llvm = false
   var explicit_runtime: Slice<u8, Static> = ""
-  var opt_flag: Slice<u8, Static> = "-Os"
+  var opt_flag: Slice<u8, Static> = "-Oz"
 
   var i = start_idx
   while i < argc {
