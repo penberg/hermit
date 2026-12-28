@@ -17,6 +17,7 @@ import compiler.ast
 
 export {
   emit_llvm_module,
+  emit_llvm_module_opt,
 }
 
 const TY_INVALID: u32 = 4294967295
@@ -366,6 +367,7 @@ struct Emitter : Linear {
   cur_subst_start: u32,
   cur_subst_len: u32,
   cur_ret_ty: u32,
+  size_level: u32,
   terminated: bool,
 
   fn new() -> Emitter {
@@ -397,6 +399,7 @@ struct Emitter : Linear {
       cur_subst_start: 0,
       cur_subst_len: 0,
       cur_ret_ty: TY_VOID,
+      size_level: 0,
       terminated: false,
     }
   }
@@ -4501,6 +4504,17 @@ fn append_buf(dst: Mut<ByteBuffer>, src: Ref<ByteBuffer>) {
   }
 }
 
+fn push_fn_header_end(size_level: u32, hdr: Mut<ByteBuffer>) {
+  hdr.push_slice(") nounwind")
+  if size_level >= 1 {
+    hdr.push_slice(" optsize")
+  }
+  if size_level >= 2 {
+    hdr.push_slice(" minsize")
+  }
+  hdr.push_slice(" {\nentry:\n")
+}
+
 fn emit_inst_fn(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
@@ -4539,7 +4553,8 @@ fn emit_inst_fn(
   hdr.push('(')
 
   if inst.is_synth_eq {
-    hdr.push_slice("ptr %self, ptr %p0) nounwind {\nentry:\n")
+    hdr.push_slice("ptr %self, ptr %p0")
+    push_fn_header_end(e.size_level, &!hdr)
     emit_synth_eq_body(e, ast, interner, inst.owner_ty)
   } else if (inst.fn_idx as usize) < ast.fn_count() {
     let f = ast.fn_decl(inst.fn_idx)
@@ -4618,7 +4633,7 @@ fn emit_inst_fn(
       }
       pi = pi + 1
     }
-    hdr.push_slice(") nounwind {\nentry:\n")
+    push_fn_header_end(e.size_level, &!hdr)
 
     if f.has_body {
       emit_block(e, ast, interner, diags, f.body)
@@ -4631,7 +4646,7 @@ fn emit_inst_fn(
       }
     }
   } else {
-    hdr.push_slice(") nounwind {\nentry:\n")
+    push_fn_header_end(e.size_level, &!hdr)
   }
 
   if !e.terminated {
@@ -4872,7 +4887,20 @@ fn emit_llvm_module(
   diags: Mut<DiagBag>,
   out: Mut<ByteBuffer>
 ) -> bool {
+  return emit_llvm_module_opt(ast, interner, diags, out, 0)
+}
+
+/// Emit textual LLVM IR with function size attributes (`size_level`: 0 none,
+/// 1 `optsize`, 2 `optsize minsize`).
+fn emit_llvm_module_opt(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  out: Mut<ByteBuffer>,
+  size_level: u32
+) -> bool {
   var e = Emitter.new()
+  e.size_level = size_level
   init_builtin_types(&!e, interner)
   index_decls(&!e, ast, interner)
 

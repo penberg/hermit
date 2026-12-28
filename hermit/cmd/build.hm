@@ -172,10 +172,17 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   var ir = ByteBuffer.new()
   var exit_code: i32 = 0
 
+  var size_level: u32 = 0
+  if slice_eq(opt_flag, "-Os") {
+    size_level = 1
+  } else if slice_eq(opt_flag, "-Oz") {
+    size_level = 2
+  }
+
   if !load_program(input_path, &!ast, &!interner, &!diags) {
     // The loader has already reported why, against the module at fault.
     exit_code = 1
-  } else if !emit_llvm_module(&ast, &!interner, &!diags, &!ir) {
+  } else if !emit_llvm_module_opt(&ast, &!interner, &!diags, &!ir, size_level) {
     print_diagnostics(input_path, "", &diags)
     exit_code = 1
   }
