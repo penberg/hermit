@@ -615,7 +615,10 @@ static void add_rename(struct lowering *l, const char *erased, const char *base)
 	struct rename *r = &l->renames[l->nr_renames];
 	snprintf(r->from, sizeof(r->from), "%s", erased);
 	/* `__g<n>` marks an instantiation, as `__l<n>` marks a local. */
-	snprintf(r->to, sizeof(r->to), "%s__g%d", base, l->nr_renames);
+	int n = snprintf(r->to, sizeof(r->to), "%s__g%d", base, l->nr_renames);
+	if (n < 0 || (size_t)n >= sizeof(r->to)) {
+		error("internal error: lowered name for '%s' is too long", base);
+	}
 	l->nr_renames++;
 }
 

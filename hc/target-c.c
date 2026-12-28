@@ -76,10 +76,8 @@ static void ctx__push(struct emit_ctx *ctx, const char *name, const char *c_name
 		error("too many local symbols");
 	}
 	struct symbol *sym = &ctx->locals[ctx->nr_locals];
-	strncpy(sym->name, name, MAX_IDENT_LEN - 1);
-	sym->name[MAX_IDENT_LEN - 1] = '\0';
-	strncpy(sym->c_name, c_name, MAX_C_NAME_LEN - 1);
-	sym->c_name[MAX_C_NAME_LEN - 1] = '\0';
+	copy_str(sym->name, sizeof(sym->name), name);
+	copy_str(sym->c_name, sizeof(sym->c_name), c_name);
 	sym->type = type;
 	sym->is_pointer = is_pointer;
 	sym->kind = kind;
@@ -1053,7 +1051,7 @@ static int call_operands(struct operand *ops, int first, struct expression *call
 
 static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE *out)
 {
-	struct operand ops[MAX_ARGS + 1];
+	struct operand ops[MAX_ARGS + 1] = {0};
 	int nr_ops;
 	int seq;
 	struct expression *callee = expr->call_expression.callee;
@@ -1457,7 +1455,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			if (callee->type == EXPR_IDENT && !ctx__lookup(ctx, callee->ident_expression.name)) {
 				f = module__lookup_function(ctx->mod, callee->ident_expression.name);
 			}
-			struct operand ops[MAX_ARGS];
+			struct operand ops[MAX_ARGS] = {0};
 			int nr_ops = call_operands(ops, 0, expr, f);
 			int seq = seq_open(ops, nr_ops, ctx, out);
 			emit_expression(callee, ctx, out);
@@ -1482,7 +1480,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		}
 		{
 			int n = expr->struct_literal_expression.nr_fields;
-			struct operand ops[MAX_FIELDS];
+			struct operand ops[MAX_FIELDS] = {0};
 			for (int i = 0; i < n; i++) {
 				ops[i] = (struct operand){
 					.expr = expr->struct_literal_expression.fields[i].value,
@@ -1517,7 +1515,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				break;
 			}
 			int nc = expr->enum_constructor_expression.nr_fields;
-			struct operand cops[MAX_FIELDS];
+			struct operand cops[MAX_FIELDS] = {0};
 			for (int i = 0; i < nc; i++) {
 				cops[i] = (struct operand){
 					.expr = expr->enum_constructor_expression.fields[i].value,
@@ -1549,7 +1547,7 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			error("unknown variant '%s' in enum '%s'", variant_name, enum_name);
 		}
 		int n = expr->enum_constructor_expression.nr_fields;
-		struct operand ops[MAX_FIELDS];
+		struct operand ops[MAX_FIELDS] = {0};
 		for (int i = 0; i < n; i++) {
 			ops[i] = (struct operand){
 				.expr = expr->enum_constructor_expression.fields[i].value,
