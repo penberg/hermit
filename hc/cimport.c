@@ -1073,8 +1073,8 @@ static bool map_c_type_depth(const char *qual, const char *desugared,
 		if (is_valid_hermit_c_name(tag)) {
 			memset(out, 0, sizeof(*out));
 			out->primitive = TYPE_STRUCT;
-			snprintf(out->struct_name, sizeof(out->struct_name), "C.%s", tag);
-			return true;
+			int n = snprintf(out->struct_name, sizeof(out->struct_name), "C.%s", tag);
+			return n > 0 && (size_t)n < sizeof(out->struct_name);
 		}
 		return false;
 	}
@@ -1740,8 +1740,8 @@ static bool get_cache_path(const struct c_header_import *headers, int nr_headers
 			return false;
 		}
 	}
-	snprintf(out, out_size, "%s/%016llx.cache", dir, (unsigned long long)h);
-	return true;
+	int n = snprintf(out, out_size, "%s/%016llx.cache", dir, (unsigned long long)h);
+	return n > 0 && (size_t)n < out_size;
 }
 
 struct dep_entry {
