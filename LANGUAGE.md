@@ -153,18 +153,65 @@ Restricting which code may destructure a `Linear` struct is governed by [Export 
 
 ### Type references
 
-A type annotation appears in a constant declaration, a parameter declaration, a return type, a struct field declaration, or a `let` or `var` declaration. A type reference denotes a primitive type, a C ABI type, a user-defined struct or enum type, or a type parameter:
+A type annotation appears in a constant declaration, a parameter declaration, a return type, a struct field declaration, or a `let` or `var` declaration. A type reference denotes a primitive type, a C ABI type, a fixed-size array type, a user-defined struct or enum type, or a type parameter:
 
 ```
 type-ref ::=
   primitive-type
   c-abi-type
+  array-type
   'Self'
   identifier
   identifier type-args
+
+array-type ::=
+  '[' type-ref ';' expression ']'
 ```
 
-The third alternative, `Self`, is permitted only inside a struct, enum, or interface declaration: inside a struct or enum it denotes the enclosing type (applied to its own type parameters if generic), and inside an interface it stands for the implementing type. `Self` is reserved and takes no type arguments. The fourth alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The fifth alternative names a generic struct or enum together with its [type arguments](#type-arguments).
+The third alternative, `array-type`, denotes a [fixed-size array](#fixed-size-arrays) `[T; N]` holding `N` contiguous elements of type `T` inline. The fourth alternative, `Self`, is permitted only inside a struct, enum, or interface declaration: inside a struct or enum it denotes the enclosing type (applied to its own type parameters if generic), and inside an interface it stands for the implementing type. `Self` is reserved and takes no type arguments. The fifth alternative, an identifier, names a struct or enum previously declared in the module that is not generic, or a [type parameter](#type-parameters) in scope. The sixth alternative names a generic struct or enum together with its [type arguments](#type-arguments).
+
+### Fixed-size arrays
+
+A fixed-size array type `[T; N]` stores `N` contiguous elements of type `T` inline (on the stack, inside a struct or enum, or in a module-level `const`), with C ABI layout identical to `T[N]` (`sizeof([T; N]) == N * sizeof(T)` and alignment equal to `T`'s alignment).
+
+- `N` must be a compile-time integer constant expression greater than zero (`N >= 1`), such as an integer literal, a module-level `const`, or constant arithmetic (`NDIRECT + 1`). Zero or negative lengths are compile errors.
+- `T` may be any complete value type (`Free` or `Linear`), including structs, enums, C ABI types, generic instantiations, type parameters, and nested arrays `[[T; M]; N]`. Opaque C types, effects, interfaces, and regions are not valid element types.
+- **Universe:** `[T; N]` belongs to `T`'s universe: it is `Free` if `T` is `Free` and `Linear` if `T` is `Linear`.
+- **Equality:** `[T; N]` implements `Eq` element-wise whenever `T` implements `Eq`, so `==`, `!=`, and `: Eq` derivation on structs containing arrays work automatically.
+- **Construction:** an array value is constructed with an element list `[e₀, e₁, ..., eₙ₋₁]` (with optional trailing comma; elements are evaluated and moved left-to-right) or a repeat literal `[val; N]` (which evaluates `val` once and copies it into all `N` elements, requiring `val`'s type to be `Free`). Both forms are allowed in `const` initializers.
+- **Indexing:** `arr[i]` indexes an array with `i: usize` and aborts at run time if `i >= N`. It is an lvalue: `arr[i] = v` mutates an element in place (for mutable roots and `T: Free`), `arr[i].field` reads or mutates a field of an element in place, and `arr[i]` may be borrowed in place (`&T`, `&!T`, method calls, and `with r = &arr[i]` / `with m = &!arr[i]`) even when `T` is `Linear`. Reading `arr[i]` by value when `T` is `Linear` is a compile error.
+- **Destructuring:** `match arr { [a, b, ...] => { ... } }` destructures an array by binding its elements in order (or `[..]` / `[a, ..]` for `Free` arrays), discharging the `Linear` obligation for arrays of `Linear` elements.
+- **Methods:**
+  - `arr.len(&self) -> usize` — returns the compile-time length `N`.
+  - `arr.get(&self, index: usize) -> T` — bounds-checked element copy (`T: Free`).
+  - `arr.set(&!self, index: usize, value: T)` — bounds-checked element write (`T: Free`).
+  - `arr.replace(&!self, index: usize, value: T) -> T` — bounds-checked swap returning the previous element (works for both `Free` and `Linear` `T`).
+  - `arr.as_slice<R: Region>(&self in R) -> Slice<T, R>` — returns an immutable region-checked view (`T: Free`).
+  - `arr.as_mut_slice<R: Region>(&!self in R) -> MutSlice<T, R>` — returns an exclusive mutable region-checked view (`T: Free`).
+  - `arr.as_ptr(&!self) -> Ptr<T>` and `arr.as_const_ptr(&self) -> ConstPtr<T>` — return typed pointers to the first element (requiring `import unsafe`).
+  - `arr.eq(&self, other: &Self) -> bool` — element-wise equality (available when `T: Eq`).
+
+```hermit
+const NDIRECT: usize = 12
+
+struct Dinode {
+  kind: u16,
+  size: u32,
+  addrs: [u32; NDIRECT + 1],
+}
+
+fn fill_and_sum() -> u32 {
+  var buf: [u32; 4] = [0; 4]
+  buf[0] = 10
+  buf.set(1, 20)
+  with m = &!buf {
+    var s = m.as_mut_slice()
+    s.set(2, 30)
+    MutSlice.release(s)
+  }
+  return buf[0] + buf[1] + buf[2] + buf[3]
+}
+```
 
 ### Primitive types
 
@@ -210,7 +257,7 @@ A module may import declarations from C headers with `import C "<header.h>"` (an
 - **Opaque C types:** incomplete C structs and unions (such as `typedef struct SDL_Window SDL_Window;`) are exposed as opaque `C.Name` types. They may appear only as the element type of `Ptr<C.Name>` or `ConstPtr<C.Name>`; using an opaque C type by value or calling `read`, `write`, `elem_size`, or `elem_align` on a pointer to one is a compile error.
 - **C structs and unions:** complete C structs and unions are `Free` types exposed as `C.Name`. Both support `C.Name.zeroed()` to produce a zero-initialized value. Complete C structs also support struct literals `C.Name { field: expr, ... }` (unlisted fields are zero-initialized). Constructing a C union with a struct literal or matching on a C union or opaque C type is a compile error, and accessing a field of a C union requires `import unsafe`.
 - **C constants and globals:** C `enum` enumerators and object-like `#define` integer, floating-point, and string constant macros are exposed as `C.NAME` (integer constants take their type from integer context). External C variables (such as `C.stderr`) are exposed as `C.name`.
-- **C typedef aliases:** non-record typedefs (such as `C.Uint32` or `C.SDL_Keycode`) resolve to their underlying Hermit or C ABI types (`uint32_t` -> `u32`, `size_t` -> `C.SizeT`, `const char *` -> `C.Str`, `void *` -> `RawPtr`, `const void *` -> `ConstRawPtr`, `T *` -> `Ptr<T>`, `const T *` -> `ConstPtr<T>`).
+- **C typedef aliases and arrays:** non-record typedefs (such as `C.Uint32` or `C.SDL_Keycode`) resolve to their underlying Hermit or C ABI types (`uint32_t` -> `u32`, `size_t` -> `C.SizeT`, `const char *` -> `C.Str`, `void *` -> `RawPtr`, `const void *` -> `ConstRawPtr`, `T *` -> `Ptr<T>`, `const T *` -> `ConstPtr<T>`). Fixed-size C arrays (`T[N]` and multi-dimensional `T[N][M]`) in struct/union fields, external globals, and typedefs map to `[T; N]` (and `[[T; M]; N]`), while incomplete arrays (`T[]`) and zero-length arrays (`T[0]`) are skipped. Mutating or mutably borrowing an imported external C global requires `import unsafe`.
 
 Pass `-I`, `-D`, `-L`, `-l`, `--pkg-config <pkg>`, and companion `.c`/`.o`/`.a` files to `hc` when compiling and linking against external C libraries. Use `hc --inspect-c "<header>"` (with optional `--filter <substr>`) to inspect the Hermit signatures extracted from a C header.
 
@@ -370,7 +417,7 @@ The initializer must be a compile-time constant expression whose type matches th
 - references to other visible module-level constants (in any declaration order, provided there is no cycle of references);
 - unary operators (`!`, `+`, `-`, `~`) and binary operators (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`) on primitive and C ABI values, evaluated under the same width, shift, and short-circuit rules as runtime expressions;
 - integer casts (`e as T`), with the same wrapping semantics as runtime casts;
-- struct literals, enum constructors (unit and record variants), and field access on constant structs.
+- struct literals, enum constructors (unit and record variants), array literals (`[e₀, ...]` and `[v; N]`), field access on constant structs, and constant indexing on constant arrays.
 
 Function calls, method calls (including `==` and `!=` on struct or enum types, which invoke `eq`), string literals, local bindings, and non-constant identifiers are not allowed in constant initializers. Division or modulo by zero, signed division or modulo overflow (`MIN / -1`), out-of-range untyped integer values, missing or duplicate struct/enum fields, and cyclic constant definitions are compile errors.
 
@@ -1208,6 +1255,7 @@ assign-stmt ::= lvalue '=' expression
 lvalue ::=
   identifier
   lvalue '.' identifier
+  lvalue '[' expression ']'
 ```
 
 The left-hand side is an _lvalue_: an identifier, or a chain of field accesses rooted at an identifier. The assignment is permitted only when the root identifier names a _mutable_ binding. The mutable bindings are:
@@ -1328,7 +1376,17 @@ match-arm ::=
 match-pattern ::=
   identifier
   identifier '{' pattern-body '}'
+  '[' array-pattern-body ']'
   '_'
+
+array-pattern-body ::=
+  '..'
+  ident-list ','?
+  ident-list ',' '..'
+
+ident-list ::=
+  identifier
+  ident-list ',' identifier
 
 pattern-body ::=
   '..'
@@ -1542,11 +1600,13 @@ postfix-expr ::=
   primary-expr
   postfix-expr '(' argument-list? ')'
   postfix-expr '.' identifier
+  postfix-expr '[' expression ']'
 
 primary-expr ::=
   identifier
   enum-constructor
   struct-literal
+  array-literal
   string-literal
   bool-literal
   integer-literal
@@ -2061,9 +2121,13 @@ bound ::=
 type-ref ::=
   primitive-type
   c-abi-type
+  array-type
   'Self'
   identifier
   identifier type-args
+
+array-type ::=
+  '[' type-ref ';' expression ']'
 
 type-args ::=
   '<' type-arg-list '>'
@@ -2128,6 +2192,7 @@ assign-stmt ::=
 lvalue ::=
   identifier
   lvalue '.' identifier
+  lvalue '[' expression ']'
 
 if-stmt ::=
   'if' expression block
@@ -2152,7 +2217,17 @@ match-arm ::=
 match-pattern ::=
   identifier
   identifier '{' pattern-body '}'
+  '[' array-pattern-body ']'
   '_'
+
+array-pattern-body ::=
+  '..'
+  ident-list ','?
+  ident-list ',' '..'
+
+ident-list ::=
+  identifier
+  ident-list ',' identifier
 
 pattern-body ::=
   '..'
@@ -2261,6 +2336,7 @@ postfix-expr ::=
   primary-expr
   postfix-expr '(' argument-list? ')'
   postfix-expr '.' identifier
+  postfix-expr '[' expression ']'
 
 argument-list ::=
   expression
@@ -2270,11 +2346,16 @@ primary-expr ::=
   identifier
   enum-constructor
   struct-literal
+  array-literal
   string-literal
   bool-literal
   integer-literal
   byte-literal
   '(' expression ')'
+
+array-literal ::=
+  '[' expression ';' expression ']'
+  '[' argument-list ','? ']'
 
 enum-constructor ::=
   identifier '.' identifier
