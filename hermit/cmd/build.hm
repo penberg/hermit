@@ -49,7 +49,8 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   ir: Slice<u8, R1>,
   runtime_path: Slice<u8, R2>,
   output_path: Slice<u8, R3>,
-  opt_flag: Slice<u8, R4>
+  opt_flag: Slice<u8, R4>,
+  strip_syms: bool
 ) uses Process -> i32 {
   // All arguments here have static or caller-scoped regions; copy into one
   // contiguous ByteBuffer so every arg slice shares one uniform region.
@@ -75,6 +76,9 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   if !slice_eq(opt_flag, "-O0") {
     push_arg(&!arg_bytes, &!ranges, "-Xclang")
     push_arg(&!arg_bytes, &!ranges, "-fmerge-functions")
+  }
+  if strip_syms {
+    push_arg(&!arg_bytes, &!ranges, "-Wl,-s")
   }
   push_arg(&!arg_bytes, &!ranges, "-o")
   push_arg(&!arg_bytes, &!ranges, output_path)
@@ -103,13 +107,14 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   return status
 }
 
-/// Implement `hermit build <input.hm> [-o <out>] [--emit-llvm] [--runtime <path>] [-O0|-O1|-O2|-O3|-Os|-Oz]`.
+/// Implement `hermit build <input.hm> [-o <out>] [--emit-llvm] [--runtime <path>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]`.
 fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   let argc = Process.arg_count()
   var input_path: Slice<u8, Static> = ""
   var output_path: Slice<u8, Static> = "a.out"
   var has_output = false
   var emit_llvm = false
+  var strip_syms = true
   var explicit_runtime: Slice<u8, Static> = ""
   var opt_flag: Slice<u8, Static> = "-Oz"
 
@@ -140,6 +145,11 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 2
       continue
     }
+    if slice_eq(arg, "--no-strip") {
+      strip_syms = false
+      i = i + 1
+      continue
+    }
     if slice_eq(arg, "-O0") || slice_eq(arg, "-O1") || slice_eq(arg, "-O2") || slice_eq(arg, "-O3") || slice_eq(arg, "-Os") || slice_eq(arg, "-Oz") {
       opt_flag = arg
       i = i + 1
@@ -156,7 +166,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   }
 
   if input_path.is_empty() {
-    print("usage: hermit build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [-O0|-O1|-O2|-O3|-Os|-Oz]\n")
+    print("usage: hermit build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]\n")
     return 2
   }
 
@@ -200,7 +210,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
         resolve_runtime_path(explicit_runtime, &!runtime_buf)
         var clang_status: i32 = 1
         with rt = &runtime_buf {
-          clang_status = invoke_clang(ir_slice, rt.as_slice(), output_path, opt_flag)
+          clang_status = invoke_clang(ir_slice, rt.as_slice(), output_path, opt_flag, strip_syms)
         }
         ByteBuffer.free(runtime_buf)
         if clang_status == 127 {
