@@ -1757,6 +1757,79 @@ fn emit_shift(e: &!Emitter, op: BinaryOp, lv: Val, rv_in: Val) -> Val {
   return val_reg(lv.ty, res)
 }
 
+// Signed `/` and `%` with a nonzero divisor. `sdiv` and `srem` are undefined
+// for `MIN / -1`, so a divisor of -1 is replaced by 1 and the result is
+// selected instead: `x / -1` is `0 - x`, which wraps to `MIN` for `MIN`, and
+// `x % -1` is 0.
+fn emit_signed_div(e: &!Emitter, is_div: bool, lval: Val, rval: Val) -> Val {
+  let ty = lval.ty
+  let is_m1 = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(is_m1 as u64)
+  e.body.push_slice(" = icmp eq ")
+  emit_ty_body(e, ty)
+  e.body.push(' ')
+  emit_val_body(e, rval)
+  e.body.push_slice(", -1\n")
+
+  let safe = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(safe as u64)
+  e.body.push_slice(" = select i1 %v")
+  e.body.push_u64(is_m1 as u64)
+  e.body.push_slice(", ")
+  emit_ty_body(e, ty)
+  e.body.push_slice(" 1, ")
+  emit_ty_body(e, ty)
+  e.body.push(' ')
+  emit_val_body(e, rval)
+  e.body.push('\n')
+
+  let raw = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(raw as u64)
+  if is_div {
+    e.body.push_slice(" = sdiv ")
+  } else {
+    e.body.push_slice(" = srem ")
+  }
+  emit_ty_body(e, ty)
+  e.body.push(' ')
+  emit_val_body(e, lval)
+  e.body.push_slice(", %v")
+  e.body.push_u64(safe as u64)
+  e.body.push('\n')
+
+  var m1_res = val_const(ty, 0)
+  if is_div {
+    let neg = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(neg as u64)
+    e.body.push_slice(" = sub ")
+    emit_ty_body(e, ty)
+    e.body.push_slice(" 0, ")
+    emit_val_body(e, lval)
+    e.body.push('\n')
+    m1_res = val_reg(ty, neg)
+  }
+
+  let res = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(res as u64)
+  e.body.push_slice(" = select i1 %v")
+  e.body.push_u64(is_m1 as u64)
+  e.body.push_slice(", ")
+  emit_ty_body(e, ty)
+  e.body.push(' ')
+  emit_val_body(e, m1_res)
+  e.body.push_slice(", ")
+  emit_ty_body(e, ty)
+  e.body.push_slice(" %v")
+  e.body.push_u64(raw as u64)
+  e.body.push('\n')
+  return val_reg(ty, res)
+}
+
 fn emit_binary(
   e: &!Emitter,
   ast: &Ast,
@@ -1831,6 +1904,9 @@ fn emit_binary(
     e.body.push_slice("  call void @hermit_div_zero()\n  unreachable\n")
     e.terminated = true
     emit_label(e, ok_bb)
+    if !info.is_unsigned {
+      return emit_signed_div(e, op == BinaryOp.Div, lval, rval)
+    }
   }
 
   let r = e.fresh_reg()
