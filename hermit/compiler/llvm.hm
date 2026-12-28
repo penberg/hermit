@@ -2418,7 +2418,9 @@ fn infer_and_call_type_method(
         pre_ptrs.push(true)
       } else {
         let av = emit_expr(e, ast, interner, diags, arg_eid, arg_exp)
-        unify_type_ref(e, ast, interner, p.ty, av.ty, pnames, ptys, 0)
+        if !expr_is_untyped(ast, arg_eid, 0) {
+          unify_type_ref(e, ast, interner, p.ty, av.ty, pnames, ptys, 0)
+        }
         pre_vals.push(av)
         pre_ptrs.push(false)
       }
@@ -2568,7 +2570,9 @@ fn emit_free_fn_call(
         pre_ptrs.push(true)
       } else {
         let av = emit_expr(e, ast, interner, diags, arg_eid, arg_exp)
-        unify_type_ref(e, ast, interner, p.ty, av.ty, pnames, ptys, 0)
+        if !expr_is_untyped(ast, arg_eid, 0) {
+          unify_type_ref(e, ast, interner, p.ty, av.ty, pnames, ptys, 0)
+        }
         pre_vals.push(av)
         pre_ptrs.push(false)
       }
@@ -2791,6 +2795,127 @@ fn emit_call(
   return val_undef(TY_VOID)
 }
 
+// True when `id` is built only from integer and byte literals and operators,
+// so it has no type of its own and takes its type from context.
+fn expr_is_untyped(ast: &Ast, id: ExprId, depth: u32) -> bool {
+  if depth > 64 || !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return false
+  }
+  let expr = ast.expr(id)
+  match expr.kind {
+    IntLit { .. } => { return true }
+    ByteLit { .. } => { return true }
+    Unary { op, operand } => {
+      if op == UnaryOp.Not {
+        return false
+      }
+      return expr_is_untyped(ast, operand, depth + 1)
+    }
+    Binary { op, left, right } => {
+      match op {
+        Or => { return false }
+        And => { return false }
+        Eq => { return false }
+        Ne => { return false }
+        Lt => { return false }
+        Le => { return false }
+        Gt => { return false }
+        Ge => { return false }
+        _ => {}
+      }
+      return expr_is_untyped(ast, left, depth + 1) && expr_is_untyped(ast, right, depth + 1)
+    }
+    _ => { return false }
+  }
+  return false
+}
+
+// Collect the non-region type parameters of a struct or enum declaration.
+fn collect_type_params(
+  ast: &Ast,
+  interner: &Interner,
+  tparams: Range,
+  pnames: &!Vec<SymId, SystemAllocator>,
+  ptys: &!Vec<u32, SystemAllocator>
+) {
+  var ti: u32 = 0
+  while ti < tparams.len()
+    invariant ti <= tparams.len()
+  {
+    if (tparams.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, ti)
+      if !tp_is_region(ast, interner, tp) {
+        pnames.push(tp.name)
+        ptys.push(TY_INVALID)
+      }
+    }
+    ti = ti + 1
+  }
+}
+
+fn lookup_field_decl_ty(ast: &Ast, decl_fields: Range, name: SymId) -> TypeRefId {
+  var i: u32 = 0
+  while i < decl_fields.len()
+    invariant i <= decl_fields.len()
+  {
+    if (decl_fields.start() as usize) + (i as usize) < ast_field_count(ast) {
+      let fd = ast_field(ast, decl_fields, i)
+      if fd.name == name {
+        return fd.ty
+      }
+    }
+    i = i + 1
+  }
+  return TypeRefId.invalid()
+}
+
+// Infer the type arguments of a generic struct literal or enum constructor
+// from its field initializers, as for the arguments of a generic call. The
+// initializers are evaluated once, in source order, and their values are
+// appended to `vals` (one per initializer). A type parameter that nothing
+// determines is `i32`. Returns the instantiated type.
+fn infer_literal_type(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  base_name: SymId,
+  pnames: &Vec<SymId, SystemAllocator>,
+  ptys: &!Vec<u32, SystemAllocator>,
+  decl_fields: Range,
+  inits: Range,
+  vals: &!Vec<Val, SystemAllocator>
+) -> u32 {
+  var i: u32 = 0
+  while i < inits.len()
+    invariant i <= inits.len()
+  {
+    var v = val_undef(TY_VOID)
+    if (inits.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+      let fi = ast_field_init(ast, inits, i)
+      let ftid = lookup_field_decl_ty(ast, decl_fields, fi.name)
+      let exp = resolve_partial_param_ty(e, ast, interner, ftid, pnames, ptys)
+      v = emit_expr(e, ast, interner, diags, fi.value, exp)
+      // An integer literal has no type of its own and determines nothing.
+      if !v.is_undef && !expr_is_untyped(ast, fi.value, 0) {
+        unify_type_ref(e, ast, interner, ftid, v.ty, pnames, ptys, 0)
+      }
+    }
+    vals.push(v)
+    i = i + 1
+  }
+  var pi: usize = 0
+  while pi < ptys.len()
+    invariant pi <= ptys.len()
+  {
+    if ptys.get(pi) == TY_INVALID {
+      ptys.set(pi, TY_I32)
+    }
+    pi = pi + 1
+  }
+  return instantiate_named_type(e, ast, interner, base_name, ptys, 0)
+}
+
 fn emit_struct_lit(
   e: &!Emitter,
   ast: &Ast,
@@ -2829,14 +2954,54 @@ fn emit_struct_lit(
       }
     }
   }
+  var vals: Vec<Val, SystemAllocator> = Vec.new(SystemAllocator.new())
   if sty == TY_INVALID {
-    let empty_args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
-    sty = instantiate_named_type(e, ast, interner, type_name, empty_args, 0)
-    Vec.free(empty_args)
+    var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var decl_fields = Range.empty()
+    let td_idx = lookup_type_decl(e, type_name)
+    if td_idx >= 0 {
+      let didx = e.type_decls.get(td_idx as usize).decl_idx
+      if (didx as usize) < ast.decl_count() {
+        let d = ast.decl_at(didx as usize)
+        match d.kind {
+          Struct { type_params, fields, .. } => {
+            collect_type_params(ast, interner, type_params, pnames, ptys)
+            decl_fields = fields
+          }
+          _ => {}
+        }
+      }
+    }
+    if pnames.is_empty() {
+      sty = instantiate_named_type(e, ast, interner, type_name, ptys, 0)
+    } else {
+      sty = infer_literal_type(e, ast, interner, diags, type_name, pnames, ptys, decl_fields, fields, vals)
+    }
+    Vec.free(pnames)
+    Vec.free(ptys)
+  }
+  let info = e.ty_info(sty)
+  if vals.is_empty() {
+    var vi: u32 = 0
+    while vi < fields.len()
+      invariant vi <= fields.len()
+    {
+      var v = val_undef(TY_VOID)
+      if (fields.start() as usize) + (vi as usize) < ast_field_init_count(ast) {
+        let fi = ast_field_init(ast, fields, vi)
+        let fidx = lookup_struct_field(e, sty, fi.name)
+        let pool_idx = (info.fields_start as usize) + (fidx as usize)
+        if fidx >= 0 && pool_idx < e.ty_fields.len() {
+          v = emit_expr(e, ast, interner, diags, fi.value, e.ty_fields.get(pool_idx).ty)
+        }
+      }
+      vals.push(v)
+      vi = vi + 1
+    }
   }
 
   let slot = emit_alloca_slot(e, sty)
-  let info = e.ty_info(sty)
   // Zero-init first (handles empty struct `{ i8 }` cleanly too).
   e.body.push_slice("  store ")
   emit_ty_body(e, sty)
@@ -2855,7 +3020,10 @@ fn emit_struct_lit(
         let pool_idx = (info.fields_start as usize) + (fidx as usize)
         if pool_idx < e.ty_fields.len() {
           let fty = e.ty_fields.get(pool_idx).ty
-          let raw_fv = emit_expr(e, ast, interner, diags, fi.value, fty)
+          var raw_fv = val_undef(TY_VOID)
+          if (i as usize) < vals.len() {
+            raw_fv = vals.get(i as usize)
+          }
           let fv = emit_coerce(e, raw_fv, fty)
           let gep = e.fresh_reg()
           e.body.push_slice("  %v")
@@ -2882,6 +3050,7 @@ fn emit_struct_lit(
   e.body.push_slice(", ptr %slot.")
   e.body.push_u64(slot as u64)
   e.body.push('\n')
+  Vec.free(vals)
   return val_reg(sty, r)
 }
 
@@ -2910,18 +3079,53 @@ fn emit_enum_ctor(
       }
     }
   }
+  var vals: Vec<Val, SystemAllocator> = Vec.new(SystemAllocator.new())
   if ety == TY_INVALID {
-    let empty_args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
-    ety = instantiate_named_type(e, ast, interner, enum_name, empty_args, 0)
-    Vec.free(empty_args)
+    var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var decl_fields = Range.empty()
+    let td_idx = lookup_type_decl(e, enum_name)
+    if td_idx >= 0 {
+      let didx = e.type_decls.get(td_idx as usize).decl_idx
+      if (didx as usize) < ast.decl_count() {
+        let d = ast.decl_at(didx as usize)
+        match d.kind {
+          Enum { type_params, variants, .. } => {
+            collect_type_params(ast, interner, type_params, pnames, ptys)
+            var dvi: u32 = 0
+            while dvi < variants.len()
+            {
+              if (variants.start() as usize) + (dvi as usize) < ast_variant_count(ast) {
+                let vd = ast_variant(ast, variants, dvi)
+                if vd.name == variant {
+                  decl_fields = vd.fields
+                }
+              }
+              dvi = dvi + 1
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    if pnames.is_empty() {
+      ety = instantiate_named_type(e, ast, interner, enum_name, ptys, 0)
+    } else {
+      ety = infer_literal_type(e, ast, interner, diags, enum_name, pnames, ptys, decl_fields, fields, vals)
+    }
+    Vec.free(pnames)
+    Vec.free(ptys)
   }
+  let pre_evaluated = !vals.is_empty()
 
   let vidx = lookup_enum_variant(e, ety, variant)
   if vidx < 0 {
+    Vec.free(vals)
     return val_undef(ety)
   }
   let info = e.ty_info(ety)
   if info.kind == TyKind.EnumTag {
+    Vec.free(vals)
     return val_const(ety, vidx as u64)
   }
 
@@ -2964,7 +3168,12 @@ fn emit_enum_ctor(
             let f_pool = (tv.fields_start as usize) + (fk as usize)
             if f_pool < e.ty_fields.len() && e.ty_fields.get(f_pool).name == fi.name {
               let fty = e.ty_fields.get(f_pool).ty
-              let raw_fv = emit_expr(e, ast, interner, diags, fi.value, fty)
+              var raw_fv = val_undef(TY_VOID)
+              if !pre_evaluated {
+                raw_fv = emit_expr(e, ast, interner, diags, fi.value, fty)
+              } else if (i as usize) < vals.len() {
+                raw_fv = vals.get(i as usize)
+              }
               let fv = emit_coerce(e, raw_fv, fty)
               let fgep = e.fresh_reg()
               e.body.push_slice("  %v")
@@ -2997,6 +3206,7 @@ fn emit_enum_ctor(
   e.body.push_slice(", ptr %slot.")
   e.body.push_u64(slot as u64)
   e.body.push('\n')
+  Vec.free(vals)
   return val_reg(ety, r)
 }
 
