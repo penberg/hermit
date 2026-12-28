@@ -17,8 +17,148 @@ import compiler.ast
 import compiler.parser
 
 export {
+  ModuleInfo,
+  ModuleTable,
+  ModuleTable.new,
+  ModuleTable.len,
+  ModuleTable.get,
+  ModuleTable.import_count,
+  ModuleTable.import_at,
+  ModuleTable.source_slice,
+  ModuleTable.add_single,
+  ModuleTable.error_module,
+  ModuleTable.set_error_module,
+  ModuleTable.free,
+  print_module_diags,
   resolve_runtime_path,
   load_program,
+}
+
+const MOD_INVALID: u32 = 4294967295
+
+/// Metadata for one loaded source module inside a shared `Ast`.
+struct ModuleInfo : Free + Eq {
+  path: SymId,
+  src_start: u32,
+  src_len: u32,
+  decl_start: u32,
+  decl_end: u32,
+  imports_start: u32,
+  imports_len: u32,
+  is_prelude: bool,
+  is_unsafe_prelude: bool,
+  is_entry: bool,
+  import_unsafe: bool,
+  import_c: bool,
+}
+
+/// Owns the per-module metadata, direct import edges, and retained source text
+/// for every module parsed into an `Ast`.
+struct ModuleTable : Linear {
+  modules: Vec<ModuleInfo, SystemAllocator>,
+  imports: Vec<u32, SystemAllocator>,
+  sources: Vec<u8, SystemAllocator>,
+  err_mod: u32,
+
+  fn new() -> ModuleTable {
+    return ModuleTable {
+      modules: Vec.new(SystemAllocator.new()),
+      imports: Vec.new(SystemAllocator.new()),
+      sources: Vec.new(SystemAllocator.new()),
+      err_mod: MOD_INVALID,
+    }
+  }
+
+  fn len(&self) -> n: usize
+    ensures n == self.modules.len()
+  {
+    return self.modules.len()
+  }
+
+  fn get(&self, idx: usize) -> ModuleInfo
+    requires idx < self.modules.len()
+  {
+    return self.modules.get(idx)
+  }
+
+  fn import_count(&self) -> n: usize
+    ensures n == self.imports.len()
+  {
+    return self.imports.len()
+  }
+
+  fn import_at(&self, idx: usize) -> u32
+    requires idx < self.imports.len()
+  {
+    return self.imports.get(idx)
+  }
+
+  fn source_slice<R: Region>(&self in R, idx: usize) -> Slice<u8, R> {
+    if idx >= self.modules.len() {
+      let empty = self.sources.as_slice()
+      return empty.slice(0, 0)
+    }
+    let m = self.modules.get(idx)
+    let all = self.sources.as_slice()
+    let start = m.src_start as usize
+    let len = m.src_len as usize
+    if start <= all.len() && len <= all.len() - start {
+      return all.slice(start, start + len)
+    }
+    return all.slice(0, 0)
+  }
+
+  fn add_single<R: Region>(
+    &!self,
+    path: SymId,
+    src: Slice<u8, R>,
+    decl_start: u32,
+    decl_end: u32
+  ) -> u32 {
+    let src_start = self.sources.len() as u32
+    var i: usize = 0
+    while i < src.len()
+      invariant i <= src.len()
+    {
+      self.sources.push(src.get(i))
+      i = i + 1
+    }
+    let src_len = (self.sources.len() - (src_start as usize)) as u32
+    let idx = self.modules.len() as u32
+    self.modules.push(ModuleInfo {
+      path: path,
+      src_start: src_start,
+      src_len: src_len,
+      decl_start: decl_start,
+      decl_end: decl_end,
+      imports_start: 0,
+      imports_len: 0,
+      is_prelude: false,
+      is_unsafe_prelude: false,
+      is_entry: true,
+      import_unsafe: false,
+      import_c: false,
+    })
+    return idx
+  }
+
+  fn error_module(&self) -> u32 {
+    return self.err_mod
+  }
+
+  fn set_error_module(&!self, mod_idx: u32) {
+    self.err_mod = mod_idx
+  }
+
+  fn free(t: ModuleTable) {
+    match t {
+      ModuleTable { modules, imports, sources, .. } => {
+        Vec.free(modules)
+        Vec.free(imports)
+        Vec.free(sources)
+      }
+    }
+  }
 }
 
 fn buf_exists(buf: &ByteBuffer) uses Fs -> bool {
@@ -281,12 +421,28 @@ fn dir_of_path<R: Region>(path: Slice<u8, R>, out: &!ByteBuffer) {
   out.push_slice(".")
 }
 
-fn sym_list_contains(list: &Vec<SymId, SystemAllocator>, sym: SymId) -> bool {
+fn find_loaded_module(table: &ModuleTable, path_sym: SymId) -> i32 {
+  var i: usize = 0
+  while i < table.modules.len()
+    invariant i <= table.modules.len()
+  {
+    if table.modules.get(i).path == path_sym {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn u32_list_contains(list: &Vec<u32, SystemAllocator>, v: u32) -> bool {
   var i: usize = 0
   while i < list.len()
     invariant i <= list.len()
   {
-    if list.get(i) == sym {
+    if list.get(i) == v {
       return true
     }
     i = i + 1
@@ -307,26 +463,64 @@ fn print_file_diags<R1: Region, R2: Region>(
   ByteBuffer.free(buf)
 }
 
+/// Format and print `diags` using module `mod_idx`'s recorded path and source.
+fn print_module_diags(
+  table: &ModuleTable,
+  interner: &Interner,
+  mod_idx: u32,
+  diags: &DiagBag
+) {
+  let idx = mod_idx as usize
+  if idx >= table.len() {
+    print_file_diags("<unknown>", "", diags)
+    return
+  }
+  let m = table.get(idx)
+  var buf = ByteBuffer.new()
+  with t = &table {
+    let src = t.source_slice(idx)
+    if m.path.is_valid() && (m.path.index() as usize) < interner.len() {
+      with it = &interner {
+        diags.format_all(it.get(m.path), src, buf)
+      }
+    } else {
+      diags.format_all("<unknown>", src, buf)
+    }
+  }
+  with r = &buf {
+    print(r.as_slice())
+  }
+  ByteBuffer.free(buf)
+}
+
 fn load_module_file<R1: Region, R2: Region, R3: Region>(
   file_path: Slice<u8, R1>,
   entry_dir: Slice<u8, R2>,
   std_dir: Slice<u8, R3>,
-  loaded: &!Vec<SymId, SystemAllocator>,
+  is_prelude: bool,
+  is_unsafe_prelude: bool,
+  is_entry: bool,
+  loading: &!Vec<u32, SystemAllocator>,
+  table: &!ModuleTable,
   ast: &!Ast,
   interner: &!Interner,
   diags: &!DiagBag,
   depth: u32
-) uses Fs -> bool {
+) uses Fs -> i32 {
   if depth > 64 {
     print("hermit build: import nesting too deep\n")
-    return false
+    return -1
   }
   let path_sym = interner.intern(file_path)
-  if sym_list_contains(loaded, path_sym) {
-    return true
-  }
-  if !loaded.push(path_sym) {
-    return false
+  let existing = find_loaded_module(table, path_sym)
+  if existing >= 0 {
+    if u32_list_contains(loading, existing as u32) {
+      print("hermit build: circular import detected: ")
+      print(file_path)
+      print("\n")
+      return -1
+    }
+    return existing
   }
 
   var src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
@@ -335,8 +529,18 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
     print(file_path)
     print("\n")
     Vec.free(src)
-    return false
+    return -1
   }
+
+  let src_start = table.sources.len() as u32
+  var si: usize = 0
+  while si < src.len()
+    invariant si <= src.len()
+  {
+    table.sources.push(src.get(si))
+    si = si + 1
+  }
+  let src_len = src.len() as u32
 
   let decl_start = ast.decl_count()
   var ok = false
@@ -349,16 +553,43 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
   }
   Vec.free(src)
   if !ok {
-    return false
+    return -1
   }
 
   let decl_end = ast.decl_count()
+  let mod_idx = table.modules.len()
+  let info = ModuleInfo {
+    path: path_sym,
+    src_start: src_start,
+    src_len: src_len,
+    decl_start: decl_start as u32,
+    decl_end: decl_end as u32,
+    imports_start: 0,
+    imports_len: 0,
+    is_prelude: is_prelude,
+    is_unsafe_prelude: is_unsafe_prelude,
+    is_entry: is_entry,
+    import_unsafe: false,
+    import_c: false,
+  }
+  if !table.modules.push(info) {
+    return -1
+  }
+  loading.push(mod_idx as u32)
+
+  var child_imports: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var has_unsafe = false
+  var has_c = false
   var d = decl_start
   while d < decl_end && d < ast.decl_count() {
     let decl = ast.decl_at(d)
     match decl.kind {
       Import { path, is_unsafe, is_c, .. } => {
-        if !is_unsafe && !is_c && path.len() > 0 && (path.start() as usize) < ast_sym_id_count(ast) {
+        if is_unsafe {
+          has_unsafe = true
+        } else if is_c {
+          has_c = true
+        } else if path.len() > 0 && (path.start() as usize) < ast_sym_id_count(ast) {
           let seg_count = path.len()
           var mod_path = ByteBuffer.new()
           let first_sym = ast_sym_id(ast, path, 0)
@@ -390,15 +621,21 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
             seg_i = seg_i + 1
           }
           mod_path.push_slice(".hm")
-          var child_ok = false
+          var child_idx: i32 = -1
           with mp = &mod_path {
-            child_ok = load_module_file(
-              mp.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, depth + 1
+            child_idx = load_module_file(
+              mp.as_slice(), entry_dir, std_dir, false, false, false,
+              loading, table, ast, interner, diags, depth + 1
             )
           }
           ByteBuffer.free(mod_path)
-          if !child_ok {
-            return false
+          if child_idx < 0 {
+            if loading.len() > 0 { loading.pop() }
+            Vec.free(child_imports)
+            return -1
+          }
+          if !u32_list_contains(child_imports, child_idx as u32) {
+            child_imports.push(child_idx as u32)
           }
         }
       }
@@ -406,15 +643,45 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
     }
     d = d + 1
   }
-  return true
+
+  if loading.len() > 0 {
+    loading.pop()
+  }
+
+  let imp_start = table.imports.len() as u32
+  var ci: usize = 0
+  while ci < child_imports.len()
+    invariant ci <= child_imports.len()
+  {
+    table.imports.push(child_imports.get(ci))
+    ci = ci + 1
+  }
+  let imp_len = child_imports.len() as u32
+  Vec.free(child_imports)
+
+  if mod_idx < table.modules.len() {
+    var upd = table.modules.get(mod_idx)
+    upd.imports_start = imp_start
+    upd.imports_len = imp_len
+    upd.import_unsafe = has_unsafe
+    upd.import_c = has_c
+    table.modules.set(mod_idx, upd)
+  }
+
+  if mod_idx <= 2147483647 {
+    return mod_idx as i32
+  }
+  return -1
 }
 
 fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   prelude_dir: Slice<u8, R1>,
   filename: Slice<u8, Static>,
+  is_unsafe_prelude: bool,
   entry_dir: Slice<u8, R2>,
   std_dir: Slice<u8, R3>,
-  loaded: &!Vec<SymId, SystemAllocator>,
+  loading: &!Vec<u32, SystemAllocator>,
+  table: &!ModuleTable,
   ast: &!Ast,
   interner: &!Interner,
   diags: &!DiagBag
@@ -425,13 +692,16 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   p.push_slice(filename)
   var ok = false
   with pr = &p {
-    ok = load_module_file(pr.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, 0)
+    ok = load_module_file(
+      pr.as_slice(), entry_dir, std_dir, !is_unsafe_prelude, is_unsafe_prelude, false,
+      loading, table, ast, interner, diags, 0
+    ) >= 0
   }
   ByteBuffer.free(p)
   return ok
 }
 
-/// Load prelude, `entry_path`, and all transitive imports into `ast`.
+/// Load prelude, `entry_path`, and all transitive imports into `ast` and `table`.
 ///
 /// On failure, returns `false` after printing the reason: the diagnostics of
 /// the module that failed to parse, with that module's path and source, or
@@ -439,6 +709,7 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
 /// `diags` again, since its spans are offsets into that module's source.
 fn load_program<R: Region>(
   entry_path: Slice<u8, R>,
+  table: &!ModuleTable,
   ast: &!Ast,
   interner: &!Interner,
   diags: &!DiagBag
@@ -454,20 +725,24 @@ fn load_program<R: Region>(
   )
   dir_of_path(entry_path, entry_dir)
 
-  var loaded: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var loading: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
   var ok = true
   with pr = &prelude_dir, sr = &std_dir, er = &entry_dir {
     let ps = pr.as_slice()
     let ss = sr.as_slice()
     let es = er.as_slice()
-    if ok { ok = load_prelude_file(ps, "unsafe.hm", es, ss, loaded, ast, interner, diags) }
-    if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, loaded, ast, interner, diags) }
-    if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, loaded, ast, interner, diags) }
-    if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, loaded, ast, interner, diags) }
-    if ok { ok = load_module_file(entry_path, es, ss, loaded, ast, interner, diags, 0) }
+    if ok { ok = load_prelude_file(ps, "unsafe.hm", true, es, ss, loading, table, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "allocator.hm", false, es, ss, loading, table, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "eq.hm", false, es, ss, loading, table, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "slice.hm", false, es, ss, loading, table, ast, interner, diags) }
+    if ok {
+      ok = load_module_file(
+        entry_path, es, ss, false, false, true, loading, table, ast, interner, diags, 0
+      ) >= 0
+    }
   }
 
-  Vec.free(loaded)
+  Vec.free(loading)
   ByteBuffer.free(entry_dir)
   ByteBuffer.free(std_dir)
   ByteBuffer.free(prelude_dir)

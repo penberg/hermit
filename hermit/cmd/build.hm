@@ -167,12 +167,13 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   }
 
   var ast = Ast.new()
+  var modules = ModuleTable.new()
   var interner = Interner.new()
   var diags = DiagBag.new()
   var ir = ByteBuffer.new()
   var exit_code: i32 = 0
 
-  if !load_program(input_path, ast, interner, diags) {
+  if !load_program(input_path, modules, ast, interner, diags) {
     // The loader has already reported why, against the module at fault.
     exit_code = 1
   } else if !emit_llvm_module(ast, interner, diags, ir) {
@@ -217,6 +218,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   ByteBuffer.free(ir)
   DiagBag.free(diags)
   Interner.free(interner)
+  ModuleTable.free(modules)
   Ast.free(ast)
   return exit_code
 }
