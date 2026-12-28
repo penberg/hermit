@@ -27,7 +27,9 @@ export {
 // `Vec.free(v)`, which frees the backing memory back into the owned allocator
 // and returns `A` to the caller. Allocation, reallocation, and freeing are
 // safe through `Allocator` and `Memory`; `unsafe` is used only for typed
-// element reads and writes on initialized slots `0..len`.
+// element reads and writes on initialized slots `0..len`. Growth resizes
+// the backing block in place and relies on `A` keeping the contents, which
+// is the one thing the vector trusts its allocator for beyond `Memory`.
 struct Vec<T: Free, A: Allocator> : Linear {
   alloc: A,
   mem: Memory,
@@ -100,32 +102,17 @@ struct Vec<T: Free, A: Allocator> : Linear {
     }
     let new_bytes = new_cap * elem_size
 
-    // Grow into a fresh allocation and copy the elements over, instead of
-    // resizing `self.mem` in place. `A` may be any allocator written in
-    // safe code, and safe code can satisfy `Allocator.resize` without
-    // preserving the old contents (by resizing to zero first). The size and
-    // alignment of the new block are checked here, and its contents are
-    // written here, so the elements `0..len` stay initialized whatever the
-    // allocator does.
-    let old_ptr = unsafe self.mem.as_raw()
-    var fresh = Memory.nil()
-    if !self.alloc.resize(fresh, new_bytes, elem_align) {
-      self.alloc.free(fresh)
+    // Resize in place, so that the allocator moves the block only when it
+    // must and copies it itself (`realloc`). This trusts `Allocator.resize`
+    // to keep the first `min(old_size, new_size)` bytes, as its contract
+    // requires: an allocator that loses them breaks the vector. The size and
+    // alignment of the block are still checked here.
+    if !self.alloc.resize(self.mem, new_bytes, elem_align) {
       return false
     }
-    assert(fresh.size() >= new_bytes)
-    let fresh_ptr = unsafe fresh.as_raw()
-    assert(fresh_ptr.addr() % elem_align == 0)
-
-    assert(self.len <= self.cap)
-    if self.len > 0 {
-      unsafe RawPtr.copy(fresh_ptr, old_ptr, self.len * elem_size)
-    }
-
-    // Exchange the two blocks: the vector takes the new one, and `fresh`
-    // takes the old one so that it can be freed.
-    self.mem.swap(fresh)
-    self.alloc.free(fresh)
+    assert(self.mem.size() >= new_bytes)
+    let ptr = unsafe self.mem.as_raw()
+    assert(ptr.addr() % elem_align == 0)
     self.cap = new_cap
     return true
   }

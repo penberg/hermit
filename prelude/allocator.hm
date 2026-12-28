@@ -59,7 +59,7 @@ struct Memory : Linear {
   ///
   /// Safe: each handle still owns exactly one allocation of the size it
   /// reports, so nothing is leaked, freed twice, or resized. A container
-  /// uses it to adopt a new allocation and hand back the old one.
+  /// can use it to adopt a new allocation and hand back the old one.
   fn swap(&!self, other: &!Memory)
     ensures self.ptr == old(other.ptr)
     ensures self.size == old(other.size)
@@ -125,6 +125,20 @@ interface Allocator {
   /// `new_size` bytes with `align`-byte alignment, preserving
   /// `min(old_size, new_size)` bytes. Returns `true` on success; on `false`
   /// (OOM or invalid alignment), `mem` remains valid and untouched.
+  ///
+  /// ## Safety
+  ///
+  /// `resize` is safe to call. The obligation is on the implementation:
+  ///
+  /// - On success, the first `min(old_size, new_size)` bytes of `mem` must
+  ///   hold what they held before the call.
+  ///
+  /// Nothing checks this: the `ensures` clauses below cover size and
+  /// alignment only. Containers such as `Vec` rely on it to grow in place
+  /// without copying, so an implementation that loses the contents makes
+  /// them read uninitialized memory, even if it is written entirely in safe
+  /// code. This is the one documented exception to safe code being memory
+  /// safe.
   fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> ok: bool
     ensures !ok || mem.size == new_size
     ensures !ok || (align > 0 && mem.ptr.addr() % align == 0)
