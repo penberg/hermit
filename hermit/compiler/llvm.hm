@@ -141,7 +141,10 @@ struct FnDeclEntry : Free + Eq {
 struct ConstEntry : Free + Eq {
   name: SymId,
   ty: u32,
-  value: u64,
+  init: ExprId,
+  span: Span,
+  // Set while the initializer is being evaluated, to detect a cycle.
+  busy: bool,
 }
 
 struct InstFn : Free + Eq {
@@ -266,6 +269,26 @@ fn push_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
   }
 }
 
+// Report `<prefix>'<sym>'` as an error. The backend has no expression spans,
+// so the message names the declaration it is about.
+fn error_named(
+  diags: &!DiagBag,
+  interner: &Interner,
+  span: Span,
+  prefix: Slice<u8, Static>,
+  sym: SymId
+) {
+  var msg = ByteBuffer.new()
+  msg.push_slice(prefix)
+  msg.push('\'')
+  push_sym(msg, interner, sym)
+  msg.push('\'')
+  with m = &msg {
+    diags.error(span, m.as_slice())
+  }
+  ByteBuffer.free(msg)
+}
+
 fn push_sanitized_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
   if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
     out.push_slice("_anon")
@@ -330,6 +353,9 @@ struct Emitter : Linear {
   allocas: ByteBuffer,
   body: ByteBuffer,
   slice_u8_ty: u32,
+  // Locals below this index are hidden. Raised while a constant initializer
+  // is evaluated, where a name never refers to a local of the using function.
+  locals_floor: usize,
   next_reg: u32,
   next_bb: u32,
   next_slot: u32,
@@ -359,6 +385,7 @@ struct Emitter : Linear {
       allocas: ByteBuffer.new(),
       body: ByteBuffer.new(),
       slice_u8_ty: TY_INVALID,
+      locals_floor: 0,
       next_reg: 0,
       next_bb: 0,
       next_slot: 0,
@@ -672,7 +699,7 @@ fn lookup_local(e: &Emitter, name: SymId) -> idx: i32
   ensures idx < 0 || (idx as usize) < e.locals.len()
 {
   var i = e.locals.len()
-  while i > 0
+  while i > e.locals_floor
     invariant i <= e.locals.len()
   {
     i = i - 1
@@ -3371,6 +3398,51 @@ fn emit_enum_ctor(
   return val_reg(ety, r)
 }
 
+// Evaluate a reference to a module-level constant by evaluating its
+// initializer at the point of use, with the constant's declared type as the
+// expected type. This gives the initializer the width, signedness, shift,
+// and short-circuit rules of a run-time expression, lets a constant refer to
+// one declared later, and covers struct and enum constants.
+fn emit_const_ref(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  cidx: usize
+) -> Val {
+  if cidx >= e.consts.len() {
+    return val_undef(TY_I32)
+  }
+  let c = e.consts.get(cidx)
+  if c.busy {
+    error_named(diags, interner, c.span, "cyclic definition of constant ", c.name)
+    return val_undef(c.ty)
+  }
+  e.consts.set(cidx, ConstEntry { name: c.name, ty: c.ty, init: c.init, span: c.span, busy: true })
+
+  // The initializer is not part of the function that uses the constant: it
+  // sees no locals, no `Self`, and no type parameters.
+  let saved_floor = e.locals_floor
+  let saved_owner = e.cur_owner_ty
+  let saved_subst_start = e.cur_subst_start
+  let saved_subst_len = e.cur_subst_len
+  e.locals_floor = e.locals.len()
+  e.cur_owner_ty = TY_INVALID
+  e.cur_subst_start = 0
+  e.cur_subst_len = 0
+  let raw = emit_expr(e, ast, interner, diags, c.init, c.ty)
+  let v = emit_coerce(e, raw, c.ty)
+  e.locals_floor = saved_floor
+  e.cur_owner_ty = saved_owner
+  e.cur_subst_start = saved_subst_start
+  e.cur_subst_len = saved_subst_len
+
+  if cidx < e.consts.len() {
+    e.consts.set(cidx, c)
+  }
+  return v
+}
+
 fn emit_expr(
   e: &!Emitter,
   ast: &Ast,
@@ -3444,8 +3516,7 @@ fn emit_expr(
       }
       let cidx = lookup_const(e, name)
       if cidx >= 0 {
-        let c = e.consts.get(cidx as usize)
-        return val_const(c.ty, c.value)
+        return emit_const_ref(e, ast, interner, diags, cidx as usize)
       }
       return val_undef(TY_I32)
     }
@@ -4544,69 +4615,7 @@ fn emit_inst_fn(
   ByteBuffer.free(hdr)
 }
 
-// ---- Constant Evaluation & Declaration Indexing ----
-
-fn eval_const_expr(e: &Emitter, ast: &Ast, id: ExprId, depth: u32) -> u64 {
-  if depth > 32 || !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
-    return 0
-  }
-  let expr = ast.expr(id)
-  match expr.kind {
-    IntLit { value } => { return value }
-    ByteLit { value } => { return value }
-    BoolLit { value } => {
-      if value { return 1 }
-      return 0
-    }
-    Ident { name } => {
-      let cidx = lookup_const(e, name)
-      if cidx >= 0 {
-        return e.consts.get(cidx as usize).value
-      }
-      return 0
-    }
-    Cast { operand, .. } => {
-      return eval_const_expr(e, ast, operand, depth + 1)
-    }
-    Unary { op, operand } => {
-      let v = eval_const_expr(e, ast, operand, depth + 1)
-      match op {
-        Plus => { return v }
-        Neg => { return (0 as u64) - v }
-        BitNot => { return ~v }
-        Not => {
-          if v == 0 { return 1 }
-          return 0
-        }
-      }
-    }
-    Binary { op, left, right } => {
-      let lv = eval_const_expr(e, ast, left, depth + 1)
-      let rv = eval_const_expr(e, ast, right, depth + 1)
-      match op {
-        Add => { return lv + rv }
-        Sub => { return lv - rv }
-        Mul => { return lv * rv }
-        Div => {
-          if rv != 0 { return lv / rv }
-          return 0
-        }
-        Mod => {
-          if rv != 0 { return lv % rv }
-          return 0
-        }
-        BitAnd => { return lv & rv }
-        BitOr => { return lv | rv }
-        BitXor => { return lv ^ rv }
-        Shl => { return lv << rv }
-        Shr => { return lv >> rv }
-        _ => { return 0 }
-      }
-    }
-    _ => { return 0 }
-  }
-  return 0
-}
+// ---- Declaration Indexing ----
 
 fn init_slice_u8_ty(e: &!Emitter, ast: &Ast, interner: &!Interner) {
   let slice_sym = interner.intern("Slice")
@@ -4695,8 +4704,7 @@ fn index_decls(e: &!Emitter, ast: &Ast, interner: &!Interner) {
     match decl.kind {
       Const { name, ty, init } => {
         let cty = resolve_type_ref_with(e, ast, interner, ty, TY_INVALID, 0, 0, 0)
-        let val = eval_const_expr(e, ast, init, 0)
-        e.consts.push(ConstEntry { name: name, ty: cty, value: val })
+        e.consts.push(ConstEntry { name: name, ty: cty, init: init, span: decl.span, busy: false })
       }
       _ => {}
     }
