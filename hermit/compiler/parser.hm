@@ -328,6 +328,9 @@ fn parse_type_params<R1: Region, R2: Region>(
   var list: Vec<TypeParam, SystemAllocator> = Vec.new(SystemAllocator.new())
   while !c.at_eof() {
     if c.eat_gt() {
+      if list.is_empty() {
+        diags.error(c.cur_span(), "empty type parameter list")
+      }
       break
     }
     let start_span = c.peek().span
@@ -1110,6 +1113,8 @@ fn parse_stmt<R1: Region, R2: Region>(
     var val = ExprId.invalid()
     if c.fn_returns_value {
       val = parse_expr(c, ast, interner, diags)
+    } else if !c.is_punct(Punct.RBrace) && !c.at_eof() {
+      diags.error(c.cur_span(), "expected '}' after 'return': a function without a return type returns no value")
     }
     return ast.add_stmt(Stmt {
       kind: StmtKind.Return { value: val },
