@@ -244,9 +244,7 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 	}
 
 	for (int i = 0; i < mod->nr_functions; i++) {
-		strncpy(mod->functions[i]->path, mod->path,
-		        sizeof(mod->functions[i]->path) - 1);
-		mod->functions[i]->path[sizeof(mod->functions[i]->path) - 1] = '\0';
+		snprintf(mod->functions[i]->path, sizeof(mod->functions[i]->path), "%s", mod->path);
 		mod->functions[i]->import_c = mod->import_c;
 		mod->functions[i]->c_env = mod->c_env;
 		mod->functions[i]->import_unsafe = mod->import_unsafe;
@@ -254,15 +252,12 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 	}
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
-		strncpy(t->path, mod->path, sizeof(t->path) - 1);
-		t->path[sizeof(t->path) - 1] = '\0';
+		snprintf(t->path, sizeof(t->path), "%s", mod->path);
 		t->import_unsafe = mod->import_unsafe;
 		t->c_env = mod->c_env;
 		t->requires_import_unsafe = is_unsafe_prelude;
 		for (int j = 0; j < t->nr_methods; j++) {
-			strncpy(t->methods[j]->path, mod->path,
-			        sizeof(t->methods[j]->path) - 1);
-			t->methods[j]->path[sizeof(t->methods[j]->path) - 1] = '\0';
+			snprintf(t->methods[j]->path, sizeof(t->methods[j]->path), "%s", mod->path);
 			t->methods[j]->import_c = mod->import_c;
 			t->methods[j]->c_env = mod->c_env;
 			t->methods[j]->import_unsafe = mod->import_unsafe;
@@ -271,28 +266,23 @@ static struct module *parse_module_file(const char *path, bool is_prelude,
 
 	for (int i = 0; i < mod->nr_effects; i++) {
 		struct effect_decl *e = mod->effects[i];
-		strncpy(e->path, mod->path, sizeof(e->path) - 1);
-		e->path[sizeof(e->path) - 1] = '\0';
+		snprintf(e->path, sizeof(e->path), "%s", mod->path);
 		e->import_unsafe = mod->import_unsafe;
 		e->c_env = mod->c_env;
 		for (int j = 0; j < e->nr_operations; j++) {
-			strncpy(e->operations[j]->path, mod->path,
-			        sizeof(e->operations[j]->path) - 1);
-			e->operations[j]->path[sizeof(e->operations[j]->path) - 1] = '\0';
+			snprintf(e->operations[j]->path, sizeof(e->operations[j]->path), "%s", mod->path);
 			e->operations[j]->import_unsafe = mod->import_unsafe;
 		}
 	}
 	for (int i = 0; i < mod->nr_interfaces; i++) {
 		struct interface_decl *iface = mod->interfaces[i];
-		strncpy(iface->path, mod->path, sizeof(iface->path) - 1);
-		iface->path[sizeof(iface->path) - 1] = '\0';
+		snprintf(iface->path, sizeof(iface->path), "%s", mod->path);
 		iface->import_unsafe = mod->import_unsafe;
 		iface->c_env = mod->c_env;
 	}
 	for (int i = 0; i < mod->nr_consts; i++) {
 		struct const_decl *cd = mod->consts[i];
-		strncpy(cd->path, mod->path, sizeof(cd->path) - 1);
-		cd->path[sizeof(cd->path) - 1] = '\0';
+		snprintf(cd->path, sizeof(cd->path), "%s", mod->path);
 		cd->import_c = mod->import_c;
 		cd->import_unsafe = mod->import_unsafe;
 	}
@@ -320,9 +310,8 @@ static bool try_import_candidate(const char *dir,
 	if (realpath(candidate, out_path)) {
 		return true;
 	}
-	strncpy(out_path, candidate, out_size - 1);
-	out_path[out_size - 1] = '\0';
-	return true;
+	int n = snprintf(out_path, out_size, "%s", candidate);
+	return n > 0 && (size_t)n < out_size;
 }
 
 static bool resolve_bundled_dir(const char *env_var,
