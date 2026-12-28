@@ -1,0 +1,470 @@
+//! Multi-module loader for the self-hosted Hermit compiler.
+//!
+//! Loads the standard prelude (`unsafe`, `allocator`, `eq`, `slice`), parses
+//! the entry source file, and recursively resolves transitive `import`
+//! declarations from `std/` and the entry file's directory into a single
+//! shared `Ast` and `Interner`.
+
+import std.alloc
+import std.vec
+import std.fs
+import std.process
+import compiler.span
+import compiler.buffer
+import compiler.interner
+import compiler.diag
+import compiler.ast
+import compiler.parser
+
+export {
+  resolve_runtime_path,
+  load_program,
+}
+
+fn buf_exists(buf: &ByteBuffer) uses Fs -> bool {
+  var ok = false
+  with r = &buf {
+    ok = Fs.exists(r.as_slice())
+  }
+  return ok
+}
+
+fn try_dir_file<R: Region>(
+  dir: Slice<u8, R>,
+  suffix: Slice<u8, Static>,
+  out: &!ByteBuffer
+) uses Fs -> bool {
+  var cand = ByteBuffer.new()
+  cand.push_slice(dir)
+  cand.push_slice(suffix)
+  if buf_exists(cand) {
+    out.clear()
+    with r = &cand {
+      out.push_slice(r.as_slice())
+    }
+    ByteBuffer.free(cand)
+    return true
+  }
+  ByteBuffer.free(cand)
+  return false
+}
+
+fn try_dir_probe<R: Region>(
+  dir: Slice<u8, R>,
+  dir_suffix: Slice<u8, Static>,
+  probe_file: Slice<u8, Static>,
+  out: &!ByteBuffer
+) uses Fs -> bool {
+  var probe = ByteBuffer.new()
+  probe.push_slice(dir)
+  probe.push_slice(dir_suffix)
+  probe.push_slice("/")
+  probe.push_slice(probe_file)
+  let exists = buf_exists(probe)
+  ByteBuffer.free(probe)
+  if exists {
+    out.clear()
+    out.push_slice(dir)
+    out.push_slice(dir_suffix)
+    return true
+  }
+  return false
+}
+
+fn find_installed_dir(
+  env_name: Slice<u8, Static>,
+  local_dir: Slice<u8, Static>,
+  share_suffix: Slice<u8, Static>,
+  sibling_suffix: Slice<u8, Static>,
+  probe_file: Slice<u8, Static>,
+  out: &!ByteBuffer
+) uses Fs, Process {
+  out.clear()
+  match Process.env(env_name) {
+    Found { value } => {
+      if !value.is_empty() {
+        out.push_slice(value)
+        return
+      }
+    }
+    NotSet => {}
+  }
+  if try_dir_probe(".", local_dir, probe_file, out) {
+    return
+  }
+  if Process.arg_count() > 0 {
+    let exe = Process.arg(0)
+    var i = exe.len()
+    while i > 0
+      invariant i <= exe.len()
+    {
+      i = i - 1
+      if exe.get(i) == '/' {
+        if i == 0 {
+          if try_dir_probe("/", share_suffix, probe_file, out) {
+            return
+          }
+          if try_dir_probe("/", sibling_suffix, probe_file, out) {
+            return
+          }
+        } else {
+          let d = exe.slice(0, i)
+          if try_dir_probe(d, share_suffix, probe_file, out) {
+            return
+          }
+          if try_dir_probe(d, sibling_suffix, probe_file, out) {
+            return
+          }
+        }
+        break
+      }
+    }
+  }
+  match Process.env("PATH") {
+    Found { value } => {
+      let max_usize: usize = -1 as usize
+      if value.len() > 0 && value.len() < max_usize {
+        var start: usize = 0
+        var j: usize = 0
+        while j < value.len()
+          invariant start <= j && j <= value.len()
+        {
+          if value.get(j) == ':' {
+            if j > start {
+              let dir = value.slice(start, j)
+              var bin_cand = ByteBuffer.new()
+              bin_cand.push_slice(dir)
+              bin_cand.push_slice("/hermit")
+              let has_bin = buf_exists(bin_cand)
+              ByteBuffer.free(bin_cand)
+              if has_bin {
+                if try_dir_probe(dir, share_suffix, probe_file, out) {
+                  return
+                }
+                if try_dir_probe(dir, sibling_suffix, probe_file, out) {
+                  return
+                }
+              }
+            }
+            start = j + 1
+          }
+          j = j + 1
+        }
+        if value.len() > start {
+          let dir = value.slice(start, value.len())
+          var bin_cand = ByteBuffer.new()
+          bin_cand.push_slice(dir)
+          bin_cand.push_slice("/hermit")
+          let has_bin = buf_exists(bin_cand)
+          ByteBuffer.free(bin_cand)
+          if has_bin {
+            if try_dir_probe(dir, share_suffix, probe_file, out) {
+              return
+            }
+            if try_dir_probe(dir, sibling_suffix, probe_file, out) {
+              return
+            }
+          }
+        }
+      }
+    }
+    NotSet => {}
+  }
+  out.push_slice(".")
+  out.push_slice(local_dir)
+}
+
+fn try_dir_runtime<R: Region>(dir: Slice<u8, R>, out: &!ByteBuffer) uses Fs -> bool {
+  if try_dir_file(dir, "/../share/hermit/runtime/hermit_rt.c", out) {
+    return true
+  }
+  return try_dir_file(dir, "/runtime/hermit_rt.c", out)
+}
+
+fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: &!ByteBuffer) uses Fs, Process {
+  out.clear()
+  if !explicit_runtime.is_empty() {
+    out.push_slice(explicit_runtime)
+    return
+  }
+  match Process.env("HERMIT_RUNTIME") {
+    Found { value } => {
+      if !value.is_empty() {
+        out.push_slice(value)
+        return
+      }
+    }
+    NotSet => {}
+  }
+  if Fs.exists("hermit/runtime/hermit_rt.c") {
+    out.push_slice("hermit/runtime/hermit_rt.c")
+    return
+  }
+  if Process.arg_count() > 0 {
+    let exe = Process.arg(0)
+    var i = exe.len()
+    while i > 0
+      invariant i <= exe.len()
+    {
+      i = i - 1
+      if exe.get(i) == '/' {
+        if i == 0 {
+          if try_dir_runtime("/", out) {
+            return
+          }
+        } else if try_dir_runtime(exe.slice(0, i), out) {
+          return
+        }
+        break
+      }
+    }
+  }
+  match Process.env("PATH") {
+    Found { value } => {
+      let max_usize: usize = -1 as usize
+      if value.len() > 0 && value.len() < max_usize {
+        var start: usize = 0
+        var j: usize = 0
+        while j < value.len()
+          invariant start <= j && j <= value.len()
+        {
+          if value.get(j) == ':' {
+            if j > start {
+              let dir = value.slice(start, j)
+              var bin_cand = ByteBuffer.new()
+              bin_cand.push_slice(dir)
+              bin_cand.push_slice("/hermit")
+              let has_bin = buf_exists(bin_cand)
+              ByteBuffer.free(bin_cand)
+              if has_bin && try_dir_runtime(dir, out) {
+                return
+              }
+            }
+            start = j + 1
+          }
+          j = j + 1
+        }
+        if value.len() > start {
+          let dir = value.slice(start, value.len())
+          var bin_cand = ByteBuffer.new()
+          bin_cand.push_slice(dir)
+          bin_cand.push_slice("/hermit")
+          let has_bin = buf_exists(bin_cand)
+          ByteBuffer.free(bin_cand)
+          if has_bin && try_dir_runtime(dir, out) {
+            return
+          }
+        }
+      }
+    }
+    NotSet => {}
+  }
+  out.push_slice("hermit/runtime/hermit_rt.c")
+}
+
+fn dir_of_path<R: Region>(path: Slice<u8, R>, out: &!ByteBuffer) {
+  out.clear()
+  var i = path.len()
+  while i > 0
+    invariant i <= path.len()
+  {
+    i = i - 1
+    if path.get(i) == '/' {
+      if i == 0 {
+        out.push_slice("/")
+      } else {
+        out.push_slice(path.slice(0, i))
+      }
+      return
+    }
+  }
+  out.push_slice(".")
+}
+
+fn sym_list_contains(list: &Vec<SymId, SystemAllocator>, sym: SymId) -> bool {
+  var i: usize = 0
+  while i < list.len()
+    invariant i <= list.len()
+  {
+    if list.get(i) == sym {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn print_file_diags<R1: Region, R2: Region>(
+  path: Slice<u8, R1>,
+  src: Slice<u8, R2>,
+  diags: &DiagBag
+) {
+  var buf = ByteBuffer.new()
+  diags.format_all(path, src, buf)
+  with r = &buf {
+    print(r.as_slice())
+  }
+  ByteBuffer.free(buf)
+}
+
+fn load_module_file<R1: Region, R2: Region, R3: Region>(
+  file_path: Slice<u8, R1>,
+  entry_dir: Slice<u8, R2>,
+  std_dir: Slice<u8, R3>,
+  loaded: &!Vec<SymId, SystemAllocator>,
+  ast: &!Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  depth: u32
+) uses Fs -> bool {
+  if depth > 64 {
+    print("hermit build: import nesting too deep\n")
+    return false
+  }
+  let path_sym = interner.intern(file_path)
+  if sym_list_contains(loaded, path_sym) {
+    return true
+  }
+  if !loaded.push(path_sym) {
+    return false
+  }
+
+  var src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  if !read_file(file_path, src) {
+    print("hermit build: failed to read ")
+    print(file_path)
+    print("\n")
+    Vec.free(src)
+    return false
+  }
+
+  let decl_start = ast.decl_count()
+  var ok = false
+  with sr = &src {
+    let text = sr.as_slice()
+    ok = parse_source(text, ast, interner, diags)
+    if !ok {
+      print_file_diags(file_path, text, diags)
+    }
+  }
+  Vec.free(src)
+  if !ok {
+    return false
+  }
+
+  let decl_end = ast.decl_count()
+  var d = decl_start
+  while d < decl_end && d < ast.decl_count() {
+    let decl = ast.decl_at(d)
+    match decl.kind {
+      Import { path, is_unsafe, is_c, .. } => {
+        if !is_unsafe && !is_c && path.len() > 0 && (path.start() as usize) < ast_sym_id_count(ast) {
+          let seg_count = path.len()
+          var mod_path = ByteBuffer.new()
+          let first_sym = ast_sym_id(ast, path, 0)
+          var is_std = false
+          if first_sym.is_valid() && (first_sym.index() as usize) < interner.len() {
+            with it = &interner {
+              is_std = slice_eq(it.get(first_sym), "std")
+            }
+          }
+          var seg_i: u32 = 0
+          if is_std {
+            mod_path.push_slice(std_dir)
+            seg_i = 1
+          } else {
+            mod_path.push_slice(entry_dir)
+          }
+          while seg_i < seg_count
+            invariant seg_i <= seg_count
+          {
+            if (path.start() as usize) + (seg_i as usize) < ast_sym_id_count(ast) {
+              let seg = ast_sym_id(ast, path, seg_i)
+              if seg.is_valid() && (seg.index() as usize) < interner.len() {
+                mod_path.push('/')
+                with it = &interner {
+                  mod_path.push_slice(it.get(seg))
+                }
+              }
+            }
+            seg_i = seg_i + 1
+          }
+          mod_path.push_slice(".hm")
+          var child_ok = false
+          with mp = &mod_path {
+            child_ok = load_module_file(
+              mp.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, depth + 1
+            )
+          }
+          ByteBuffer.free(mod_path)
+          if !child_ok {
+            return false
+          }
+        }
+      }
+      _ => {}
+    }
+    d = d + 1
+  }
+  return true
+}
+
+fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
+  prelude_dir: Slice<u8, R1>,
+  filename: Slice<u8, Static>,
+  entry_dir: Slice<u8, R2>,
+  std_dir: Slice<u8, R3>,
+  loaded: &!Vec<SymId, SystemAllocator>,
+  ast: &!Ast,
+  interner: &!Interner,
+  diags: &!DiagBag
+) uses Fs -> bool {
+  var p = ByteBuffer.new()
+  p.push_slice(prelude_dir)
+  p.push('/')
+  p.push_slice(filename)
+  var ok = false
+  with pr = &p {
+    ok = load_module_file(pr.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, 0)
+  }
+  ByteBuffer.free(p)
+  return ok
+}
+
+/// Load prelude, `entry_path`, and all transitive imports into `ast`.
+fn load_program<R: Region>(
+  entry_path: Slice<u8, R>,
+  ast: &!Ast,
+  interner: &!Interner,
+  diags: &!DiagBag
+) uses Fs, Process -> bool {
+  var prelude_dir = ByteBuffer.new()
+  var std_dir = ByteBuffer.new()
+  var entry_dir = ByteBuffer.new()
+  find_installed_dir(
+    "HERMIT_PRELUDE", "/prelude", "/../share/hermit/prelude", "/../prelude", "slice.hm", prelude_dir
+  )
+  find_installed_dir(
+    "HERMIT_STD", "/std", "/../share/hermit/std", "/../std", "vec.hm", std_dir
+  )
+  dir_of_path(entry_path, entry_dir)
+
+  var loaded: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ok = true
+  with pr = &prelude_dir, sr = &std_dir, er = &entry_dir {
+    let ps = pr.as_slice()
+    let ss = sr.as_slice()
+    let es = er.as_slice()
+    if ok { ok = load_prelude_file(ps, "unsafe.hm", es, ss, loaded, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, loaded, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, loaded, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, loaded, ast, interner, diags) }
+    if ok { ok = load_module_file(entry_path, es, ss, loaded, ast, interner, diags, 0) }
+  }
+
+  Vec.free(loaded)
+  ByteBuffer.free(entry_dir)
+  ByteBuffer.free(std_dir)
+  ByteBuffer.free(prelude_dir)
+  return ok
+}
