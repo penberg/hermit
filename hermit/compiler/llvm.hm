@@ -356,6 +356,8 @@ struct Emitter : Linear {
   // Locals below this index are hidden. Raised while a constant initializer
   // is evaluated, where a name never refers to a local of the using function.
   locals_floor: usize,
+  // First `C.Name` type that the backend cannot lower, if any.
+  unsupported_c_ty: SymId,
   next_reg: u32,
   next_bb: u32,
   next_slot: u32,
@@ -386,6 +388,7 @@ struct Emitter : Linear {
       body: ByteBuffer.new(),
       slice_u8_ty: TY_INVALID,
       locals_floor: 0,
+      unsupported_c_ty: SymId.invalid(),
       next_reg: 0,
       next_bb: 0,
       next_slot: 0,
@@ -1283,6 +1286,18 @@ fn resolve_type_ref_with(
       if sym_eq_str(interner, name, "UInt") { return TY_U32 }
       if sym_eq_str(interner, name, "SizeT") || sym_eq_str(interner, name, "ULong") || sym_eq_str(interner, name, "ULongLong") {
         return TY_USIZE
+      }
+      if sym_eq_str(interner, name, "Long") || sym_eq_str(interner, name, "LongLong") || sym_eq_str(interner, name, "PtrDiffT") {
+        return TY_I64
+      }
+      // `C.Float` and `C.Double` are approximated by an integer for now.
+      if sym_eq_str(interner, name, "Float") || sym_eq_str(interner, name, "Double") {
+        return TY_I64
+      }
+      // `C.Bool`, `C.Str`, and types from C headers have no lowering yet.
+      // Remember the first one for a diagnostic.
+      if !e.unsupported_c_ty.is_valid() {
+        e.unsupported_c_ty = name
       }
       return TY_I64
     }
@@ -2183,6 +2198,9 @@ fn emit_c_call(
     e.body.push_slice(")\n")
     return val_undef(TY_VOID)
   }
+  // Declarations from `import C "<header>"` are not read, so the signature
+  // of any other C function is unknown.
+  error_named(diags, interner, Span.new(0, 0), "unsupported C function ", member)
   return val_undef(TY_VOID)
 }
 
@@ -3592,6 +3610,11 @@ fn emit_expr(
         let oe = ast.expr(object)
         match oe.kind {
           Ident { name } => {
+            if lookup_local(e, name) < 0 && sym_eq_str(interner, name, "C") {
+              // A constant or variable from a C header, which is not read.
+              error_named(diags, interner, Span.new(0, 0), "unsupported C name ", field)
+              return val_undef(TY_I32)
+            }
             if lookup_local(e, name) < 0 && lookup_const(e, name) < 0 {
               let td_idx = lookup_type_decl(e, name)
               if td_idx >= 0 && e.type_decls.get(td_idx as usize).is_enum {
@@ -4855,6 +4878,9 @@ fn emit_llvm_module(
   {
     emit_inst_fn(e, ast, interner, diags, wi)
     wi = wi + 1
+  }
+  if e.unsupported_c_ty.is_valid() {
+    error_named(diags, interner, Span.new(0, 0), "unsupported C type ", e.unsupported_c_ty)
   }
 
   emit_runtime_decls(out)
