@@ -76,10 +76,8 @@ static void ctx__push(struct emit_ctx *ctx, const char *name, const char *c_name
 		error("too many local symbols");
 	}
 	struct symbol *sym = &ctx->locals[ctx->nr_locals];
-	strncpy(sym->name, name, MAX_IDENT_LEN - 1);
-	sym->name[MAX_IDENT_LEN - 1] = '\0';
-	strncpy(sym->c_name, c_name, MAX_C_NAME_LEN - 1);
-	sym->c_name[MAX_C_NAME_LEN - 1] = '\0';
+	copy_str(sym->name, sizeof(sym->name), name);
+	copy_str(sym->c_name, sizeof(sym->c_name), c_name);
 	sym->type = type;
 	sym->is_pointer = is_pointer;
 	sym->kind = kind;
