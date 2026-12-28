@@ -89,6 +89,13 @@ struct Cursor<R1: Region, R2: Region> : Free {
     return Token { kind: TokenKind.Eof, span: Span.empty(end_pos), int_val: 0 }
   }
 
+  /// Skip to the end of input. Used when a nesting limit is exceeded: parsing
+  /// on would hit the limit again at every following token.
+  fn stop(&!self) {
+    self.has_pending = false
+    self.pos = self.tokens.len()
+  }
+
   fn at_eof(&self) -> bool {
     return self.peek().kind == TokenKind.Eof
   }
@@ -151,6 +158,20 @@ struct Cursor<R1: Region, R2: Region> : Free {
     }
     return self.src.slice(0, 0)
   }
+}
+
+// Report that a nesting limit is exceeded and give up on the rest of the
+// input: parsing on would hit the limit again at every following token, and
+// every construct left open would report its missing closing token.
+fn nesting_limit_exceeded<R1: Region, R2: Region>(
+  c: &!Cursor<R1, R2>,
+  diags: &!DiagBag,
+  span: Span,
+  msg: Slice<u8, Static>
+) {
+  diags.error(span, msg)
+  diags.mute()
+  c.stop()
 }
 
 fn expect_punct<R1: Region, R2: Region, R3: Region>(
@@ -261,7 +282,15 @@ fn parse_type_ref<R1: Region, R2: Region>(
         end_span = c.cur_span()
         break
       }
+      // Type arguments nest by recursion, so they count against the
+      // expression nesting limit.
+      if c.expr_depth >= MAX_EXPR_DEPTH {
+        nesting_limit_exceeded(c, diags, c.peek().span, "type nesting limit exceeded")
+        break
+      }
+      c.expr_depth = c.expr_depth + 1
       let arg = parse_type_ref(c, ast, interner, diags)
+      c.expr_depth = c.expr_depth - 1
       if !arg.is_valid() {
         break
       }
@@ -654,8 +683,16 @@ fn parse_unary<R1: Region, R2: Region>(
     _ => {}
   }
   if has_op {
+    // A chain of unary operators recurses once per operator, so it counts
+    // against the expression nesting limit like any other nesting.
+    if c.expr_depth >= MAX_EXPR_DEPTH {
+      nesting_limit_exceeded(c, diags, tok.span, "expression nesting limit exceeded")
+      return ExprId.invalid()
+    }
     c.advance()
+    c.expr_depth = c.expr_depth + 1
     let operand = parse_unary(c, ast, interner, diags)
+    c.expr_depth = c.expr_depth - 1
     if !operand.is_valid() || (operand.index() as usize) >= ast.expr_count() {
       return operand
     }
@@ -701,7 +738,7 @@ fn parse_expr_prec<R1: Region, R2: Region>(
   min_prec: i32
 ) -> ExprId {
   if c.expr_depth >= MAX_EXPR_DEPTH {
-    diags.error(c.peek().span, "expression nesting limit exceeded")
+    nesting_limit_exceeded(c, diags, c.peek().span, "expression nesting limit exceeded")
     return ExprId.invalid()
   }
   c.expr_depth = c.expr_depth + 1
@@ -769,7 +806,7 @@ fn parse_block<R1: Region, R2: Region>(
     return Range.empty()
   }
   if c.block_depth >= MAX_BLOCK_DEPTH {
-    diags.error(c.peek().span, "block nesting limit exceeded")
+    nesting_limit_exceeded(c, diags, c.peek().span, "block nesting limit exceeded")
     return Range.empty()
   }
   c.block_depth = c.block_depth + 1
@@ -807,7 +844,15 @@ fn parse_if_stmt<R1: Region, R2: Region>(
   var else_stmts = Range.empty()
   if c.eat_kw(Keyword.Else) {
     if c.is_kw(Keyword.If) {
+      // `else if` nests the next `if` inside this one, in the parser and in
+      // every later pass, so a chain counts against the block nesting limit.
+      if c.block_depth >= MAX_BLOCK_DEPTH {
+        nesting_limit_exceeded(c, diags, c.peek().span, "block nesting limit exceeded")
+        return StmtId.invalid()
+      }
+      c.block_depth = c.block_depth + 1
       let nested = parse_if_stmt(c, ast, interner, diags)
+      c.block_depth = c.block_depth - 1
       var one: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new())
       if nested.is_valid() {
         one.push(nested)
@@ -1698,6 +1743,8 @@ fn parse_source<R: Region>(
       }
     }
   }
+  // A nesting limit error mutes the diagnostics that follow it.
+  diags.unmute()
 
   Vec.free(tokens)
   return !diags.has_errors()

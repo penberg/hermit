@@ -14,6 +14,8 @@ export {
   DiagBag.warning,
   DiagBag.count,
   DiagBag.has_errors,
+  DiagBag.mute,
+  DiagBag.unmute,
   DiagBag.format_all,
   DiagBag.free,
 }
@@ -35,6 +37,8 @@ struct DiagBag : Linear {
   items: Vec<Diagnostic, SystemAllocator>,
   messages: Vec<u8, SystemAllocator>,
   error_count: usize,
+  // While set, new diagnostics are dropped.
+  muted: bool,
 
   invariant self.error_count <= self.items.len()
 
@@ -46,10 +50,14 @@ struct DiagBag : Linear {
       items: Vec.new(SystemAllocator.new()),
       messages: Vec.new(SystemAllocator.new()),
       error_count: 0,
+      muted: false,
     }
   }
 
   fn push_diag<R: Region>(&!self, severity: Severity, span: Span, msg: Slice<u8, R>) -> bool {
+    if self.muted {
+      return false
+    }
     let start = self.messages.len() as u32
     if !self.messages.reserve(msg.len()) {
       return false
@@ -88,6 +96,17 @@ struct DiagBag : Linear {
 
   fn warning<R: Region>(&!self, span: Span, msg: Slice<u8, R>) -> bool {
     return self.push_diag(Severity.Warning, span, msg)
+  }
+
+  /// Drop diagnostics reported from now on. Used once an error makes every
+  /// later diagnostic a consequence of it.
+  fn mute(&!self) {
+    self.muted = true
+  }
+
+  /// Record diagnostics again.
+  fn unmute(&!self) {
+    self.muted = false
   }
 
   fn count(&self) -> n: usize
