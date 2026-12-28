@@ -1,0 +1,119 @@
+//! In-memory unit tests for `hermit/compiler/*`.
+
+import compiler.span
+import compiler.buffer
+import compiler.interner
+import compiler.diag
+import compiler.token
+import compiler.lexer
+import compiler.ast
+import compiler.parser
+import compiler.llvm
+
+fn test_span() {
+  let a = Span.new(2, 5)
+  let b = Span.new(4, 10)
+  let m = a.merge(b)
+  assert(m.start() == 2)
+  assert(m.end() == 10)
+  assert(m.len() == 8)
+
+  let loc = source_location("abc\ndef\nghi", 6)
+  assert(loc.line == 2)
+  assert(loc.column == 3)
+}
+
+fn test_buffer() {
+  var buf = ByteBuffer.new()
+  assert(buf.is_empty())
+  assert(buf.push_slice("val="))
+  assert(buf.push_i64(-42))
+  assert(buf.push(' '))
+  assert(buf.push_u64(0))
+  assert(buf.push(' '))
+  assert(buf.push_hex_u8(26))
+  with r = &buf {
+    assert(slice_eq(r.as_slice(), "val=-42 0 1A"))
+  }
+  ByteBuffer.free(buf)
+}
+
+fn test_interner() {
+  var it = Interner.new()
+  let a = it.intern("alpha")
+  let b = it.intern("beta")
+  let a2 = it.intern("alpha")
+  assert(a.is_valid())
+  assert(b.is_valid())
+  assert(a == a2)
+  assert(a != b)
+  assert(it.len() == 2)
+  assert(!it.lookup("gamma").is_valid())
+  assert(it.lookup("beta") == b)
+  with r = &it {
+    assert(slice_eq(r.get(a), "alpha"))
+    assert(slice_eq(r.get(b), "beta"))
+  }
+  Interner.free(it)
+}
+
+fn test_lexer() {
+  let src = "fn add(a: i32, b: i32) -> i32 { // hi\n return a + b + 0x10 + 'A' }\n"
+  var diags = DiagBag.new()
+  var lex = Lexer.new(src)
+
+  let t0 = lex.next(diags)
+  assert(t0.kind == TokenKind.Kw { kw: Keyword.Fn })
+  let t1 = lex.next(diags)
+  assert(t1.kind == TokenKind.Ident)
+  let t2 = lex.next(diags)
+  assert(t2.kind == TokenKind.Punct { p: Punct.LParen })
+
+  var seen_hex = false
+  var seen_byte = false
+  while true {
+    let tok = lex.next(diags)
+    if tok.kind == TokenKind.Eof {
+      break
+    }
+    if tok.kind == TokenKind.IntLit && tok.int_val == 16 {
+      seen_hex = true
+    }
+    if tok.kind == TokenKind.ByteLit && tok.int_val == 65 {
+      seen_byte = true
+    }
+  }
+  assert(seen_hex)
+  assert(seen_byte)
+  assert(!diags.has_errors())
+  DiagBag.free(diags)
+}
+
+fn test_parse_and_llvm() {
+  let src = "const BASE: i32 = 40\nfn add(a: i32, b: i32) -> i32 { return a + b }\nfn main() { let x = add(BASE, 2)\n assert(x == 42)\n print(\"ok\\n\") }\n"
+  var ast = Ast.new()
+  var it = Interner.new()
+  var diags = DiagBag.new()
+  var ir = ByteBuffer.new()
+
+  assert(parse_source(src, ast, it, diags))
+  assert(ast.decl_count() == 3)
+  assert(ast.fn_count() == 2)
+  assert(emit_llvm_module(ast, it, diags, ir))
+  assert(!ir.is_empty())
+  assert(!diags.has_errors())
+
+  ByteBuffer.free(ir)
+  DiagBag.free(diags)
+  Interner.free(it)
+  Ast.free(ast)
+}
+
+fn main() {
+  test_span()
+  test_buffer()
+  test_interner()
+  test_lexer()
+  test_parse_and_llvm()
+  print("hermit compiler tests passed\n")
+}
