@@ -8,6 +8,8 @@ import compiler.token
 import compiler.lexer
 import compiler.ast
 import compiler.parser
+import compiler.loader
+import compiler.check
 import compiler.llvm
 
 fn test_span() {
@@ -109,11 +111,54 @@ fn test_parse_and_llvm() {
   Ast.free(ast)
 }
 
+fn check_snippet<R: Region>(src: Slice<u8, R>) -> bool {
+  var ast = Ast.new()
+  var mods = ModuleTable.new()
+  var it = Interner.new()
+  var diags = DiagBag.new()
+  var ok = parse_source(src, ast, it, diags)
+  if ok {
+    let p = it.intern("test.hm")
+    mods.add_single(p, src, 0, ast.decl_count() as u32)
+    ok = check_program(ast, mods, it, diags)
+  }
+  DiagBag.free(diags)
+  Interner.free(it)
+  ModuleTable.free(mods)
+  Ast.free(ast)
+  return ok
+}
+
+fn test_typechecker() {
+  // Valid program with consts, structs, enums, generics, methods, match.
+  assert(check_snippet("const BASE: i32 = 40\nenum Opt<T: Free> { None, Some { v: T } }\nstruct Counter { n: i32, fn bump(&!self) -> i32 { self.n = self.n + 1\n return self.n } }\nfn unwrap<T: Free>(o: Opt<T>, fb: T) -> T { match o { None => { return fb } Some { v } => { return v } } }\nfn main() { var c = Counter { n: BASE }\n assert(c.bump() == 41)\n assert(unwrap(Opt.None, 7) == 7) }\n"))
+
+  // Type mismatch in let annotation.
+  assert(!check_snippet("fn main() { let x: u64 = 1 as i32 }\n"))
+  // Out-of-range integer literal.
+  assert(!check_snippet("fn main() { let x: u8 = 256 }\n"))
+  // Assign to immutable let.
+  assert(!check_snippet("fn main() { let x = 1\n x = 2 }\n"))
+  // Mutating method on immutable let.
+  assert(!check_snippet("struct C { n: i32, fn bump(&!self) { self.n = 1 } }\nfn main() { let c = C { n: 0 }\n c.bump() }\n"))
+  // Non-exhaustive match.
+  assert(!check_snippet("enum E { A, B }\nfn f(e: E) -> i32 { match e { A => { return 1 } } }\nfn main() {}\n"))
+  // Missing return path.
+  assert(!check_snippet("fn f(x: bool) -> i32 { if x { return 1 } }\nfn main() {}\n"))
+  // Const cycle.
+  assert(!check_snippet("const A: i32 = B\nconst B: i32 = A\nfn main() {}\n"))
+  // Break outside loop.
+  assert(!check_snippet("fn main() { break }\n"))
+  // Recursive struct by value.
+  assert(!check_snippet("struct Node { next: Node }\nfn main() {}\n"))
+}
+
 fn main() {
   test_span()
   test_buffer()
   test_interner()
   test_lexer()
   test_parse_and_llvm()
+  test_typechecker()
   print("hermit compiler tests passed\n")
 }
