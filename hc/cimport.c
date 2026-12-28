@@ -986,17 +986,86 @@ static bool map_c_type_depth(const char *qual, const char *desugared,
 		if (!stripped) break;
 	}
 
-	/* Function pointer type like `void (*)(int)` -> map to RawPtr. */
-	if (strstr(s, "(*)") != NULL || strstr(s, "(*") != NULL) {
+	/* Pointer to array (`T (*)[N]`) vs function pointer (`void (*)(int)`). */
+	const char *paren_star = strstr(s, "(*)");
+	if (paren_star != NULL) {
+		const char *after = paren_star + 3;
+		while (*after && isspace((unsigned char)*after)) after++;
+		if (*after == '[') {
+			/* Pointer to fixed-size array: e.g. `int (*)[4]` -> `Ptr<[C.Int;4]>`. */
+			char prefix[MAX_TYPE_NAME * 2];
+			snprintf(prefix, sizeof(prefix), "%.*s", (int)(paren_star - s), s);
+			bool is_const = false;
+			char clean_prefix[MAX_TYPE_NAME * 2];
+			trim_and_strip_qualifiers(prefix, clean_prefix, sizeof(clean_prefix), &is_const);
+			char arr_c[MAX_TYPE_NAME * 2];
+			int an = snprintf(arr_c, sizeof(arr_c), "%s%s", clean_prefix, after);
+			if (an <= 0 || (size_t)an >= sizeof(arr_c)) {
+				return false;
+			}
+			struct type_ref inner = {0};
+			if (!map_c_type_depth(arr_c, NULL, ctx, &inner, depth + 1) ||
+			    inner.primitive == TYPE_VOID) {
+				return false;
+			}
+			memset(out, 0, sizeof(*out));
+			out->primitive = TYPE_STRUCT;
+			int wn = snprintf(out->struct_name, sizeof(out->struct_name), "%s<%s>",
+			                  is_const ? "ConstPtr" : "Ptr", type_ref__name(&inner));
+			return wn > 0 && (size_t)wn < sizeof(out->struct_name);
+		}
+		memset(out, 0, sizeof(*out));
+		out->primitive = TYPE_STRUCT;
+		snprintf(out->struct_name, sizeof(out->struct_name), "RawPtr");
+		return true;
+	}
+	if (strstr(s, "(*") != NULL) {
 		memset(out, 0, sizeof(*out));
 		out->primitive = TYPE_STRUCT;
 		snprintf(out->struct_name, sizeof(out->struct_name), "RawPtr");
 		return true;
 	}
 
-	/* Fixed-size or incomplete array (not decayed to pointer). */
-	if (strchr(s, '[') != NULL) {
-		return false;
+	/* Fixed-size array `T[N]` (or multi-dimensional `T[N][M]`).
+	 * Incomplete arrays (`T[]`), zero-length arrays (`T[0]`), and VLAs are skipped. */
+	const char *lb = strchr(s, '[');
+	if (lb != NULL) {
+		const char *rb = strchr(lb + 1, ']');
+		if (!rb || rb == lb + 1) {
+			return false;
+		}
+		unsigned long long arr_len = 0;
+		for (const char *p = lb + 1; p < rb; p++) {
+			if (!isdigit((unsigned char)*p)) {
+				return false;
+			}
+			if (arr_len > (ULLONG_MAX - (unsigned long long)(*p - '0')) / 10ULL) {
+				return false;
+			}
+			arr_len = arr_len * 10ULL + (unsigned long long)(*p - '0');
+		}
+		if (arr_len == 0) {
+			return false;
+		}
+		char elem_c[MAX_TYPE_NAME * 2];
+		size_t plen = (size_t)(lb - s);
+		while (plen > 0 && isspace((unsigned char)s[plen - 1])) {
+			plen--;
+		}
+		int en = snprintf(elem_c, sizeof(elem_c), "%.*s%s", (int)plen, s, rb + 1);
+		if (en <= 0 || (size_t)en >= sizeof(elem_c)) {
+			return false;
+		}
+		struct type_ref elem = {0};
+		if (!map_c_type_depth(elem_c, NULL, ctx, &elem, depth + 1) ||
+		    elem.primitive == TYPE_VOID) {
+			return false;
+		}
+		memset(out, 0, sizeof(*out));
+		out->primitive = TYPE_STRUCT;
+		int wn = snprintf(out->struct_name, sizeof(out->struct_name), "[%s;%llu]",
+		                  type_ref__name(&elem), arr_len);
+		return wn > 0 && (size_t)wn < sizeof(out->struct_name);
 	}
 
 	/* Pointer type ending with '*'. */
@@ -1755,7 +1824,7 @@ static bool load_cache(const char *path, struct c_env *env)
 	if (!fp) return false;
 
 	char line[4096];
-	if (!fgets(line, sizeof(line), fp) || strncmp(line, "V 1", 3) != 0) {
+	if (!fgets(line, sizeof(line), fp) || strncmp(line, "V 2", 3) != 0) {
 		fclose(fp);
 		return false;
 	}
@@ -1850,7 +1919,7 @@ static void save_cache(const char *path, const struct dep_entry *deps, int nr_de
 	FILE *fp = fopen(tmp, "w");
 	if (!fp) return;
 
-	fprintf(fp, "V 1\n");
+	fprintf(fp, "V 2\n");
 	for (int i = 0; i < nr_deps; i++) {
 		fprintf(fp, "D %lld %s\n", deps[i].mtime, deps[i].path);
 	}

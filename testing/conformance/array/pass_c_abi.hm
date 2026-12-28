@@ -1,0 +1,138 @@
+// RUN: %hc %s %S/c_abi_test.c -o %t && %t
+// RUN: %hc --inspect-c %S/c_abi_test.h --filter xv6_dirent
+// CHECK: array c abi pass
+// CHECK: name: [C.Char;14]
+
+import C "c_abi_test.h"
+import unsafe
+
+// Pure Hermit structs matching the exact xv6 binary/hardware layouts.
+struct HmDinode {
+  kind: u16,
+  major: u16,
+  minor: u16,
+  nlink: u16,
+  size: u32,
+  addrs: [u32; 13],
+}
+
+struct HmDirEnt {
+  inum: u16,
+  name: [u8; 14],
+}
+
+struct HmIoapic {
+  reg: u32,
+  pad: [u32; 3],
+  data: u32,
+}
+
+fn main() {
+  // 1. Verify exact sizeof and field offset parity between Hermit and C structs.
+  let p_dinode: Ptr<HmDinode> = Ptr.null()
+  let p_dirent: Ptr<HmDirEnt> = Ptr.null()
+  let p_ioapic: Ptr<HmIoapic> = Ptr.null()
+  assert(p_dinode.elem_size() == (unsafe C.c_sizeof_dinode()) as usize)
+  assert(p_dirent.elem_size() == (unsafe C.c_sizeof_dirent()) as usize)
+  assert(p_ioapic.elem_size() == (unsafe C.c_sizeof_ioapic()) as usize)
+
+  var hdi = HmDinode {
+    kind: 2,
+    major: 1,
+    minor: 3,
+    nlink: 4,
+    size: 4096,
+    addrs: [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112],
+  }
+  let base_addr = ConstPtr.of(hdi).to_raw().addr()
+  let addrs_addr = hdi.addrs.as_const_ptr().to_raw().addr()
+  assert(addrs_addr - base_addr == (unsafe C.c_offsetof_dinode_addrs()) as usize)
+  assert(unsafe C.c_check_dinode_bytes(ConstPtr.of(hdi).to_raw()) == 1)
+
+  var hde = HmDirEnt {
+    inum: 42,
+    name: ['R', 'E', 'A', 'D', 'M', 'E', 0, 0, 0, 0, 0, 0, 0, 0],
+  }
+  let de_base = ConstPtr.of(hde).to_raw().addr()
+  let de_name = hde.name.as_const_ptr().to_raw().addr()
+  assert(de_name - de_base == (unsafe C.c_offsetof_dirent_name()) as usize)
+  assert(unsafe C.c_check_dirent_bytes(ConstPtr.of(hde).to_raw()) == 1)
+
+  // Bitcast directly between Hermit struct and C struct of identical layout.
+  let cde_cast: C.xv6_dirent = unsafe bitcast(hde)
+  assert(cde_cast.inum == 42)
+  assert(cde_cast.name[0] == ('R' as C.Char))
+  assert(cde_cast.name[5] == ('E' as C.Char))
+
+  var hio = HmIoapic { reg: 0, pad: [0; 3], data: 0 }
+  let io_base = ConstPtr.of(hio).to_raw().addr()
+  let io_data = ConstPtr.of(hio.data).to_raw().addr()
+  assert(io_data - io_base == (unsafe C.c_offsetof_ioapic_data()) as usize)
+
+  // 2. Construct, read, mutate, and slice imported C structs with T[N] fields.
+  var cde = C.xv6_dirent {
+    inum: 9,
+    name: ['x' as C.Char, 'v' as C.Char, '6' as C.Char, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  }
+  assert(cde.inum == 9)
+  assert(cde.name.len() == 14)
+  assert(cde.name[0] == ('x' as C.Char))
+  assert(cde.name.get(2) == ('6' as C.Char))
+  assert(unsafe C.c_sum_dirent_name(ConstPtr.of(cde)) == ('x' as C.Int) + ('v' as C.Int) + ('6' as C.Int))
+
+  // Mutate C struct array field via indexing, set(), as_mut_slice(), and whole-array assign.
+  cde.name[0] = 'X' as C.Char
+  cde.name.set(1, 'V' as C.Char)
+  with m = &!cde.name {
+    var s = m.as_mut_slice()
+    s.set(2, '7' as C.Char)
+    MutSlice.release(s)
+  }
+  with r = &cde.name {
+    let s = r.as_slice()
+    assert(s.len() == 14)
+    assert(s.get(0) == ('X' as C.Char))
+    assert(s.get(1) == ('V' as C.Char))
+    assert(s.get(2) == ('7' as C.Char))
+  }
+  let name_copy: [C.Char; 14] = cde.name
+  assert(name_copy[0] == ('X' as C.Char))
+  cde.name = [0 as C.Char; 14]
+  assert(cde.name[0] == 0)
+
+  // C function filling C struct with pad[3].
+  var cio = C.xv6_ioapic.zeroed()
+  unsafe C.c_fill_ioapic(Ptr.of(cio), 0x10, 0xCAFEBABE)
+  assert(cio.reg == 0x10 && cio.data == 0xCAFEBABE)
+
+  // 3. Multi-dimensional C array field `int m[2][3]` -> `[[C.Int; 3]; 2]`.
+  var mh = C.mat_holder.zeroed()
+  mh.m[0][1] = 11
+  mh.m[1][2] = 22
+  assert(mh.m.len() == 2)
+  assert(mh.m[0].len() == 3)
+  assert(mh.m[0][1] == 11 && mh.m[1][2] == 22)
+  let row1: [C.Int; 3] = mh.m[1]
+  assert(row1[2] == 22)
+
+  // 4. Typedef array `typedef uint32_t vec4_t[4]`.
+  var uv = C.uses_vec4 { v: [10, 20, 30, 40] }
+  assert(uv.v[3] == 40)
+
+  // 5. External C global arrays `extern unsigned char c_normalmap[256]` and `c_dir_table[4]`.
+  assert(C.c_normalmap.len() == 256)
+  assert(C.c_normalmap[1] == 27)
+  assert(C.c_normalmap[2] == ('1' as C.UChar))
+  assert(C.c_normalmap[255] == 0xAA)
+  with r = &C.c_normalmap {
+    let s = r.as_slice()
+    assert(s.len() == 256)
+    assert(s.get(2) == ('1' as C.UChar))
+  }
+  assert(C.c_dir_table[1].inum == 2)
+  assert(C.c_dir_table[1].name[0] == ('i' as C.Char))
+  C.c_dir_table[0].inum = 77
+  assert(C.c_dir_table[0].inum == 77)
+
+  print("array c abi pass\n")
+}
