@@ -1,0 +1,265 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern void hm_main(void);
+
+static int hermit_argc;
+static char **hermit_argv;
+
+void hermit_assert(int32_t cond) {
+  if (!cond) {
+    fputs("assertion failed\n", stderr);
+    exit(1);
+  }
+}
+
+_Noreturn void hermit_div_zero(void) {
+  fputs("division by zero\n", stderr);
+  exit(1);
+}
+
+void hermit_print(const uint8_t *ptr, uint64_t len) {
+  if (len > 0 && ptr != NULL) {
+    fwrite(ptr, 1, (size_t)len, stdout);
+  }
+}
+
+static int64_t hermit_errno_to_io(int err) {
+  switch (err) {
+  case ENOENT:
+    return -1;
+  case EACCES:
+  case EPERM:
+    return -2;
+  case EINVAL:
+  case EBADF:
+  case EISDIR:
+  case ENOTDIR:
+  case ENAMETOOLONG:
+    return -3;
+  default:
+    return -4;
+  }
+}
+
+static char *hermit_cstr(const void *ptr, size_t len) {
+  if (len > 0 && (!ptr || memchr(ptr, '\0', len) != NULL)) {
+    return NULL;
+  }
+  char *buf = malloc(len + 1);
+  if (!buf) {
+    return NULL;
+  }
+  if (len > 0) {
+    memcpy(buf, ptr, len);
+  }
+  buf[len] = '\0';
+  return buf;
+}
+
+int64_t hermit_fs_open(const void *path, size_t path_len, int32_t mode) {
+  char *p = hermit_cstr(path, path_len);
+  if (!p) {
+    return -3;
+  }
+  int flags = O_RDONLY;
+  if (mode == 1) {
+    flags = O_WRONLY | O_CREAT | O_TRUNC;
+  } else if (mode == 2) {
+    flags = O_RDWR | O_CREAT;
+  }
+  int fd = open(p, flags, 0666);
+  free(p);
+  if (fd < 0) {
+    return hermit_errno_to_io(errno);
+  }
+  return (int64_t)fd;
+}
+
+int64_t hermit_fs_read(int32_t fd, void *buf, size_t len) {
+  ssize_t n = read(fd, buf, len);
+  if (n < 0) {
+    return hermit_errno_to_io(errno);
+  }
+  return (int64_t)n;
+}
+
+int64_t hermit_fs_write(int32_t fd, const void *data, size_t len) {
+  ssize_t n = write(fd, data, len);
+  if (n < 0) {
+    return hermit_errno_to_io(errno);
+  }
+  return (int64_t)n;
+}
+
+int64_t hermit_fs_seek(int32_t fd, int64_t offset, int32_t whence) {
+  int w = SEEK_SET;
+  if (whence == 1) {
+    w = SEEK_CUR;
+  } else if (whence == 2) {
+    w = SEEK_END;
+  }
+  off_t pos = lseek(fd, (off_t)offset, w);
+  if (pos < 0) {
+    return hermit_errno_to_io(errno);
+  }
+  return (int64_t)pos;
+}
+
+bool hermit_fs_close(int32_t fd) {
+  return close(fd) == 0;
+}
+
+bool hermit_fs_exists(const void *path, size_t path_len) {
+  char *p = hermit_cstr(path, path_len);
+  if (!p) {
+    return false;
+  }
+  struct stat st;
+  bool ok = stat(p, &st) == 0;
+  free(p);
+  return ok;
+}
+
+size_t hermit_process_arg_count(void) {
+  return hermit_argc > 0 ? (size_t)hermit_argc : 0;
+}
+
+const void *hermit_process_arg_ptr(size_t index) {
+  if (index >= (size_t)hermit_argc) {
+    abort();
+  }
+  return hermit_argv[index];
+}
+
+size_t hermit_process_arg_len(size_t index) {
+  if (index >= (size_t)hermit_argc) {
+    abort();
+  }
+  return strlen(hermit_argv[index]);
+}
+
+const void *hermit_process_env_ptr(const void *name, size_t name_len) {
+  if (name_len == 0) {
+    return NULL;
+  }
+  char *k = hermit_cstr(name, name_len);
+  if (!k) {
+    return NULL;
+  }
+  const char *v = getenv(k);
+  free(k);
+  return (const void *)v;
+}
+
+size_t hermit_process_env_len(const void *val) {
+  return val ? strlen((const char *)val) : 0;
+}
+
+typedef struct {
+  const void *ptr;
+  size_t len;
+} hermit_slice_u8;
+
+int32_t hermit_process_run(const void *argv_ptr, size_t argv_len,
+                           const void *input_ptr, size_t input_len) {
+  if (argv_len == 0) {
+    fputs("Process.run: empty argument list\n", stderr);
+    exit(1);
+  }
+  const hermit_slice_u8 *items = (const hermit_slice_u8 *)argv_ptr;
+  char **cargv = calloc(argv_len + 1, sizeof(char *));
+  if (!cargv) {
+    return 127;
+  }
+  for (size_t i = 0; i < argv_len; i++) {
+    cargv[i] = hermit_cstr(items[i].ptr, items[i].len);
+    if (!cargv[i]) {
+      for (size_t j = 0; j < i; j++) {
+        free(cargv[j]);
+      }
+      free(cargv);
+      return 127;
+    }
+  }
+  int fds[2];
+  if (pipe(fds) < 0) {
+    for (size_t i = 0; i < argv_len; i++) {
+      free(cargv[i]);
+    }
+    free(cargv);
+    return 127;
+  }
+  fflush(NULL);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(fds[0]);
+    close(fds[1]);
+    for (size_t i = 0; i < argv_len; i++) {
+      free(cargv[i]);
+    }
+    free(cargv);
+    return 127;
+  }
+  if (pid == 0) {
+    close(fds[1]);
+    if (dup2(fds[0], STDIN_FILENO) < 0) {
+      _exit(127);
+    }
+    close(fds[0]);
+    execvp(cargv[0], cargv);
+    _exit(127);
+  }
+  close(fds[0]);
+  const uint8_t *p = (const uint8_t *)input_ptr;
+  size_t rem = input_len;
+  while (rem > 0) {
+    ssize_t n = write(fds[1], p, rem);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    p += (size_t)n;
+    rem -= (size_t)n;
+  }
+  close(fds[1]);
+  int status = 0;
+  int r = -1;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      break;
+    }
+  }
+  if (WIFEXITED(status)) {
+    r = WEXITSTATUS(status);
+  }
+  for (size_t i = 0; i < argv_len; i++) {
+    free(cargv[i]);
+  }
+  free(cargv);
+  return (int32_t)r;
+}
+
+_Noreturn void hermit_process_exit(int32_t code) {
+  fflush(stdout);
+  fflush(stderr);
+  exit(code);
+}
+
+int main(int argc, char **argv) {
+  hermit_argc = argc;
+  hermit_argv = argv;
+  hm_main();
+  return 0;
+}

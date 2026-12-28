@@ -1,0 +1,4367 @@
+//! Self-hosting textual LLVM IR backend for Hermit.
+//!
+//! Emits LLVM 22 textual IR using opaque `ptr` pointers and entry-block
+//! `alloca` slots (promoted to SSA by LLVM's `mem2reg` pass). Supports
+//! primitives, structs, tag-only and payload enums, methods, `&T`/`&!T`
+//! borrows, `with` effect handlers and regional borrows, demand-driven
+//! monomorphization with region erasure, `: Eq` synthesis, `match`,
+//! `import C` allocators, and prelude/host intrinsics.
+
+import std.alloc
+import std.vec
+import compiler.span
+import compiler.buffer
+import compiler.interner
+import compiler.diag
+import compiler.ast
+
+export {
+  emit_llvm_module,
+}
+
+const TY_INVALID: u32 = 4294967295
+const TY_VOID: u32 = 0
+const TY_BOOL: u32 = 1
+const TY_I8: u32 = 2
+const TY_I16: u32 = 3
+const TY_I32: u32 = 4
+const TY_I64: u32 = 5
+const TY_ISIZE: u32 = 6
+const TY_U8: u32 = 7
+const TY_U16: u32 = 8
+const TY_U32: u32 = 9
+const TY_U64: u32 = 10
+const TY_USIZE: u32 = 11
+const TY_RAWPTR: u32 = 12
+const TY_CONSTRAWPTR: u32 = 13
+
+enum TyKind : Free + Eq {
+  Void,
+  Bool,
+  Int,
+  RawPtr,
+  Ptr,
+  Struct,
+  EnumTag,
+  EnumUnion,
+}
+
+struct TyField : Free + Eq {
+  name: SymId,
+  ty: u32,
+}
+
+struct TyVariant : Free + Eq {
+  name: SymId,
+  fields_start: u32,
+  fields_len: u32,
+  size_bytes: u64,
+}
+
+struct SubstPair : Free + Eq {
+  param: SymId,
+  ty: u32,
+}
+
+struct TyInfo : Free + Eq {
+  kind: TyKind,
+  name: SymId,
+  decl_idx: u32,
+  elem_ty: u32,
+  bits: u32,
+  is_unsigned: bool,
+  is_const_ptr: bool,
+  derives_eq: bool,
+  fields_start: u32,
+  fields_len: u32,
+  variants_start: u32,
+  variants_len: u32,
+  targs_start: u32,
+  targs_len: u32,
+  size_bytes: u64,
+  align_bytes: u64,
+  payload_words: u32,
+}
+
+struct Val : Free + Eq {
+  ty: u32,
+  reg: u32,
+  is_const: bool,
+  const_val: u64,
+  is_undef: bool,
+}
+
+struct AddrResult : Free + Eq {
+  ok: bool,
+  reg: u32,
+  ty: u32,
+}
+
+struct LocalSlot : Free + Eq {
+  name: SymId,
+  ty: u32,
+  slot_id: u32,
+  is_ptr: bool,
+}
+
+struct LoopTarget : Free + Eq {
+  cond_bb: u32,
+  exit_bb: u32,
+}
+
+struct ActiveEffect : Free + Eq {
+  effect_name: SymId,
+  vtable_slot: u32,
+  is_param: bool,
+  param_idx: u32,
+}
+
+struct TypeDeclEntry : Free + Eq {
+  name: SymId,
+  decl_idx: u32,
+  is_enum: bool,
+}
+
+struct EffectEntry : Free + Eq {
+  name: SymId,
+  decl_idx: u32,
+  ops_start: u32,
+  ops_len: u32,
+}
+
+struct FnDeclEntry : Free + Eq {
+  name: SymId,
+  fn_idx: u32,
+}
+
+struct ConstEntry : Free + Eq {
+  name: SymId,
+  ty: u32,
+  value: u64,
+}
+
+struct InstFn : Free + Eq {
+  llvm_name: SymId,
+  fn_idx: u32,
+  owner_ty: u32,
+  ret_ty: u32,
+  subst_start: u32,
+  subst_len: u32,
+  is_synth_eq: bool,
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+  if a <= 1 {
+    return v
+  }
+  let rem = v % a
+  if rem == 0 {
+    return v
+  }
+  let max_u64: u64 = -1 as u64
+  if v > max_u64 - (a - rem) {
+    return v
+  }
+  return v + (a - rem)
+}
+
+fn val_undef(ty: u32) -> Val {
+  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: true }
+}
+
+fn val_reg(ty: u32, reg: u32) -> Val {
+  return Val { ty: ty, reg: reg, is_const: false, const_val: 0, is_undef: false }
+}
+
+fn val_const(ty: u32, c: u64) -> Val {
+  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false }
+}
+
+fn sym_eq_str(interner: &Interner, sym: SymId, s: Slice<u8, Static>) -> bool {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return false
+  }
+  var eq = false
+  with it = &interner {
+    eq = slice_eq(it.get(sym), s)
+  }
+  return eq
+}
+
+fn push_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
+  if sym.is_valid() && (sym.index() as usize) < interner.len() {
+    with it = &interner {
+      out.push_slice(it.get(sym))
+    }
+  }
+}
+
+fn push_sanitized_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    out.push_slice("_anon")
+    return
+  }
+  with it = &interner {
+    let s = it.get(sym)
+    var i: usize = 0
+    while i < s.len()
+      invariant i <= s.len()
+    {
+      let b = s.get(i)
+      let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+               (b >= '0' && b <= '9') || b == '_' || b == '.'
+      if ok {
+        out.push(b)
+      } else {
+        out.push('_')
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn push_val_with_types(types: &Vec<TyInfo, SystemAllocator>, out: &!ByteBuffer, v: Val) {
+  if v.is_undef {
+    out.push_slice("zeroinitializer")
+  } else if v.is_const {
+    var cv = v.const_val
+    if (v.ty as usize) < types.len() {
+      let info = types.get(v.ty as usize)
+      if info.kind == TyKind.Bool {
+        cv = cv & 1
+      } else if info.kind == TyKind.Int {
+        if info.bits == 8 { cv = cv & 255 }
+        else if info.bits == 16 { cv = cv & 65535 }
+        else if info.bits == 32 { cv = cv & 4294967295 }
+      }
+    }
+    out.push_u64(cv)
+  } else {
+    out.push_slice("%v")
+    out.push_u64(v.reg as u64)
+  }
+}
+
+struct Emitter : Linear {
+  types: Vec<TyInfo, SystemAllocator>,
+  ty_fields: Vec<TyField, SystemAllocator>,
+  ty_variants: Vec<TyVariant, SystemAllocator>,
+  substs: Vec<SubstPair, SystemAllocator>,
+  type_decls: Vec<TypeDeclEntry, SystemAllocator>,
+  effect_decls: Vec<EffectEntry, SystemAllocator>,
+  fn_decls: Vec<FnDeclEntry, SystemAllocator>,
+  consts: Vec<ConstEntry, SystemAllocator>,
+  inst_fns: Vec<InstFn, SystemAllocator>,
+  locals: Vec<LocalSlot, SystemAllocator>,
+  loops: Vec<LoopTarget, SystemAllocator>,
+  active_effects: Vec<ActiveEffect, SystemAllocator>,
+  globals: ByteBuffer,
+  funcs_ir: ByteBuffer,
+  allocas: ByteBuffer,
+  body: ByteBuffer,
+  slice_u8_ty: u32,
+  next_reg: u32,
+  next_bb: u32,
+  next_slot: u32,
+  next_str: u32,
+  cur_owner_ty: u32,
+  cur_subst_start: u32,
+  cur_subst_len: u32,
+  cur_ret_ty: u32,
+  terminated: bool,
+
+  fn new() -> Emitter {
+    return Emitter {
+      types: Vec.new(SystemAllocator.new()),
+      ty_fields: Vec.new(SystemAllocator.new()),
+      ty_variants: Vec.new(SystemAllocator.new()),
+      substs: Vec.new(SystemAllocator.new()),
+      type_decls: Vec.new(SystemAllocator.new()),
+      effect_decls: Vec.new(SystemAllocator.new()),
+      fn_decls: Vec.new(SystemAllocator.new()),
+      consts: Vec.new(SystemAllocator.new()),
+      inst_fns: Vec.new(SystemAllocator.new()),
+      locals: Vec.new(SystemAllocator.new()),
+      loops: Vec.new(SystemAllocator.new()),
+      active_effects: Vec.new(SystemAllocator.new()),
+      globals: ByteBuffer.new(),
+      funcs_ir: ByteBuffer.new(),
+      allocas: ByteBuffer.new(),
+      body: ByteBuffer.new(),
+      slice_u8_ty: TY_INVALID,
+      next_reg: 0,
+      next_bb: 0,
+      next_slot: 0,
+      next_str: 0,
+      cur_owner_ty: TY_INVALID,
+      cur_subst_start: 0,
+      cur_subst_len: 0,
+      cur_ret_ty: TY_VOID,
+      terminated: false,
+    }
+  }
+
+  fn fresh_reg(&!self) -> u32 {
+    let r = self.next_reg
+    self.next_reg = self.next_reg + 1
+    return r
+  }
+
+  fn fresh_bb(&!self) -> u32 {
+    let b = self.next_bb
+    self.next_bb = self.next_bb + 1
+    return b
+  }
+
+  fn fresh_slot(&!self) -> u32 {
+    let s = self.next_slot
+    self.next_slot = self.next_slot + 1
+    return s
+  }
+
+  fn ty_info(&self, ty: u32) -> TyInfo {
+    if (ty as usize) < self.types.len() {
+      return self.types.get(ty as usize)
+    }
+    return TyInfo {
+      kind: TyKind.Void,
+      name: SymId.invalid(),
+      decl_idx: TY_INVALID,
+      elem_ty: TY_INVALID,
+      bits: 0,
+      is_unsigned: false,
+      is_const_ptr: false,
+      derives_eq: false,
+      fields_start: 0,
+      fields_len: 0,
+      variants_start: 0,
+      variants_len: 0,
+      targs_start: 0,
+      targs_len: 0,
+      size_bytes: 0,
+      align_bytes: 1,
+      payload_words: 0,
+    }
+  }
+
+  fn add_string_global<R: Region>(&!self, bytes: Slice<u8, R>) -> u32 {
+    let id = self.next_str
+    self.next_str = self.next_str + 1
+    self.globals.push_slice("@.str.")
+    self.globals.push_u64(id as u64)
+    self.globals.push_slice(" = private unnamed_addr constant [")
+    self.globals.push_u64(bytes.len() as u64)
+    self.globals.push_slice(" x i8] c\"")
+    var i: usize = 0
+    while i < bytes.len()
+      invariant i <= bytes.len()
+    {
+      let b = bytes.get(i)
+      if b >= 32 && b <= 126 && b != '"' && b != '\\' {
+        self.globals.push(b)
+      } else {
+        self.globals.push('\\')
+        self.globals.push_hex_u8(b)
+      }
+      i = i + 1
+    }
+    self.globals.push_slice("\"\n")
+    return id
+  }
+
+  fn free(e: Emitter) {
+    match e {
+      Emitter {
+        types,
+        ty_fields,
+        ty_variants,
+        substs,
+        type_decls,
+        effect_decls,
+        fn_decls,
+        consts,
+        inst_fns,
+        locals,
+        loops,
+        active_effects,
+        globals,
+        funcs_ir,
+        allocas,
+        body,
+        ..
+      } => {
+        Vec.free(types)
+        Vec.free(ty_fields)
+        Vec.free(ty_variants)
+        Vec.free(substs)
+        Vec.free(type_decls)
+        Vec.free(effect_decls)
+        Vec.free(fn_decls)
+        Vec.free(consts)
+        Vec.free(inst_fns)
+        Vec.free(locals)
+        Vec.free(loops)
+        Vec.free(active_effects)
+        ByteBuffer.free(globals)
+        ByteBuffer.free(funcs_ir)
+        ByteBuffer.free(allocas)
+        ByteBuffer.free(body)
+      }
+    }
+  }
+}
+
+fn make_prim_ty(kind: TyKind, name: SymId, bits: u32, is_unsigned: bool, is_const_ptr: bool, sz: u64, al: u64) -> TyInfo {
+  return TyInfo {
+    kind: kind,
+    name: name,
+    decl_idx: TY_INVALID,
+    elem_ty: TY_INVALID,
+    bits: bits,
+    is_unsigned: is_unsigned,
+    is_const_ptr: is_const_ptr,
+    derives_eq: true,
+    fields_start: 0,
+    fields_len: 0,
+    variants_start: 0,
+    variants_len: 0,
+    targs_start: 0,
+    targs_len: 0,
+    size_bytes: sz,
+    align_bytes: al,
+    payload_words: 0,
+  }
+}
+
+fn init_builtin_types(e: &!Emitter, interner: &!Interner) {
+  e.types.push(make_prim_ty(TyKind.Void, interner.intern("void"), 0, false, false, 0, 1))
+  e.types.push(make_prim_ty(TyKind.Bool, interner.intern("bool"), 1, true, false, 1, 1))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("i8"), 8, false, false, 1, 1))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("i16"), 16, false, false, 2, 2))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("i32"), 32, false, false, 4, 4))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("i64"), 64, false, false, 8, 8))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("isize"), 64, false, false, 8, 8))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("u8"), 8, true, false, 1, 1))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("u16"), 16, true, false, 2, 2))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("u32"), 32, true, false, 4, 4))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("u64"), 64, true, false, 8, 8))
+  e.types.push(make_prim_ty(TyKind.Int, interner.intern("usize"), 64, true, false, 8, 8))
+  e.types.push(make_prim_ty(TyKind.RawPtr, interner.intern("RawPtr"), 64, true, false, 8, 8))
+  e.types.push(make_prim_ty(TyKind.RawPtr, interner.intern("ConstRawPtr"), 64, true, true, 8, 8))
+}
+
+fn push_llvm_ty(types: &Vec<TyInfo, SystemAllocator>, out: &!ByteBuffer, ty: u32) {
+  if (ty as usize) >= types.len() {
+    out.push_slice("void")
+    return
+  }
+  let info = types.get(ty as usize)
+  match info.kind {
+    Void => { out.push_slice("void") }
+    Bool => { out.push_slice("i1") }
+    Int => {
+      if info.bits == 8 { out.push_slice("i8") }
+      else if info.bits == 16 { out.push_slice("i16") }
+      else if info.bits == 32 { out.push_slice("i32") }
+      else { out.push_slice("i64") }
+    }
+    RawPtr => { out.push_slice("ptr") }
+    Ptr => { out.push_slice("ptr") }
+    EnumTag => { out.push_slice("i32") }
+    Struct => {
+      out.push_slice("%T.")
+      out.push_u64(ty as u64)
+    }
+    EnumUnion => {
+      out.push_slice("%T.")
+      out.push_u64(ty as u64)
+    }
+  }
+}
+
+fn emit_ty_body(e: &!Emitter, ty: u32) {
+  push_llvm_ty(e.types, e.body, ty)
+}
+
+fn emit_ty_alloca(e: &!Emitter, ty: u32) {
+  push_llvm_ty(e.types, e.allocas, ty)
+}
+
+fn emit_val_body(e: &!Emitter, v: Val) {
+  push_val_with_types(e.types, e.body, v)
+}
+
+fn emit_alloca_slot(e: &!Emitter, ty: u32) -> u32 {
+  let slot = e.fresh_slot()
+  e.allocas.push_slice("  %slot.")
+  e.allocas.push_u64(slot as u64)
+  e.allocas.push_slice(" = alloca ")
+  emit_ty_alloca(e, ty)
+  e.allocas.push('\n')
+  return slot
+}
+
+fn emit_ptr_alloca_slot(e: &!Emitter) -> u32 {
+  let slot = e.fresh_slot()
+  e.allocas.push_slice("  %slot.")
+  e.allocas.push_u64(slot as u64)
+  e.allocas.push_slice(" = alloca ptr\n")
+  return slot
+}
+
+fn emit_store_slot(e: &!Emitter, slot: u32, v: Val) {
+  let info = e.ty_info(v.ty)
+  if info.kind == TyKind.Void {
+    return
+  }
+  e.body.push_slice("  store ")
+  emit_ty_body(e, v.ty)
+  e.body.push(' ')
+  emit_val_body(e, v)
+  e.body.push_slice(", ptr %slot.")
+  e.body.push_u64(slot as u64)
+  e.body.push('\n')
+}
+
+fn emit_load_ptr(e: &!Emitter, ptr_reg: u32, ty: u32) -> Val {
+  let info = e.ty_info(ty)
+  if info.kind == TyKind.Void {
+    return val_undef(TY_VOID)
+  }
+  let r = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(r as u64)
+  e.body.push_slice(" = load ")
+  emit_ty_body(e, ty)
+  e.body.push_slice(", ptr %v")
+  e.body.push_u64(ptr_reg as u64)
+  e.body.push('\n')
+  return val_reg(ty, r)
+}
+
+fn emit_store_ptr(e: &!Emitter, ptr_reg: u32, v: Val) {
+  let info = e.ty_info(v.ty)
+  if info.kind == TyKind.Void {
+    return
+  }
+  e.body.push_slice("  store ")
+  emit_ty_body(e, v.ty)
+  e.body.push(' ')
+  emit_val_body(e, v)
+  e.body.push_slice(", ptr %v")
+  e.body.push_u64(ptr_reg as u64)
+  e.body.push('\n')
+}
+
+fn emit_spill_to_ptr(e: &!Emitter, v: Val) -> u32 {
+  let slot = emit_alloca_slot(e, v.ty)
+  emit_store_slot(e, slot, v)
+  let r = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(r as u64)
+  e.body.push_slice(" = getelementptr i8, ptr %slot.")
+  e.body.push_u64(slot as u64)
+  e.body.push_slice(", i64 0\n")
+  return r
+}
+
+fn emit_label(e: &!Emitter, bb: u32) {
+  e.body.push_slice("bb")
+  e.body.push_u64(bb as u64)
+  e.body.push_slice(":\n")
+  e.terminated = false
+}
+
+fn emit_br(e: &!Emitter, bb: u32) {
+  if e.terminated {
+    return
+  }
+  e.body.push_slice("  br label %bb")
+  e.body.push_u64(bb as u64)
+  e.body.push('\n')
+  e.terminated = true
+}
+
+fn emit_cond_br(e: &!Emitter, cond: Val, t_bb: u32, f_bb: u32) {
+  if e.terminated {
+    return
+  }
+  e.body.push_slice("  br i1 ")
+  emit_val_body(e, cond)
+  e.body.push_slice(", label %bb")
+  e.body.push_u64(t_bb as u64)
+  e.body.push_slice(", label %bb")
+  e.body.push_u64(f_bb as u64)
+  e.body.push('\n')
+  e.terminated = true
+}
+
+// ---- Lookups ----
+
+fn lookup_local(e: &Emitter, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.locals.len()
+{
+  var i = e.locals.len()
+  while i > 0
+    invariant i <= e.locals.len()
+  {
+    i = i - 1
+    if e.locals.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+  }
+  return -1
+}
+
+fn lookup_const(e: &Emitter, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.consts.len()
+{
+  var i: usize = 0
+  while i < e.consts.len()
+    invariant i <= e.consts.len()
+  {
+    if e.consts.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn lookup_type_decl(e: &Emitter, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.type_decls.len()
+{
+  var i: usize = 0
+  while i < e.type_decls.len()
+    invariant i <= e.type_decls.len()
+  {
+    if e.type_decls.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn lookup_effect_decl(e: &Emitter, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.effect_decls.len()
+{
+  var i: usize = 0
+  while i < e.effect_decls.len()
+    invariant i <= e.effect_decls.len()
+  {
+    if e.effect_decls.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn lookup_fn_decl(e: &Emitter, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.fn_decls.len()
+{
+  var i: usize = 0
+  while i < e.fn_decls.len()
+    invariant i <= e.fn_decls.len()
+  {
+    if e.fn_decls.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn lookup_ty_by_name(e: &Emitter, name: SymId) -> u32 {
+  var i: usize = 0
+  while i < e.types.len()
+    invariant i <= e.types.len()
+  {
+    if e.types.get(i).name == name {
+      return i as u32
+    }
+    i = i + 1
+  }
+  return TY_INVALID
+}
+
+fn lookup_subst(e: &Emitter, start: u32, len: u32, name: SymId) -> u32 {
+  var i: u32 = 0
+  while i < len
+    invariant i <= len
+  {
+    let idx = (start as usize) + (i as usize)
+    if idx < e.substs.len() {
+      let sp = e.substs.get(idx)
+      if sp.param == name {
+        return sp.ty
+      }
+    }
+    i = i + 1
+  }
+  return TY_INVALID
+}
+
+fn lookup_struct_field(e: &Emitter, ty: u32, field_name: SymId) -> i32 {
+  let info = e.ty_info(ty)
+  if info.kind != TyKind.Struct {
+    return -1
+  }
+  var i: u32 = 0
+  while i < info.fields_len
+    invariant i <= info.fields_len
+  {
+    let idx = (info.fields_start as usize) + (i as usize)
+    if idx < e.ty_fields.len() && e.ty_fields.get(idx).name == field_name {
+      return i as i32
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn lookup_enum_variant(e: &Emitter, ty: u32, vname: SymId) -> i32 {
+  let info = e.ty_info(ty)
+  if info.kind != TyKind.EnumTag && info.kind != TyKind.EnumUnion {
+    return -1
+  }
+  var i: u32 = 0
+  while i < info.variants_len
+    invariant i <= info.variants_len
+  {
+    let idx = (info.variants_start as usize) + (i as usize)
+    if idx < e.ty_variants.len() && e.ty_variants.get(idx).name == vname {
+      return i as i32
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn lookup_active_effect(e: &Emitter, eff_name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.active_effects.len()
+{
+  var i = e.active_effects.len()
+  while i > 0
+    invariant i <= e.active_effects.len()
+  {
+    i = i - 1
+    if e.active_effects.get(i).effect_name == eff_name {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+  }
+  return -1
+}
+
+fn tp_is_region(ast: &Ast, interner: &Interner, tp: TypeParam) -> bool {
+  var i: u32 = 0
+  while i < tp.bounds.len()
+    invariant i <= tp.bounds.len()
+  {
+    if (tp.bounds.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      let b = ast_sym_id(ast, tp.bounds, i)
+      if sym_eq_str(interner, b, "Region") {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn decl_has_eq_conformance(ast: &Ast, interner: &Interner, conformances: Range) -> bool {
+  var i: u32 = 0
+  while i < conformances.len()
+    invariant i <= conformances.len()
+  {
+    if (conformances.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      if sym_eq_str(interner, ast_sym_id(ast, conformances, i), "Eq") {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn find_method_on_decl(ast: &Ast, decl_idx: u32, method_name: SymId) -> u32 {
+  if (decl_idx as usize) >= ast.decl_count() {
+    return TY_INVALID
+  }
+  let d = ast.decl_at(decl_idx as usize)
+  var mlist = Range.empty()
+  match d.kind {
+    Struct { methods, .. } => { mlist = methods }
+    Enum { methods, .. } => { mlist = methods }
+    _ => { return TY_INVALID }
+  }
+  var i: u32 = 0
+  while i < mlist.len()
+  {
+    if (mlist.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, mlist, i)
+      if (fidx as usize) < ast.fn_count() && ast.fn_decl(fidx).name == method_name {
+        return fidx
+      }
+    }
+    i = i + 1
+  }
+  return TY_INVALID
+}
+
+// ---- Concrete Type Instantiation ----
+
+fn mangle_type_name(
+  e: &Emitter,
+  interner: &!Interner,
+  base: SymId,
+  args: &Vec<u32, SystemAllocator>
+) -> SymId {
+  if args.is_empty() {
+    return base
+  }
+  var buf = ByteBuffer.new()
+  push_sym(buf, interner, base)
+  buf.push('<')
+  var i: usize = 0
+  while i < args.len()
+    invariant i <= args.len()
+  {
+    if i > 0 {
+      buf.push(',')
+    }
+    let aty = args.get(i)
+    push_sym(buf, interner, e.ty_info(aty).name)
+    i = i + 1
+  }
+  buf.push('>')
+  var sym = SymId.invalid()
+  with r = &buf {
+    sym = interner.intern(r.as_slice())
+  }
+  ByteBuffer.free(buf)
+  return sym
+}
+
+fn instantiate_ptr_type(
+  e: &!Emitter,
+  interner: &!Interner,
+  base_name: SymId,
+  decl_idx: u32,
+  elem_ty: u32,
+  is_const: bool
+) -> u32 {
+  var args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  args.push(elem_ty)
+  let mangled = mangle_type_name(e, interner, base_name, args)
+  Vec.free(args)
+  let existing = lookup_ty_by_name(e, mangled)
+  if existing != TY_INVALID {
+    return existing
+  }
+  let targs_start = e.substs.len() as u32
+  let t_sym = interner.intern("T")
+  e.substs.push(SubstPair { param: t_sym, ty: elem_ty })
+  let ty_id = e.types.len() as u32
+  e.types.push(TyInfo {
+    kind: TyKind.Ptr,
+    name: mangled,
+    decl_idx: decl_idx,
+    elem_ty: elem_ty,
+    bits: 64,
+    is_unsigned: true,
+    is_const_ptr: is_const,
+    derives_eq: true,
+    fields_start: 0,
+    fields_len: 0,
+    variants_start: 0,
+    variants_len: 0,
+    targs_start: targs_start,
+    targs_len: 1,
+    size_bytes: 8,
+    align_bytes: 8,
+    payload_words: 0,
+  })
+  return ty_id
+}
+
+fn instantiate_named_type(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  base_name: SymId,
+  concrete_args: &Vec<u32, SystemAllocator>,
+  depth: u32
+) -> u32 {
+  if depth > 32 {
+    return TY_I32
+  }
+  if sym_eq_str(interner, base_name, "bool") { return TY_BOOL }
+  if sym_eq_str(interner, base_name, "i8") { return TY_I8 }
+  if sym_eq_str(interner, base_name, "i16") { return TY_I16 }
+  if sym_eq_str(interner, base_name, "i32") { return TY_I32 }
+  if sym_eq_str(interner, base_name, "i64") { return TY_I64 }
+  if sym_eq_str(interner, base_name, "isize") { return TY_ISIZE }
+  if sym_eq_str(interner, base_name, "u8") { return TY_U8 }
+  if sym_eq_str(interner, base_name, "u16") { return TY_U16 }
+  if sym_eq_str(interner, base_name, "u32") { return TY_U32 }
+  if sym_eq_str(interner, base_name, "u64") { return TY_U64 }
+  if sym_eq_str(interner, base_name, "usize") { return TY_USIZE }
+  if sym_eq_str(interner, base_name, "RawPtr") { return TY_RAWPTR }
+  if sym_eq_str(interner, base_name, "ConstRawPtr") { return TY_CONSTRAWPTR }
+
+  let td_idx = lookup_type_decl(e, base_name)
+  if td_idx < 0 {
+    return TY_I32
+  }
+  let tde = e.type_decls.get(td_idx as usize)
+  if (tde.decl_idx as usize) >= ast.decl_count() {
+    return TY_I32
+  }
+  let decl = ast.decl_at(tde.decl_idx as usize)
+
+  if sym_eq_str(interner, base_name, "Ptr") {
+    var elem = TY_U8
+    if concrete_args.len() > 0 {
+      elem = concrete_args.get(0)
+    }
+    return instantiate_ptr_type(e, interner, base_name, tde.decl_idx, elem, false)
+  }
+  if sym_eq_str(interner, base_name, "ConstPtr") {
+    var elem = TY_U8
+    if concrete_args.len() > 0 {
+      elem = concrete_args.get(0)
+    }
+    return instantiate_ptr_type(e, interner, base_name, tde.decl_idx, elem, true)
+  }
+
+  let mangled = mangle_type_name(e, interner, base_name, concrete_args)
+  let existing = lookup_ty_by_name(e, mangled)
+  if existing != TY_INVALID {
+    return existing
+  }
+
+  var tparams = Range.empty()
+  var conf_list = Range.empty()
+  var sfields = Range.empty()
+  var evariants = Range.empty()
+  var is_enum = false
+  match decl.kind {
+    Struct { type_params, conformances, fields, .. } => {
+      tparams = type_params
+      conf_list = conformances
+      sfields = fields
+    }
+    Enum { type_params, conformances, variants, .. } => {
+      tparams = type_params
+      conf_list = conformances
+      evariants = variants
+      is_enum = true
+    }
+    _ => { return TY_I32 }
+  }
+
+  let targs_start = e.substs.len() as u32
+  var targs_len: u32 = 0
+  var arg_pos: usize = 0
+  var tp_i: u32 = 0
+  while tp_i < tparams.len()
+  {
+    if (tparams.start() as usize) + (tp_i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, tp_i)
+      if !tp_is_region(ast, interner, tp) {
+        if arg_pos < concrete_args.len() {
+          e.substs.push(SubstPair { param: tp.name, ty: concrete_args.get(arg_pos) })
+          targs_len = targs_len + 1
+          arg_pos = arg_pos + 1
+        }
+      }
+    }
+    tp_i = tp_i + 1
+  }
+
+  let derives_eq = decl_has_eq_conformance(ast, interner, conf_list)
+  let ty_id = e.types.len() as u32
+  var initial_kind = TyKind.Struct
+  if is_enum {
+    initial_kind = TyKind.EnumTag
+  }
+  e.types.push(TyInfo {
+    kind: initial_kind,
+    name: mangled,
+    decl_idx: tde.decl_idx,
+    elem_ty: TY_INVALID,
+    bits: 0,
+    is_unsigned: false,
+    is_const_ptr: false,
+    derives_eq: derives_eq,
+    fields_start: 0,
+    fields_len: 0,
+    variants_start: 0,
+    variants_len: 0,
+    targs_start: targs_start,
+    targs_len: targs_len,
+    size_bytes: 1,
+    align_bytes: 1,
+    payload_words: 0,
+  })
+
+  if !is_enum {
+    var f_list: Vec<TyField, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var offset: u64 = 0
+    var max_align: u64 = 1
+    var fi: u32 = 0
+    while fi < sfields.len()
+    {
+      if (sfields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+        let fd = ast_field(ast, sfields, fi)
+        let fty = resolve_type_ref_with(e, ast, interner, fd.ty, ty_id, targs_start, targs_len, depth + 1)
+        let finfo = e.ty_info(fty)
+        var fa = finfo.align_bytes
+        if fa < 1 { fa = 1 }
+        if fa > max_align { max_align = fa }
+        offset = align_up(offset, fa)
+        offset = offset + finfo.size_bytes
+        f_list.push(TyField { name: fd.name, ty: fty })
+      }
+      fi = fi + 1
+    }
+    let f_start = e.ty_fields.len() as u32
+    let f_len = f_list.len() as u32
+    var k: usize = 0
+    while k < f_list.len()
+      invariant k <= f_list.len()
+    {
+      e.ty_fields.push(f_list.get(k))
+      k = k + 1
+    }
+    Vec.free(f_list)
+    var total_sz = align_up(offset, max_align)
+    if f_len == 0 {
+      total_sz = 1
+      max_align = 1
+    }
+    if (ty_id as usize) < e.types.len() {
+      var upd = e.types.get(ty_id as usize)
+      upd.fields_start = f_start
+      upd.fields_len = f_len
+      upd.size_bytes = total_sz
+      upd.align_bytes = max_align
+      e.types.set(ty_id as usize, upd)
+    }
+  } else {
+    var v_list: Vec<TyVariant, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var any_payload = false
+    var max_payload: u64 = 0
+    var vi: u32 = 0
+    while vi < evariants.len()
+    {
+      if (evariants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+        let vd = ast_variant(ast, evariants, vi)
+        var vf_list: Vec<TyField, SystemAllocator> = Vec.new(SystemAllocator.new())
+        var v_off: u64 = 0
+        var v_al: u64 = 1
+        var vfi: u32 = 0
+        while vfi < vd.fields.len()
+          invariant vfi <= vd.fields.len()
+        {
+          if (vd.fields.start() as usize) + (vfi as usize) < ast_field_count(ast) {
+            let fd = ast_field(ast, vd.fields, vfi)
+            let fty = resolve_type_ref_with(e, ast, interner, fd.ty, ty_id, targs_start, targs_len, depth + 1)
+            let finfo = e.ty_info(fty)
+            var fa = finfo.align_bytes
+            if fa < 1 { fa = 1 }
+            if fa > v_al { v_al = fa }
+            v_off = align_up(v_off, fa)
+            v_off = v_off + finfo.size_bytes
+            vf_list.push(TyField { name: fd.name, ty: fty })
+          }
+          vfi = vfi + 1
+        }
+        let vf_start = e.ty_fields.len() as u32
+        let vf_len = vf_list.len() as u32
+        var vk: usize = 0
+        while vk < vf_list.len()
+          invariant vk <= vf_list.len()
+        {
+          e.ty_fields.push(vf_list.get(vk))
+          vk = vk + 1
+        }
+        Vec.free(vf_list)
+        let v_sz = align_up(v_off, v_al)
+        if vf_len > 0 {
+          any_payload = true
+          if v_sz > max_payload {
+            max_payload = v_sz
+          }
+        }
+        v_list.push(TyVariant {
+          name: vd.name,
+          fields_start: vf_start,
+          fields_len: vf_len,
+          size_bytes: v_sz,
+        })
+      }
+      vi = vi + 1
+    }
+    let v_start = e.ty_variants.len() as u32
+    let v_len = v_list.len() as u32
+    var vk2: usize = 0
+    while vk2 < v_list.len()
+      invariant vk2 <= v_list.len()
+    {
+      e.ty_variants.push(v_list.get(vk2))
+      vk2 = vk2 + 1
+    }
+    Vec.free(v_list)
+    if (ty_id as usize) < e.types.len() {
+      var upd = e.types.get(ty_id as usize)
+      upd.variants_start = v_start
+      upd.variants_len = v_len
+      if any_payload {
+        var words: u32 = ((max_payload + 7) / 8) as u32
+        if words == 0 { words = 1 }
+        upd.kind = TyKind.EnumUnion
+        upd.payload_words = words
+        upd.size_bytes = 8 + (words as u64) * 8
+        upd.align_bytes = 8
+      } else {
+        upd.kind = TyKind.EnumTag
+        upd.size_bytes = 4
+        upd.align_bytes = 4
+      }
+      e.types.set(ty_id as usize, upd)
+    }
+  }
+  return ty_id
+}
+
+fn resolve_type_ref_with(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  id: TypeRefId,
+  self_ty: u32,
+  subst_start: u32,
+  subst_len: u32,
+  depth: u32
+) -> u32 {
+  if depth > 32 || !id.is_valid() || (id.index() as usize) >= ast.type_ref_count() {
+    return TY_VOID
+  }
+  let tr = ast.type_ref(id)
+  match tr.kind {
+    Void => { return TY_VOID }
+    SelfType => {
+      if self_ty != TY_INVALID {
+        return self_ty
+      }
+      return TY_I32
+    }
+    CAbi { name } => {
+      if sym_eq_str(interner, name, "Char") || sym_eq_str(interner, name, "SChar") { return TY_I8 }
+      if sym_eq_str(interner, name, "UChar") { return TY_U8 }
+      if sym_eq_str(interner, name, "Short") { return TY_I16 }
+      if sym_eq_str(interner, name, "UShort") { return TY_U16 }
+      if sym_eq_str(interner, name, "Int") { return TY_I32 }
+      if sym_eq_str(interner, name, "UInt") { return TY_U32 }
+      if sym_eq_str(interner, name, "SizeT") || sym_eq_str(interner, name, "ULong") || sym_eq_str(interner, name, "ULongLong") {
+        return TY_USIZE
+      }
+      return TY_I64
+    }
+    Named { name, args } => {
+      let sub = lookup_subst(e, subst_start, subst_len, name)
+      if sub != TY_INVALID {
+        return sub
+      }
+      // Look up template to skip region arguments.
+      var tparams = Range.empty()
+      let td_idx = lookup_type_decl(e, name)
+      if td_idx >= 0 {
+        let didx = e.type_decls.get(td_idx as usize).decl_idx
+        if (didx as usize) < ast.decl_count() {
+          let d = ast.decl_at(didx as usize)
+          match d.kind {
+            Struct { type_params, .. } => { tparams = type_params }
+            Enum { type_params, .. } => { tparams = type_params }
+            _ => {}
+          }
+        }
+      }
+      var concrete: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var ai: u32 = 0
+      while ai < args.len()
+      {
+        var skip = false
+        if ai < tparams.len() && (tparams.start() as usize) + (ai as usize) < ast_type_param_count(ast) {
+          skip = tp_is_region(ast, interner, ast_type_param(ast, tparams, ai))
+        }
+        if !skip && (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
+          let arg_tid = ast_type_id(ast, args, ai)
+          let resolved = resolve_type_ref_with(e, ast, interner, arg_tid, self_ty, subst_start, subst_len, depth + 1)
+          concrete.push(resolved)
+        }
+        ai = ai + 1
+      }
+      let res = instantiate_named_type(e, ast, interner, name, concrete, depth + 1)
+      Vec.free(concrete)
+      return res
+    }
+  }
+  return TY_VOID
+}
+
+fn resolve_type_ref(e: &!Emitter, ast: &Ast, interner: &!Interner, id: TypeRefId) -> u32 {
+  return resolve_type_ref_with(e, ast, interner, id, e.cur_owner_ty, e.cur_subst_start, e.cur_subst_len, 0)
+}
+
+// ---- Generic Inference & Worklist ----
+
+fn unify_type_ref(
+  e: &Emitter,
+  ast: &Ast,
+  interner: &Interner,
+  pat_id: TypeRefId,
+  actual_ty: u32,
+  param_names: &Vec<SymId, SystemAllocator>,
+  param_tys: &!Vec<u32, SystemAllocator>,
+  depth: u32
+) {
+  if depth > 16 || actual_ty == TY_INVALID || !pat_id.is_valid() || (pat_id.index() as usize) >= ast.type_ref_count() {
+    return
+  }
+  let tr = ast.type_ref(pat_id)
+  match tr.kind {
+    Named { name, args } => {
+      var pi: usize = 0
+      while pi < param_names.len() && pi < param_tys.len()
+        invariant pi <= param_names.len()
+      {
+        if param_names.get(pi) == name {
+          if param_tys.get(pi) == TY_INVALID {
+            param_tys.set(pi, actual_ty)
+          }
+          return
+        }
+        pi = pi + 1
+      }
+      let info = e.ty_info(actual_ty)
+      var tparams = Range.empty()
+      if (info.decl_idx as usize) < ast.decl_count() {
+        let d = ast.decl_at(info.decl_idx as usize)
+        match d.kind {
+          Struct { type_params, .. } => { tparams = type_params }
+          Enum { type_params, .. } => { tparams = type_params }
+          _ => {}
+        }
+      }
+      var non_reg_i: u32 = 0
+      var ai: u32 = 0
+      while ai < args.len()
+      {
+        var skip = false
+        if ai < tparams.len() && (tparams.start() as usize) + (ai as usize) < ast_type_param_count(ast) {
+          skip = tp_is_region(ast, interner, ast_type_param(ast, tparams, ai))
+        }
+        if !skip {
+          if (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
+            let sub_pat = ast_type_id(ast, args, ai)
+            if non_reg_i < info.targs_len {
+              let idx = (info.targs_start as usize) + (non_reg_i as usize)
+              if idx < e.substs.len() {
+                unify_type_ref(e, ast, interner, sub_pat, e.substs.get(idx).ty, param_names, param_tys, depth + 1)
+              }
+            }
+          }
+          non_reg_i = non_reg_i + 1
+        }
+        ai = ai + 1
+      }
+    }
+    _ => {}
+  }
+}
+
+fn lookup_inst_fn(e: &Emitter, llvm_name: SymId) -> i32 {
+  var i: usize = 0
+  while i < e.inst_fns.len()
+    invariant i <= e.inst_fns.len()
+  {
+    if e.inst_fns.get(i).llvm_name == llvm_name {
+      return i as i32
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn mangle_fn_name(
+  e: &Emitter,
+  interner: &!Interner,
+  owner_ty: u32,
+  fn_name: SymId,
+  subst_start: u32,
+  subst_len: u32
+) -> SymId {
+  if owner_ty == TY_INVALID && subst_len == 0 && sym_eq_str(interner, fn_name, "main") {
+    return interner.intern("hm_main")
+  }
+  var buf = ByteBuffer.new()
+  buf.push_slice("hm_")
+  if owner_ty != TY_INVALID {
+    push_sanitized_sym(buf, interner, e.ty_info(owner_ty).name)
+    buf.push_slice("__")
+  }
+  push_sanitized_sym(buf, interner, fn_name)
+  if owner_ty == TY_INVALID && subst_len > 0 {
+    var i: u32 = 0
+    while i < subst_len
+      invariant i <= subst_len
+    {
+      let idx = (subst_start as usize) + (i as usize)
+      if idx < e.substs.len() {
+        buf.push_slice("__")
+        push_sanitized_sym(buf, interner, e.ty_info(e.substs.get(idx).ty).name)
+      }
+      i = i + 1
+    }
+  }
+  var sym = SymId.invalid()
+  with r = &buf {
+    sym = interner.intern(r.as_slice())
+  }
+  ByteBuffer.free(buf)
+  return sym
+}
+
+fn enqueue_inst_fn(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  fn_idx: u32,
+  owner_ty: u32,
+  subst_start: u32,
+  subst_len: u32
+) -> u32 {
+  if (fn_idx as usize) >= ast.fn_count() {
+    return TY_INVALID
+  }
+  let f = ast.fn_decl(fn_idx)
+  let llvm_name = mangle_fn_name(e, interner, owner_ty, f.name, subst_start, subst_len)
+  let existing = lookup_inst_fn(e, llvm_name)
+  if existing >= 0 {
+    return existing as u32
+  }
+  let ret_ty = resolve_type_ref_with(e, ast, interner, f.ret_type, owner_ty, subst_start, subst_len, 0)
+  let id = e.inst_fns.len() as u32
+  e.inst_fns.push(InstFn {
+    llvm_name: llvm_name,
+    fn_idx: fn_idx,
+    owner_ty: owner_ty,
+    ret_ty: ret_ty,
+    subst_start: subst_start,
+    subst_len: subst_len,
+    is_synth_eq: false,
+  })
+  return id
+}
+
+fn enqueue_synth_eq(e: &!Emitter, interner: &!Interner, owner_ty: u32) -> u32 {
+  let eq_sym = interner.intern("eq")
+  let llvm_name = mangle_fn_name(e, interner, owner_ty, eq_sym, 0, 0)
+  let existing = lookup_inst_fn(e, llvm_name)
+  if existing >= 0 {
+    return existing as u32
+  }
+  let id = e.inst_fns.len() as u32
+  e.inst_fns.push(InstFn {
+    llvm_name: llvm_name,
+    fn_idx: TY_INVALID,
+    owner_ty: owner_ty,
+    ret_ty: TY_BOOL,
+    subst_start: 0,
+    subst_len: 0,
+    is_synth_eq: true,
+  })
+  return id
+}
+
+// ---- Value Coercion & Lvalue Addressing ----
+
+fn emit_coerce(e: &!Emitter, v: Val, target_ty: u32) -> Val {
+  if target_ty == TY_INVALID || v.ty == target_ty || v.is_undef {
+    return v
+  }
+  let src_info = e.ty_info(v.ty)
+  let dst_info = e.ty_info(target_ty)
+  if src_info.kind == TyKind.Int && dst_info.kind == TyKind.Int {
+    if v.is_const {
+      return val_const(target_ty, v.const_val)
+    }
+    if src_info.bits == dst_info.bits {
+      return val_reg(target_ty, v.reg)
+    }
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    if dst_info.bits < src_info.bits {
+      e.body.push_slice(" = trunc ")
+    } else if src_info.is_unsigned {
+      e.body.push_slice(" = zext ")
+    } else {
+      e.body.push_slice(" = sext ")
+    }
+    emit_ty_body(e, v.ty)
+    e.body.push(' ')
+    emit_val_body(e, v)
+    e.body.push_slice(" to ")
+    emit_ty_body(e, target_ty)
+    e.body.push('\n')
+    return val_reg(target_ty, r)
+  }
+  if (src_info.kind == TyKind.RawPtr || src_info.kind == TyKind.Ptr) &&
+     (dst_info.kind == TyKind.RawPtr || dst_info.kind == TyKind.Ptr) {
+    return val_reg(target_ty, v.reg)
+  }
+  return v
+}
+
+fn emit_lvalue_ptr(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  id: ExprId
+) -> AddrResult {
+  if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return AddrResult { ok: false, reg: 0, ty: TY_VOID }
+  }
+  let expr = ast.expr(id)
+  match expr.kind {
+    Ident { name } => {
+      let lidx = lookup_local(e, name)
+      if lidx < 0 {
+        return AddrResult { ok: false, reg: 0, ty: TY_VOID }
+      }
+      let slot = e.locals.get(lidx as usize)
+      let r = e.fresh_reg()
+      if slot.is_ptr {
+        e.body.push_slice("  %v")
+        e.body.push_u64(r as u64)
+        e.body.push_slice(" = load ptr, ptr %slot.")
+        e.body.push_u64(slot.slot_id as u64)
+        e.body.push('\n')
+      } else {
+        e.body.push_slice("  %v")
+        e.body.push_u64(r as u64)
+        e.body.push_slice(" = getelementptr i8, ptr %slot.")
+        e.body.push_u64(slot.slot_id as u64)
+        e.body.push_slice(", i64 0\n")
+      }
+      return AddrResult { ok: true, reg: r, ty: slot.ty }
+    }
+    Field { object, field } => {
+      var obj_addr = emit_lvalue_ptr(e, ast, interner, diags, object)
+      if !obj_addr.ok {
+        let ov = emit_expr(e, ast, interner, diags, object, TY_INVALID)
+        if ov.is_undef {
+          return AddrResult { ok: false, reg: 0, ty: TY_VOID }
+        }
+        let sp = emit_spill_to_ptr(e, ov)
+        obj_addr = AddrResult { ok: true, reg: sp, ty: ov.ty }
+      }
+      let fidx = lookup_struct_field(e, obj_addr.ty, field)
+      if fidx < 0 {
+        return AddrResult { ok: false, reg: 0, ty: TY_VOID }
+      }
+      let info = e.ty_info(obj_addr.ty)
+      let pool_idx = (info.fields_start as usize) + (fidx as usize)
+      if pool_idx >= e.ty_fields.len() {
+        return AddrResult { ok: false, reg: 0, ty: TY_VOID }
+      }
+      let fty = e.ty_fields.get(pool_idx).ty
+      let r = e.fresh_reg()
+      e.body.push_slice("  %v")
+      e.body.push_u64(r as u64)
+      e.body.push_slice(" = getelementptr ")
+      emit_ty_body(e, obj_addr.ty)
+      e.body.push_slice(", ptr %v")
+      e.body.push_u64(obj_addr.reg as u64)
+      e.body.push_slice(", i32 0, i32 ")
+      e.body.push_u64(fidx as u64)
+      e.body.push('\n')
+      return AddrResult { ok: true, reg: r, ty: fty }
+    }
+    _ => {
+      return AddrResult { ok: false, reg: 0, ty: TY_VOID }
+    }
+  }
+  return AddrResult { ok: false, reg: 0, ty: TY_VOID }
+}
+
+fn emit_addr_of_expr(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  id: ExprId,
+  expected_ty: u32
+) -> AddrResult {
+  let lv = emit_lvalue_ptr(e, ast, interner, diags, id)
+  if lv.ok {
+    return lv
+  }
+  let v = emit_expr(e, ast, interner, diags, id, expected_ty)
+  if v.is_undef {
+    return AddrResult { ok: false, reg: 0, ty: TY_VOID }
+  }
+  let p = emit_spill_to_ptr(e, v)
+  return AddrResult { ok: true, reg: p, ty: v.ty }
+}
+
+// ---- Structural Equality ----
+
+fn emit_eq_values(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  a: Val,
+  b: Val,
+  negate: bool
+) -> Val {
+  let info = e.ty_info(a.ty)
+  if info.kind == TyKind.Bool || info.kind == TyKind.Int ||
+     info.kind == TyKind.RawPtr || info.kind == TyKind.Ptr ||
+     info.kind == TyKind.EnumTag {
+    let rb = emit_coerce(e, b, a.ty)
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    if negate {
+      e.body.push_slice(" = icmp ne ")
+    } else {
+      e.body.push_slice(" = icmp eq ")
+    }
+    emit_ty_body(e, a.ty)
+    e.body.push(' ')
+    emit_val_body(e, a)
+    e.body.push_slice(", ")
+    emit_val_body(e, rb)
+    e.body.push('\n')
+    return val_reg(TY_BOOL, r)
+  }
+
+  // Struct or EnumUnion: call Type.eq(&a, &b).
+  let pa = emit_spill_to_ptr(e, a)
+  let pb = emit_spill_to_ptr(e, b)
+  let eq_sym = interner.intern("eq")
+  let mid = find_method_on_decl(ast, info.decl_idx, eq_sym)
+  var inst_id: u32 = TY_INVALID
+  if mid != TY_INVALID {
+    inst_id = enqueue_inst_fn(e, ast, interner, mid, a.ty, info.targs_start, info.targs_len)
+  } else {
+    inst_id = enqueue_synth_eq(e, interner, a.ty)
+  }
+  if (inst_id as usize) >= e.inst_fns.len() {
+    return val_const(TY_BOOL, 0)
+  }
+  let inst = e.inst_fns.get(inst_id as usize)
+  let r = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(r as u64)
+  e.body.push_slice(" = call i1 @")
+  push_sym(e.body, interner, inst.llvm_name)
+  e.body.push_slice("(ptr %v")
+  e.body.push_u64(pa as u64)
+  e.body.push_slice(", ptr %v")
+  e.body.push_u64(pb as u64)
+  e.body.push_slice(")\n")
+  if negate {
+    let nr = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(nr as u64)
+    e.body.push_slice(" = xor i1 %v")
+    e.body.push_u64(r as u64)
+    e.body.push_slice(", true\n")
+    return val_reg(TY_BOOL, nr)
+  }
+  return val_reg(TY_BOOL, r)
+}
+
+// ---- Expressions ----
+
+fn emit_short_circuit(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  is_and: bool,
+  left: ExprId,
+  right: ExprId
+) -> Val {
+  let lv = emit_expr(e, ast, interner, diags, left, TY_BOOL)
+  let slot = emit_alloca_slot(e, TY_BOOL)
+  emit_store_slot(e, slot, lv)
+  let rhs_bb = e.fresh_bb()
+  let end_bb = e.fresh_bb()
+  if is_and {
+    emit_cond_br(e, lv, rhs_bb, end_bb)
+  } else {
+    emit_cond_br(e, lv, end_bb, rhs_bb)
+  }
+  emit_label(e, rhs_bb)
+  let rv = emit_expr(e, ast, interner, diags, right, TY_BOOL)
+  emit_store_slot(e, slot, rv)
+  emit_br(e, end_bb)
+  emit_label(e, end_bb)
+  let r = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(r as u64)
+  e.body.push_slice(" = load i1, ptr %slot.")
+  e.body.push_u64(slot as u64)
+  e.body.push('\n')
+  return val_reg(TY_BOOL, r)
+}
+
+fn emit_shift(e: &!Emitter, op: BinaryOp, lv: Val, rv_in: Val) -> Val {
+  let info = e.ty_info(lv.ty)
+  let rv = emit_coerce(e, rv_in, lv.ty)
+  let bits = info.bits as u64
+  // Defined shift semantics: if shift amount >= bits, result is 0 (or -1 for signed negative >>).
+  let cmp = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(cmp as u64)
+  e.body.push_slice(" = icmp uge ")
+  emit_ty_body(e, lv.ty)
+  e.body.push(' ')
+  emit_val_body(e, rv)
+  e.body.push_slice(", ")
+  e.body.push_u64(bits)
+  e.body.push('\n')
+
+  let safe_amt = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(safe_amt as u64)
+  e.body.push_slice(" = select i1 %v")
+  e.body.push_u64(cmp as u64)
+  e.body.push_slice(", ")
+  emit_ty_body(e, lv.ty)
+  e.body.push_slice(" 0, ")
+  emit_ty_body(e, lv.ty)
+  e.body.push(' ')
+  emit_val_body(e, rv)
+  e.body.push('\n')
+
+  let shifted = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(shifted as u64)
+  if op == BinaryOp.Shl {
+    e.body.push_slice(" = shl ")
+  } else if info.is_unsigned {
+    e.body.push_slice(" = lshr ")
+  } else {
+    e.body.push_slice(" = ashr ")
+  }
+  emit_ty_body(e, lv.ty)
+  e.body.push(' ')
+  emit_val_body(e, lv)
+  e.body.push_slice(", %v")
+  e.body.push_u64(safe_amt as u64)
+  e.body.push('\n')
+
+  var fallback = val_const(lv.ty, 0)
+  if op == BinaryOp.Shr && !info.is_unsigned {
+    let neg = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(neg as u64)
+    e.body.push_slice(" = icmp slt ")
+    emit_ty_body(e, lv.ty)
+    e.body.push(' ')
+    emit_val_body(e, lv)
+    e.body.push_slice(", 0\n")
+    let fb = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(fb as u64)
+    e.body.push_slice(" = select i1 %v")
+    e.body.push_u64(neg as u64)
+    e.body.push_slice(", ")
+    emit_ty_body(e, lv.ty)
+    e.body.push_slice(" -1, ")
+    emit_ty_body(e, lv.ty)
+    e.body.push_slice(" 0\n")
+    fallback = val_reg(lv.ty, fb)
+  }
+
+  let res = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(res as u64)
+  e.body.push_slice(" = select i1 %v")
+  e.body.push_u64(cmp as u64)
+  e.body.push_slice(", ")
+  emit_ty_body(e, lv.ty)
+  e.body.push(' ')
+  emit_val_body(e, fallback)
+  e.body.push_slice(", ")
+  emit_ty_body(e, lv.ty)
+  e.body.push_slice(" %v")
+  e.body.push_u64(shifted as u64)
+  e.body.push('\n')
+  return val_reg(lv.ty, res)
+}
+
+fn emit_binary(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  op: BinaryOp,
+  left: ExprId,
+  right: ExprId,
+  expected_ty: u32
+) -> Val {
+  if op == BinaryOp.And {
+    return emit_short_circuit(e, ast, interner, diags, true, left, right)
+  }
+  if op == BinaryOp.Or {
+    return emit_short_circuit(e, ast, interner, diags, false, left, right)
+  }
+
+  var int_exp = TY_INVALID
+  if expected_ty != TY_INVALID && e.ty_info(expected_ty).kind == TyKind.Int {
+    int_exp = expected_ty
+  }
+
+  if op == BinaryOp.Eq || op == BinaryOp.Ne {
+    let lv = emit_expr(e, ast, interner, diags, left, TY_INVALID)
+    var r_exp = lv.ty
+    if lv.is_const { r_exp = TY_INVALID }
+    let rv = emit_expr(e, ast, interner, diags, right, r_exp)
+    var lhs = lv
+    var rhs = rv
+    if lv.is_const && !rv.is_const {
+      lhs = emit_coerce(e, lv, rv.ty)
+    } else if rv.is_const && !lv.is_const {
+      rhs = emit_coerce(e, rv, lv.ty)
+    }
+    return emit_eq_values(e, ast, interner, lhs, rhs, op == BinaryOp.Ne)
+  }
+
+  let lv = emit_expr(e, ast, interner, diags, left, int_exp)
+  var r_exp = lv.ty
+  if op == BinaryOp.Shl || op == BinaryOp.Shr {
+    r_exp = TY_INVALID
+  } else if lv.is_const {
+    r_exp = int_exp
+  }
+  let rv = emit_expr(e, ast, interner, diags, right, r_exp)
+
+  if op == BinaryOp.Shl || op == BinaryOp.Shr {
+    return emit_shift(e, op, lv, rv)
+  }
+
+  var op_ty = lv.ty
+  if lv.is_const && !rv.is_const && e.ty_info(rv.ty).kind == TyKind.Int {
+    op_ty = rv.ty
+  }
+  let lval = emit_coerce(e, lv, op_ty)
+  let rval = emit_coerce(e, rv, op_ty)
+  let info = e.ty_info(op_ty)
+
+  if op == BinaryOp.Div || op == BinaryOp.Mod {
+    let zcmp = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(zcmp as u64)
+    e.body.push_slice(" = icmp eq ")
+    emit_ty_body(e, op_ty)
+    e.body.push(' ')
+    emit_val_body(e, rval)
+    e.body.push_slice(", 0\n")
+    let trap_bb = e.fresh_bb()
+    let ok_bb = e.fresh_bb()
+    emit_cond_br(e, val_reg(TY_BOOL, zcmp), trap_bb, ok_bb)
+    emit_label(e, trap_bb)
+    e.body.push_slice("  call void @hermit_div_zero()\n  unreachable\n")
+    e.terminated = true
+    emit_label(e, ok_bb)
+  }
+
+  let r = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(r as u64)
+  var ret_ty = op_ty
+  match op {
+    Add => { e.body.push_slice(" = add ") }
+    Sub => { e.body.push_slice(" = sub ") }
+    Mul => { e.body.push_slice(" = mul ") }
+    Div => {
+      if info.is_unsigned { e.body.push_slice(" = udiv ") }
+      else { e.body.push_slice(" = sdiv ") }
+    }
+    Mod => {
+      if info.is_unsigned { e.body.push_slice(" = urem ") }
+      else { e.body.push_slice(" = srem ") }
+    }
+    BitAnd => { e.body.push_slice(" = and ") }
+    BitOr => { e.body.push_slice(" = or ") }
+    BitXor => { e.body.push_slice(" = xor ") }
+    Lt => {
+      ret_ty = TY_BOOL
+      if info.is_unsigned { e.body.push_slice(" = icmp ult ") }
+      else { e.body.push_slice(" = icmp slt ") }
+    }
+    Le => {
+      ret_ty = TY_BOOL
+      if info.is_unsigned { e.body.push_slice(" = icmp ule ") }
+      else { e.body.push_slice(" = icmp sle ") }
+    }
+    Gt => {
+      ret_ty = TY_BOOL
+      if info.is_unsigned { e.body.push_slice(" = icmp ugt ") }
+      else { e.body.push_slice(" = icmp sgt ") }
+    }
+    Ge => {
+      ret_ty = TY_BOOL
+      if info.is_unsigned { e.body.push_slice(" = icmp uge ") }
+      else { e.body.push_slice(" = icmp sge ") }
+    }
+    _ => { e.body.push_slice(" = add ") }
+  }
+  emit_ty_body(e, op_ty)
+  e.body.push(' ')
+  emit_val_body(e, lval)
+  e.body.push_slice(", ")
+  emit_val_body(e, rval)
+  e.body.push('\n')
+  return val_reg(ret_ty, r)
+}
+
+fn emit_c_call(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  member: SymId,
+  args: Range
+) -> Val {
+  if sym_eq_str(interner, member, "malloc") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+    let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_USIZE)
+    let c0 = emit_coerce(e, a0, TY_USIZE)
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    e.body.push_slice(" = call ptr @malloc(i64 ")
+    emit_val_body(e, c0)
+    e.body.push_slice(")\n")
+    return val_reg(TY_RAWPTR, r)
+  }
+  if sym_eq_str(interner, member, "aligned_alloc") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+    let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_USIZE)
+    let a1 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), TY_USIZE)
+    let c0 = emit_coerce(e, a0, TY_USIZE)
+    let c1 = emit_coerce(e, a1, TY_USIZE)
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    e.body.push_slice(" = call ptr @aligned_alloc(i64 ")
+    emit_val_body(e, c0)
+    e.body.push_slice(", i64 ")
+    emit_val_body(e, c1)
+    e.body.push_slice(")\n")
+    return val_reg(TY_RAWPTR, r)
+  }
+  if sym_eq_str(interner, member, "realloc") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+    let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_RAWPTR)
+    let a1 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), TY_USIZE)
+    let c1 = emit_coerce(e, a1, TY_USIZE)
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    e.body.push_slice(" = call ptr @realloc(ptr ")
+    emit_val_body(e, a0)
+    e.body.push_slice(", i64 ")
+    emit_val_body(e, c1)
+    e.body.push_slice(")\n")
+    return val_reg(TY_RAWPTR, r)
+  }
+  if sym_eq_str(interner, member, "free") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+    let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_RAWPTR)
+    e.body.push_slice("  call void @free(ptr ")
+    emit_val_body(e, a0)
+    e.body.push_slice(")\n")
+    return val_undef(TY_VOID)
+  }
+  return val_undef(TY_VOID)
+}
+
+fn emit_effect_arg_body(e: &!Emitter, eff_name: SymId) {
+  let idx = lookup_active_effect(e, eff_name)
+  if idx >= 0 {
+    let ae = e.active_effects.get(idx as usize)
+    if ae.is_param {
+      e.body.push_slice("ptr %eff_p.")
+      e.body.push_u64(ae.param_idx as u64)
+    } else {
+      e.body.push_slice("ptr %slot.")
+      e.body.push_u64(ae.vtable_slot as u64)
+    }
+  } else {
+    e.body.push_slice("ptr null")
+  }
+}
+
+fn emit_effect_call(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  eff_idx: usize,
+  op_name: SymId,
+  args: Range
+) -> Val {
+  if eff_idx >= e.effect_decls.len() {
+    return val_undef(TY_VOID)
+  }
+  let eff = e.effect_decls.get(eff_idx)
+  var op_pos: u32 = TY_INVALID
+  var op_fn_idx: u32 = TY_INVALID
+  var i: u32 = 0
+  while i < eff.ops_len
+    invariant i <= eff.ops_len
+  {
+    let u_idx = (eff.ops_start as usize) + (i as usize)
+    if u_idx < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, Range.new(eff.ops_start, eff.ops_len), i)
+      if (fidx as usize) < ast.fn_count() && ast.fn_decl(fidx).name == op_name {
+        op_pos = i
+        op_fn_idx = fidx
+        break
+      }
+    }
+    i = i + 1
+  }
+  if op_pos == TY_INVALID || (op_fn_idx as usize) >= ast.fn_count() {
+    return val_undef(TY_VOID)
+  }
+
+  let op_fn = ast.fn_decl(op_fn_idx)
+  let ret_ty = resolve_type_ref_with(e, ast, interner, op_fn.ret_type, TY_INVALID, 0, 0, 0)
+
+  var arg_vals: Vec<Val, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var arg_is_ptr: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ai: u32 = 0
+  while ai < args.len() && ai < op_fn.params.len()
+    invariant ai <= args.len()
+  {
+    if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+       (op_fn.params.start() as usize) + (ai as usize) < ast.param_count() {
+      let arg_eid = ast_expr_id(ast, args, ai)
+      let p = ast_param(ast, op_fn.params, ai)
+      let pty = resolve_type_ref_with(e, ast, interner, p.ty, TY_INVALID, 0, 0, 0)
+      if p.is_borrow {
+        let addr = emit_addr_of_expr(e, ast, interner, diags, arg_eid, pty)
+        arg_vals.push(val_reg(TY_RAWPTR, addr.reg))
+        arg_is_ptr.push(true)
+      } else {
+        let av = emit_expr(e, ast, interner, diags, arg_eid, pty)
+        arg_vals.push(emit_coerce(e, av, pty))
+        arg_is_ptr.push(false)
+      }
+    }
+    ai = ai + 1
+  }
+
+  // Load handler self pointer and op function pointer from active effect vtable.
+  let vt_idx = lookup_active_effect(e, eff.name)
+  let self_ptr_reg = e.fresh_reg()
+  let fn_ptr_reg = e.fresh_reg()
+  let fn_gep_reg = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(self_ptr_reg as u64)
+  e.body.push_slice(" = load ptr, ")
+  emit_effect_arg_body(e, eff.name)
+  e.body.push('\n')
+
+  e.body.push_slice("  %v")
+  e.body.push_u64(fn_gep_reg as u64)
+  e.body.push_slice(" = getelementptr %Eff.")
+  push_sanitized_sym(e.body, interner, eff.name)
+  e.body.push_slice(", ")
+  emit_effect_arg_body(e, eff.name)
+  e.body.push_slice(", i32 0, i32 ")
+  e.body.push_u64((op_pos + 1) as u64)
+  e.body.push('\n')
+
+  e.body.push_slice("  %v")
+  e.body.push_u64(fn_ptr_reg as u64)
+  e.body.push_slice(" = load ptr, ptr %v")
+  e.body.push_u64(fn_gep_reg as u64)
+  e.body.push('\n')
+
+  var res = val_undef(TY_VOID)
+  if ret_ty != TY_VOID {
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    e.body.push_slice(" = call ")
+    emit_ty_body(e, ret_ty)
+    res = val_reg(ret_ty, r)
+  } else {
+    e.body.push_slice("  call void")
+  }
+  e.body.push_slice(" %v")
+  e.body.push_u64(fn_ptr_reg as u64)
+  e.body.push_slice("(ptr %v")
+  e.body.push_u64(self_ptr_reg as u64)
+  var k: usize = 0
+  while k < arg_vals.len() && k < arg_is_ptr.len()
+    invariant k <= arg_vals.len()
+  {
+    e.body.push_slice(", ")
+    if arg_is_ptr.get(k) {
+      e.body.push_slice("ptr ")
+    } else {
+      emit_ty_body(e, arg_vals.get(k).ty)
+      e.body.push(' ')
+    }
+    emit_val_body(e, arg_vals.get(k))
+    k = k + 1
+  }
+  e.body.push_slice(")\n")
+  if vt_idx < 0 {
+    // Unhandled effect fallback — shouldn't happen in valid programs.
+  }
+  Vec.free(arg_vals)
+  Vec.free(arg_is_ptr)
+  return res
+}
+
+fn emit_direct_call(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  inst_id: u32,
+  has_recv: bool,
+  recv_ptr_reg: u32,
+  args: Range
+) -> Val {
+  if (inst_id as usize) >= e.inst_fns.len() {
+    return val_undef(TY_VOID)
+  }
+  let inst = e.inst_fns.get(inst_id as usize)
+  if (inst.fn_idx as usize) >= ast.fn_count() {
+    return val_undef(TY_VOID)
+  }
+  let f = ast.fn_decl(inst.fn_idx)
+
+  var arg_vals: Vec<Val, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var arg_is_ptr: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ai: u32 = 0
+  while ai < args.len() && ai < f.params.len()
+    invariant ai <= args.len()
+  {
+    if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+       (f.params.start() as usize) + (ai as usize) < ast.param_count() {
+      let arg_eid = ast_expr_id(ast, args, ai)
+      let p = ast_param(ast, f.params, ai)
+      let pty = resolve_type_ref_with(e, ast, interner, p.ty, inst.owner_ty, inst.subst_start, inst.subst_len, 0)
+      if p.is_borrow {
+        let addr = emit_addr_of_expr(e, ast, interner, diags, arg_eid, pty)
+        arg_vals.push(val_reg(TY_RAWPTR, addr.reg))
+        arg_is_ptr.push(true)
+      } else {
+        let av = emit_expr(e, ast, interner, diags, arg_eid, pty)
+        arg_vals.push(emit_coerce(e, av, pty))
+        arg_is_ptr.push(false)
+      }
+    }
+    ai = ai + 1
+  }
+
+  var res = val_undef(TY_VOID)
+  if inst.ret_ty != TY_VOID {
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    e.body.push_slice(" = call ")
+    emit_ty_body(e, inst.ret_ty)
+    res = val_reg(inst.ret_ty, r)
+  } else {
+    e.body.push_slice("  call void")
+  }
+  e.body.push_slice(" @")
+  push_sym(e.body, interner, inst.llvm_name)
+  e.body.push('(')
+
+  var first = true
+  // Pass active effect vtables for each effect in `uses`.
+  var ei: u32 = 0
+  while ei < f.effects.len()
+    invariant ei <= f.effects.len()
+  {
+    if (f.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+      if !first { e.body.push_slice(", ") }
+      first = false
+      emit_effect_arg_body(e, ast_sym_id(ast, f.effects, ei))
+    }
+    ei = ei + 1
+  }
+  if has_recv {
+    if !first { e.body.push_slice(", ") }
+    first = false
+    e.body.push_slice("ptr %v")
+    e.body.push_u64(recv_ptr_reg as u64)
+  }
+  var k: usize = 0
+  while k < arg_vals.len() && k < arg_is_ptr.len()
+    invariant k <= arg_vals.len()
+  {
+    if !first { e.body.push_slice(", ") }
+    first = false
+    if arg_is_ptr.get(k) {
+      e.body.push_slice("ptr ")
+    } else {
+      emit_ty_body(e, arg_vals.get(k).ty)
+      e.body.push(' ')
+    }
+    emit_val_body(e, arg_vals.get(k))
+    k = k + 1
+  }
+  e.body.push_slice(")\n")
+  Vec.free(arg_vals)
+  Vec.free(arg_is_ptr)
+  return res
+}
+
+fn type_ref_is_bound(
+  ast: &Ast,
+  interner: &Interner,
+  tid: TypeRefId,
+  pnames: &Vec<SymId, SystemAllocator>,
+  ptys: &Vec<u32, SystemAllocator>,
+  depth: u32
+) -> bool {
+  if depth > 16 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return false
+  }
+  let tr = ast.type_ref(tid)
+  match tr.kind {
+    Void => { return true }
+    SelfType => { return false }
+    CAbi { .. } => { return true }
+    Named { name, args } => {
+      var pi: usize = 0
+      while pi < pnames.len() && pi < ptys.len()
+        invariant pi <= pnames.len()
+      {
+        if pnames.get(pi) == name {
+          return ptys.get(pi) != TY_INVALID
+        }
+        pi = pi + 1
+      }
+      var ai: u32 = 0
+      while ai < args.len()
+      {
+        if (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
+          let sub = ast_type_id(ast, args, ai)
+          if !type_ref_is_bound(ast, interner, sub, pnames, ptys, depth + 1) {
+            return false
+          }
+        }
+        ai = ai + 1
+      }
+      return true
+    }
+  }
+  return false
+}
+
+fn resolve_partial_param_ty(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  tid: TypeRefId,
+  pnames: &Vec<SymId, SystemAllocator>,
+  ptys: &Vec<u32, SystemAllocator>
+) -> u32 {
+  if !type_ref_is_bound(ast, interner, tid, pnames, ptys, 0) {
+    return TY_INVALID
+  }
+  let s_start = e.substs.len() as u32
+  var s_len: u32 = 0
+  var pi: usize = 0
+  while pi < pnames.len() && pi < ptys.len()
+    invariant pi <= pnames.len()
+  {
+    if ptys.get(pi) != TY_INVALID {
+      e.substs.push(SubstPair { param: pnames.get(pi), ty: ptys.get(pi) })
+      s_len = s_len + 1
+    }
+    pi = pi + 1
+  }
+  return resolve_type_ref_with(e, ast, interner, tid, TY_INVALID, s_start, s_len, 0)
+}
+
+fn infer_and_call_type_method(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  base_name: SymId,
+  member: SymId,
+  args: Range,
+  expected_ty: u32
+) -> Val {
+  // Resolve type param (e.g., `A.new()`) or `Self`.
+  var owner_ty = lookup_subst(e, e.cur_subst_start, e.cur_subst_len, base_name)
+  if owner_ty == TY_INVALID && sym_eq_str(interner, base_name, "Self") {
+    owner_ty = e.cur_owner_ty
+  }
+  if owner_ty != TY_INVALID {
+    let info = e.ty_info(owner_ty)
+    let mid = find_method_on_decl(ast, info.decl_idx, member)
+    if mid != TY_INVALID {
+      let iid = enqueue_inst_fn(e, ast, interner, mid, owner_ty, info.targs_start, info.targs_len)
+      return emit_direct_call(e, ast, interner, diags, iid, false, 0, args)
+    }
+    return val_undef(TY_VOID)
+  }
+
+  let td_idx = lookup_type_decl(e, base_name)
+  if td_idx < 0 {
+    return val_undef(TY_VOID)
+  }
+  let didx = e.type_decls.get(td_idx as usize).decl_idx
+  let mid = find_method_on_decl(ast, didx, member)
+  if mid == TY_INVALID || (didx as usize) >= ast.decl_count() || (mid as usize) >= ast.fn_count() {
+    return val_undef(TY_VOID)
+  }
+  let decl = ast.decl_at(didx as usize)
+  var tparams = Range.empty()
+  match decl.kind {
+    Struct { type_params, .. } => { tparams = type_params }
+    Enum { type_params, .. } => { tparams = type_params }
+    _ => {}
+  }
+
+  // Collect non-region type params on the type.
+  var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ti: u32 = 0
+  while ti < tparams.len()
+  {
+    if (tparams.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, ti)
+      if !tp_is_region(ast, interner, tp) {
+        pnames.push(tp.name)
+        ptys.push(TY_INVALID)
+      }
+    }
+    ti = ti + 1
+  }
+
+  if pnames.is_empty() {
+    let concrete_empty: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let oty = instantiate_named_type(e, ast, interner, base_name, concrete_empty, 0)
+    Vec.free(concrete_empty)
+    Vec.free(pnames)
+    Vec.free(ptys)
+    let iid = enqueue_inst_fn(e, ast, interner, mid, oty, 0, 0)
+    return emit_direct_call(e, ast, interner, diags, iid, false, 0, args)
+  }
+
+  let mfn = ast.fn_decl(mid)
+  if expected_ty != TY_INVALID {
+    unify_type_ref(e, ast, interner, mfn.ret_type, expected_ty, pnames, ptys, 0)
+  }
+
+  // Evaluate arguments once to infer any remaining type params and pass them directly!
+  var pre_vals: Vec<Val, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var pre_ptrs: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ai: u32 = 0
+  while ai < args.len() && ai < mfn.params.len()
+    invariant ai <= args.len()
+  {
+    if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+       (mfn.params.start() as usize) + (ai as usize) < ast.param_count() {
+      let arg_eid = ast_expr_id(ast, args, ai)
+      let p = ast_param(ast, mfn.params, ai)
+      let arg_exp = resolve_partial_param_ty(e, ast, interner, p.ty, pnames, ptys)
+      if p.is_borrow {
+        let addr = emit_addr_of_expr(e, ast, interner, diags, arg_eid, arg_exp)
+        unify_type_ref(e, ast, interner, p.ty, addr.ty, pnames, ptys, 0)
+        pre_vals.push(val_reg(TY_RAWPTR, addr.reg))
+        pre_ptrs.push(true)
+      } else {
+        let av = emit_expr(e, ast, interner, diags, arg_eid, arg_exp)
+        unify_type_ref(e, ast, interner, p.ty, av.ty, pnames, ptys, 0)
+        pre_vals.push(av)
+        pre_ptrs.push(false)
+      }
+    }
+    ai = ai + 1
+  }
+
+  // Fill any still-unbound type param with i32 fallback.
+  var pi: usize = 0
+  while pi < ptys.len()
+    invariant pi <= ptys.len()
+  {
+    if ptys.get(pi) == TY_INVALID {
+      ptys.set(pi, TY_I32)
+    }
+    pi = pi + 1
+  }
+
+  let oty = instantiate_named_type(e, ast, interner, base_name, ptys, 0)
+  let oinfo = e.ty_info(oty)
+  let iid = enqueue_inst_fn(e, ast, interner, mid, oty, oinfo.targs_start, oinfo.targs_len)
+  Vec.free(pnames)
+  Vec.free(ptys)
+
+  if (iid as usize) >= e.inst_fns.len() {
+    Vec.free(pre_vals)
+    Vec.free(pre_ptrs)
+    return val_undef(TY_VOID)
+  }
+  let inst = e.inst_fns.get(iid as usize)
+  // Coerce pre-evaluated value args to concrete param types and emit the call.
+  var res = val_undef(TY_VOID)
+  var k: usize = 0
+  while k < pre_vals.len() && k < pre_ptrs.len() && k < (mfn.params.len() as usize)
+    invariant k <= pre_vals.len()
+  {
+    let ku = k as u32
+    if !pre_ptrs.get(k) && ku < mfn.params.len() && (mfn.params.start() as usize) + (ku as usize) < ast.param_count() {
+      let p = ast_param(ast, mfn.params, ku)
+      let pty = resolve_type_ref_with(e, ast, interner, p.ty, oty, oinfo.targs_start, oinfo.targs_len, 0)
+      pre_vals.set(k, emit_coerce(e, pre_vals.get(k), pty))
+    }
+    k = k + 1
+  }
+  if inst.ret_ty != TY_VOID {
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    e.body.push_slice(" = call ")
+    emit_ty_body(e, inst.ret_ty)
+    res = val_reg(inst.ret_ty, r)
+  } else {
+    e.body.push_slice("  call void")
+  }
+  e.body.push_slice(" @")
+  push_sym(e.body, interner, inst.llvm_name)
+  e.body.push('(')
+  var first = true
+  var ei: u32 = 0
+  while ei < mfn.effects.len()
+    invariant ei <= mfn.effects.len()
+  {
+    if (mfn.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+      if !first { e.body.push_slice(", ") }
+      first = false
+      emit_effect_arg_body(e, ast_sym_id(ast, mfn.effects, ei))
+    }
+    ei = ei + 1
+  }
+  k = 0
+  while k < pre_vals.len() && k < pre_ptrs.len()
+    invariant k <= pre_vals.len()
+  {
+    if !first { e.body.push_slice(", ") }
+    first = false
+    if pre_ptrs.get(k) {
+      e.body.push_slice("ptr ")
+    } else {
+      emit_ty_body(e, pre_vals.get(k).ty)
+      e.body.push(' ')
+    }
+    emit_val_body(e, pre_vals.get(k))
+    k = k + 1
+  }
+  e.body.push_slice(")\n")
+  Vec.free(pre_vals)
+  Vec.free(pre_ptrs)
+  return res
+}
+
+fn emit_free_fn_call(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  fn_idx: u32,
+  args: Range,
+  expected_ty: u32
+) -> Val {
+  if (fn_idx as usize) >= ast.fn_count() {
+    return val_undef(TY_VOID)
+  }
+  let f = ast.fn_decl(fn_idx)
+
+  var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ti: u32 = 0
+  while ti < f.type_params.len()
+    invariant ti <= f.type_params.len()
+  {
+    if (f.type_params.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, f.type_params, ti)
+      if !tp_is_region(ast, interner, tp) {
+        pnames.push(tp.name)
+        ptys.push(TY_INVALID)
+      }
+    }
+    ti = ti + 1
+  }
+
+  if pnames.is_empty() {
+    Vec.free(pnames)
+    Vec.free(ptys)
+    let iid = enqueue_inst_fn(e, ast, interner, fn_idx, TY_INVALID, 0, 0)
+    return emit_direct_call(e, ast, interner, diags, iid, false, 0, args)
+  }
+
+  if expected_ty != TY_INVALID {
+    unify_type_ref(e, ast, interner, f.ret_type, expected_ty, pnames, ptys, 0)
+  }
+
+  var pre_vals: Vec<Val, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var pre_ptrs: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ai: u32 = 0
+  while ai < args.len() && ai < f.params.len()
+    invariant ai <= args.len()
+  {
+    if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+       (f.params.start() as usize) + (ai as usize) < ast.param_count() {
+      let arg_eid = ast_expr_id(ast, args, ai)
+      let p = ast_param(ast, f.params, ai)
+      let arg_exp = resolve_partial_param_ty(e, ast, interner, p.ty, pnames, ptys)
+      if p.is_borrow {
+        let addr = emit_addr_of_expr(e, ast, interner, diags, arg_eid, arg_exp)
+        unify_type_ref(e, ast, interner, p.ty, addr.ty, pnames, ptys, 0)
+        pre_vals.push(val_reg(TY_RAWPTR, addr.reg))
+        pre_ptrs.push(true)
+      } else {
+        let av = emit_expr(e, ast, interner, diags, arg_eid, arg_exp)
+        unify_type_ref(e, ast, interner, p.ty, av.ty, pnames, ptys, 0)
+        pre_vals.push(av)
+        pre_ptrs.push(false)
+      }
+    }
+    ai = ai + 1
+  }
+
+  let s_start = e.substs.len() as u32
+  var pi: usize = 0
+  while pi < pnames.len() && pi < ptys.len()
+    invariant pi <= pnames.len()
+  {
+    var t = ptys.get(pi)
+    if t == TY_INVALID { t = TY_I32 }
+    e.substs.push(SubstPair { param: pnames.get(pi), ty: t })
+    pi = pi + 1
+  }
+  let s_len = pnames.len() as u32
+  Vec.free(pnames)
+  Vec.free(ptys)
+
+  let iid = enqueue_inst_fn(e, ast, interner, fn_idx, TY_INVALID, s_start, s_len)
+  if (iid as usize) >= e.inst_fns.len() {
+    Vec.free(pre_vals)
+    Vec.free(pre_ptrs)
+    return val_undef(TY_VOID)
+  }
+  let inst = e.inst_fns.get(iid as usize)
+  var k: usize = 0
+  while k < pre_vals.len() && k < pre_ptrs.len() && k < (f.params.len() as usize)
+    invariant k <= pre_vals.len()
+  {
+    let ku = k as u32
+    if !pre_ptrs.get(k) && ku < f.params.len() && (f.params.start() as usize) + (ku as usize) < ast.param_count() {
+      let p = ast_param(ast, f.params, ku)
+      let pty = resolve_type_ref_with(e, ast, interner, p.ty, TY_INVALID, s_start, s_len, 0)
+      pre_vals.set(k, emit_coerce(e, pre_vals.get(k), pty))
+    }
+    k = k + 1
+  }
+  var res = val_undef(TY_VOID)
+  if inst.ret_ty != TY_VOID {
+    let r = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(r as u64)
+    e.body.push_slice(" = call ")
+    emit_ty_body(e, inst.ret_ty)
+    res = val_reg(inst.ret_ty, r)
+  } else {
+    e.body.push_slice("  call void")
+  }
+  e.body.push_slice(" @")
+  push_sym(e.body, interner, inst.llvm_name)
+  e.body.push('(')
+  var first = true
+  var ei: u32 = 0
+  while ei < f.effects.len()
+    invariant ei <= f.effects.len()
+  {
+    if (f.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+      if !first { e.body.push_slice(", ") }
+      first = false
+      emit_effect_arg_body(e, ast_sym_id(ast, f.effects, ei))
+    }
+    ei = ei + 1
+  }
+  k = 0
+  while k < pre_vals.len() && k < pre_ptrs.len()
+    invariant k <= pre_vals.len()
+  {
+    if !first { e.body.push_slice(", ") }
+    first = false
+    if pre_ptrs.get(k) {
+      e.body.push_slice("ptr ")
+    } else {
+      emit_ty_body(e, pre_vals.get(k).ty)
+      e.body.push(' ')
+    }
+    emit_val_body(e, pre_vals.get(k))
+    k = k + 1
+  }
+  e.body.push_slice(")\n")
+  Vec.free(pre_vals)
+  Vec.free(pre_ptrs)
+  return res
+}
+
+fn emit_call(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  callee: ExprId,
+  args: Range,
+  expected_ty: u32
+) -> Val {
+  if !callee.is_valid() || (callee.index() as usize) >= ast.expr_count() {
+    return val_undef(TY_VOID)
+  }
+  let ce = ast.expr(callee)
+  match ce.kind {
+    Ident { name } => {
+      if sym_eq_str(interner, name, "print") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+        let av = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), e.slice_u8_ty)
+        let sp = emit_spill_to_ptr(e, av)
+        let p_gep = e.fresh_reg()
+        let p_val = e.fresh_reg()
+        let l_gep = e.fresh_reg()
+        let l_val = e.fresh_reg()
+        e.body.push_slice("  %v")
+        e.body.push_u64(p_gep as u64)
+        e.body.push_slice(" = getelementptr ")
+        emit_ty_body(e, av.ty)
+        e.body.push_slice(", ptr %v")
+        e.body.push_u64(sp as u64)
+        e.body.push_slice(", i32 0, i32 0\n  %v")
+        e.body.push_u64(p_val as u64)
+        e.body.push_slice(" = load ptr, ptr %v")
+        e.body.push_u64(p_gep as u64)
+        e.body.push_slice("\n  %v")
+        e.body.push_u64(l_gep as u64)
+        e.body.push_slice(" = getelementptr ")
+        emit_ty_body(e, av.ty)
+        e.body.push_slice(", ptr %v")
+        e.body.push_u64(sp as u64)
+        e.body.push_slice(", i32 0, i32 1\n  %v")
+        e.body.push_u64(l_val as u64)
+        e.body.push_slice(" = load i64, ptr %v")
+        e.body.push_u64(l_gep as u64)
+        e.body.push_slice("\n  call void @hermit_print(ptr %v")
+        e.body.push_u64(p_val as u64)
+        e.body.push_slice(", i64 %v")
+        e.body.push_u64(l_val as u64)
+        e.body.push_slice(")\n")
+        return val_undef(TY_VOID)
+      }
+      if sym_eq_str(interner, name, "assert") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+        let av = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_BOOL)
+        let z = e.fresh_reg()
+        e.body.push_slice("  %v")
+        e.body.push_u64(z as u64)
+        e.body.push_slice(" = zext i1 ")
+        emit_val_body(e, av)
+        e.body.push_slice(" to i32\n  call void @hermit_assert(i32 %v")
+        e.body.push_u64(z as u64)
+        e.body.push_slice(")\n")
+        return val_undef(TY_VOID)
+      }
+      if sym_eq_str(interner, name, "forget") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+        emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_INVALID)
+        return val_undef(TY_VOID)
+      }
+      if sym_eq_str(interner, name, "bitcast") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+        let av = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_INVALID)
+        let dst = expected_ty
+        if dst == TY_INVALID || dst == av.ty {
+          return av
+        }
+        let sp = emit_spill_to_ptr(e, av)
+        return emit_load_ptr(e, sp, dst)
+      }
+      let fidx = lookup_fn_decl(e, name)
+      if fidx >= 0 {
+        return emit_free_fn_call(e, ast, interner, diags, e.fn_decls.get(fidx as usize).fn_idx, args, expected_ty)
+      }
+      return val_undef(TY_VOID)
+    }
+    Field { object, field } => {
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        let oe = ast.expr(object)
+        match oe.kind {
+          Ident { name } => {
+            if lookup_local(e, name) < 0 {
+              if sym_eq_str(interner, name, "C") {
+                return emit_c_call(e, ast, interner, diags, field, args)
+              }
+              let eff_idx = lookup_effect_decl(e, name)
+              if eff_idx >= 0 {
+                return emit_effect_call(e, ast, interner, diags, eff_idx as usize, field, args)
+              }
+              if lookup_type_decl(e, name) >= 0 ||
+                 lookup_subst(e, e.cur_subst_start, e.cur_subst_len, name) != TY_INVALID ||
+                 sym_eq_str(interner, name, "Self") {
+                return infer_and_call_type_method(e, ast, interner, diags, name, field, args, expected_ty)
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      // Instance method call `recv.field(args...)`.
+      let raddr = emit_addr_of_expr(e, ast, interner, diags, object, TY_INVALID)
+      if !raddr.ok {
+        return val_undef(TY_VOID)
+      }
+      let rinfo = e.ty_info(raddr.ty)
+      if sym_eq_str(interner, field, "eq") &&
+         (rinfo.kind == TyKind.Bool || rinfo.kind == TyKind.Int || rinfo.kind == TyKind.EnumTag) &&
+         args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+        let lv = emit_load_ptr(e, raddr.reg, raddr.ty)
+        let rv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), raddr.ty)
+        return emit_eq_values(e, ast, interner, lv, rv, false)
+      }
+      let mid = find_method_on_decl(ast, rinfo.decl_idx, field)
+      if mid != TY_INVALID {
+        let iid = enqueue_inst_fn(e, ast, interner, mid, raddr.ty, rinfo.targs_start, rinfo.targs_len)
+        return emit_direct_call(e, ast, interner, diags, iid, true, raddr.reg, args)
+      }
+      if sym_eq_str(interner, field, "eq") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+        let lv = emit_load_ptr(e, raddr.reg, raddr.ty)
+        let rv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), raddr.ty)
+        return emit_eq_values(e, ast, interner, lv, rv, false)
+      }
+      return val_undef(TY_VOID)
+    }
+    _ => {
+      return val_undef(TY_VOID)
+    }
+  }
+  return val_undef(TY_VOID)
+}
+
+fn emit_struct_lit(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  type_name: SymId,
+  fields: Range,
+  expected_ty: u32
+) -> Val {
+  var sty = TY_INVALID
+  if expected_ty != TY_INVALID {
+    let einfo = e.ty_info(expected_ty)
+    if (einfo.decl_idx as usize) < ast.decl_count() {
+      let ed = ast.decl_at(einfo.decl_idx as usize)
+      match ed.kind {
+        Struct { name, .. } => {
+          if name == type_name {
+            sty = expected_ty
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  if sty == TY_INVALID && e.cur_owner_ty != TY_INVALID {
+    let oinfo = e.ty_info(e.cur_owner_ty)
+    if (oinfo.decl_idx as usize) < ast.decl_count() {
+      let od = ast.decl_at(oinfo.decl_idx as usize)
+      match od.kind {
+        Struct { name, .. } => {
+          if name == type_name {
+            sty = e.cur_owner_ty
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  if sty == TY_INVALID {
+    let empty_args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    sty = instantiate_named_type(e, ast, interner, type_name, empty_args, 0)
+    Vec.free(empty_args)
+  }
+
+  let slot = emit_alloca_slot(e, sty)
+  let info = e.ty_info(sty)
+  // Zero-init first (handles empty struct `{ i8 }` cleanly too).
+  e.body.push_slice("  store ")
+  emit_ty_body(e, sty)
+  e.body.push_slice(" zeroinitializer, ptr %slot.")
+  e.body.push_u64(slot as u64)
+  e.body.push('\n')
+
+  var i: u32 = 0
+  while i < fields.len()
+    invariant i <= fields.len()
+  {
+    if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+      let fi = ast_field_init(ast, fields, i)
+      let fidx = lookup_struct_field(e, sty, fi.name)
+      if fidx >= 0 {
+        let pool_idx = (info.fields_start as usize) + (fidx as usize)
+        if pool_idx < e.ty_fields.len() {
+          let fty = e.ty_fields.get(pool_idx).ty
+          let raw_fv = emit_expr(e, ast, interner, diags, fi.value, fty)
+          let fv = emit_coerce(e, raw_fv, fty)
+          let gep = e.fresh_reg()
+          e.body.push_slice("  %v")
+          e.body.push_u64(gep as u64)
+          e.body.push_slice(" = getelementptr ")
+          emit_ty_body(e, sty)
+          e.body.push_slice(", ptr %slot.")
+          e.body.push_u64(slot as u64)
+          e.body.push_slice(", i32 0, i32 ")
+          e.body.push_u64(fidx as u64)
+          e.body.push('\n')
+          emit_store_ptr(e, gep, fv)
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  let r = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(r as u64)
+  e.body.push_slice(" = load ")
+  emit_ty_body(e, sty)
+  e.body.push_slice(", ptr %slot.")
+  e.body.push_u64(slot as u64)
+  e.body.push('\n')
+  return val_reg(sty, r)
+}
+
+fn emit_enum_ctor(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  enum_name: SymId,
+  variant: SymId,
+  fields: Range,
+  expected_ty: u32
+) -> Val {
+  var ety = TY_INVALID
+  if expected_ty != TY_INVALID {
+    let einfo = e.ty_info(expected_ty)
+    if (einfo.decl_idx as usize) < ast.decl_count() {
+      let ed = ast.decl_at(einfo.decl_idx as usize)
+      match ed.kind {
+        Enum { name, .. } => {
+          if name == enum_name {
+            ety = expected_ty
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  if ety == TY_INVALID {
+    let empty_args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    ety = instantiate_named_type(e, ast, interner, enum_name, empty_args, 0)
+    Vec.free(empty_args)
+  }
+
+  let vidx = lookup_enum_variant(e, ety, variant)
+  if vidx < 0 {
+    return val_undef(ety)
+  }
+  let info = e.ty_info(ety)
+  if info.kind == TyKind.EnumTag {
+    return val_const(ety, vidx as u64)
+  }
+
+  let slot = emit_alloca_slot(e, ety)
+  e.body.push_slice("  store ")
+  emit_ty_body(e, ety)
+  e.body.push_slice(" zeroinitializer, ptr %slot.")
+  e.body.push_u64(slot as u64)
+  e.body.push('\n')
+  // Store tag at field 0.
+  e.body.push_slice("  store i32 ")
+  e.body.push_u64(vidx as u64)
+  e.body.push_slice(", ptr %slot.")
+  e.body.push_u64(slot as u64)
+  e.body.push('\n')
+
+  let v_pool_idx = (info.variants_start as usize) + (vidx as usize)
+  if v_pool_idx < e.ty_variants.len() {
+    let tv = e.ty_variants.get(v_pool_idx)
+    if tv.fields_len > 0 {
+      let pay = e.fresh_reg()
+      e.body.push_slice("  %v")
+      e.body.push_u64(pay as u64)
+      e.body.push_slice(" = getelementptr ")
+      emit_ty_body(e, ety)
+      e.body.push_slice(", ptr %slot.")
+      e.body.push_u64(slot as u64)
+      e.body.push_slice(", i32 0, i32 1\n")
+
+      var i: u32 = 0
+      while i < fields.len()
+        invariant i <= fields.len()
+      {
+        if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+          let fi = ast_field_init(ast, fields, i)
+          var fk: u32 = 0
+          while fk < tv.fields_len
+            invariant fk <= tv.fields_len
+          {
+            let f_pool = (tv.fields_start as usize) + (fk as usize)
+            if f_pool < e.ty_fields.len() && e.ty_fields.get(f_pool).name == fi.name {
+              let fty = e.ty_fields.get(f_pool).ty
+              let raw_fv = emit_expr(e, ast, interner, diags, fi.value, fty)
+              let fv = emit_coerce(e, raw_fv, fty)
+              let fgep = e.fresh_reg()
+              e.body.push_slice("  %v")
+              e.body.push_u64(fgep as u64)
+              e.body.push_slice(" = getelementptr %V.")
+              e.body.push_u64(ety as u64)
+              e.body.push('.')
+              e.body.push_u64(vidx as u64)
+              e.body.push_slice(", ptr %v")
+              e.body.push_u64(pay as u64)
+              e.body.push_slice(", i32 0, i32 ")
+              e.body.push_u64(fk as u64)
+              e.body.push('\n')
+              emit_store_ptr(e, fgep, fv)
+              break
+            }
+            fk = fk + 1
+          }
+        }
+        i = i + 1
+      }
+    }
+  }
+
+  let r = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(r as u64)
+  e.body.push_slice(" = load ")
+  emit_ty_body(e, ety)
+  e.body.push_slice(", ptr %slot.")
+  e.body.push_u64(slot as u64)
+  e.body.push('\n')
+  return val_reg(ety, r)
+}
+
+fn emit_expr(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  id: ExprId,
+  expected_ty: u32
+) -> Val {
+  if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return val_undef(TY_VOID)
+  }
+  let expr = ast.expr(id)
+  match expr.kind {
+    IntLit { value } => {
+      var ty = TY_I32
+      if expected_ty != TY_INVALID && e.ty_info(expected_ty).kind == TyKind.Int {
+        ty = expected_ty
+      } else if value > 2147483647 {
+        ty = TY_I64
+      }
+      return val_const(ty, value)
+    }
+    ByteLit { value } => {
+      var ty = TY_U8
+      if expected_ty != TY_INVALID && e.ty_info(expected_ty).kind == TyKind.Int {
+        ty = expected_ty
+      }
+      return val_const(ty, value)
+    }
+    BoolLit { value } => {
+      if value { return val_const(TY_BOOL, 1) }
+      return val_const(TY_BOOL, 0)
+    }
+    StrLit { bytes } => {
+      var gid: u32 = 0
+      var blen: u64 = 0
+      with ar = &ast {
+        let s = ar.string_slice(bytes)
+        gid = e.add_string_global(s)
+        blen = s.len() as u64
+      }
+      let sty = e.slice_u8_ty
+      let r1 = e.fresh_reg()
+      let r2 = e.fresh_reg()
+      e.body.push_slice("  %v")
+      e.body.push_u64(r1 as u64)
+      e.body.push_slice(" = insertvalue ")
+      emit_ty_body(e, sty)
+      e.body.push_slice(" poison, ptr @.str.")
+      e.body.push_u64(gid as u64)
+      e.body.push_slice(", 0\n  %v")
+      e.body.push_u64(r2 as u64)
+      e.body.push_slice(" = insertvalue ")
+      emit_ty_body(e, sty)
+      e.body.push_slice(" %v")
+      e.body.push_u64(r1 as u64)
+      e.body.push_slice(", i64 ")
+      e.body.push_u64(blen)
+      e.body.push_slice(", 1\n")
+      return val_reg(sty, r2)
+    }
+    Ident { name } => {
+      let lidx = lookup_local(e, name)
+      if lidx >= 0 {
+        let lv = emit_lvalue_ptr(e, ast, interner, diags, id)
+        return emit_load_ptr(e, lv.reg, lv.ty)
+      }
+      let cidx = lookup_const(e, name)
+      if cidx >= 0 {
+        let c = e.consts.get(cidx as usize)
+        return val_const(c.ty, c.value)
+      }
+      return val_undef(TY_I32)
+    }
+    Unary { op, operand } => {
+      var sub_exp = expected_ty
+      if op == UnaryOp.Not { sub_exp = TY_BOOL }
+      let v = emit_expr(e, ast, interner, diags, operand, sub_exp)
+      if op == UnaryOp.Plus {
+        return v
+      }
+      let r = e.fresh_reg()
+      e.body.push_slice("  %v")
+      e.body.push_u64(r as u64)
+      match op {
+        Not => {
+          e.body.push_slice(" = xor i1 ")
+          emit_val_body(e, v)
+          e.body.push_slice(", true\n")
+          return val_reg(TY_BOOL, r)
+        }
+        Neg => {
+          e.body.push_slice(" = sub ")
+          emit_ty_body(e, v.ty)
+          e.body.push_slice(" 0, ")
+          emit_val_body(e, v)
+          e.body.push('\n')
+          return val_reg(v.ty, r)
+        }
+        BitNot => {
+          e.body.push_slice(" = xor ")
+          emit_ty_body(e, v.ty)
+          e.body.push(' ')
+          emit_val_body(e, v)
+          e.body.push_slice(", -1\n")
+          return val_reg(v.ty, r)
+        }
+        Plus => { return v }
+      }
+    }
+    Cast { operand, target } => {
+      let dst_ty = resolve_type_ref(e, ast, interner, target)
+      let v = emit_expr(e, ast, interner, diags, operand, TY_INVALID)
+      return emit_coerce(e, v, dst_ty)
+    }
+    Binary { op, left, right } => {
+      return emit_binary(e, ast, interner, diags, op, left, right, expected_ty)
+    }
+    Call { callee, args, .. } => {
+      return emit_call(e, ast, interner, diags, callee, args, expected_ty)
+    }
+    Field { object, field } => {
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        let oe = ast.expr(object)
+        match oe.kind {
+          Ident { name } => {
+            if lookup_local(e, name) < 0 && lookup_const(e, name) < 0 {
+              let td_idx = lookup_type_decl(e, name)
+              if td_idx >= 0 && e.type_decls.get(td_idx as usize).is_enum {
+                return emit_enum_ctor(e, ast, interner, diags, name, field, Range.empty(), expected_ty)
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      let lv = emit_lvalue_ptr(e, ast, interner, diags, id)
+      if lv.ok {
+        return emit_load_ptr(e, lv.reg, lv.ty)
+      }
+      return val_undef(TY_VOID)
+    }
+    StructLit { type_name, fields } => {
+      return emit_struct_lit(e, ast, interner, diags, type_name, fields, expected_ty)
+    }
+    EnumCtor { enum_name, variant, fields, .. } => {
+      return emit_enum_ctor(e, ast, interner, diags, enum_name, variant, fields, expected_ty)
+    }
+    Old { operand } => {
+      return emit_expr(e, ast, interner, diags, operand, expected_ty)
+    }
+  }
+  return val_undef(TY_VOID)
+}
+
+
+// ---- Statements & Control Flow ----
+
+fn emit_match_struct(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  subj_val: Val,
+  arms: Range
+) {
+  let sp = emit_spill_to_ptr(e, subj_val)
+  let sty = subj_val.ty
+  let info = e.ty_info(sty)
+  if arms.len() == 0 || (arms.start() as usize) >= ast_match_arm_count(ast) {
+    return
+  }
+  let arm = ast_match_arm(ast, arms, 0)
+  let saved_locals = e.locals.len()
+  var bi: u32 = 0
+  while bi < arm.bindings.len()
+    invariant bi <= arm.bindings.len()
+  {
+    if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+      let fb = ast_field_binding(ast, arm.bindings, bi)
+      let fidx = lookup_struct_field(e, sty, fb.field)
+      if fidx >= 0 {
+        let pool_idx = (info.fields_start as usize) + (fidx as usize)
+        if pool_idx < e.ty_fields.len() {
+          let fty = e.ty_fields.get(pool_idx).ty
+          let fgep = e.fresh_reg()
+          e.body.push_slice("  %v")
+          e.body.push_u64(fgep as u64)
+          e.body.push_slice(" = getelementptr ")
+          emit_ty_body(e, sty)
+          e.body.push_slice(", ptr %v")
+          e.body.push_u64(sp as u64)
+          e.body.push_slice(", i32 0, i32 ")
+          e.body.push_u64(fidx as u64)
+          e.body.push('\n')
+          let fval = emit_load_ptr(e, fgep, fty)
+          let slot = emit_alloca_slot(e, fty)
+          emit_store_slot(e, slot, fval)
+          e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: false })
+        }
+      }
+    }
+    bi = bi + 1
+  }
+  emit_block(e, ast, interner, diags, arm.body)
+  e.locals.truncate(saved_locals)
+}
+
+fn emit_match_enum(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  subj_val: Val,
+  arms: Range
+) {
+  let ety = subj_val.ty
+  let info = e.ty_info(ety)
+  var sp: u32 = 0
+  var tag_val = subj_val
+  if info.kind == TyKind.EnumUnion {
+    sp = emit_spill_to_ptr(e, subj_val)
+    let tr = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(tr as u64)
+    e.body.push_slice(" = load i32, ptr %v")
+    e.body.push_u64(sp as u64)
+    e.body.push('\n')
+    tag_val = val_reg(TY_I32, tr)
+  }
+
+  let end_bb = e.fresh_bb()
+  var arm_bbs: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var default_bb = end_bb
+  var ai: u32 = 0
+  while ai < arms.len()
+    invariant ai <= arms.len()
+  {
+    let bb = e.fresh_bb()
+    arm_bbs.push(bb)
+    if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+      let arm = ast_match_arm(ast, arms, ai)
+      if arm.is_wildcard {
+        default_bb = bb
+      }
+    }
+    ai = ai + 1
+  }
+
+  if !e.terminated {
+    e.body.push_slice("  switch i32 ")
+    emit_val_body(e, tag_val)
+    e.body.push_slice(", label %bb")
+    e.body.push_u64(default_bb as u64)
+    e.body.push_slice(" [\n")
+    ai = 0
+    while ai < arms.len() && (ai as usize) < arm_bbs.len()
+      invariant ai <= arms.len()
+    {
+      if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+        let arm = ast_match_arm(ast, arms, ai)
+        if !arm.is_wildcard {
+          let vidx = lookup_enum_variant(e, ety, arm.variant)
+          if vidx >= 0 {
+            e.body.push_slice("    i32 ")
+            e.body.push_u64(vidx as u64)
+            e.body.push_slice(", label %bb")
+            e.body.push_u64(arm_bbs.get(ai as usize) as u64)
+            e.body.push('\n')
+          }
+        }
+      }
+      ai = ai + 1
+    }
+    e.body.push_slice("  ]\n")
+    e.terminated = true
+  }
+
+  ai = 0
+  while ai < arms.len() && (ai as usize) < arm_bbs.len()
+    invariant ai <= arms.len()
+  {
+    if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+      let arm = ast_match_arm(ast, arms, ai)
+      emit_label(e, arm_bbs.get(ai as usize))
+      let saved_locals = e.locals.len()
+      if !arm.is_wildcard && info.kind == TyKind.EnumUnion && arm.bindings.len() > 0 {
+        let vidx = lookup_enum_variant(e, ety, arm.variant)
+        if vidx >= 0 {
+          let v_pool = (info.variants_start as usize) + (vidx as usize)
+          if v_pool < e.ty_variants.len() {
+            let tv = e.ty_variants.get(v_pool)
+            let pay = e.fresh_reg()
+            e.body.push_slice("  %v")
+            e.body.push_u64(pay as u64)
+            e.body.push_slice(" = getelementptr ")
+            emit_ty_body(e, ety)
+            e.body.push_slice(", ptr %v")
+            e.body.push_u64(sp as u64)
+            e.body.push_slice(", i32 0, i32 1\n")
+
+            var bi: u32 = 0
+            while bi < arm.bindings.len()
+              invariant bi <= arm.bindings.len()
+            {
+              if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+                let fb = ast_field_binding(ast, arm.bindings, bi)
+                var fk: u32 = 0
+                while fk < tv.fields_len
+                  invariant fk <= tv.fields_len
+                {
+                  let f_pool = (tv.fields_start as usize) + (fk as usize)
+                  if f_pool < e.ty_fields.len() && e.ty_fields.get(f_pool).name == fb.field {
+                    let fty = e.ty_fields.get(f_pool).ty
+                    let fgep = e.fresh_reg()
+                    e.body.push_slice("  %v")
+                    e.body.push_u64(fgep as u64)
+                    e.body.push_slice(" = getelementptr %V.")
+                    e.body.push_u64(ety as u64)
+                    e.body.push('.')
+                    e.body.push_u64(vidx as u64)
+                    e.body.push_slice(", ptr %v")
+                    e.body.push_u64(pay as u64)
+                    e.body.push_slice(", i32 0, i32 ")
+                    e.body.push_u64(fk as u64)
+                    e.body.push('\n')
+                    let fval = emit_load_ptr(e, fgep, fty)
+                    let slot = emit_alloca_slot(e, fty)
+                    emit_store_slot(e, slot, fval)
+                    e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: false })
+                    break
+                  }
+                  fk = fk + 1
+                }
+              }
+              bi = bi + 1
+            }
+          }
+        }
+      }
+      emit_block(e, ast, interner, diags, arm.body)
+      e.locals.truncate(saved_locals)
+      emit_br(e, end_bb)
+    }
+    ai = ai + 1
+  }
+
+  Vec.free(arm_bbs)
+  emit_label(e, end_bb)
+}
+
+fn emit_with_handler_vtable(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  hptr_reg: u32,
+  hty: u32,
+  eff_name: SymId
+) {
+  let eff_idx = lookup_effect_decl(e, eff_name)
+  if eff_idx < 0 {
+    return
+  }
+  let eff = e.effect_decls.get(eff_idx as usize)
+  let hinfo = e.ty_info(hty)
+
+  let vtslot = e.fresh_slot()
+  e.allocas.push_slice("  %slot.")
+  e.allocas.push_u64(vtslot as u64)
+  e.allocas.push_slice(" = alloca %Eff.")
+  push_sanitized_sym(e.allocas, interner, eff.name)
+  e.allocas.push('\n')
+
+  e.body.push_slice("  store ptr %v")
+  e.body.push_u64(hptr_reg as u64)
+  e.body.push_slice(", ptr %slot.")
+  e.body.push_u64(vtslot as u64)
+  e.body.push('\n')
+
+  var oi: u32 = 0
+  while oi < eff.ops_len
+    invariant oi <= eff.ops_len
+  {
+    if (eff.ops_start as usize) + (oi as usize) < ast_u32_id_count(ast) {
+      let op_fidx = ast_u32_id(ast, Range.new(eff.ops_start, eff.ops_len), oi)
+      if (op_fidx as usize) < ast.fn_count() {
+        let op_name = ast.fn_decl(op_fidx).name
+        let mid = find_method_on_decl(ast, hinfo.decl_idx, op_name)
+        if mid != TY_INVALID {
+          let iid = enqueue_inst_fn(e, ast, interner, mid, hty, hinfo.targs_start, hinfo.targs_len)
+          if (iid as usize) < e.inst_fns.len() {
+            let inst = e.inst_fns.get(iid as usize)
+            let gep = e.fresh_reg()
+            e.body.push_slice("  %v")
+            e.body.push_u64(gep as u64)
+            e.body.push_slice(" = getelementptr %Eff.")
+            push_sanitized_sym(e.body, interner, eff.name)
+            e.body.push_slice(", ptr %slot.")
+            e.body.push_u64(vtslot as u64)
+            e.body.push_slice(", i32 0, i32 ")
+            e.body.push_u64((oi + 1) as u64)
+            e.body.push_slice("\n  store ptr @")
+            push_sym(e.body, interner, inst.llvm_name)
+            e.body.push_slice(", ptr %v")
+            e.body.push_u64(gep as u64)
+            e.body.push('\n')
+          }
+        }
+      }
+    }
+    oi = oi + 1
+  }
+
+  e.active_effects.push(ActiveEffect {
+    effect_name: eff.name,
+    vtable_slot: vtslot,
+    is_param: false,
+    param_idx: 0,
+  })
+}
+
+fn emit_with_stmt(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  handlers: Range,
+  borrows: Range,
+  body: Range
+) {
+  let saved_locals = e.locals.len()
+  let saved_effs = e.active_effects.len()
+
+  var bi: u32 = 0
+  while bi < borrows.len()
+    invariant bi <= borrows.len()
+  {
+    if (borrows.start() as usize) + (bi as usize) < ast_borrow_count(ast) {
+      let bb = ast_borrow(ast, borrows, bi)
+      let addr = emit_addr_of_expr(e, ast, interner, diags, bb.target, TY_INVALID)
+      let slot = emit_ptr_alloca_slot(e)
+      e.body.push_slice("  store ptr %v")
+      e.body.push_u64(addr.reg as u64)
+      e.body.push_slice(", ptr %slot.")
+      e.body.push_u64(slot as u64)
+      e.body.push('\n')
+      e.locals.push(LocalSlot { name: bb.name, ty: addr.ty, slot_id: slot, is_ptr: true })
+    }
+    bi = bi + 1
+  }
+
+  var hi: u32 = 0
+  while hi < handlers.len()
+    invariant hi <= handlers.len()
+  {
+    if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
+      let hb = ast_handler(ast, handlers, hi)
+      let lidx = lookup_local(e, hb.binding)
+      if lidx >= 0 {
+        let lslot = e.locals.get(lidx as usize)
+        let hptr = e.fresh_reg()
+        if lslot.is_ptr {
+          e.body.push_slice("  %v")
+          e.body.push_u64(hptr as u64)
+          e.body.push_slice(" = load ptr, ptr %slot.")
+          e.body.push_u64(lslot.slot_id as u64)
+          e.body.push('\n')
+        } else {
+          e.body.push_slice("  %v")
+          e.body.push_u64(hptr as u64)
+          e.body.push_slice(" = getelementptr i8, ptr %slot.")
+          e.body.push_u64(lslot.slot_id as u64)
+          e.body.push_slice(", i64 0\n")
+        }
+        var ei: u32 = 0
+        while ei < hb.effects.len()
+          invariant ei <= hb.effects.len()
+        {
+          if (hb.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+            emit_with_handler_vtable(e, ast, interner, hptr, lslot.ty, ast_sym_id(ast, hb.effects, ei))
+          }
+          ei = ei + 1
+        }
+      }
+    }
+    hi = hi + 1
+  }
+
+  emit_block(e, ast, interner, diags, body)
+  e.active_effects.truncate(saved_effs)
+  e.locals.truncate(saved_locals)
+}
+
+fn emit_stmt(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  id: StmtId
+) {
+  if e.terminated || !id.is_valid() || (id.index() as usize) >= ast.stmt_count() {
+    return
+  }
+  let st = ast.stmt(id)
+  match st.kind {
+    Let { name, ty, init } => {
+      var exp_ty = TY_INVALID
+      if ty.is_valid() {
+        exp_ty = resolve_type_ref(e, ast, interner, ty)
+      }
+      let raw_v = emit_expr(e, ast, interner, diags, init, exp_ty)
+      var final_ty = raw_v.ty
+      if exp_ty != TY_INVALID {
+        final_ty = exp_ty
+      }
+      let v = emit_coerce(e, raw_v, final_ty)
+      let slot = emit_alloca_slot(e, final_ty)
+      emit_store_slot(e, slot, v)
+      e.locals.push(LocalSlot { name: name, ty: final_ty, slot_id: slot, is_ptr: false })
+    }
+    Var { name, ty, init } => {
+      var exp_ty = TY_INVALID
+      if ty.is_valid() {
+        exp_ty = resolve_type_ref(e, ast, interner, ty)
+      }
+      let raw_v = emit_expr(e, ast, interner, diags, init, exp_ty)
+      var final_ty = raw_v.ty
+      if exp_ty != TY_INVALID {
+        final_ty = exp_ty
+      }
+      let v = emit_coerce(e, raw_v, final_ty)
+      let slot = emit_alloca_slot(e, final_ty)
+      emit_store_slot(e, slot, v)
+      e.locals.push(LocalSlot { name: name, ty: final_ty, slot_id: slot, is_ptr: false })
+    }
+    Assign { lhs, rhs } => {
+      let addr = emit_lvalue_ptr(e, ast, interner, diags, lhs)
+      if addr.ok {
+        let raw_rv = emit_expr(e, ast, interner, diags, rhs, addr.ty)
+        let rv = emit_coerce(e, raw_rv, addr.ty)
+        emit_store_ptr(e, addr.reg, rv)
+      }
+    }
+    If { cond, then_stmts, else_stmts } => {
+      let cv = emit_expr(e, ast, interner, diags, cond, TY_BOOL)
+      let then_bb = e.fresh_bb()
+      let else_bb = e.fresh_bb()
+      let end_bb = e.fresh_bb()
+      if else_stmts.len() > 0 {
+        emit_cond_br(e, cv, then_bb, else_bb)
+      } else {
+        emit_cond_br(e, cv, then_bb, end_bb)
+      }
+      emit_label(e, then_bb)
+      let sl1 = e.locals.len()
+      emit_block(e, ast, interner, diags, then_stmts)
+      e.locals.truncate(sl1)
+      emit_br(e, end_bb)
+      if else_stmts.len() > 0 {
+        emit_label(e, else_bb)
+        let sl2 = e.locals.len()
+        emit_block(e, ast, interner, diags, else_stmts)
+        e.locals.truncate(sl2)
+        emit_br(e, end_bb)
+      }
+      emit_label(e, end_bb)
+    }
+    While { cond, body, .. } => {
+      let cond_bb = e.fresh_bb()
+      let body_bb = e.fresh_bb()
+      let exit_bb = e.fresh_bb()
+      emit_br(e, cond_bb)
+      emit_label(e, cond_bb)
+      let cv = emit_expr(e, ast, interner, diags, cond, TY_BOOL)
+      emit_cond_br(e, cv, body_bb, exit_bb)
+      emit_label(e, body_bb)
+      e.loops.push(LoopTarget { cond_bb: cond_bb, exit_bb: exit_bb })
+      let sl = e.locals.len()
+      emit_block(e, ast, interner, diags, body)
+      e.locals.truncate(sl)
+      if e.loops.len() > 0 {
+        e.loops.pop()
+      }
+      emit_br(e, cond_bb)
+      emit_label(e, exit_bb)
+    }
+    Break => {
+      if e.loops.len() > 0 {
+        let lt = e.loops.get(e.loops.len() - 1)
+        emit_br(e, lt.exit_bb)
+      }
+    }
+    Continue => {
+      if e.loops.len() > 0 {
+        let lt = e.loops.get(e.loops.len() - 1)
+        emit_br(e, lt.cond_bb)
+      }
+    }
+    Match { subject, arms } => {
+      let sv = emit_expr(e, ast, interner, diags, subject, TY_INVALID)
+      let sinfo = e.ty_info(sv.ty)
+      if sinfo.kind == TyKind.Struct {
+        emit_match_struct(e, ast, interner, diags, sv, arms)
+      } else {
+        emit_match_enum(e, ast, interner, diags, sv, arms)
+      }
+    }
+    With { handlers, borrows, body } => {
+      emit_with_stmt(e, ast, interner, diags, handlers, borrows, body)
+    }
+    Return { value } => {
+      if e.cur_ret_ty == TY_VOID || !value.is_valid() {
+        e.body.push_slice("  ret void\n")
+      } else {
+        let raw_rv = emit_expr(e, ast, interner, diags, value, e.cur_ret_ty)
+        let rv = emit_coerce(e, raw_rv, e.cur_ret_ty)
+        e.body.push_slice("  ret ")
+        emit_ty_body(e, e.cur_ret_ty)
+        e.body.push(' ')
+        emit_val_body(e, rv)
+        e.body.push('\n')
+      }
+      e.terminated = true
+    }
+    Expr { expr } => {
+      emit_expr(e, ast, interner, diags, expr, TY_INVALID)
+    }
+  }
+}
+
+fn emit_block(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  stmts: Range
+) {
+  var i: u32 = 0
+  while i < stmts.len()
+    invariant i <= stmts.len()
+  {
+    if e.terminated {
+      break
+    }
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      emit_stmt(e, ast, interner, diags, ast_stmt_id(ast, stmts, i))
+    }
+    i = i + 1
+  }
+}
+
+// ---- Intrinsics & Synthesized Eq ----
+
+fn emit_intrinsic_ptr_body<R: Region>(e: &!Emitter, iname: Slice<u8, R>, owner_ty: u32) -> bool {
+  if slice_eq(iname, "rawptr_null") || slice_eq(iname, "constrawptr_null") ||
+     slice_eq(iname, "ptr_null") || slice_eq(iname, "constptr_null") {
+    e.body.push_slice("  ret ptr null\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_from_addr") {
+    e.body.push_slice("  %r = inttoptr i64 %p0 to ptr\n  ret ptr %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_copy") {
+    e.body.push_slice("  call void @llvm.memmove.p0.p0.i64(ptr %p0, ptr %p1, i64 %p2, i1 false)\n  ret void\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "constrawptr_from_raw") || slice_eq(iname, "ptr_from_raw") ||
+     slice_eq(iname, "ptr_of") || slice_eq(iname, "constptr_from_raw") ||
+     slice_eq(iname, "constptr_from_ptr") || slice_eq(iname, "constptr_of") {
+    e.body.push_slice("  ret ptr %p0\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_as_const") || slice_eq(iname, "constrawptr_cast_mut") ||
+     slice_eq(iname, "ptr_to_raw") || slice_eq(iname, "ptr_as_const") ||
+     slice_eq(iname, "constptr_to_raw") || slice_eq(iname, "constptr_cast_mut") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  ret ptr %s\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_is_null") || slice_eq(iname, "constrawptr_is_null") ||
+     slice_eq(iname, "ptr_is_null") || slice_eq(iname, "constptr_is_null") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  %r = icmp eq ptr %s, null\n  ret i1 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_eq") || slice_eq(iname, "constrawptr_eq") ||
+     slice_eq(iname, "ptr_eq") || slice_eq(iname, "constptr_eq") {
+    e.body.push_slice("  %a = load ptr, ptr %self\n  %b = load ptr, ptr %p0\n  %r = icmp eq ptr %a, %b\n  ret i1 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_addr") || slice_eq(iname, "constrawptr_addr") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  %r = ptrtoint ptr %s to i64\n  ret i64 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_add") || slice_eq(iname, "constrawptr_add") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  %r = getelementptr i8, ptr %s, i64 %p0\n  ret ptr %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_read_u8") || slice_eq(iname, "constrawptr_read_u8") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  %g = getelementptr i8, ptr %s, i64 %p0\n  %r = load i8, ptr %g\n  ret i8 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "rawptr_write_u8") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  %g = getelementptr i8, ptr %s, i64 %p0\n  store i8 %p1, ptr %g\n  ret void\n")
+    e.terminated = true
+    return true
+  }
+
+  let elem_ty = e.ty_info(owner_ty).elem_ty
+  if slice_eq(iname, "ptr_elem_size") || slice_eq(iname, "constptr_elem_size") {
+    e.body.push_slice("  ret i64 ptrtoint (ptr getelementptr (")
+    emit_ty_body(e, elem_ty)
+    e.body.push_slice(", ptr null, i32 1) to i64)\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "ptr_elem_align") || slice_eq(iname, "constptr_elem_align") {
+    e.body.push_slice("  ret i64 ptrtoint (ptr getelementptr ({ i8, ")
+    emit_ty_body(e, elem_ty)
+    e.body.push_slice(" }, ptr null, i32 0, i32 1) to i64)\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "ptr_read") || slice_eq(iname, "constptr_read") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  %g = getelementptr ")
+    emit_ty_body(e, elem_ty)
+    e.body.push_slice(", ptr %s, i64 %p0\n  %r = load ")
+    emit_ty_body(e, elem_ty)
+    e.body.push_slice(", ptr %g\n  ret ")
+    emit_ty_body(e, elem_ty)
+    e.body.push_slice(" %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "ptr_write") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  %g = getelementptr ")
+    emit_ty_body(e, elem_ty)
+    e.body.push_slice(", ptr %s, i64 %p0\n  store ")
+    emit_ty_body(e, elem_ty)
+    e.body.push_slice(" %p1, ptr %g\n  ret void\n")
+    e.terminated = true
+    return true
+  }
+  return false
+}
+
+fn emit_intrinsic_host_body<R: Region>(e: &!Emitter, iname: Slice<u8, R>) -> bool {
+  if slice_eq(iname, "host_fs_open") {
+    e.body.push_slice("  %r = call i64 @hermit_fs_open(ptr %p0, i64 %p1, i32 %p2)\n  ret i64 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_fs_read") {
+    e.body.push_slice("  %r = call i64 @hermit_fs_read(i32 %p0, ptr %p1, i64 %p2)\n  ret i64 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_fs_write") {
+    e.body.push_slice("  %r = call i64 @hermit_fs_write(i32 %p0, ptr %p1, i64 %p2)\n  ret i64 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_fs_seek") {
+    e.body.push_slice("  %r = call i64 @hermit_fs_seek(i32 %p0, i64 %p1, i32 %p2)\n  ret i64 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_fs_close") {
+    e.body.push_slice("  %raw = call i8 @hermit_fs_close(i32 %p0)\n  %r = icmp ne i8 %raw, 0\n  ret i1 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_fs_exists") {
+    e.body.push_slice("  %raw = call i8 @hermit_fs_exists(ptr %p0, i64 %p1)\n  %r = icmp ne i8 %raw, 0\n  ret i1 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_process_arg_count") {
+    e.body.push_slice("  %r = call i64 @hermit_process_arg_count()\n  ret i64 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_process_arg_ptr") {
+    e.body.push_slice("  %r = call ptr @hermit_process_arg_ptr(i64 %p0)\n  ret ptr %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_process_arg_len") {
+    e.body.push_slice("  %r = call i64 @hermit_process_arg_len(i64 %p0)\n  ret i64 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_process_env_ptr") {
+    e.body.push_slice("  %r = call ptr @hermit_process_env_ptr(ptr %p0, i64 %p1)\n  ret ptr %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_process_env_len") {
+    e.body.push_slice("  %r = call i64 @hermit_process_env_len(ptr %p0)\n  ret i64 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_process_run") {
+    e.body.push_slice("  %r = call i32 @hermit_process_run(ptr %p0, i64 %p1, ptr %p2, i64 %p3)\n  ret i32 %r\n")
+    e.terminated = true
+    return true
+  }
+  if slice_eq(iname, "host_process_exit") {
+    e.body.push_slice("  call void @hermit_process_exit(i32 %p0)\n  unreachable\n")
+    e.terminated = true
+    return true
+  }
+  return false
+}
+
+fn emit_synth_eq_body(e: &!Emitter, ast: &Ast, interner: &!Interner, ty: u32) {
+  let info = e.ty_info(ty)
+  if info.kind == TyKind.Struct {
+    var i: u32 = 0
+    while i < info.fields_len
+      invariant i <= info.fields_len
+    {
+      let f_pool = (info.fields_start as usize) + (i as usize)
+      if f_pool < e.ty_fields.len() {
+        let fty = e.ty_fields.get(f_pool).ty
+        let ga = e.fresh_reg()
+        let gb = e.fresh_reg()
+        e.body.push_slice("  %v")
+        e.body.push_u64(ga as u64)
+        e.body.push_slice(" = getelementptr ")
+        emit_ty_body(e, ty)
+        e.body.push_slice(", ptr %self, i32 0, i32 ")
+        e.body.push_u64(i as u64)
+        e.body.push_slice("\n  %v")
+        e.body.push_u64(gb as u64)
+        e.body.push_slice(" = getelementptr ")
+        emit_ty_body(e, ty)
+        e.body.push_slice(", ptr %p0, i32 0, i32 ")
+        e.body.push_u64(i as u64)
+        e.body.push('\n')
+        let va = emit_load_ptr(e, ga, fty)
+        let vb = emit_load_ptr(e, gb, fty)
+        let eq = emit_eq_values(e, ast, interner, va, vb, false)
+        let cont_bb = e.fresh_bb()
+        let fail_bb = e.fresh_bb()
+        emit_cond_br(e, eq, cont_bb, fail_bb)
+        emit_label(e, fail_bb)
+        e.body.push_slice("  ret i1 false\n")
+        e.terminated = true
+        emit_label(e, cont_bb)
+      }
+      i = i + 1
+    }
+    e.body.push_slice("  ret i1 true\n")
+    e.terminated = true
+    return
+  }
+
+  if info.kind == TyKind.EnumUnion {
+    let ta = e.fresh_reg()
+    let tb = e.fresh_reg()
+    let teq = e.fresh_reg()
+    e.body.push_slice("  %v")
+    e.body.push_u64(ta as u64)
+    e.body.push_slice(" = load i32, ptr %self\n  %v")
+    e.body.push_u64(tb as u64)
+    e.body.push_slice(" = load i32, ptr %p0\n  %v")
+    e.body.push_u64(teq as u64)
+    e.body.push_slice(" = icmp eq i32 %v")
+    e.body.push_u64(ta as u64)
+    e.body.push_slice(", %v")
+    e.body.push_u64(tb as u64)
+    e.body.push('\n')
+    let match_bb = e.fresh_bb()
+    let diff_bb = e.fresh_bb()
+    emit_cond_br(e, val_reg(TY_BOOL, teq), match_bb, diff_bb)
+    emit_label(e, diff_bb)
+    e.body.push_slice("  ret i1 false\n")
+    e.terminated = true
+    emit_label(e, match_bb)
+
+    let ok_bb = e.fresh_bb()
+    var v_bbs: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var vi: u32 = 0
+    while vi < info.variants_len
+      invariant vi <= info.variants_len
+    {
+      v_bbs.push(e.fresh_bb())
+      vi = vi + 1
+    }
+    e.body.push_slice("  switch i32 %v")
+    e.body.push_u64(ta as u64)
+    e.body.push_slice(", label %bb")
+    e.body.push_u64(ok_bb as u64)
+    e.body.push_slice(" [\n")
+    vi = 0
+    while vi < info.variants_len && (vi as usize) < v_bbs.len()
+      invariant vi <= info.variants_len
+    {
+      e.body.push_slice("    i32 ")
+      e.body.push_u64(vi as u64)
+      e.body.push_slice(", label %bb")
+      e.body.push_u64(v_bbs.get(vi as usize) as u64)
+      e.body.push('\n')
+      vi = vi + 1
+    }
+    e.body.push_slice("  ]\n")
+    e.terminated = true
+
+    vi = 0
+    while vi < info.variants_len && (vi as usize) < v_bbs.len()
+      invariant vi <= info.variants_len
+    {
+      emit_label(e, v_bbs.get(vi as usize))
+      let v_pool = (info.variants_start as usize) + (vi as usize)
+      if v_pool < e.ty_variants.len() {
+        let tv = e.ty_variants.get(v_pool)
+        if tv.fields_len > 0 {
+          let pa = e.fresh_reg()
+          let pb = e.fresh_reg()
+          e.body.push_slice("  %v")
+          e.body.push_u64(pa as u64)
+          e.body.push_slice(" = getelementptr ")
+          emit_ty_body(e, ty)
+          e.body.push_slice(", ptr %self, i32 0, i32 1\n  %v")
+          e.body.push_u64(pb as u64)
+          e.body.push_slice(" = getelementptr ")
+          emit_ty_body(e, ty)
+          e.body.push_slice(", ptr %p0, i32 0, i32 1\n")
+          var fk: u32 = 0
+          while fk < tv.fields_len
+            invariant fk <= tv.fields_len
+          {
+            let fp = (tv.fields_start as usize) + (fk as usize)
+            if fp < e.ty_fields.len() {
+              let fty = e.ty_fields.get(fp).ty
+              let ga = e.fresh_reg()
+              let gb = e.fresh_reg()
+              e.body.push_slice("  %v")
+              e.body.push_u64(ga as u64)
+              e.body.push_slice(" = getelementptr %V.")
+              e.body.push_u64(ty as u64)
+              e.body.push('.')
+              e.body.push_u64(vi as u64)
+              e.body.push_slice(", ptr %v")
+              e.body.push_u64(pa as u64)
+              e.body.push_slice(", i32 0, i32 ")
+              e.body.push_u64(fk as u64)
+              e.body.push_slice("\n  %v")
+              e.body.push_u64(gb as u64)
+              e.body.push_slice(" = getelementptr %V.")
+              e.body.push_u64(ty as u64)
+              e.body.push('.')
+              e.body.push_u64(vi as u64)
+              e.body.push_slice(", ptr %v")
+              e.body.push_u64(pb as u64)
+              e.body.push_slice(", i32 0, i32 ")
+              e.body.push_u64(fk as u64)
+              e.body.push('\n')
+              let va = emit_load_ptr(e, ga, fty)
+              let vb = emit_load_ptr(e, gb, fty)
+              let feq = emit_eq_values(e, ast, interner, va, vb, false)
+              let nxt_bb = e.fresh_bb()
+              let bad_bb = e.fresh_bb()
+              emit_cond_br(e, feq, nxt_bb, bad_bb)
+              emit_label(e, bad_bb)
+              e.body.push_slice("  ret i1 false\n")
+              e.terminated = true
+              emit_label(e, nxt_bb)
+            }
+            fk = fk + 1
+          }
+        }
+      }
+      emit_br(e, ok_bb)
+      vi = vi + 1
+    }
+    Vec.free(v_bbs)
+    emit_label(e, ok_bb)
+    e.body.push_slice("  ret i1 true\n")
+    e.terminated = true
+    return
+  }
+
+  e.body.push_slice("  ret i1 true\n")
+  e.terminated = true
+}
+
+fn append_buf(dst: &!ByteBuffer, src: &ByteBuffer) {
+  with s = &src {
+    dst.push_slice(s.as_slice())
+  }
+}
+
+fn emit_inst_fn(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  inst_idx: usize
+) {
+  if inst_idx >= e.inst_fns.len() {
+    return
+  }
+  let inst = e.inst_fns.get(inst_idx)
+
+  e.allocas.clear()
+  e.body.clear()
+  e.locals.clear()
+  e.loops.clear()
+  e.active_effects.clear()
+  e.next_reg = 0
+  e.next_bb = 0
+  e.next_slot = 0
+  e.cur_owner_ty = inst.owner_ty
+  e.cur_subst_start = inst.subst_start
+  e.cur_subst_len = inst.subst_len
+  e.cur_ret_ty = inst.ret_ty
+  e.terminated = false
+
+  var hdr = ByteBuffer.new()
+  hdr.push_slice("define ")
+  push_llvm_ty(e.types, hdr, inst.ret_ty)
+  hdr.push_slice(" @")
+  push_sym(hdr, interner, inst.llvm_name)
+  hdr.push('(')
+
+  if inst.is_synth_eq {
+    hdr.push_slice("ptr %self, ptr %p0) {\nentry:\n")
+    emit_synth_eq_body(e, ast, interner, inst.owner_ty)
+  } else if (inst.fn_idx as usize) < ast.fn_count() {
+    let f = ast.fn_decl(inst.fn_idx)
+    var first = true
+
+    var ei: u32 = 0
+    while ei < f.effects.len()
+      invariant ei <= f.effects.len()
+    {
+      if (f.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+        if !first { hdr.push_slice(", ") }
+        first = false
+        hdr.push_slice("ptr %eff_p.")
+        hdr.push_u64(ei as u64)
+        e.active_effects.push(ActiveEffect {
+          effect_name: ast_sym_id(ast, f.effects, ei),
+          vtable_slot: 0,
+          is_param: true,
+          param_idx: ei,
+        })
+      }
+      ei = ei + 1
+    }
+
+    if f.has_self {
+      if !first { hdr.push_slice(", ") }
+      first = false
+      hdr.push_slice("ptr %self")
+      if f.has_body {
+        let sslot = emit_ptr_alloca_slot(e)
+        e.body.push_slice("  store ptr %self, ptr %slot.")
+        e.body.push_u64(sslot as u64)
+        e.body.push('\n')
+        let self_sym = interner.intern("self")
+        e.locals.push(LocalSlot { name: self_sym, ty: inst.owner_ty, slot_id: sslot, is_ptr: true })
+      }
+    }
+
+    var pi: u32 = 0
+    while pi < f.params.len()
+      invariant pi <= f.params.len()
+    {
+      if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+        let p = ast_param(ast, f.params, pi)
+        let pty = resolve_type_ref_with(e, ast, interner, p.ty, inst.owner_ty, inst.subst_start, inst.subst_len, 0)
+        if !first { hdr.push_slice(", ") }
+        first = false
+        if p.is_borrow {
+          hdr.push_slice("ptr %p")
+          hdr.push_u64(pi as u64)
+          if f.has_body {
+            let pslot = emit_ptr_alloca_slot(e)
+            e.body.push_slice("  store ptr %p")
+            e.body.push_u64(pi as u64)
+            e.body.push_slice(", ptr %slot.")
+            e.body.push_u64(pslot as u64)
+            e.body.push('\n')
+            e.locals.push(LocalSlot { name: p.name, ty: pty, slot_id: pslot, is_ptr: true })
+          }
+        } else {
+          push_llvm_ty(e.types, hdr, pty)
+          hdr.push_slice(" %p")
+          hdr.push_u64(pi as u64)
+          if f.has_body {
+            let pslot = emit_alloca_slot(e, pty)
+            e.body.push_slice("  store ")
+            emit_ty_body(e, pty)
+            e.body.push_slice(" %p")
+            e.body.push_u64(pi as u64)
+            e.body.push_slice(", ptr %slot.")
+            e.body.push_u64(pslot as u64)
+            e.body.push('\n')
+            e.locals.push(LocalSlot { name: p.name, ty: pty, slot_id: pslot, is_ptr: false })
+          }
+        }
+      }
+      pi = pi + 1
+    }
+    hdr.push_slice(") {\nentry:\n")
+
+    if f.has_body {
+      emit_block(e, ast, interner, diags, f.body)
+    } else if f.intrinsic.len() > 0 {
+      with ar = &ast {
+        let iname = ar.string_slice(f.intrinsic)
+        if !emit_intrinsic_ptr_body(e, iname, inst.owner_ty) {
+          emit_intrinsic_host_body(e, iname)
+        }
+      }
+    }
+  } else {
+    hdr.push_slice(") {\nentry:\n")
+  }
+
+  if !e.terminated {
+    if inst.ret_ty == TY_VOID {
+      e.body.push_slice("  ret void\n")
+    } else {
+      e.body.push_slice("  ret ")
+      emit_ty_body(e, inst.ret_ty)
+      e.body.push_slice(" zeroinitializer\n")
+    }
+  }
+
+  append_buf(e.funcs_ir, hdr)
+  append_buf(e.funcs_ir, e.allocas)
+  append_buf(e.funcs_ir, e.body)
+  e.funcs_ir.push_slice("}\n\n")
+  ByteBuffer.free(hdr)
+}
+
+// ---- Constant Evaluation & Declaration Indexing ----
+
+fn eval_const_expr(e: &Emitter, ast: &Ast, id: ExprId, depth: u32) -> u64 {
+  if depth > 32 || !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return 0
+  }
+  let expr = ast.expr(id)
+  match expr.kind {
+    IntLit { value } => { return value }
+    ByteLit { value } => { return value }
+    BoolLit { value } => {
+      if value { return 1 }
+      return 0
+    }
+    Ident { name } => {
+      let cidx = lookup_const(e, name)
+      if cidx >= 0 {
+        return e.consts.get(cidx as usize).value
+      }
+      return 0
+    }
+    Cast { operand, .. } => {
+      return eval_const_expr(e, ast, operand, depth + 1)
+    }
+    Unary { op, operand } => {
+      let v = eval_const_expr(e, ast, operand, depth + 1)
+      match op {
+        Plus => { return v }
+        Neg => { return (0 as u64) - v }
+        BitNot => { return ~v }
+        Not => {
+          if v == 0 { return 1 }
+          return 0
+        }
+      }
+    }
+    Binary { op, left, right } => {
+      let lv = eval_const_expr(e, ast, left, depth + 1)
+      let rv = eval_const_expr(e, ast, right, depth + 1)
+      match op {
+        Add => { return lv + rv }
+        Sub => { return lv - rv }
+        Mul => { return lv * rv }
+        Div => {
+          if rv != 0 { return lv / rv }
+          return 0
+        }
+        Mod => {
+          if rv != 0 { return lv % rv }
+          return 0
+        }
+        BitAnd => { return lv & rv }
+        BitOr => { return lv | rv }
+        BitXor => { return lv ^ rv }
+        Shl => { return lv << rv }
+        Shr => { return lv >> rv }
+        _ => { return 0 }
+      }
+    }
+    _ => { return 0 }
+  }
+  return 0
+}
+
+fn init_slice_u8_ty(e: &!Emitter, ast: &Ast, interner: &!Interner) {
+  let slice_sym = interner.intern("Slice")
+  if lookup_type_decl(e, slice_sym) >= 0 {
+    var args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    args.push(TY_U8)
+    e.slice_u8_ty = instantiate_named_type(e, ast, interner, slice_sym, args, 0)
+    Vec.free(args)
+    return
+  }
+  // Fallback for standalone unit tests parsed without the standard prelude.
+  let f_start = e.ty_fields.len() as u32
+  e.ty_fields.push(TyField { name: interner.intern("ptr"), ty: TY_RAWPTR })
+  e.ty_fields.push(TyField { name: interner.intern("len"), ty: TY_USIZE })
+  let ty_id = e.types.len() as u32
+  e.types.push(TyInfo {
+    kind: TyKind.Struct,
+    name: interner.intern("Slice<u8>"),
+    decl_idx: TY_INVALID,
+    elem_ty: TY_INVALID,
+    bits: 0,
+    is_unsigned: false,
+    is_const_ptr: false,
+    derives_eq: false,
+    fields_start: f_start,
+    fields_len: 2,
+    variants_start: 0,
+    variants_len: 0,
+    targs_start: 0,
+    targs_len: 0,
+    size_bytes: 16,
+    align_bytes: 8,
+    payload_words: 0,
+  })
+  e.slice_u8_ty = ty_id
+}
+
+fn index_decls(e: &!Emitter, ast: &Ast, interner: &!Interner) {
+  var d: usize = 0
+  while d < ast.decl_count()
+    invariant d <= ast.decl_count()
+  {
+    let decl = ast.decl_at(d)
+    match decl.kind {
+      Struct { name, .. } => {
+        e.type_decls.push(TypeDeclEntry { name: name, decl_idx: d as u32, is_enum: false })
+        if sym_eq_str(interner, name, "RawPtr") && (TY_RAWPTR as usize) < e.types.len() {
+          var upd = e.types.get(TY_RAWPTR as usize)
+          upd.decl_idx = d as u32
+          e.types.set(TY_RAWPTR as usize, upd)
+        } else if sym_eq_str(interner, name, "ConstRawPtr") && (TY_CONSTRAWPTR as usize) < e.types.len() {
+          var upd = e.types.get(TY_CONSTRAWPTR as usize)
+          upd.decl_idx = d as u32
+          e.types.set(TY_CONSTRAWPTR as usize, upd)
+        }
+      }
+      Enum { name, .. } => {
+        e.type_decls.push(TypeDeclEntry { name: name, decl_idx: d as u32, is_enum: true })
+      }
+      Effect { name, ops } => {
+        e.effect_decls.push(EffectEntry {
+          name: name,
+          decl_idx: d as u32,
+          ops_start: ops.start(),
+          ops_len: ops.len(),
+        })
+      }
+      Fn { fn_idx } => {
+        if (fn_idx as usize) < ast.fn_count() {
+          let f = ast.fn_decl(fn_idx)
+          e.fn_decls.push(FnDeclEntry { name: f.name, fn_idx: fn_idx })
+        }
+      }
+      _ => {}
+    }
+    d = d + 1
+  }
+
+  init_slice_u8_ty(e, ast, interner)
+
+  d = 0
+  while d < ast.decl_count()
+    invariant d <= ast.decl_count()
+  {
+    let decl = ast.decl_at(d)
+    match decl.kind {
+      Const { name, ty, init } => {
+        let cty = resolve_type_ref_with(e, ast, interner, ty, TY_INVALID, 0, 0, 0)
+        let val = eval_const_expr(e, ast, init, 0)
+        e.consts.push(ConstEntry { name: name, ty: cty, value: val })
+      }
+      _ => {}
+    }
+    d = d + 1
+  }
+}
+
+// ---- Module Output Assembly ----
+
+fn emit_runtime_decls(out: &!ByteBuffer) {
+  out.push_slice("; ModuleID = 'hermit'\n\n")
+  out.push_slice("declare void @hermit_print(ptr, i64)\n")
+  out.push_slice("declare void @hermit_assert(i32)\n")
+  out.push_slice("declare void @hermit_div_zero()\n")
+  out.push_slice("declare ptr @malloc(i64)\n")
+  out.push_slice("declare ptr @aligned_alloc(i64, i64)\n")
+  out.push_slice("declare ptr @realloc(ptr, i64)\n")
+  out.push_slice("declare void @free(ptr)\n")
+  out.push_slice("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
+  out.push_slice("declare i64 @hermit_fs_open(ptr, i64, i32)\n")
+  out.push_slice("declare i64 @hermit_fs_read(i32, ptr, i64)\n")
+  out.push_slice("declare i64 @hermit_fs_write(i32, ptr, i64)\n")
+  out.push_slice("declare i64 @hermit_fs_seek(i32, i64, i32)\n")
+  out.push_slice("declare i8 @hermit_fs_close(i32)\n")
+  out.push_slice("declare i8 @hermit_fs_exists(ptr, i64)\n")
+  out.push_slice("declare i64 @hermit_process_arg_count()\n")
+  out.push_slice("declare ptr @hermit_process_arg_ptr(i64)\n")
+  out.push_slice("declare i64 @hermit_process_arg_len(i64)\n")
+  out.push_slice("declare ptr @hermit_process_env_ptr(ptr, i64)\n")
+  out.push_slice("declare i64 @hermit_process_env_len(ptr)\n")
+  out.push_slice("declare i32 @hermit_process_run(ptr, i64, ptr, i64)\n")
+  out.push_slice("declare void @hermit_process_exit(i32)\n\n")
+}
+
+fn emit_type_defs(e: &Emitter, interner: &Interner, out: &!ByteBuffer) {
+  var ei: usize = 0
+  while ei < e.effect_decls.len()
+    invariant ei <= e.effect_decls.len()
+  {
+    let eff = e.effect_decls.get(ei)
+    out.push_slice("%Eff.")
+    push_sanitized_sym(out, interner, eff.name)
+    out.push_slice(" = type { ptr")
+    var oi: u32 = 0
+    while oi < eff.ops_len
+      invariant oi <= eff.ops_len
+    {
+      out.push_slice(", ptr")
+      oi = oi + 1
+    }
+    out.push_slice(" }\n")
+    ei = ei + 1
+  }
+
+  var ti: usize = 0
+  while ti < e.types.len()
+    invariant ti <= e.types.len()
+  {
+    let info = e.types.get(ti)
+    if info.kind == TyKind.Struct {
+      out.push_slice("%T.")
+      out.push_u64(ti as u64)
+      out.push_slice(" = type { ")
+      if info.fields_len == 0 {
+        out.push_slice("i8")
+      } else {
+        var fi: u32 = 0
+        while fi < info.fields_len
+          invariant fi <= info.fields_len
+        {
+          if fi > 0 { out.push_slice(", ") }
+          let fp = (info.fields_start as usize) + (fi as usize)
+          if fp < e.ty_fields.len() {
+            push_llvm_ty(e.types, out, e.ty_fields.get(fp).ty)
+          } else {
+            out.push_slice("i8")
+          }
+          fi = fi + 1
+        }
+      }
+      out.push_slice(" }\n")
+    } else if info.kind == TyKind.EnumUnion {
+      out.push_slice("%T.")
+      out.push_u64(ti as u64)
+      out.push_slice(" = type { i32, [")
+      out.push_u64(info.payload_words as u64)
+      out.push_slice(" x i64] }\n")
+      var vi: u32 = 0
+      while vi < info.variants_len
+        invariant vi <= info.variants_len
+      {
+        let vp = (info.variants_start as usize) + (vi as usize)
+        if vp < e.ty_variants.len() {
+          let tv = e.ty_variants.get(vp)
+          if tv.fields_len > 0 {
+            out.push_slice("%V.")
+            out.push_u64(ti as u64)
+            out.push('.')
+            out.push_u64(vi as u64)
+            out.push_slice(" = type { ")
+            var fk: u32 = 0
+            while fk < tv.fields_len
+              invariant fk <= tv.fields_len
+            {
+              if fk > 0 { out.push_slice(", ") }
+              let fp = (tv.fields_start as usize) + (fk as usize)
+              if fp < e.ty_fields.len() {
+                push_llvm_ty(e.types, out, e.ty_fields.get(fp).ty)
+              } else {
+                out.push_slice("i8")
+              }
+              fk = fk + 1
+            }
+            out.push_slice(" }\n")
+          }
+        }
+        vi = vi + 1
+      }
+    }
+    ti = ti + 1
+  }
+  out.push('\n')
+}
+
+/// Emit textual LLVM IR for all reachable functions starting from `main`.
+fn emit_llvm_module(
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  out: &!ByteBuffer
+) -> bool {
+  var e = Emitter.new()
+  init_builtin_types(e, interner)
+  index_decls(e, ast, interner)
+
+  let main_sym = interner.intern("main")
+  let main_idx = lookup_fn_decl(e, main_sym)
+  if main_idx < 0 {
+    diags.error(Span.new(0, 0), "missing `main` function")
+    Emitter.free(e)
+    return false
+  }
+  let main_fn_idx = e.fn_decls.get(main_idx as usize).fn_idx
+  enqueue_inst_fn(e, ast, interner, main_fn_idx, TY_INVALID, 0, 0)
+
+  var wi: usize = 0
+  while wi < e.inst_fns.len()
+  {
+    emit_inst_fn(e, ast, interner, diags, wi)
+    wi = wi + 1
+  }
+
+  emit_runtime_decls(out)
+  emit_type_defs(e, interner, out)
+  with g = &e.globals {
+    if !g.is_empty() {
+      out.push_slice(g.as_slice())
+      out.push('\n')
+    }
+  }
+  with f = &e.funcs_ir {
+    out.push_slice(f.as_slice())
+  }
+
+  Emitter.free(e)
+  return !diags.has_errors()
+}
