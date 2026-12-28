@@ -1,0 +1,514 @@
+//! Zero-copy lexical analyzer for Hermit source code.
+//!
+//! Operates directly over a borrowed `Slice<u8, R>` and guarantees via
+//! contracts that its cursor stays within bounds (`self.pos <= self.src.len()`)
+//! and advances monotonically.
+
+import compiler.span
+import compiler.token
+import compiler.buffer
+import compiler.diag
+
+export {
+  Lexer,
+  Lexer.new,
+  Lexer.pos,
+  Lexer.next,
+  decode_string_literal,
+}
+
+fn is_space(b: u8) -> bool {
+  return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn is_ident_start(b: u8) -> bool {
+  return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn is_ident_continue(b: u8) -> bool {
+  return is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn is_dec_digit(b: u8) -> bool {
+  return b >= '0' && b <= '9'
+}
+
+fn digit_value(b: u8, base: u64) -> i32 {
+  var v: i32 = -1
+  if b >= '0' && b <= '9' {
+    v = (b - '0') as i32
+  } else if b >= 'a' && b <= 'f' {
+    v = 10 + ((b - 'a') as i32)
+  } else if b >= 'A' && b <= 'F' {
+    v = 10 + ((b - 'A') as i32)
+  }
+  if v >= 0 && (v as u64) < base {
+    return v
+  }
+  return -1
+}
+
+/// Zero-copy lexer borrowing a source slice for region `R`.
+struct Lexer<R: Region> : Free {
+  src: Slice<u8, R>,
+  pos: usize,
+  c_member_state: u8,
+
+  invariant self.pos <= self.src.len()
+
+  fn new(src: Slice<u8, R>) -> lex: Lexer<R>
+    ensures lex.pos == 0
+  {
+    return Lexer {
+      src: src,
+      pos: 0,
+      c_member_state: 0,
+    }
+  }
+
+  fn pos(&self) -> p: usize
+    ensures p == self.pos
+  {
+    return self.pos
+  }
+
+  fn at_end(&self) -> b: bool
+    ensures b == (self.pos >= self.src.len())
+  {
+    return self.pos >= self.src.len()
+  }
+
+  fn peek(&self) -> b: u8
+    ensures self.pos < self.src.len() || b == 0
+  {
+    if self.pos < self.src.len() {
+      return self.src.get(self.pos)
+    }
+    return 0
+  }
+
+  fn peek_next(&self) -> u8 {
+    if self.pos + 1 < self.src.len() {
+      return self.src.get(self.pos + 1)
+    }
+    return 0
+  }
+
+  fn skip_whitespace_and_comments(&!self)
+    ensures self.pos >= old(self.pos)
+  {
+    let start_pos = self.pos
+    while self.pos < self.src.len()
+      invariant self.pos <= self.src.len()
+      invariant self.pos >= start_pos
+    {
+      let b = self.src.get(self.pos)
+      if is_space(b) {
+        self.pos = self.pos + 1
+        continue
+      }
+      if b == '/' && self.pos + 1 < self.src.len() && self.src.get(self.pos + 1) == '/' {
+        self.pos = self.pos + 2
+        while self.pos < self.src.len()
+          invariant self.pos <= self.src.len()
+          invariant self.pos >= start_pos
+        {
+          let c = self.src.get(self.pos)
+          self.pos = self.pos + 1
+          if c == '\n' {
+            break
+          }
+        }
+        continue
+      }
+      break
+    }
+  }
+
+  fn make_span(&self, start: usize, end: usize) -> Span {
+    let s = start as u32
+    var e = end as u32
+    if e < s {
+      e = s
+    }
+    return Span.new(s, e)
+  }
+
+  fn lex_ident(&!self, diags: &!DiagBag) -> Token
+    ensures self.pos >= old(self.pos)
+  {
+    let start = self.pos
+    var has_double_underscore = false
+    var prev_underscore = false
+    while self.pos < self.src.len()
+      invariant self.pos <= self.src.len()
+      invariant self.pos >= start
+    {
+      let b = self.src.get(self.pos)
+      if !is_ident_continue(b) {
+        break
+      }
+      if b == '_' {
+        if prev_underscore {
+          has_double_underscore = true
+        }
+        prev_underscore = true
+      } else {
+        prev_underscore = false
+      }
+      self.pos = self.pos + 1
+    }
+    let span = self.make_span(start, self.pos)
+    if self.pos >= start && self.pos <= self.src.len() {
+      let text = self.src.slice(start, self.pos)
+      if has_double_underscore && self.c_member_state != 2 {
+        diags.error(span, "an identifier may not contain '__'; such names are reserved")
+      }
+      let kind = lookup_keyword(text)
+      if slice_eq(text, "C") {
+        self.c_member_state = 1
+      } else {
+        self.c_member_state = 0
+      }
+      return Token { kind: kind, span: span, int_val: 0 }
+    }
+    self.c_member_state = 0
+    return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+  }
+
+  fn lex_number(&!self, diags: &!DiagBag) -> Token
+    ensures self.pos >= old(self.pos)
+  {
+    let start = self.pos
+    self.c_member_state = 0
+    var base: u64 = 10
+    var saw_digit = false
+
+    if self.pos < self.src.len() && self.src.get(self.pos) == '0' {
+      self.pos = self.pos + 1
+      let next = self.peek()
+      if next == 'x' {
+        base = 16
+        self.pos = self.pos + 1
+      } else if next == 'o' {
+        base = 8
+        self.pos = self.pos + 1
+      } else if next == 'b' {
+        base = 2
+        self.pos = self.pos + 1
+      } else if next == 'X' || next == 'O' || next == 'B' {
+        self.pos = self.pos + 1
+        let span = self.make_span(start, self.pos)
+        diags.error(span, "uppercase base prefixes are not supported")
+        return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+      } else {
+        saw_digit = true
+      }
+    }
+
+    var value: u64 = 0
+    var overflow = false
+    let max_u64: u64 = -1 as u64
+    while self.pos < self.src.len()
+      invariant self.pos <= self.src.len()
+      invariant self.pos >= start
+    {
+      let b = self.src.get(self.pos)
+      if b == '_' {
+        self.pos = self.pos + 1
+        continue
+      }
+      let d = digit_value(b, base)
+      if d < 0 {
+        break
+      }
+      saw_digit = true
+      let du = d as u64
+      if value > (max_u64 - du) / base {
+        overflow = true
+      } else {
+        value = value * base + du
+      }
+      self.pos = self.pos + 1
+    }
+
+    let span = self.make_span(start, self.pos)
+    if !saw_digit {
+      diags.error(span, "invalid integer literal")
+      return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+    }
+    if overflow {
+      diags.error(span, "integer literal overflows u64")
+      return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+    }
+    return Token { kind: TokenKind.IntLit, span: span, int_val: value }
+  }
+
+  fn lex_string(&!self, diags: &!DiagBag) -> Token
+    ensures self.pos >= old(self.pos)
+  {
+    let start = self.pos
+    self.c_member_state = 0
+    if self.pos < self.src.len() {
+      self.pos = self.pos + 1
+    }
+    var closed = false
+    while self.pos < self.src.len()
+      invariant self.pos <= self.src.len()
+      invariant self.pos >= start
+    {
+      let b = self.src.get(self.pos)
+      self.pos = self.pos + 1
+      if b == '"' {
+        closed = true
+        break
+      }
+      if b == '\\' {
+        if self.pos >= self.src.len() {
+          break
+        }
+        let esc = self.src.get(self.pos)
+        self.pos = self.pos + 1
+        if esc != 'n' && esc != 't' && esc != 'r' && esc != '\\' && esc != '"' {
+          let span = self.make_span(start, self.pos)
+          diags.error(span, "unknown escape in string literal")
+        }
+      }
+    }
+    let span = self.make_span(start, self.pos)
+    if !closed {
+      diags.error(span, "unterminated string literal")
+      return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+    }
+    return Token { kind: TokenKind.StrLit, span: span, int_val: 0 }
+  }
+
+  fn lex_byte(&!self, diags: &!DiagBag) -> Token
+    ensures self.pos >= old(self.pos)
+  {
+    let start = self.pos
+    self.c_member_state = 0
+    if self.pos < self.src.len() {
+      self.pos = self.pos + 1
+    }
+    if self.pos >= self.src.len() {
+      let span = self.make_span(start, self.pos)
+      diags.error(span, "unterminated byte literal")
+      return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+    }
+    let b = self.src.get(self.pos)
+    var val: u64 = 0
+    if b == '\'' || b == '\n' {
+      self.pos = self.pos + 1
+      let span = self.make_span(start, self.pos)
+      diags.error(span, "empty byte literal")
+      return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+    }
+    if b == '\\' {
+      self.pos = self.pos + 1
+      if self.pos >= self.src.len() {
+        let span = self.make_span(start, self.pos)
+        diags.error(span, "unterminated byte literal")
+        return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+      }
+      let esc = self.src.get(self.pos)
+      self.pos = self.pos + 1
+      if esc == 'n' {
+        val = 10
+      } else if esc == 't' {
+        val = 9
+      } else if esc == 'r' {
+        val = 13
+      } else if esc == '0' {
+        val = 0
+      } else if esc == '\\' || esc == '\'' || esc == '"' {
+        val = esc as u64
+      } else {
+        let span = self.make_span(start, self.pos)
+        diags.error(span, "unknown escape in byte literal")
+        return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+      }
+    } else {
+      val = b as u64
+      self.pos = self.pos + 1
+    }
+    if self.pos >= self.src.len() || self.src.get(self.pos) != '\'' {
+      let span = self.make_span(start, self.pos)
+      diags.error(span, "unterminated byte literal")
+      return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+    }
+    self.pos = self.pos + 1
+    let span = self.make_span(start, self.pos)
+    return Token { kind: TokenKind.ByteLit, span: span, int_val: val }
+  }
+
+  fn lex_punct(&!self, b: u8, start: usize, diags: &!DiagBag) -> Token
+    ensures self.pos >= old(self.pos)
+  {
+    let next = self.peek_next()
+    var p = Punct.Semi
+    var width: usize = 1
+    var ok = true
+
+    if b == '(' { p = Punct.LParen }
+    else if b == ')' { p = Punct.RParen }
+    else if b == '{' { p = Punct.LBrace }
+    else if b == '}' { p = Punct.RBrace }
+    else if b == ',' { p = Punct.Comma }
+    else if b == ';' { p = Punct.Semi }
+    else if b == ':' { p = Punct.Colon }
+    else if b == '+' { p = Punct.Plus }
+    else if b == '*' { p = Punct.Star }
+    else if b == '/' { p = Punct.Slash }
+    else if b == '%' { p = Punct.Percent }
+    else if b == '^' { p = Punct.Caret }
+    else if b == '~' { p = Punct.Tilde }
+    else if b == '.' {
+      if next == '.' {
+        p = Punct.DotDot
+        width = 2
+      } else {
+        p = Punct.Dot
+      }
+    } else if b == '-' {
+      if next == '>' {
+        p = Punct.Arrow
+        width = 2
+      } else {
+        p = Punct.Minus
+      }
+    } else if b == '=' {
+      if next == '=' {
+        p = Punct.EqEq
+        width = 2
+      } else if next == '>' {
+        p = Punct.FatArrow
+        width = 2
+      } else {
+        p = Punct.Eq
+      }
+    } else if b == '!' {
+      if next == '=' {
+        p = Punct.BangEq
+        width = 2
+      } else {
+        p = Punct.Bang
+      }
+    } else if b == '<' {
+      if next == '=' {
+        p = Punct.LtEq
+        width = 2
+      } else if next == '<' {
+        p = Punct.Shl
+        width = 2
+      } else {
+        p = Punct.Lt
+      }
+    } else if b == '>' {
+      if next == '=' {
+        p = Punct.GtEq
+        width = 2
+      } else if next == '>' {
+        p = Punct.Shr
+        width = 2
+      } else {
+        p = Punct.Gt
+      }
+    } else if b == '&' {
+      if next == '&' {
+        p = Punct.AmpAmp
+        width = 2
+      } else {
+        p = Punct.Amp
+      }
+    } else if b == '|' {
+      if next == '|' {
+        p = Punct.PipePipe
+        width = 2
+      } else {
+        p = Punct.Pipe
+      }
+    } else {
+      ok = false
+    }
+
+    if width <= self.src.len() - self.pos {
+      self.pos = self.pos + width
+    } else {
+      self.pos = self.src.len()
+    }
+
+    if p == Punct.Dot && self.c_member_state == 1 {
+      self.c_member_state = 2
+    } else {
+      self.c_member_state = 0
+    }
+
+    let span = self.make_span(start, self.pos)
+    if !ok {
+      diags.error(span, "unexpected character")
+      return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
+    }
+    return Token { kind: TokenKind.Punct { p: p }, span: span, int_val: 0 }
+  }
+
+  /// Advance and return the next token, or `TokenKind.Eof` at end of input.
+  fn next(&!self, diags: &!DiagBag) -> Token
+    ensures self.pos >= old(self.pos)
+  {
+    self.skip_whitespace_and_comments()
+    if self.pos >= self.src.len() {
+      let span = self.make_span(self.pos, self.pos)
+      return Token { kind: TokenKind.Eof, span: span, int_val: 0 }
+    }
+    let start = self.pos
+    let b = self.src.get(self.pos)
+    if is_ident_start(b) {
+      return self.lex_ident(diags)
+    }
+    if is_dec_digit(b) {
+      return self.lex_number(diags)
+    }
+    if b == '"' {
+      return self.lex_string(diags)
+    }
+    if b == '\'' {
+      return self.lex_byte(diags)
+    }
+    return self.lex_punct(b, start, diags)
+  }
+}
+
+/// Unescape a quoted string literal slice (`"..."`) into `out`.
+fn decode_string_literal<R: Region>(raw: Slice<u8, R>, out: &!ByteBuffer) -> bool {
+  if raw.len() < 2 {
+    return false
+  }
+  var i: usize = 1
+  let end = raw.len() - 1
+  while i < end
+    invariant i <= end
+    invariant end < raw.len()
+  {
+    let b = raw.get(i)
+    if b == '\\' && i + 1 < end {
+      let esc = raw.get(i + 1)
+      var ch: u8 = esc
+      if esc == 'n' { ch = '\n' }
+      else if esc == 't' { ch = '\t' }
+      else if esc == 'r' { ch = '\r' }
+      else if esc == '\\' { ch = '\\' }
+      else if esc == '"' { ch = '"' }
+      if !out.push(ch) {
+        return false
+      }
+      i = i + 2
+    } else {
+      if !out.push(b) {
+        return false
+      }
+      i = i + 1
+    }
+  }
+  return true
+}
