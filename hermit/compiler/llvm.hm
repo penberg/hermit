@@ -4539,7 +4539,7 @@ fn emit_inst_fn(
   hdr.push('(')
 
   if inst.is_synth_eq {
-    hdr.push_slice("ptr %self, ptr %p0) {\nentry:\n")
+    hdr.push_slice("ptr %self, ptr %p0) nounwind {\nentry:\n")
     emit_synth_eq_body(e, ast, interner, inst.owner_ty)
   } else if (inst.fn_idx as usize) < ast.fn_count() {
     let f = ast.fn_decl(inst.fn_idx)
@@ -4618,7 +4618,7 @@ fn emit_inst_fn(
       }
       pi = pi + 1
     }
-    hdr.push_slice(") {\nentry:\n")
+    hdr.push_slice(") nounwind {\nentry:\n")
 
     if f.has_body {
       emit_block(e, ast, interner, diags, f.body)
@@ -4631,7 +4631,7 @@ fn emit_inst_fn(
       }
     }
   } else {
-    hdr.push_slice(") {\nentry:\n")
+    hdr.push_slice(") nounwind {\nentry:\n")
   }
 
   if !e.terminated {
@@ -4752,27 +4752,27 @@ fn index_decls(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>) {
 
 fn emit_runtime_decls(out: Mut<ByteBuffer>) {
   out.push_slice("; ModuleID = 'hermit'\n\n")
-  out.push_slice("declare void @hermit_print(ptr, i64)\n")
-  out.push_slice("declare void @hermit_assert(i32)\n")
-  out.push_slice("declare void @hermit_div_zero()\n")
-  out.push_slice("declare ptr @malloc(i64)\n")
-  out.push_slice("declare ptr @aligned_alloc(i64, i64)\n")
-  out.push_slice("declare ptr @realloc(ptr, i64)\n")
-  out.push_slice("declare void @free(ptr)\n")
+  out.push_slice("declare void @hermit_print(ptr, i64) nounwind\n")
+  out.push_slice("declare void @hermit_assert(i32) nounwind\n")
+  out.push_slice("declare void @hermit_div_zero() noreturn cold nounwind\n")
+  out.push_slice("declare ptr @malloc(i64) nounwind\n")
+  out.push_slice("declare ptr @aligned_alloc(i64, i64) nounwind\n")
+  out.push_slice("declare ptr @realloc(ptr, i64) nounwind\n")
+  out.push_slice("declare void @free(ptr) nounwind\n")
   out.push_slice("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
-  out.push_slice("declare i64 @hermit_fs_open(ptr, i64, i32)\n")
-  out.push_slice("declare i64 @hermit_fs_read(i32, ptr, i64)\n")
-  out.push_slice("declare i64 @hermit_fs_write(i32, ptr, i64)\n")
-  out.push_slice("declare i64 @hermit_fs_seek(i32, i64, i32)\n")
-  out.push_slice("declare i8 @hermit_fs_close(i32)\n")
-  out.push_slice("declare i8 @hermit_fs_exists(ptr, i64)\n")
-  out.push_slice("declare i64 @hermit_process_arg_count()\n")
-  out.push_slice("declare ptr @hermit_process_arg_ptr(i64)\n")
-  out.push_slice("declare i64 @hermit_process_arg_len(i64)\n")
-  out.push_slice("declare ptr @hermit_process_env_ptr(ptr, i64)\n")
-  out.push_slice("declare i64 @hermit_process_env_len(ptr)\n")
-  out.push_slice("declare i32 @hermit_process_run(ptr, i64, ptr, i64)\n")
-  out.push_slice("declare void @hermit_process_exit(i32)\n\n")
+  out.push_slice("declare i64 @hermit_fs_open(ptr, i64, i32) nounwind\n")
+  out.push_slice("declare i64 @hermit_fs_read(i32, ptr, i64) nounwind\n")
+  out.push_slice("declare i64 @hermit_fs_write(i32, ptr, i64) nounwind\n")
+  out.push_slice("declare i64 @hermit_fs_seek(i32, i64, i32) nounwind\n")
+  out.push_slice("declare i8 @hermit_fs_close(i32) nounwind\n")
+  out.push_slice("declare i8 @hermit_fs_exists(ptr, i64) nounwind\n")
+  out.push_slice("declare i64 @hermit_process_arg_count() nounwind\n")
+  out.push_slice("declare ptr @hermit_process_arg_ptr(i64) nounwind\n")
+  out.push_slice("declare i64 @hermit_process_arg_len(i64) nounwind\n")
+  out.push_slice("declare ptr @hermit_process_env_ptr(ptr, i64) nounwind\n")
+  out.push_slice("declare i64 @hermit_process_env_len(ptr) nounwind\n")
+  out.push_slice("declare i32 @hermit_process_run(ptr, i64, ptr, i64) nounwind\n")
+  out.push_slice("declare void @hermit_process_exit(i32) noreturn cold nounwind\n\n")
 }
 
 fn emit_type_defs(e: Ref<Emitter>, interner: Ref<Interner>, out: Mut<ByteBuffer>) {
