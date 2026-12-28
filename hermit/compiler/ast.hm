@@ -1,0 +1,1038 @@
+//! Arena-backed Abstract Syntax Tree for Hermit.
+//!
+//! All AST nodes are `Free` structs/enums referencing child nodes by typed `u32`
+//! handles (`ExprId`, `StmtId`, `TypeRefId`, `DeclId`) and contiguous `Range`s
+//! into flat pools owned by the `Linear` `Ast` arena.
+
+import std.alloc
+import std.vec
+import compiler.span
+import compiler.interner
+
+export {
+  ExprId,
+  ExprId.invalid,
+  ExprId.is_valid,
+  ExprId.index,
+  StmtId,
+  StmtId.invalid,
+  StmtId.is_valid,
+  StmtId.index,
+  TypeRefId,
+  TypeRefId.invalid,
+  TypeRefId.is_valid,
+  TypeRefId.index,
+  DeclId,
+  DeclId.invalid,
+  DeclId.is_valid,
+  DeclId.index,
+  UnaryOp,
+  BinaryOp,
+  TypeRefKind,
+  TypeRef,
+  FieldInit,
+  ExprKind,
+  Expr,
+  FieldBinding,
+  MatchArm,
+  HandlerBinding,
+  BorrowBinding,
+  StmtKind,
+  Stmt,
+  TypeParam,
+  Param,
+  FieldDecl,
+  VariantDecl,
+  ExportItem,
+  FnDecl,
+  DeclKind,
+  Decl,
+  Ast,
+  Ast.new,
+  Ast.add_string,
+  Ast.string_slice,
+  Ast.add_expr,
+  Ast.expr,
+  Ast.expr_count,
+  Ast.add_stmt,
+  Ast.stmt,
+  Ast.stmt_count,
+  Ast.add_type_ref,
+  Ast.type_ref,
+  Ast.type_ref_count,
+  Ast.add_decl,
+  Ast.decl,
+  Ast.decl_at,
+  Ast.decl_count,
+  Ast.add_fn,
+  Ast.fn_decl,
+  Ast.fn_count,
+  Ast.expr_id_count,
+  Ast.stmt_id_count,
+  Ast.param_count,
+  Ast.free,
+  ast_type_id_count,
+  ast_sym_id_count,
+  ast_u32_id_count,
+  ast_field_init_count,
+  ast_field_binding_count,
+  ast_match_arm_count,
+  ast_handler_count,
+  ast_borrow_count,
+  ast_type_param_count,
+  ast_field_count,
+  ast_variant_count,
+  ast_push_expr_ids,
+  ast_expr_id,
+  ast_push_stmt_ids,
+  ast_stmt_id,
+  ast_push_type_ids,
+  ast_type_id,
+  ast_push_sym_ids,
+  ast_sym_id,
+  ast_push_u32_ids,
+  ast_u32_id,
+  ast_push_field_inits,
+  ast_field_init,
+  ast_push_field_bindings,
+  ast_field_binding,
+  ast_push_match_arms,
+  ast_match_arm,
+  ast_push_handlers,
+  ast_handler,
+  ast_push_borrows,
+  ast_borrow,
+  ast_push_type_params,
+  ast_type_param,
+  ast_push_params,
+  ast_param,
+  ast_push_fields,
+  ast_field,
+  ast_push_variants,
+  ast_variant,
+  ast_push_exports,
+  ast_export_item,
+}
+
+const NODE_INVALID: u32 = 4294967295
+
+struct ExprId : Free + Eq {
+  raw: u32,
+
+  fn invalid() -> id: ExprId
+    ensures id.raw == NODE_INVALID
+  {
+    return ExprId { raw: NODE_INVALID }
+  }
+
+  fn is_valid(&self) -> b: bool
+    ensures b == (self.raw != NODE_INVALID)
+  {
+    return self.raw != NODE_INVALID
+  }
+
+  fn index(&self) -> idx: u32
+    ensures idx == self.raw
+  {
+    return self.raw
+  }
+}
+
+struct StmtId : Free + Eq {
+  raw: u32,
+
+  fn invalid() -> id: StmtId
+    ensures id.raw == NODE_INVALID
+  {
+    return StmtId { raw: NODE_INVALID }
+  }
+
+  fn is_valid(&self) -> b: bool
+    ensures b == (self.raw != NODE_INVALID)
+  {
+    return self.raw != NODE_INVALID
+  }
+
+  fn index(&self) -> idx: u32
+    ensures idx == self.raw
+  {
+    return self.raw
+  }
+}
+
+struct TypeRefId : Free + Eq {
+  raw: u32,
+
+  fn invalid() -> id: TypeRefId
+    ensures id.raw == NODE_INVALID
+  {
+    return TypeRefId { raw: NODE_INVALID }
+  }
+
+  fn is_valid(&self) -> b: bool
+    ensures b == (self.raw != NODE_INVALID)
+  {
+    return self.raw != NODE_INVALID
+  }
+
+  fn index(&self) -> idx: u32
+    ensures idx == self.raw
+  {
+    return self.raw
+  }
+}
+
+struct DeclId : Free + Eq {
+  raw: u32,
+
+  fn invalid() -> id: DeclId
+    ensures id.raw == NODE_INVALID
+  {
+    return DeclId { raw: NODE_INVALID }
+  }
+
+  fn is_valid(&self) -> b: bool
+    ensures b == (self.raw != NODE_INVALID)
+  {
+    return self.raw != NODE_INVALID
+  }
+
+  fn index(&self) -> idx: u32
+    ensures idx == self.raw
+  {
+    return self.raw
+  }
+}
+
+enum UnaryOp : Free + Eq {
+  Not,
+  Plus,
+  Neg,
+  BitNot,
+}
+
+enum BinaryOp : Free + Eq {
+  Or,
+  And,
+  Eq,
+  Ne,
+  Lt,
+  Le,
+  Gt,
+  Ge,
+  BitOr,
+  BitXor,
+  BitAnd,
+  Shl,
+  Shr,
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Mod,
+}
+
+enum TypeRefKind : Free + Eq {
+  Named { name: SymId, args: Range },
+  CAbi { name: SymId },
+  SelfType,
+  Void,
+}
+
+struct TypeRef : Free + Eq {
+  kind: TypeRefKind,
+  span: Span,
+}
+
+struct FieldInit : Free + Eq {
+  name: SymId,
+  value: ExprId,
+  span: Span,
+}
+
+enum ExprKind : Free + Eq {
+  Ident { name: SymId },
+  IntLit { value: u64 },
+  ByteLit { value: u64 },
+  StrLit { bytes: Range },
+  BoolLit { value: bool },
+  Unary { op: UnaryOp, operand: ExprId },
+  Cast { operand: ExprId, target: TypeRefId },
+  Binary { op: BinaryOp, left: ExprId, right: ExprId },
+  Call { callee: ExprId, args: Range, is_unsafe: bool },
+  Field { object: ExprId, field: SymId },
+  StructLit { type_name: SymId, fields: Range },
+  EnumCtor { enum_name: SymId, variant: SymId, fields: Range, has_fields: bool },
+  Old { operand: ExprId },
+}
+
+struct Expr : Free + Eq {
+  kind: ExprKind,
+  span: Span,
+}
+
+struct FieldBinding : Free + Eq {
+  field: SymId,
+  binding: SymId,
+  span: Span,
+}
+
+struct MatchArm : Free + Eq {
+  variant: SymId,
+  is_wildcard: bool,
+  has_bindings: bool,
+  has_rest: bool,
+  bindings: Range,
+  body: Range,
+  span: Span,
+}
+
+struct HandlerBinding : Free + Eq {
+  binding: SymId,
+  effects: Range,
+  span: Span,
+}
+
+struct BorrowBinding : Free + Eq {
+  name: SymId,
+  is_mut: bool,
+  target: ExprId,
+  span: Span,
+}
+
+enum StmtKind : Free + Eq {
+  Let { name: SymId, ty: TypeRefId, init: ExprId },
+  Var { name: SymId, ty: TypeRefId, init: ExprId },
+  Assign { lhs: ExprId, rhs: ExprId },
+  If { cond: ExprId, then_stmts: Range, else_stmts: Range },
+  While { cond: ExprId, invariants: Range, body: Range },
+  Break,
+  Continue,
+  Match { subject: ExprId, arms: Range },
+  With { handlers: Range, borrows: Range, body: Range },
+  Return { value: ExprId },
+  Expr { expr: ExprId },
+}
+
+struct Stmt : Free + Eq {
+  kind: StmtKind,
+  span: Span,
+}
+
+struct TypeParam : Free + Eq {
+  name: SymId,
+  bounds: Range,
+  span: Span,
+}
+
+struct Param : Free + Eq {
+  name: SymId,
+  ty: TypeRefId,
+  is_borrow: bool,
+  is_mut: bool,
+  region: SymId,
+  span: Span,
+}
+
+struct FieldDecl : Free + Eq {
+  name: SymId,
+  ty: TypeRefId,
+  span: Span,
+}
+
+struct VariantDecl : Free + Eq {
+  name: SymId,
+  has_payload: bool,
+  fields: Range,
+  span: Span,
+}
+
+struct ExportItem : Free + Eq {
+  name: SymId,
+  member: SymId,
+  span: Span,
+}
+
+struct FnDecl : Free + Eq {
+  name: SymId,
+  type_params: Range,
+  params: Range,
+  effects: Range,
+  ret_name: SymId,
+  ret_type: TypeRefId,
+  preconditions: Range,
+  postconditions: Range,
+  body: Range,
+  has_body: bool,
+  is_unsafe: bool,
+  has_self: bool,
+  self_mut: bool,
+  self_region: SymId,
+  intrinsic: Range,
+  span: Span,
+}
+
+enum DeclKind : Free + Eq {
+  Import { path: Range, is_unsafe: bool, is_c: bool, c_header: Range },
+  Export { items: Range },
+  Const { name: SymId, ty: TypeRefId, init: ExprId },
+  Fn { fn_idx: u32 },
+  Struct { name: SymId, type_params: Range, conformances: Range, fields: Range, invariants: Range, methods: Range, intrinsic: Range },
+  Enum { name: SymId, type_params: Range, conformances: Range, variants: Range, methods: Range },
+  Effect { name: SymId, ops: Range },
+  Interface { name: SymId, methods: Range },
+}
+
+struct Decl : Free + Eq {
+  kind: DeclKind,
+  span: Span,
+}
+
+/// Linear arena owning all AST nodes and flat child pools for a parsed module.
+struct Ast : Linear {
+  strings: Vec<u8, SystemAllocator>,
+  exprs: Vec<Expr, SystemAllocator>,
+  stmts: Vec<Stmt, SystemAllocator>,
+  type_refs: Vec<TypeRef, SystemAllocator>,
+  decls: Vec<Decl, SystemAllocator>,
+  fns: Vec<FnDecl, SystemAllocator>,
+  expr_ids: Vec<ExprId, SystemAllocator>,
+  stmt_ids: Vec<StmtId, SystemAllocator>,
+  type_ids: Vec<TypeRefId, SystemAllocator>,
+  sym_ids: Vec<SymId, SystemAllocator>,
+  u32_ids: Vec<u32, SystemAllocator>,
+  field_inits: Vec<FieldInit, SystemAllocator>,
+  field_bindings: Vec<FieldBinding, SystemAllocator>,
+  match_arms: Vec<MatchArm, SystemAllocator>,
+  handlers: Vec<HandlerBinding, SystemAllocator>,
+  borrows: Vec<BorrowBinding, SystemAllocator>,
+  type_params: Vec<TypeParam, SystemAllocator>,
+  params: Vec<Param, SystemAllocator>,
+  fields: Vec<FieldDecl, SystemAllocator>,
+  variants: Vec<VariantDecl, SystemAllocator>,
+  exports: Vec<ExportItem, SystemAllocator>,
+
+  fn new() -> a: Ast
+    ensures a.exprs.len() == 0
+    ensures a.stmts.len() == 0
+    ensures a.decls.len() == 0
+  {
+    return Ast {
+      strings: Vec.new(SystemAllocator.new()),
+      exprs: Vec.new(SystemAllocator.new()),
+      stmts: Vec.new(SystemAllocator.new()),
+      type_refs: Vec.new(SystemAllocator.new()),
+      decls: Vec.new(SystemAllocator.new()),
+      fns: Vec.new(SystemAllocator.new()),
+      expr_ids: Vec.new(SystemAllocator.new()),
+      stmt_ids: Vec.new(SystemAllocator.new()),
+      type_ids: Vec.new(SystemAllocator.new()),
+      sym_ids: Vec.new(SystemAllocator.new()),
+      u32_ids: Vec.new(SystemAllocator.new()),
+      field_inits: Vec.new(SystemAllocator.new()),
+      field_bindings: Vec.new(SystemAllocator.new()),
+      match_arms: Vec.new(SystemAllocator.new()),
+      handlers: Vec.new(SystemAllocator.new()),
+      borrows: Vec.new(SystemAllocator.new()),
+      type_params: Vec.new(SystemAllocator.new()),
+      params: Vec.new(SystemAllocator.new()),
+      fields: Vec.new(SystemAllocator.new()),
+      variants: Vec.new(SystemAllocator.new()),
+      exports: Vec.new(SystemAllocator.new()),
+    }
+  }
+
+  fn add_string<R: Region>(&!self, bytes: Slice<u8, R>) -> Range {
+    let start = self.strings.len() as u32
+    var i: usize = 0
+    while i < bytes.len()
+      invariant i <= bytes.len()
+    {
+      if !self.strings.push(bytes.get(i)) {
+        return Range.empty()
+      }
+      i = i + 1
+    }
+    return Range.new(start, bytes.len() as u32)
+  }
+
+  fn string_slice<R: Region>(&self in R, range: Range) -> Slice<u8, R> {
+    let start = range.start() as usize
+    let len = range.len() as usize
+    let all = self.strings.as_slice()
+    if start <= all.len() && len <= all.len() - start {
+      return all.slice(start, start + len)
+    }
+    return all.slice(0, 0)
+  }
+
+  fn add_expr(&!self, expr: Expr) -> ExprId {
+    let id = self.exprs.len() as u32
+    if !self.exprs.push(expr) {
+      return ExprId.invalid()
+    }
+    return ExprId { raw: id }
+  }
+
+  fn expr(&self, id: ExprId) -> Expr
+    requires (id.index() as usize) < self.exprs.len()
+  {
+    return self.exprs.get(id.index() as usize)
+  }
+
+  fn expr_count(&self) -> n: usize
+    ensures n == self.exprs.len()
+  {
+    return self.exprs.len()
+  }
+
+  fn add_stmt(&!self, stmt: Stmt) -> StmtId {
+    let id = self.stmts.len() as u32
+    if !self.stmts.push(stmt) {
+      return StmtId.invalid()
+    }
+    return StmtId { raw: id }
+  }
+
+  fn stmt(&self, id: StmtId) -> Stmt
+    requires (id.index() as usize) < self.stmts.len()
+  {
+    return self.stmts.get(id.index() as usize)
+  }
+
+  fn stmt_count(&self) -> n: usize
+    ensures n == self.stmts.len()
+  {
+    return self.stmts.len()
+  }
+
+  fn add_type_ref(&!self, ty: TypeRef) -> TypeRefId {
+    let id = self.type_refs.len() as u32
+    if !self.type_refs.push(ty) {
+      return TypeRefId.invalid()
+    }
+    return TypeRefId { raw: id }
+  }
+
+  fn type_ref(&self, id: TypeRefId) -> TypeRef
+    requires (id.index() as usize) < self.type_refs.len()
+  {
+    return self.type_refs.get(id.index() as usize)
+  }
+
+  fn type_ref_count(&self) -> n: usize
+    ensures n == self.type_refs.len()
+  {
+    return self.type_refs.len()
+  }
+
+  fn add_decl(&!self, decl: Decl) -> DeclId {
+    let id = self.decls.len() as u32
+    if !self.decls.push(decl) {
+      return DeclId.invalid()
+    }
+    return DeclId { raw: id }
+  }
+
+  fn decl(&self, id: DeclId) -> Decl
+    requires (id.index() as usize) < self.decls.len()
+  {
+    return self.decls.get(id.index() as usize)
+  }
+
+  fn decl_at(&self, index: usize) -> Decl
+    requires index < self.decls.len()
+  {
+    return self.decls.get(index)
+  }
+
+  fn decl_count(&self) -> n: usize
+    ensures n == self.decls.len()
+  {
+    return self.decls.len()
+  }
+
+  fn add_fn(&!self, f: FnDecl) -> u32 {
+    let id = self.fns.len() as u32
+    if !self.fns.push(f) {
+      return NODE_INVALID
+    }
+    return id
+  }
+
+  fn fn_decl(&self, idx: u32) -> FnDecl
+    requires (idx as usize) < self.fns.len()
+  {
+    return self.fns.get(idx as usize)
+  }
+
+  fn fn_count(&self) -> n: usize
+    ensures n == self.fns.len()
+  {
+    return self.fns.len()
+  }
+
+  fn expr_id_count(&self) -> n: usize
+    ensures n == self.expr_ids.len()
+  {
+    return self.expr_ids.len()
+  }
+
+  fn stmt_id_count(&self) -> n: usize
+    ensures n == self.stmt_ids.len()
+  {
+    return self.stmt_ids.len()
+  }
+
+  fn param_count(&self) -> n: usize
+    ensures n == self.params.len()
+  {
+    return self.params.len()
+  }
+
+  fn free(ast: Ast) {
+    match ast {
+      Ast {
+        strings,
+        exprs,
+        stmts,
+        type_refs,
+        decls,
+        fns,
+        expr_ids,
+        stmt_ids,
+        type_ids,
+        sym_ids,
+        u32_ids,
+        field_inits,
+        field_bindings,
+        match_arms,
+        handlers,
+        borrows,
+        type_params,
+        params,
+        fields,
+        variants,
+        exports,
+      } => {
+        Vec.free(strings)
+        Vec.free(exprs)
+        Vec.free(stmts)
+        Vec.free(type_refs)
+        Vec.free(decls)
+        Vec.free(fns)
+        Vec.free(expr_ids)
+        Vec.free(stmt_ids)
+        Vec.free(type_ids)
+        Vec.free(sym_ids)
+        Vec.free(u32_ids)
+        Vec.free(field_inits)
+        Vec.free(field_bindings)
+        Vec.free(match_arms)
+        Vec.free(handlers)
+        Vec.free(borrows)
+        Vec.free(type_params)
+        Vec.free(params)
+        Vec.free(fields)
+        Vec.free(variants)
+        Vec.free(exports)
+      }
+    }
+  }
+}
+
+fn ast_type_id_count(ast: &Ast) -> n: usize
+  ensures n == ast.type_ids.len()
+{
+  return ast.type_ids.len()
+}
+
+fn ast_sym_id_count(ast: &Ast) -> n: usize
+  ensures n == ast.sym_ids.len()
+{
+  return ast.sym_ids.len()
+}
+
+fn ast_u32_id_count(ast: &Ast) -> n: usize
+  ensures n == ast.u32_ids.len()
+{
+  return ast.u32_ids.len()
+}
+
+fn ast_field_init_count(ast: &Ast) -> n: usize
+  ensures n == ast.field_inits.len()
+{
+  return ast.field_inits.len()
+}
+
+fn ast_field_binding_count(ast: &Ast) -> n: usize
+  ensures n == ast.field_bindings.len()
+{
+  return ast.field_bindings.len()
+}
+
+fn ast_match_arm_count(ast: &Ast) -> n: usize
+  ensures n == ast.match_arms.len()
+{
+  return ast.match_arms.len()
+}
+
+fn ast_handler_count(ast: &Ast) -> n: usize
+  ensures n == ast.handlers.len()
+{
+  return ast.handlers.len()
+}
+
+fn ast_borrow_count(ast: &Ast) -> n: usize
+  ensures n == ast.borrows.len()
+{
+  return ast.borrows.len()
+}
+
+fn ast_type_param_count(ast: &Ast) -> n: usize
+  ensures n == ast.type_params.len()
+{
+  return ast.type_params.len()
+}
+
+fn ast_field_count(ast: &Ast) -> n: usize
+  ensures n == ast.fields.len()
+{
+  return ast.fields.len()
+}
+
+fn ast_variant_count(ast: &Ast) -> n: usize
+  ensures n == ast.variants.len()
+{
+  return ast.variants.len()
+}
+
+fn ast_push_expr_ids<R: Region>(ast: &!Ast, items: Slice<ExprId, R>) -> Range {
+  let start = ast.expr_ids.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.expr_ids.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_expr_id(ast: &Ast, range: Range, offset: u32) -> ExprId
+  requires (range.start() as usize) + (offset as usize) < ast.expr_ids.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.expr_ids.len())
+  return ast.expr_ids.get(idx)
+}
+
+fn ast_push_stmt_ids<R: Region>(ast: &!Ast, items: Slice<StmtId, R>) -> Range {
+  let start = ast.stmt_ids.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.stmt_ids.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_stmt_id(ast: &Ast, range: Range, offset: u32) -> StmtId
+  requires (range.start() as usize) + (offset as usize) < ast.stmt_ids.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.stmt_ids.len())
+  return ast.stmt_ids.get(idx)
+}
+
+fn ast_push_type_ids<R: Region>(ast: &!Ast, items: Slice<TypeRefId, R>) -> Range {
+  let start = ast.type_ids.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.type_ids.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_type_id(ast: &Ast, range: Range, offset: u32) -> TypeRefId
+  requires (range.start() as usize) + (offset as usize) < ast.type_ids.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.type_ids.len())
+  return ast.type_ids.get(idx)
+}
+
+fn ast_push_sym_ids<R: Region>(ast: &!Ast, items: Slice<SymId, R>) -> Range {
+  let start = ast.sym_ids.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.sym_ids.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_sym_id(ast: &Ast, range: Range, offset: u32) -> SymId
+  requires (range.start() as usize) + (offset as usize) < ast.sym_ids.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.sym_ids.len())
+  return ast.sym_ids.get(idx)
+}
+
+fn ast_push_u32_ids<R: Region>(ast: &!Ast, items: Slice<u32, R>) -> Range {
+  let start = ast.u32_ids.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.u32_ids.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_u32_id(ast: &Ast, range: Range, offset: u32) -> u32
+  requires (range.start() as usize) + (offset as usize) < ast.u32_ids.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.u32_ids.len())
+  return ast.u32_ids.get(idx)
+}
+
+fn ast_push_field_inits<R: Region>(ast: &!Ast, items: Slice<FieldInit, R>) -> Range {
+  let start = ast.field_inits.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.field_inits.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_field_init(ast: &Ast, range: Range, offset: u32) -> FieldInit
+  requires (range.start() as usize) + (offset as usize) < ast.field_inits.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.field_inits.len())
+  return ast.field_inits.get(idx)
+}
+
+fn ast_push_field_bindings<R: Region>(ast: &!Ast, items: Slice<FieldBinding, R>) -> Range {
+  let start = ast.field_bindings.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.field_bindings.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_field_binding(ast: &Ast, range: Range, offset: u32) -> FieldBinding
+  requires (range.start() as usize) + (offset as usize) < ast.field_bindings.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.field_bindings.len())
+  return ast.field_bindings.get(idx)
+}
+
+fn ast_push_match_arms<R: Region>(ast: &!Ast, items: Slice<MatchArm, R>) -> Range {
+  let start = ast.match_arms.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.match_arms.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_match_arm(ast: &Ast, range: Range, offset: u32) -> MatchArm
+  requires (range.start() as usize) + (offset as usize) < ast.match_arms.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.match_arms.len())
+  return ast.match_arms.get(idx)
+}
+
+fn ast_push_handlers<R: Region>(ast: &!Ast, items: Slice<HandlerBinding, R>) -> Range {
+  let start = ast.handlers.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.handlers.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_handler(ast: &Ast, range: Range, offset: u32) -> HandlerBinding
+  requires (range.start() as usize) + (offset as usize) < ast.handlers.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.handlers.len())
+  return ast.handlers.get(idx)
+}
+
+fn ast_push_borrows<R: Region>(ast: &!Ast, items: Slice<BorrowBinding, R>) -> Range {
+  let start = ast.borrows.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.borrows.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_borrow(ast: &Ast, range: Range, offset: u32) -> BorrowBinding
+  requires (range.start() as usize) + (offset as usize) < ast.borrows.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.borrows.len())
+  return ast.borrows.get(idx)
+}
+
+fn ast_push_type_params<R: Region>(ast: &!Ast, items: Slice<TypeParam, R>) -> Range {
+  let start = ast.type_params.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.type_params.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_type_param(ast: &Ast, range: Range, offset: u32) -> TypeParam
+  requires (range.start() as usize) + (offset as usize) < ast.type_params.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.type_params.len())
+  return ast.type_params.get(idx)
+}
+
+fn ast_push_params<R: Region>(ast: &!Ast, items: Slice<Param, R>) -> Range {
+  let start = ast.params.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.params.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_param(ast: &Ast, range: Range, offset: u32) -> Param
+  requires (range.start() as usize) + (offset as usize) < ast.params.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.params.len())
+  return ast.params.get(idx)
+}
+
+fn ast_push_fields<R: Region>(ast: &!Ast, items: Slice<FieldDecl, R>) -> Range {
+  let start = ast.fields.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.fields.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_field(ast: &Ast, range: Range, offset: u32) -> FieldDecl
+  requires (range.start() as usize) + (offset as usize) < ast.fields.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.fields.len())
+  return ast.fields.get(idx)
+}
+
+fn ast_push_variants<R: Region>(ast: &!Ast, items: Slice<VariantDecl, R>) -> Range {
+  let start = ast.variants.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.variants.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_variant(ast: &Ast, range: Range, offset: u32) -> VariantDecl
+  requires (range.start() as usize) + (offset as usize) < ast.variants.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.variants.len())
+  return ast.variants.get(idx)
+}
+
+fn ast_push_exports<R: Region>(ast: &!Ast, items: Slice<ExportItem, R>) -> Range {
+  let start = ast.exports.len() as u32
+  var i: usize = 0
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.exports.push(items.get(i)) {
+      return Range.empty()
+    }
+    i = i + 1
+  }
+  return Range.new(start, items.len() as u32)
+}
+
+fn ast_export_item(ast: &Ast, range: Range, offset: u32) -> ExportItem
+  requires (range.start() as usize) + (offset as usize) < ast.exports.len()
+{
+  let idx = (range.start() as usize) + (offset as usize)
+  assert(idx < ast.exports.len())
+  return ast.exports.get(idx)
+}
