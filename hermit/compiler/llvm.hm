@@ -89,6 +89,10 @@ struct Val : Free + Eq {
   is_const: bool,
   const_val: u64,
   is_undef: bool,
+  // An integer literal expression that has not taken a type yet. `ty` is the
+  // type it takes if nothing else decides, and `const_val` is its value as a
+  // 64-bit two's-complement number, not yet wrapped to the width of `ty`.
+  untyped: bool,
 }
 
 struct AddrResult : Free + Eq {
@@ -166,15 +170,81 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 fn val_undef(ty: u32) -> Val {
-  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: true }
+  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: true, untyped: false }
 }
 
 fn val_reg(ty: u32, reg: u32) -> Val {
-  return Val { ty: ty, reg: reg, is_const: false, const_val: 0, is_undef: false }
+  return Val { ty: ty, reg: reg, is_const: false, const_val: 0, is_undef: false, untyped: false }
 }
 
 fn val_const(ty: u32, c: u64) -> Val {
-  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false }
+  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, untyped: false }
+}
+
+fn val_untyped(ty: u32, c: u64) -> Val {
+  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, untyped: true }
+}
+
+// The type an untyped integer takes when nothing else decides: `i32`, or
+// `i64` when the value does not fit.
+fn untyped_default_ty(c: u64) -> u32 {
+  if c <= 2147483647 || c >= 18446744071562067968 {
+    return TY_I32
+  }
+  return TY_I64
+}
+
+struct FoldResult : Free + Eq {
+  ok: bool,
+  value: u64,
+}
+
+// Signed 64-bit division or remainder on two's-complement values, truncating
+// toward zero, with the remainder taking the sign of the left operand.
+fn fold_signed_div(a: u64, b: u64, want_rem: bool) -> u64 {
+  let a_neg = a > 9223372036854775807
+  let b_neg = b > 9223372036854775807
+  var ua = a
+  if a_neg { ua = (0 as u64) - a }
+  var ub = b
+  if b_neg { ub = (0 as u64) - b }
+  if ub == 0 {
+    return 0
+  }
+  if want_rem {
+    let r = ua % ub
+    if a_neg { return (0 as u64) - r }
+    return r
+  }
+  let q = ua / ub
+  if a_neg != b_neg { return (0 as u64) - q }
+  return q
+}
+
+// Fold an operator on two untyped integers. Shifts and comparisons are not
+// folded: they are evaluated at the width of the type taken from context.
+// Division by zero is left to the run-time check.
+fn fold_untyped_binary(op: BinaryOp, a: u64, b: u64) -> FoldResult {
+  match op {
+    Add => { return FoldResult { ok: true, value: a + b } }
+    Sub => { return FoldResult { ok: true, value: a - b } }
+    Mul => { return FoldResult { ok: true, value: a * b } }
+    BitAnd => { return FoldResult { ok: true, value: a & b } }
+    BitOr => { return FoldResult { ok: true, value: a | b } }
+    BitXor => { return FoldResult { ok: true, value: a ^ b } }
+    Div => {
+      if b != 0 {
+        return FoldResult { ok: true, value: fold_signed_div(a, b, false) }
+      }
+    }
+    Mod => {
+      if b != 0 {
+        return FoldResult { ok: true, value: fold_signed_div(a, b, true) }
+      }
+    }
+    _ => {}
+  }
+  return FoldResult { ok: false, value: 0 }
 }
 
 fn sym_eq_str(interner: &Interner, sym: SymId, s: Slice<u8, Static>) -> bool {
@@ -1408,16 +1478,51 @@ fn enqueue_synth_eq(e: &!Emitter, interner: &!Interner, owner_ty: u32) -> u32 {
 
 // ---- Value Coercion & Lvalue Addressing ----
 
+// Wrap a constant to the width of `ty`: the value modulo 2^N, sign-extended
+// to 64 bits when `ty` is signed.
+fn norm_const(e: &Emitter, ty: u32, c: u64) -> u64 {
+  let info = e.ty_info(ty)
+  if info.kind == TyKind.Bool {
+    return c & 1
+  }
+  if info.kind != TyKind.Int {
+    return c
+  }
+  var mask: u64 = 0
+  var sign: u64 = 0
+  if info.bits == 8 {
+    mask = 255
+    sign = 128
+  } else if info.bits == 16 {
+    mask = 65535
+    sign = 32768
+  } else if info.bits == 32 {
+    mask = 4294967295
+    sign = 2147483648
+  } else {
+    return c
+  }
+  let low = c & mask
+  if !info.is_unsigned && (low & sign) != 0 {
+    return low | ~mask
+  }
+  return low
+}
+
 fn emit_coerce(e: &!Emitter, v: Val, target_ty: u32) -> Val {
-  if target_ty == TY_INVALID || v.ty == target_ty || v.is_undef {
+  if target_ty == TY_INVALID || v.is_undef {
     return v
   }
   let src_info = e.ty_info(v.ty)
   let dst_info = e.ty_info(target_ty)
+  if v.is_const && src_info.kind == TyKind.Int && dst_info.kind == TyKind.Int {
+    // A constant takes the target type here, wrapped to its width.
+    return val_const(target_ty, norm_const(e, target_ty, v.const_val))
+  }
+  if v.ty == target_ty {
+    return v
+  }
   if src_info.kind == TyKind.Int && dst_info.kind == TyKind.Int {
-    if v.is_const {
-      return val_const(target_ty, v.const_val)
-    }
     if src_info.bits == dst_info.bits {
       return val_reg(target_ty, v.reg)
     }
@@ -1852,14 +1957,33 @@ fn emit_binary(
     int_exp = expected_ty
   }
 
+  // An untyped literal expression on the left takes the type of the right
+  // operand, so the right operand is evaluated first. A literal expression
+  // has no side effects, so the order cannot be observed.
+  let is_shift = op == BinaryOp.Shl || op == BinaryOp.Shr
+  let swap = !is_shift && expr_is_untyped(ast, left, 0) && !expr_is_untyped(ast, right, 0)
+
   if op == BinaryOp.Eq || op == BinaryOp.Ne {
-    let lv = emit_expr(e, ast, interner, diags, left, TY_INVALID)
-    var r_exp = lv.ty
-    if lv.is_const { r_exp = TY_INVALID }
-    let rv = emit_expr(e, ast, interner, diags, right, r_exp)
+    var lv = val_undef(TY_VOID)
+    var rv = val_undef(TY_VOID)
+    if swap {
+      rv = emit_expr(e, ast, interner, diags, right, TY_INVALID)
+      var l_exp = TY_INVALID
+      if e.ty_info(rv.ty).kind == TyKind.Int { l_exp = rv.ty }
+      lv = emit_expr(e, ast, interner, diags, left, l_exp)
+    } else {
+      lv = emit_expr(e, ast, interner, diags, left, TY_INVALID)
+      var r_exp = lv.ty
+      if lv.untyped { r_exp = TY_INVALID }
+      rv = emit_expr(e, ast, interner, diags, right, r_exp)
+    }
     var lhs = lv
     var rhs = rv
-    if lv.is_const && !rv.is_const {
+    if lv.untyped && !rv.untyped {
+      lhs = emit_coerce(e, lv, rv.ty)
+    } else if rv.untyped && !lv.untyped {
+      rhs = emit_coerce(e, rv, lv.ty)
+    } else if lv.is_const && !rv.is_const {
       lhs = emit_coerce(e, lv, rv.ty)
     } else if rv.is_const && !lv.is_const {
       rhs = emit_coerce(e, rv, lv.ty)
@@ -1867,17 +1991,35 @@ fn emit_binary(
     return emit_eq_values(e, ast, interner, lhs, rhs, op == BinaryOp.Ne)
   }
 
-  let lv = emit_expr(e, ast, interner, diags, left, int_exp)
-  var r_exp = lv.ty
-  if op == BinaryOp.Shl || op == BinaryOp.Shr {
-    r_exp = TY_INVALID
-  } else if lv.is_const {
-    r_exp = int_exp
+  var lv = val_undef(TY_VOID)
+  var rv = val_undef(TY_VOID)
+  if swap {
+    rv = emit_expr(e, ast, interner, diags, right, int_exp)
+    var l_exp = int_exp
+    if e.ty_info(rv.ty).kind == TyKind.Int { l_exp = rv.ty }
+    lv = emit_expr(e, ast, interner, diags, left, l_exp)
+  } else {
+    lv = emit_expr(e, ast, interner, diags, left, int_exp)
+    var r_exp = lv.ty
+    if is_shift {
+      r_exp = TY_INVALID
+    } else if lv.untyped {
+      r_exp = int_exp
+    }
+    rv = emit_expr(e, ast, interner, diags, right, r_exp)
   }
-  let rv = emit_expr(e, ast, interner, diags, right, r_exp)
 
-  if op == BinaryOp.Shl || op == BinaryOp.Shr {
+  if is_shift {
     return emit_shift(e, op, lv, rv)
+  }
+
+  if lv.untyped && rv.untyped {
+    let folded = fold_untyped_binary(op, lv.const_val, rv.const_val)
+    if folded.ok {
+      var fty = untyped_default_ty(folded.value)
+      if int_exp != TY_INVALID { fty = int_exp }
+      return val_untyped(fty, folded.value)
+    }
   }
 
   var op_ty = lv.ty
@@ -2870,9 +3012,9 @@ fn lookup_field_decl_ty(ast: &Ast, decl_fields: Range, name: SymId) -> TypeRefId
 }
 
 // Infer the type arguments of a generic struct literal or enum constructor
-// from its field initializers, as for the arguments of a generic call. The
-// initializers are evaluated once, in source order, and their values are
-// appended to `vals` (one per initializer). A type parameter that nothing
+// from its field initializers, as for the arguments of a generic call. Each
+// initializer is evaluated once and its value is appended to `vals` (one per
+// initializer, in source order). A type parameter that nothing
 // determines is `i32`. Returns the instantiated type.
 fn infer_literal_type(
   e: &!Emitter,
@@ -2886,23 +3028,42 @@ fn infer_literal_type(
   inits: Range,
   vals: &!Vec<Val, SystemAllocator>
 ) -> u32 {
-  var i: u32 = 0
-  while i < inits.len()
-    invariant i <= inits.len()
+  // Initializers that are untyped literal expressions determine nothing and
+  // take the type the others determine, so they are evaluated in a second
+  // pass. They have no side effects, so the order cannot be observed.
+  var pass: u32 = 0
+  while pass < 2
+    invariant pass <= 2
   {
-    var v = val_undef(TY_VOID)
-    if (inits.start() as usize) + (i as usize) < ast_field_init_count(ast) {
-      let fi = ast_field_init(ast, inits, i)
-      let ftid = lookup_field_decl_ty(ast, decl_fields, fi.name)
-      let exp = resolve_partial_param_ty(e, ast, interner, ftid, pnames, ptys)
-      v = emit_expr(e, ast, interner, diags, fi.value, exp)
-      // An integer literal has no type of its own and determines nothing.
-      if !v.is_undef && !expr_is_untyped(ast, fi.value, 0) {
-        unify_type_ref(e, ast, interner, ftid, v.ty, pnames, ptys, 0)
+    var i: u32 = 0
+    while i < inits.len()
+      invariant i <= inits.len()
+    {
+      if (inits.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+        let fi = ast_field_init(ast, inits, i)
+        let is_untyped = expr_is_untyped(ast, fi.value, 0)
+        if pass == 0 {
+          var v = val_undef(TY_VOID)
+          if !is_untyped {
+            let ftid = lookup_field_decl_ty(ast, decl_fields, fi.name)
+            let exp = resolve_partial_param_ty(e, ast, interner, ftid, pnames, ptys)
+            v = emit_expr(e, ast, interner, diags, fi.value, exp)
+            if !v.is_undef {
+              unify_type_ref(e, ast, interner, ftid, v.ty, pnames, ptys, 0)
+            }
+          }
+          vals.push(v)
+        } else if is_untyped && (i as usize) < vals.len() {
+          let ftid = lookup_field_decl_ty(ast, decl_fields, fi.name)
+          let exp = resolve_partial_param_ty(e, ast, interner, ftid, pnames, ptys)
+          vals.set(i as usize, emit_expr(e, ast, interner, diags, fi.value, exp))
+        }
+      } else if pass == 0 {
+        vals.push(val_undef(TY_VOID))
       }
+      i = i + 1
     }
-    vals.push(v)
-    i = i + 1
+    pass = pass + 1
   }
   var pi: usize = 0
   while pi < ptys.len()
@@ -3230,14 +3391,18 @@ fn emit_expr(
       } else if value > 2147483647 {
         ty = TY_I64
       }
-      return val_const(ty, value)
+      if value > 9223372036854775807 {
+        // Too large for the signed 64-bit arithmetic of untyped folding.
+        return val_const(ty, value)
+      }
+      return val_untyped(ty, value)
     }
     ByteLit { value } => {
       var ty = TY_U8
       if expected_ty != TY_INVALID && e.ty_info(expected_ty).kind == TyKind.Int {
         ty = expected_ty
       }
-      return val_const(ty, value)
+      return val_untyped(ty, value)
     }
     BoolLit { value } => {
       if value { return val_const(TY_BOOL, 1) }
@@ -3290,6 +3455,17 @@ fn emit_expr(
       let v = emit_expr(e, ast, interner, diags, operand, sub_exp)
       if op == UnaryOp.Plus {
         return v
+      }
+      if v.untyped && op != UnaryOp.Not {
+        var folded = ~v.const_val
+        if op == UnaryOp.Neg {
+          folded = (0 as u64) - v.const_val
+        }
+        var fty = untyped_default_ty(folded)
+        if expected_ty != TY_INVALID && e.ty_info(expected_ty).kind == TyKind.Int {
+          fty = expected_ty
+        }
+        return val_untyped(fty, folded)
       }
       let r = e.fresh_reg()
       e.body.push_slice("  %v")
