@@ -29,82 +29,67 @@ fn print_diagnostics<R1: Region, R2: Region>(
   ByteBuffer.free(buf)
 }
 
+struct ArgRange : Free {
+  start: usize,
+  end: usize,
+}
+
+fn push_arg<R: Region>(
+  buf: Mut<ByteBuffer>,
+  ranges: Mut<Vec<ArgRange, SystemAllocator>>,
+  s: Slice<u8, R>
+) {
+  let start = buf.len()
+  buf.push_slice(s)
+  let end = buf.len()
+  ranges.push(ArgRange { start: start, end: end })
+}
+
 fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   ir: Slice<u8, R1>,
   runtime_path: Slice<u8, R2>,
   output_path: Slice<u8, R3>,
   opt_flag: Slice<u8, R4>
 ) uses Process -> i32 {
-  // Build argv as Slice<Slice<u8, R>, ...> using a single shared buffer?
   // All arguments here have static or caller-scoped regions; copy into one
   // contiguous ByteBuffer so every arg slice shares one uniform region.
   var arg_bytes = ByteBuffer.new()
-  let s0 = arg_bytes.len()
-  arg_bytes.push_slice("clang")
-  let e0 = arg_bytes.len()
+  var ranges: Vec<ArgRange, SystemAllocator> = Vec.new(SystemAllocator.new())
 
-  let s1 = arg_bytes.len()
-  arg_bytes.push_slice("-x")
-  let e1 = arg_bytes.len()
-
-  let s2 = arg_bytes.len()
-  arg_bytes.push_slice("ir")
-  let e2 = arg_bytes.len()
-
-  let s3 = arg_bytes.len()
-  arg_bytes.push_slice("-")
-  let e3 = arg_bytes.len()
-
-  let s4 = arg_bytes.len()
-  arg_bytes.push_slice("-x")
-  let e4 = arg_bytes.len()
-
-  let s5 = arg_bytes.len()
-  arg_bytes.push_slice("c")
-  let e5 = arg_bytes.len()
-
-  let s6 = arg_bytes.len()
-  arg_bytes.push_slice(runtime_path)
-  let e6 = arg_bytes.len()
-
-  let s7 = arg_bytes.len()
-  arg_bytes.push_slice(opt_flag)
-  let e7 = arg_bytes.len()
-
-  let s8 = arg_bytes.len()
-  arg_bytes.push_slice("-o")
-  let e8 = arg_bytes.len()
-
-  let s9 = arg_bytes.len()
-  arg_bytes.push_slice(output_path)
-  let e9 = arg_bytes.len()
-
-  let s10 = arg_bytes.len()
-  arg_bytes.push_slice("-Wno-override-module")
-  let e10 = arg_bytes.len()
+  push_arg(&!arg_bytes, &!ranges, "clang")
+  push_arg(&!arg_bytes, &!ranges, "-x")
+  push_arg(&!arg_bytes, &!ranges, "ir")
+  push_arg(&!arg_bytes, &!ranges, "-")
+  push_arg(&!arg_bytes, &!ranges, "-x")
+  push_arg(&!arg_bytes, &!ranges, "c")
+  push_arg(&!arg_bytes, &!ranges, runtime_path)
+  push_arg(&!arg_bytes, &!ranges, "-Wno-override-module")
+  if !opt_flag.is_empty() {
+    push_arg(&!arg_bytes, &!ranges, opt_flag)
+  }
+  push_arg(&!arg_bytes, &!ranges, "-o")
+  push_arg(&!arg_bytes, &!ranges, output_path)
 
   var status: i32 = 1
   with ab = &arg_bytes {
     let raw = ab.as_slice()
     var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new())
-    argv.push(raw.slice(s0, e0))
-    argv.push(raw.slice(s1, e1))
-    argv.push(raw.slice(s2, e2))
-    argv.push(raw.slice(s3, e3))
-    argv.push(raw.slice(s4, e4))
-    argv.push(raw.slice(s5, e5))
-    argv.push(raw.slice(s6, e6))
-    argv.push(raw.slice(s10, e10))
-    if e7 > s7 {
-      argv.push(raw.slice(s7, e7))
+    var i: usize = 0
+    while i < ranges.len()
+      invariant i <= ranges.len()
+    {
+      let r = ranges.get(i)
+      if r.start <= r.end && r.end <= raw.len() {
+        argv.push(raw.slice(r.start, r.end))
+      }
+      i = i + 1
     }
-    argv.push(raw.slice(s8, e8))
-    argv.push(raw.slice(s9, e9))
     with av = &argv {
       status = Process.run(av.as_slice(), ir)
     }
     Vec.free(argv)
   }
+  Vec.free(ranges)
   ByteBuffer.free(arg_bytes)
   return status
 }
