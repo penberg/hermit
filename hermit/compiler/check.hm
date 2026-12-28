@@ -1,0 +1,4346 @@
+//! Core static type checker for the self-hosted Hermit compiler.
+//!
+//! Validates module-scoped type references, constants, struct/enum
+//! declarations, interface conformances, generic parameter bounds and
+//! inference, expressions, statements, `match` exhaustiveness, mutability
+//! of assignments and `&!self` receivers, and return paths.
+
+import std.alloc
+import std.vec
+import compiler.span
+import compiler.buffer
+import compiler.interner
+import compiler.diag
+import compiler.ast
+import compiler.loader
+import compiler.resolve
+
+export {
+  check_program,
+}
+
+const CK_INVALID: u32 = 4294967295
+const T_ERROR: u32 = 0
+const T_VOID: u32 = 1
+const T_BOOL: u32 = 2
+const T_I8: u32 = 3
+const T_I16: u32 = 4
+const T_I32: u32 = 5
+const T_I64: u32 = 6
+const T_ISIZE: u32 = 7
+const T_U8: u32 = 8
+const T_U16: u32 = 9
+const T_U32: u32 = 10
+const T_U64: u32 = 11
+const T_USIZE: u32 = 12
+const T_F32: u32 = 13
+const T_F64: u32 = 14
+const T_INT_LIT: u32 = 15
+
+enum CkTyKind : Free + Eq {
+  Error,
+  Void,
+  Bool,
+  Int,
+  Float,
+  IntLit,
+  Nominal,
+  TypeParam,
+}
+
+struct CkTy : Free + Eq {
+  kind: CkTyKind,
+  bits: u32,
+  is_unsigned: bool,
+  sym_idx: u32,
+  args_start: u32,
+  args_len: u32,
+  tp_name: SymId,
+  tp_idx: u32,
+}
+
+struct CkTParam : Free + Eq {
+  name: SymId,
+  is_region: bool,
+  has_free: bool,
+  has_eq: bool,
+  bounds_start: u32,
+  bounds_len: u32,
+}
+
+struct CkLocal : Free + Eq {
+  name: SymId,
+  ty: u32,
+  is_mut: bool,
+  is_borrow: bool,
+  is_param: bool,
+  is_self: bool,
+}
+
+struct CkSubst : Free + Eq {
+  name: SymId,
+  ty: u32,
+}
+
+struct CkConstInfo : Free + Eq {
+  sym_idx: u32,
+  ty: u32,
+  state: u32,
+  is_scalar: bool,
+  val: u64,
+  is_neg: bool,
+}
+
+struct CkVal : Free + Eq {
+  ty: u32,
+  is_lit: bool,
+  lit_val: u64,
+  lit_neg: bool,
+}
+
+struct CkLval : Free + Eq {
+  ok: bool,
+  is_mut: bool,
+  ty: u32,
+  is_self_bare: bool,
+  is_let: bool,
+  is_param: bool,
+  is_const: bool,
+}
+
+fn ck_val(ty: u32) -> CkVal {
+  return CkVal { ty: ty, is_lit: false, lit_val: 0, lit_neg: false }
+}
+
+fn ck_lit(ty: u32, val: u64, neg: bool) -> CkVal {
+  return CkVal { ty: ty, is_lit: true, lit_val: val, lit_neg: neg }
+}
+
+struct Checker : Linear {
+  types: Vec<CkTy, SystemAllocator>,
+  type_args: Vec<u32, SystemAllocator>,
+  tparams: Vec<CkTParam, SystemAllocator>,
+  tp_bounds: Vec<u32, SystemAllocator>,
+  locals: Vec<CkLocal, SystemAllocator>,
+  consts: Vec<CkConstInfo, SystemAllocator>,
+  cur_mod: u32,
+  cur_self_ty: u32,
+  cur_ret_ty: u32,
+  loop_depth: u32,
+  in_const: bool,
+  in_contract: bool,
+  in_ensures: bool,
+  in_old: bool,
+  slice_sym_idx: u32,
+
+  fn new() -> Checker {
+    return Checker {
+      types: Vec.new(SystemAllocator.new()),
+      type_args: Vec.new(SystemAllocator.new()),
+      tparams: Vec.new(SystemAllocator.new()),
+      tp_bounds: Vec.new(SystemAllocator.new()),
+      locals: Vec.new(SystemAllocator.new()),
+      consts: Vec.new(SystemAllocator.new()),
+      cur_mod: 0,
+      cur_self_ty: CK_INVALID,
+      cur_ret_ty: T_VOID,
+      loop_depth: 0,
+      in_const: false,
+      in_contract: false,
+      in_ensures: false,
+      in_old: false,
+      slice_sym_idx: CK_INVALID,
+    }
+  }
+
+  fn ty_at(&self, id: u32) -> CkTy {
+    if (id as usize) < self.types.len() {
+      return self.types.get(id as usize)
+    }
+    return CkTy {
+      kind: CkTyKind.Error,
+      bits: 0,
+      is_unsigned: false,
+      sym_idx: CK_INVALID,
+      args_start: 0,
+      args_len: 0,
+      tp_name: SymId.invalid(),
+      tp_idx: CK_INVALID,
+    }
+  }
+
+  fn free(ck: Checker) {
+    match ck {
+      Checker { types, type_args, tparams, tp_bounds, locals, consts, .. } => {
+        Vec.free(types)
+        Vec.free(type_args)
+        Vec.free(tparams)
+        Vec.free(tp_bounds)
+        Vec.free(locals)
+        Vec.free(consts)
+      }
+    }
+  }
+}
+
+fn ck_push_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
+  if sym.is_valid() && (sym.index() as usize) < interner.len() {
+    with it = &interner {
+      out.push_slice(it.get(sym))
+    }
+  } else {
+    out.push_slice("<unknown>")
+  }
+}
+
+fn ck_err_sym(
+  diags: &!DiagBag,
+  interner: &Interner,
+  span: Span,
+  prefix: Slice<u8, Static>,
+  sym: SymId,
+  suffix: Slice<u8, Static>
+) {
+  var msg = ByteBuffer.new()
+  msg.push_slice(prefix)
+  ck_push_sym(msg, interner, sym)
+  msg.push_slice(suffix)
+  with r = &msg {
+    diags.error(span, r.as_slice())
+  }
+  ByteBuffer.free(msg)
+}
+
+fn make_builtin_ty(kind: CkTyKind, bits: u32, is_unsigned: bool) -> CkTy {
+  return CkTy {
+    kind: kind,
+    bits: bits,
+    is_unsigned: is_unsigned,
+    sym_idx: CK_INVALID,
+    args_start: 0,
+    args_len: 0,
+    tp_name: SymId.invalid(),
+    tp_idx: CK_INVALID,
+  }
+}
+
+fn init_checker_types(ck: &!Checker) {
+  ck.types.push(make_builtin_ty(CkTyKind.Error, 0, false))
+  ck.types.push(make_builtin_ty(CkTyKind.Void, 0, false))
+  ck.types.push(make_builtin_ty(CkTyKind.Bool, 1, true))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 8, false))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 16, false))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 32, false))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 64, false))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 64, false))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 8, true))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 16, true))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 32, true))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 64, true))
+  ck.types.push(make_builtin_ty(CkTyKind.Int, 64, true))
+  ck.types.push(make_builtin_ty(CkTyKind.Float, 32, false))
+  ck.types.push(make_builtin_ty(CkTyKind.Float, 64, false))
+  ck.types.push(make_builtin_ty(CkTyKind.IntLit, 64, false))
+}
+
+fn is_int_ty(ck: &Checker, ty: u32) -> bool {
+  return ck.ty_at(ty).kind == CkTyKind.Int
+}
+
+fn is_int_or_lit(ck: &Checker, ty: u32) -> bool {
+  let k = ck.ty_at(ty).kind
+  return k == CkTyKind.Int || k == CkTyKind.IntLit
+}
+
+fn is_cond_ty(ck: &Checker, ty: u32) -> bool {
+  let k = ck.ty_at(ty).kind
+  return k == CkTyKind.Bool || k == CkTyKind.Int || k == CkTyKind.IntLit
+}
+
+fn int_lit_fits_type(ck: &Checker, val: u64, is_neg: bool, ty: u32) -> bool {
+  let t = ck.ty_at(ty)
+  if t.kind != CkTyKind.Int {
+    return false
+  }
+  if t.is_unsigned {
+    if is_neg && val != 0 {
+      return false
+    }
+    if t.bits == 8 { return val <= 255 }
+    if t.bits == 16 { return val <= 65535 }
+    if t.bits == 32 { return val <= 4294967295 }
+    return true
+  }
+  // Signed integer limits.
+  if t.bits == 8 {
+    if is_neg { return val <= 128 }
+    return val <= 127
+  }
+  if t.bits == 16 {
+    if is_neg { return val <= 32768 }
+    return val <= 32767
+  }
+  if t.bits == 32 {
+    if is_neg { return val <= 2147483648 }
+    return val <= 2147483647
+  }
+  // 64-bit signed: max is 9223372036854775807, min magnitude is 9223372036854775808.
+  let max_i64: u64 = 9223372036854775807
+  if is_neg {
+    return val <= max_i64 + 1
+  }
+  return val <= max_i64
+}
+
+fn make_nominal_ty(ck: &!Checker, sym_idx: u32, args: &Vec<u32, SystemAllocator>) -> u32 {
+  // Reuse identical nominal type if already interned.
+  var i: usize = 0
+  while i < ck.types.len()
+    invariant i <= ck.types.len()
+  {
+    let existing = ck.types.get(i)
+    if existing.kind == CkTyKind.Nominal &&
+       existing.sym_idx == sym_idx &&
+       (existing.args_len as usize) == args.len() {
+      var same = true
+      var k: usize = 0
+      while k < args.len()
+        invariant k <= args.len()
+      {
+        let pos = (existing.args_start as usize) + k
+        if pos >= ck.type_args.len() || ck.type_args.get(pos) != args.get(k) {
+          same = false
+          break
+        }
+        k = k + 1
+      }
+      if same {
+        return i as u32
+      }
+    }
+    i = i + 1
+  }
+
+  let start = ck.type_args.len() as u32
+  var k: usize = 0
+  while k < args.len()
+    invariant k <= args.len()
+  {
+    ck.type_args.push(args.get(k))
+    k = k + 1
+  }
+  let id = ck.types.len() as u32
+  ck.types.push(CkTy {
+    kind: CkTyKind.Nominal,
+    bits: 0,
+    is_unsigned: false,
+    sym_idx: sym_idx,
+    args_start: start,
+    args_len: args.len() as u32,
+    tp_name: SymId.invalid(),
+    tp_idx: CK_INVALID,
+  })
+  return id
+}
+
+fn make_tparam_ty(ck: &!Checker, name: SymId, tp_idx: u32) -> u32 {
+  var i: usize = 0
+  while i < ck.types.len()
+    invariant i <= ck.types.len()
+  {
+    let t = ck.types.get(i)
+    if t.kind == CkTyKind.TypeParam && t.tp_name == name && t.tp_idx == tp_idx {
+      return i as u32
+    }
+    i = i + 1
+  }
+  let id = ck.types.len() as u32
+  ck.types.push(CkTy {
+    kind: CkTyKind.TypeParam,
+    bits: 0,
+    is_unsigned: false,
+    sym_idx: CK_INVALID,
+    args_start: 0,
+    args_len: 0,
+    tp_name: name,
+    tp_idx: tp_idx,
+  })
+  return id
+}
+
+fn types_equal(ck: &Checker, a: u32, b: u32, depth: u32) -> bool {
+  if a == b || a == T_ERROR || b == T_ERROR {
+    return true
+  }
+  if depth > 24 {
+    return false
+  }
+  let ta = ck.ty_at(a)
+  let tb = ck.ty_at(b)
+  if ta.kind == CkTyKind.Error || tb.kind == CkTyKind.Error {
+    return true
+  }
+  if (ta.kind == CkTyKind.IntLit && tb.kind == CkTyKind.Int) ||
+     (tb.kind == CkTyKind.IntLit && ta.kind == CkTyKind.Int) {
+    return true
+  }
+  if ta.kind != tb.kind {
+    return false
+  }
+  if ta.kind == CkTyKind.TypeParam {
+    return ta.tp_name == tb.tp_name
+  }
+  if ta.kind == CkTyKind.Nominal {
+    if ta.sym_idx != tb.sym_idx || ta.args_len != tb.args_len {
+      return false
+    }
+    var i: u32 = 0
+    while i < ta.args_len
+      invariant i <= ta.args_len
+    {
+      let pa = (ta.args_start as usize) + (i as usize)
+      let pb = (tb.args_start as usize) + (i as usize)
+      if pa >= ck.type_args.len() || pb >= ck.type_args.len() {
+        return false
+      }
+      if !types_equal(ck, ck.type_args.get(pa), ck.type_args.get(pb), depth + 1) {
+        return false
+      }
+      i = i + 1
+    }
+    return true
+  }
+  return false
+}
+
+fn lookup_ck_tparam(ck: &Checker, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < ck.tparams.len()
+{
+  var i = ck.tparams.len()
+  while i > 0
+    invariant i <= ck.tparams.len()
+  {
+    i = i - 1
+    if ck.tparams.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+  }
+  return -1
+}
+
+fn lookup_ck_local(ck: &Checker, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < ck.locals.len()
+{
+  var i = ck.locals.len()
+  while i > 0
+    invariant i <= ck.locals.len()
+  {
+    i = i - 1
+    if ck.locals.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+  }
+  return -1
+}
+
+fn lookup_ck_subst(substs: &Vec<CkSubst, SystemAllocator>, name: SymId) -> u32 {
+  var i: usize = 0
+  while i < substs.len()
+    invariant i <= substs.len()
+  {
+    if substs.get(i).name == name {
+      return substs.get(i).ty
+    }
+    i = i + 1
+  }
+  return CK_INVALID
+}
+
+fn ast_tp_is_region(ast: &Ast, interner: &Interner, tp: TypeParam) -> bool {
+  var i: u32 = 0
+  while i < tp.bounds.len() {
+    if (tp.bounds.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      if sym_equals(interner, ast_sym_id(ast, tp.bounds, i), "Region") {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn push_tparams_scope(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  tparams: Range
+) {
+  var i: u32 = 0
+  while i < tparams.len() {
+    if (tparams.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, i)
+      let is_reg = ast_tp_is_region(ast, interner, tp)
+      var has_free = false
+      var has_eq = false
+      let b_start = ck.tp_bounds.len() as u32
+      var b_len: u32 = 0
+      var bi: u32 = 0
+      while bi < tp.bounds.len() {
+        if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+          let b = ast_sym_id(ast, tp.bounds, bi)
+          if sym_equals(interner, b, "Free") {
+            has_free = true
+          } else if sym_equals(interner, b, "Eq") {
+            has_eq = true
+          } else if !sym_equals(interner, b, "Region") && !sym_equals(interner, b, "Linear") {
+            let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, b)
+            if sidx >= 0 && table.sym_at(sidx as usize).kind == SymKind.Interface {
+              ck.tp_bounds.push(sidx as u32)
+              b_len = b_len + 1
+            }
+          }
+        }
+        bi = bi + 1
+      }
+      ck.tparams.push(CkTParam {
+        name: tp.name,
+        is_region: is_reg,
+        has_free: has_free,
+        has_eq: has_eq,
+        bounds_start: b_start,
+        bounds_len: b_len,
+      })
+    }
+    i = i + 1
+  }
+}
+
+// ---- Universe, Eq, and Interface Satisfaction ----
+
+fn substitute_ty(
+  ck: &!Checker,
+  ty: u32,
+  substs: &Vec<CkSubst, SystemAllocator>,
+  depth: u32
+) -> u32 {
+  if depth > 24 || substs.is_empty() {
+    return ty
+  }
+  let t = ck.ty_at(ty)
+  if t.kind == CkTyKind.TypeParam {
+    let sub = lookup_ck_subst(substs, t.tp_name)
+    if sub != CK_INVALID {
+      return sub
+    }
+    return ty
+  }
+  if t.kind == CkTyKind.Nominal && t.args_len > 0 {
+    var new_args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var i: u32 = 0
+    while i < t.args_len
+      invariant i <= t.args_len
+    {
+      let pos = (t.args_start as usize) + (i as usize)
+      if pos < ck.type_args.len() {
+        let sub_a = substitute_ty(ck, ck.type_args.get(pos), substs, depth + 1)
+        new_args.push(sub_a)
+      }
+      i = i + 1
+    }
+    let res = make_nominal_ty(ck, t.sym_idx, new_args)
+    Vec.free(new_args)
+    return res
+  }
+  return ty
+}
+
+fn build_nominal_substs(
+  ck: &Checker,
+  ast: &Ast,
+  table: &SymbolTable,
+  interner: &Interner,
+  ty: u32,
+  out: &!Vec<CkSubst, SystemAllocator>
+) {
+  let t = ck.ty_at(ty)
+  if t.kind != CkTyKind.Nominal || (t.sym_idx as usize) >= table.sym_count() {
+    return
+  }
+  let sym = table.sym_at(t.sym_idx as usize)
+  if (sym.decl_idx as usize) >= ast.decl_count() {
+    return
+  }
+  var tparams = Range.empty()
+  match ast.decl_at(sym.decl_idx as usize).kind {
+    Struct { type_params, .. } => { tparams = type_params }
+    Enum { type_params, .. } => { tparams = type_params }
+    _ => { return }
+  }
+  var arg_i: u32 = 0
+  var tp_i: u32 = 0
+  while tp_i < tparams.len() {
+    if (tparams.start() as usize) + (tp_i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, tp_i)
+      if !ast_tp_is_region(ast, interner, tp) {
+        if arg_i < t.args_len {
+          let pos = (t.args_start as usize) + (arg_i as usize)
+          if pos < ck.type_args.len() {
+            out.push(CkSubst { name: tp.name, ty: ck.type_args.get(pos) })
+          }
+        }
+        arg_i = arg_i + 1
+      }
+    }
+    tp_i = tp_i + 1
+  }
+}
+
+fn is_type_free(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  ty: u32,
+  depth: u32
+) -> bool {
+  if depth > 24 {
+    return true
+  }
+  let t = ck.ty_at(ty)
+  match t.kind {
+    Error => { return true }
+    Void => { return true }
+    Bool => { return true }
+    Int => { return true }
+    Float => { return true }
+    IntLit => { return true }
+    TypeParam => {
+      if (t.tp_idx as usize) < ck.tparams.len() {
+        return ck.tparams.get(t.tp_idx as usize).has_free
+      }
+      return false
+    }
+    Nominal => {
+      if (t.sym_idx as usize) >= table.sym_count() {
+        return true
+      }
+      let sym = table.sym_at(t.sym_idx as usize)
+      if (sym.decl_idx as usize) >= ast.decl_count() {
+        return true
+      }
+      let decl = ast.decl_at(sym.decl_idx as usize)
+      match decl.kind {
+        Struct { conformances, fields, intrinsic, .. } => {
+          if intrinsic.len() > 0 {
+            return true
+          }
+          if decl_has_conformance_name(ast, interner, conformances, "Linear") {
+            return false
+          }
+          if decl_has_conformance_name(ast, interner, conformances, "Free") {
+            return true
+          }
+          var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+          build_nominal_substs(ck, ast, table, interner, ty, substs)
+          var all_free = true
+          var fi: u32 = 0
+          while fi < fields.len() {
+            if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+              let fd = ast_field(ast, fields, fi)
+              let fty = resolve_type_ref_silent(ck, ast, modules, table, interner, sym.mod_idx, fd.ty, ty, substs, depth + 1)
+              if !is_type_free(ck, ast, modules, table, interner, fty, depth + 1) {
+                all_free = false
+                break
+              }
+            }
+            fi = fi + 1
+          }
+          Vec.free(substs)
+          return all_free
+        }
+        Enum { conformances, variants, .. } => {
+          if decl_has_conformance_name(ast, interner, conformances, "Linear") {
+            return false
+          }
+          if decl_has_conformance_name(ast, interner, conformances, "Free") {
+            return true
+          }
+          var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+          build_nominal_substs(ck, ast, table, interner, ty, substs)
+          var all_free = true
+          var vi: u32 = 0
+          while vi < variants.len() && all_free {
+            if (variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+              let vd = ast_variant(ast, variants, vi)
+              var fi: u32 = 0
+              while fi < vd.fields.len() {
+                if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                  let fd = ast_field(ast, vd.fields, fi)
+                  let fty = resolve_type_ref_silent(ck, ast, modules, table, interner, sym.mod_idx, fd.ty, ty, substs, depth + 1)
+                  if !is_type_free(ck, ast, modules, table, interner, fty, depth + 1) {
+                    all_free = false
+                    break
+                  }
+                }
+                fi = fi + 1
+              }
+            }
+            vi = vi + 1
+          }
+          Vec.free(substs)
+          return all_free
+        }
+        _ => { return true }
+      }
+    }
+  }
+  return true
+}
+
+fn type_supports_eq(
+  ck: &Checker,
+  ast: &Ast,
+  table: &SymbolTable,
+  interner: &Interner,
+  ty: u32
+) -> bool {
+  let t = ck.ty_at(ty)
+  match t.kind {
+    Error => { return true }
+    Bool => { return true }
+    Int => { return true }
+    Float => { return true }
+    IntLit => { return true }
+    Void => { return false }
+    TypeParam => {
+      if (t.tp_idx as usize) < ck.tparams.len() {
+        return ck.tparams.get(t.tp_idx as usize).has_eq
+      }
+      return false
+    }
+    Nominal => {
+      if (t.sym_idx as usize) >= table.sym_count() {
+        return false
+      }
+      let sym = table.sym_at(t.sym_idx as usize)
+      if (sym.decl_idx as usize) >= ast.decl_count() {
+        return false
+      }
+      match ast.decl_at(sym.decl_idx as usize).kind {
+        Struct { conformances, intrinsic, .. } => {
+          if intrinsic.len() > 0 {
+            return true
+          }
+          if decl_has_conformance_name(ast, interner, conformances, "Eq") {
+            return true
+          }
+        }
+        Enum { conformances, .. } => {
+          if decl_has_conformance_name(ast, interner, conformances, "Eq") {
+            return true
+          }
+        }
+        _ => {}
+      }
+      // Also check explicit `eq` method on the type.
+      var mi: u32 = 0
+      var mlist = Range.empty()
+      match ast.decl_at(sym.decl_idx as usize).kind {
+        Struct { methods, .. } => { mlist = methods }
+        Enum { methods, .. } => { mlist = methods }
+        _ => {}
+      }
+      while mi < mlist.len() {
+        if (mlist.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+          let fidx = ast_u32_id(ast, mlist, mi)
+          if (fidx as usize) < ast.fn_count() && sym_equals(interner, ast.fn_decl(fidx).name, "eq") {
+            return true
+          }
+        }
+        mi = mi + 1
+      }
+      return false
+    }
+  }
+  return false
+}
+
+fn check_method_matches_required(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  req_fn_idx: u32,
+  req_mod: u32,
+  impl_fn_idx: u32,
+  impl_mod: u32,
+  impl_ty: u32,
+  impl_substs: &Vec<CkSubst, SystemAllocator>,
+  is_effect: bool
+) -> bool {
+  if (req_fn_idx as usize) >= ast.fn_count() || (impl_fn_idx as usize) >= ast.fn_count() {
+    return false
+  }
+  let rf = ast.fn_decl(req_fn_idx)
+  let im = ast.fn_decl(impl_fn_idx)
+  if !is_effect {
+    if rf.has_self != im.has_self {
+      return false
+    }
+    // Receiver subtyping: `&self` satisfies `&!self`, but `&!self` does NOT satisfy `&self`.
+    if rf.has_self && !rf.self_mut && im.self_mut {
+      return false
+    }
+  } else {
+    if !im.has_self {
+      return false
+    }
+  }
+  if rf.params.len() != im.params.len() {
+    return false
+  }
+  var empty_s: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var pi: u32 = 0
+  while pi < rf.params.len() {
+    if (rf.params.start() as usize) + (pi as usize) < ast.param_count() &&
+       (im.params.start() as usize) + (pi as usize) < ast.param_count() {
+      let rp = ast_param(ast, rf.params, pi)
+      let ip = ast_param(ast, im.params, pi)
+      if rp.is_borrow != ip.is_borrow || rp.is_mut != ip.is_mut {
+        Vec.free(empty_s)
+        return false
+      }
+      let rty = resolve_type_ref_silent(ck, ast, modules, table, interner, req_mod, rp.ty, impl_ty, empty_s, 0)
+      let ity = resolve_type_ref_silent(ck, ast, modules, table, interner, impl_mod, ip.ty, impl_ty, impl_substs, 0)
+      if !types_equal(ck, rty, ity, 0) {
+        Vec.free(empty_s)
+        return false
+      }
+    }
+    pi = pi + 1
+  }
+  let rret = resolve_type_ref_silent(ck, ast, modules, table, interner, req_mod, rf.ret_type, impl_ty, empty_s, 0)
+  let iret = resolve_type_ref_silent(ck, ast, modules, table, interner, impl_mod, im.ret_type, impl_ty, impl_substs, 0)
+  Vec.free(empty_s)
+  return types_equal(ck, rret, iret, 0)
+}
+
+fn type_satisfies_contract(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  caller_mod: u32,
+  ty: u32,
+  contract_sym_idx: u32,
+  is_effect: bool
+) -> bool {
+  let t = ck.ty_at(ty)
+  if t.kind == CkTyKind.Error {
+    return true
+  }
+  if t.kind == CkTyKind.TypeParam {
+    if is_effect || (t.tp_idx as usize) >= ck.tparams.len() {
+      return false
+    }
+    let tp = ck.tparams.get(t.tp_idx as usize)
+    var bi: u32 = 0
+    while bi < tp.bounds_len
+      invariant bi <= tp.bounds_len
+    {
+      let pos = (tp.bounds_start as usize) + (bi as usize)
+      if pos < ck.tp_bounds.len() && ck.tp_bounds.get(pos) == contract_sym_idx {
+        return true
+      }
+      bi = bi + 1
+    }
+    return false
+  }
+  if t.kind != CkTyKind.Nominal || (t.sym_idx as usize) >= table.sym_count() || (contract_sym_idx as usize) >= table.sym_count() {
+    return false
+  }
+  let sym = table.sym_at(t.sym_idx as usize)
+  let csym = table.sym_at(contract_sym_idx as usize)
+  if (csym.decl_idx as usize) >= ast.decl_count() {
+    return false
+  }
+  var req_methods = Range.empty()
+  match ast.decl_at(csym.decl_idx as usize).kind {
+    Interface { methods, .. } => { req_methods = methods }
+    Effect { ops, .. } => { req_methods = ops }
+    _ => { return false }
+  }
+  var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  build_nominal_substs(ck, ast, table, interner, ty, substs)
+  var ok = true
+  var i: u32 = 0
+  while i < req_methods.len() {
+    if (req_methods.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+      let req_fidx = ast_u32_id(ast, req_methods, i)
+      if (req_fidx as usize) < ast.fn_count() {
+        let mname = ast.fn_decl(req_fidx).name
+        if !is_method_visible(table, sym.mod_idx, caller_mod, sym.name, mname) {
+          ok = false
+          break
+        }
+        let impl_fidx = find_decl_method(ast, sym.decl_idx, mname)
+        if impl_fidx == CK_INVALID {
+          ok = false
+          break
+        }
+        if !check_method_matches_required(
+          ck, ast, modules, table, interner,
+          req_fidx, csym.mod_idx, impl_fidx, sym.mod_idx, ty, substs, is_effect
+        ) {
+          ok = false
+          break
+        }
+      }
+    }
+    i = i + 1
+  }
+  Vec.free(substs)
+  return ok
+}
+
+// ---- Type Reference Resolution ----
+
+fn resolve_prim_name(interner: &Interner, name: SymId) -> u32 {
+  if sym_equals(interner, name, "bool") { return T_BOOL }
+  if sym_equals(interner, name, "i8") { return T_I8 }
+  if sym_equals(interner, name, "i16") { return T_I16 }
+  if sym_equals(interner, name, "i32") { return T_I32 }
+  if sym_equals(interner, name, "i64") { return T_I64 }
+  if sym_equals(interner, name, "isize") { return T_ISIZE }
+  if sym_equals(interner, name, "u8") { return T_U8 }
+  if sym_equals(interner, name, "u16") { return T_U16 }
+  if sym_equals(interner, name, "u32") { return T_U32 }
+  if sym_equals(interner, name, "u64") { return T_U64 }
+  if sym_equals(interner, name, "usize") { return T_USIZE }
+  if sym_equals(interner, name, "f32") { return T_F32 }
+  if sym_equals(interner, name, "f64") { return T_F64 }
+  return CK_INVALID
+}
+
+fn resolve_cabi_ty(interner: &Interner, name: SymId) -> u32 {
+  if sym_equals(interner, name, "Char") || sym_equals(interner, name, "SChar") { return T_I8 }
+  if sym_equals(interner, name, "UChar") { return T_U8 }
+  if sym_equals(interner, name, "Short") { return T_I16 }
+  if sym_equals(interner, name, "UShort") { return T_U16 }
+  if sym_equals(interner, name, "Int") { return T_I32 }
+  if sym_equals(interner, name, "UInt") { return T_U32 }
+  if sym_equals(interner, name, "SizeT") || sym_equals(interner, name, "ULong") || sym_equals(interner, name, "ULongLong") {
+    return T_USIZE
+  }
+  if sym_equals(interner, name, "Long") || sym_equals(interner, name, "LongLong") ||
+     sym_equals(interner, name, "SSizeT") || sym_equals(interner, name, "PtrDiffT") {
+    return T_I64
+  }
+  if sym_equals(interner, name, "Float") { return T_F32 }
+  if sym_equals(interner, name, "Double") { return T_F64 }
+  return CK_INVALID
+}
+
+fn check_generic_arg_bounds(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  decl_mod: u32,
+  caller_mod: u32,
+  tp: TypeParam,
+  arg_ty: u32,
+  span: Span,
+  diags: &!DiagBag
+) {
+  var bi: u32 = 0
+  while bi < tp.bounds.len() {
+    if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+      let b = ast_sym_id(ast, tp.bounds, bi)
+      if sym_equals(interner, b, "Free") {
+        if !is_type_free(ck, ast, modules, table, interner, arg_ty, 0) {
+          ck_err_sym(diags, interner, span, "type argument is Linear, but type parameter '", tp.name, "' is bounded by Free")
+        }
+      } else if sym_equals(interner, b, "Eq") {
+        if !type_supports_eq(ck, ast, table, interner, arg_ty) {
+          ck_err_sym(diags, interner, span, "type argument does not satisfy Eq bound on '", tp.name, "'")
+        }
+      } else if !sym_equals(interner, b, "Region") && !sym_equals(interner, b, "Linear") {
+        let bidx = lookup_visible_symbol(table, modules, decl_mod, b)
+        if bidx >= 0 && table.sym_at(bidx as usize).kind == SymKind.Interface {
+          if !type_satisfies_contract(ck, ast, modules, table, interner, caller_mod, arg_ty, bidx as u32, false) {
+            ck_err_sym(diags, interner, span, "type argument does not satisfy interface bound '", b, "'")
+          }
+        }
+      }
+    }
+    bi = bi + 1
+  }
+}
+
+fn resolve_type_ref_silent(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  mod_idx: u32,
+  id: TypeRefId,
+  self_ty: u32,
+  substs: &Vec<CkSubst, SystemAllocator>,
+  depth: u32
+) -> u32 {
+  if depth > 24 || !id.is_valid() || (id.index() as usize) >= ast.type_ref_count() {
+    return T_VOID
+  }
+  let tr = ast.type_ref(id)
+  match tr.kind {
+    Void => { return T_VOID }
+    SelfType => {
+      if self_ty != CK_INVALID { return self_ty }
+      return T_ERROR
+    }
+    CAbi { name } => {
+      let cty = resolve_cabi_ty(interner, name)
+      if cty != CK_INVALID { return cty }
+      return T_ERROR
+    }
+    Named { name, args } => {
+      let sub = lookup_ck_subst(substs, name)
+      if sub != CK_INVALID { return sub }
+      let tp_i = lookup_ck_tparam(ck, name)
+      if tp_i >= 0 {
+        return make_tparam_ty(ck, name, tp_i as u32)
+      }
+      let pty = resolve_prim_name(interner, name)
+      if pty != CK_INVALID { return pty }
+
+      let sidx = lookup_visible_symbol(table, modules, mod_idx, name)
+      if sidx < 0 { return T_ERROR }
+      let sym = table.sym_at(sidx as usize)
+      if sym.kind != SymKind.Struct && sym.kind != SymKind.Enum {
+        return T_ERROR
+      }
+      var tparams = Range.empty()
+      if (sym.decl_idx as usize) < ast.decl_count() {
+        match ast.decl_at(sym.decl_idx as usize).kind {
+          Struct { type_params, .. } => { tparams = type_params }
+          Enum { type_params, .. } => { tparams = type_params }
+          _ => {}
+        }
+      }
+      var concrete: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var ai: u32 = 0
+      while ai < args.len() {
+        var skip = false
+        if ai < tparams.len() && (tparams.start() as usize) + (ai as usize) < ast_type_param_count(ast) {
+          skip = ast_tp_is_region(ast, interner, ast_type_param(ast, tparams, ai))
+        }
+        if !skip && (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
+          let sub_t = resolve_type_ref_silent(
+            ck, ast, modules, table, interner, mod_idx, ast_type_id(ast, args, ai), self_ty, substs, depth + 1
+          )
+          concrete.push(sub_t)
+        }
+        ai = ai + 1
+      }
+      let res = make_nominal_ty(ck, sidx as u32, concrete)
+      Vec.free(concrete)
+      return res
+    }
+  }
+  return T_ERROR
+}
+
+fn resolve_type_ref_checked(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  id: TypeRefId,
+  check_bounds: bool,
+  diags: &!DiagBag,
+  depth: u32
+) -> u32 {
+  if depth > 24 {
+    return T_ERROR
+  }
+  if !id.is_valid() || (id.index() as usize) >= ast.type_ref_count() {
+    return T_VOID
+  }
+  let tr = ast.type_ref(id)
+  match tr.kind {
+    Void => { return T_VOID }
+    SelfType => {
+      if ck.cur_self_ty == CK_INVALID {
+        diags.error(tr.span, "'Self' is only valid inside a struct or enum method")
+        return T_ERROR
+      }
+      return ck.cur_self_ty
+    }
+    CAbi { name } => {
+      if (ck.cur_mod as usize) < modules.len() && !modules.get(ck.cur_mod as usize).import_c {
+        diags.error(tr.span, "C ABI type requires 'import C'")
+        return T_ERROR
+      }
+      let cty = resolve_cabi_ty(interner, name)
+      if cty == CK_INVALID {
+        ck_err_sym(diags, interner, tr.span, "unknown C ABI type 'C.", name, "'")
+        return T_ERROR
+      }
+      return cty
+    }
+    Named { name, args } => {
+      let tp_i = lookup_ck_tparam(ck, name)
+      if tp_i >= 0 {
+        if ck.tparams.get(tp_i as usize).is_region {
+          ck_err_sym(diags, interner, tr.span, "region parameter '", name, "' cannot be used as a value type")
+          return T_ERROR
+        }
+        if args.len() > 0 {
+          ck_err_sym(diags, interner, tr.span, "type parameter '", name, "' cannot take type arguments")
+          return T_ERROR
+        }
+        return make_tparam_ty(ck, name, tp_i as u32)
+      }
+      let pty = resolve_prim_name(interner, name)
+      if pty != CK_INVALID {
+        if args.len() > 0 {
+          ck_err_sym(diags, interner, tr.span, "primitive type '", name, "' does not take type arguments")
+          return T_ERROR
+        }
+        return pty
+      }
+      if sym_equals(interner, name, "Static") {
+        diags.error(tr.span, "region 'Static' cannot be used as a value type")
+        return T_ERROR
+      }
+
+      let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+      if sidx < 0 {
+        ck_err_sym(diags, interner, tr.span, "unknown type '", name, "'")
+        return T_ERROR
+      }
+      let sym = table.sym_at(sidx as usize)
+      if sym.kind != SymKind.Struct && sym.kind != SymKind.Enum {
+        ck_err_sym(diags, interner, tr.span, "'", name, "' is not a type")
+        return T_ERROR
+      }
+      var tparams = Range.empty()
+      if (sym.decl_idx as usize) < ast.decl_count() {
+        match ast.decl_at(sym.decl_idx as usize).kind {
+          Struct { type_params, .. } => { tparams = type_params }
+          Enum { type_params, .. } => { tparams = type_params }
+          _ => {}
+        }
+      }
+      if args.len() != tparams.len() {
+        if tparams.len() == 0 {
+          ck_err_sym(diags, interner, tr.span, "type '", name, "' is not generic")
+        } else if args.len() == 0 {
+          ck_err_sym(diags, interner, tr.span, "generic type '", name, "' requires type arguments")
+        } else {
+          ck_err_sym(diags, interner, tr.span, "wrong number of type arguments for '", name, "'")
+        }
+        return T_ERROR
+      }
+
+      var concrete: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var ai: u32 = 0
+      while ai < args.len() {
+        var is_reg = false
+        var tp = TypeParam { name: SymId.invalid(), bounds: Range.empty(), span: tr.span }
+        if (tparams.start() as usize) + (ai as usize) < ast_type_param_count(ast) {
+          tp = ast_type_param(ast, tparams, ai)
+          is_reg = ast_tp_is_region(ast, interner, tp)
+        }
+        if !is_reg && (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
+          let atid = ast_type_id(ast, args, ai)
+          let aty = resolve_type_ref_checked(ck, ast, modules, table, interner, atid, check_bounds, diags, depth + 1)
+          if check_bounds && aty != T_ERROR {
+            check_generic_arg_bounds(ck, ast, modules, table, interner, sym.mod_idx, ck.cur_mod, tp, aty, tr.span, diags)
+          }
+          concrete.push(aty)
+        }
+        ai = ai + 1
+      }
+      let res = make_nominal_ty(ck, sidx as u32, concrete)
+      Vec.free(concrete)
+      return res
+    }
+  }
+  return T_ERROR
+}
+
+// ---- Recursive Struct Containment Check ----
+
+fn check_type_contains_self(
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  target_sym: u32,
+  cur_mod: u32,
+  tid: TypeRefId,
+  visited: &!Vec<u32, SystemAllocator>,
+  depth: u32
+) -> bool {
+  if depth > 24 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return false
+  }
+  match ast.type_ref(tid).kind {
+    Named { name, args } => {
+      // First check if any type argument contains target_sym (e.g. `Option<Node>` inside `Node`),
+      // unless the outer type is a pointer intrinsic (`Ptr<Node>`, `ConstPtr<Node>`).
+      if !sym_equals(interner, name, "Ptr") && !sym_equals(interner, name, "ConstPtr") {
+        var ai: u32 = 0
+        while ai < args.len() {
+          if (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
+            if check_type_contains_self(ast, modules, table, interner, target_sym, cur_mod, ast_type_id(ast, args, ai), visited, depth + 1) {
+              return true
+            }
+          }
+          ai = ai + 1
+        }
+      }
+      let sidx = lookup_visible_symbol(table, modules, cur_mod, name)
+      if sidx < 0 { return false }
+      let su = sidx as u32
+      if su == target_sym {
+        return true
+      }
+      var vi: usize = 0
+      while vi < visited.len()
+        invariant vi <= visited.len()
+      {
+        if visited.get(vi) == su {
+          return false
+        }
+        vi = vi + 1
+      }
+      let sym = table.sym_at(sidx as usize)
+      if (sym.decl_idx as usize) >= ast.decl_count() {
+        return false
+      }
+      visited.push(su)
+      var found = false
+      match ast.decl_at(sym.decl_idx as usize).kind {
+        Struct { fields, intrinsic, .. } => {
+          if intrinsic.len() == 0 {
+            var fi: u32 = 0
+            while fi < fields.len() {
+              if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                if check_type_contains_self(ast, modules, table, interner, target_sym, sym.mod_idx, ast_field(ast, fields, fi).ty, visited, depth + 1) {
+                  found = true
+                  break
+                }
+              }
+              fi = fi + 1
+            }
+          }
+        }
+        Enum { variants, .. } => {
+          var v: u32 = 0
+          while v < variants.len() && !found {
+            if (variants.start() as usize) + (v as usize) < ast_variant_count(ast) {
+              let vd = ast_variant(ast, variants, v)
+              var fi: u32 = 0
+              while fi < vd.fields.len() {
+                if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                  if check_type_contains_self(ast, modules, table, interner, target_sym, sym.mod_idx, ast_field(ast, vd.fields, fi).ty, visited, depth + 1) {
+                    found = true
+                    break
+                  }
+                }
+                fi = fi + 1
+              }
+            }
+            v = v + 1
+          }
+        }
+        _ => {}
+      }
+      if visited.len() > 0 { visited.pop() }
+      return found
+    }
+    _ => { return false }
+  }
+  return false
+}
+
+// ---- Constant Checking & Cycle Detection ----
+
+fn find_const_slot(ck: &Checker, sym_idx: u32) -> idx: i32
+  ensures idx < 0 || (idx as usize) < ck.consts.len()
+{
+  var i: usize = 0
+  while i < ck.consts.len()
+    invariant i <= ck.consts.len()
+  {
+    if ck.consts.get(i).sym_idx == sym_idx {
+      if i <= 2147483647 {
+        return i as i32
+      }
+      return -1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn check_const_by_sym(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  sym_idx: u32,
+  diags: &!DiagBag
+) -> u32 {
+  let slot_i = find_const_slot(ck, sym_idx)
+  if slot_i >= 0 {
+    let ci = ck.consts.get(slot_i as usize)
+    if ci.state == 2 {
+      return ci.ty
+    }
+    if ci.state == 1 {
+      if (sym_idx as usize) < table.sym_count() {
+        let sym = table.sym_at(sym_idx as usize)
+        ck_err_sym(diags, interner, sym.span, "circular constant dependency involving '", sym.name, "'")
+      }
+      return T_ERROR
+    }
+  }
+  if (sym_idx as usize) >= table.sym_count() {
+    return T_ERROR
+  }
+  let sym = table.sym_at(sym_idx as usize)
+  if (sym.decl_idx as usize) >= ast.decl_count() {
+    return T_ERROR
+  }
+
+  let c_pos = ck.consts.len()
+  ck.consts.push(CkConstInfo {
+    sym_idx: sym_idx,
+    ty: T_ERROR,
+    state: 1,
+    is_scalar: false,
+    val: 0,
+    is_neg: false,
+  })
+
+  let saved_mod = ck.cur_mod
+  let saved_in_const = ck.in_const
+  let saved_self = ck.cur_self_ty
+  let saved_tp = ck.tparams.len()
+  ck.cur_mod = sym.mod_idx
+  ck.in_const = true
+  ck.cur_self_ty = CK_INVALID
+
+  var cty = T_ERROR
+  var c_scalar = false
+  var c_val: u64 = 0
+  var c_neg = false
+  match ast.decl_at(sym.decl_idx as usize).kind {
+    Const { name, ty, init } => {
+      if !ty.is_valid() {
+        ck_err_sym(diags, interner, sym.span, "const '", name, "' requires an explicit type annotation")
+      } else {
+        cty = resolve_type_ref_checked(ck, ast, modules, table, interner, ty, true, diags, 0)
+        if cty != T_ERROR && !is_type_free(ck, ast, modules, table, interner, cty, 0) {
+          ck_err_sym(diags, interner, sym.span, "const '", name, "' cannot have Linear type")
+        }
+        let v = check_expr(ck, ast, modules, table, interner, init, cty, diags)
+        if v.is_lit {
+          c_scalar = true
+          c_val = v.lit_val
+          c_neg = v.lit_neg
+        }
+        if cty != T_ERROR && v.ty != T_ERROR {
+          if !types_equal(ck, v.ty, cty, 0) {
+            ck_err_sym(diags, interner, sym.span, "type mismatch in const '", name, "'")
+          } else if v.is_lit && is_int_ty(ck, cty) && !int_lit_fits_type(ck, v.lit_val, v.lit_neg, cty) {
+            ck_err_sym(diags, interner, sym.span, "integer literal out of range for const '", name, "'")
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+
+  ck.tparams.truncate(saved_tp)
+  ck.cur_self_ty = saved_self
+  ck.in_const = saved_in_const
+  ck.cur_mod = saved_mod
+
+  if c_pos < ck.consts.len() {
+    var upd = ck.consts.get(c_pos)
+    upd.ty = cty
+    upd.state = 2
+    upd.is_scalar = c_scalar
+    upd.val = c_val
+    upd.is_neg = c_neg
+    ck.consts.set(c_pos, upd)
+  }
+  return cty
+}
+
+
+// ---- Generic Unification & Inference ----
+
+fn unify_ck_type_ref(
+  ck: &Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  decl_mod: u32,
+  pat_id: TypeRefId,
+  actual_ty: u32,
+  pnames: &Vec<SymId, SystemAllocator>,
+  ptys: &!Vec<u32, SystemAllocator>,
+  conflict: &!bool,
+  depth: u32
+) {
+  if depth > 16 || actual_ty == CK_INVALID || actual_ty == T_ERROR ||
+     !pat_id.is_valid() || (pat_id.index() as usize) >= ast.type_ref_count() {
+    return
+  }
+  match ast.type_ref(pat_id).kind {
+    Named { name, args } => {
+      var pi: usize = 0
+      while pi < pnames.len() && pi < ptys.len()
+        invariant pi <= pnames.len()
+      {
+        if pnames.get(pi) == name {
+          let cur = ptys.get(pi)
+          if cur == CK_INVALID {
+            ptys.set(pi, actual_ty)
+          } else if cur == T_INT_LIT && is_int_ty(ck, actual_ty) {
+            ptys.set(pi, actual_ty)
+          } else if is_int_ty(ck, cur) && actual_ty == T_INT_LIT {
+            // Compatible untyped integer literal.
+          } else if !types_equal(ck, cur, actual_ty, 0) {
+            conflict = true
+          }
+          return
+        }
+        pi = pi + 1
+      }
+      let at = ck.ty_at(actual_ty)
+      if at.kind != CkTyKind.Nominal || (at.sym_idx as usize) >= table.sym_count() {
+        return
+      }
+      let pat_sidx = lookup_visible_symbol(table, modules, decl_mod, name)
+      if pat_sidx < 0 || (pat_sidx as u32) != at.sym_idx {
+        return
+      }
+      let sym = table.sym_at(at.sym_idx as usize)
+      var tparams = Range.empty()
+      if (sym.decl_idx as usize) < ast.decl_count() {
+        match ast.decl_at(sym.decl_idx as usize).kind {
+          Struct { type_params, .. } => { tparams = type_params }
+          Enum { type_params, .. } => { tparams = type_params }
+          _ => {}
+        }
+      }
+      var non_reg: u32 = 0
+      var ai: u32 = 0
+      while ai < args.len() {
+        var skip = false
+        if ai < tparams.len() && (tparams.start() as usize) + (ai as usize) < ast_type_param_count(ast) {
+          skip = ast_tp_is_region(ast, interner, ast_type_param(ast, tparams, ai))
+        }
+        if !skip {
+          if (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) && non_reg < at.args_len {
+            let pos = (at.args_start as usize) + (non_reg as usize)
+            if pos < ck.type_args.len() {
+              unify_ck_type_ref(
+                ck, ast, modules, table, interner, decl_mod,
+                ast_type_id(ast, args, ai), ck.type_args.get(pos),
+                pnames, ptys, conflict, depth + 1
+              )
+            }
+          }
+          non_reg = non_reg + 1
+        }
+        ai = ai + 1
+      }
+    }
+    _ => {}
+  }
+}
+
+fn ck_type_ref_is_bound(
+  ast: &Ast,
+  tid: TypeRefId,
+  pnames: &Vec<SymId, SystemAllocator>,
+  ptys: &Vec<u32, SystemAllocator>,
+  depth: u32
+) -> bool {
+  if depth > 16 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return false
+  }
+  match ast.type_ref(tid).kind {
+    Void => { return true }
+    SelfType => { return false }
+    CAbi { .. } => { return true }
+    Named { name, args } => {
+      var pi: usize = 0
+      while pi < pnames.len() && pi < ptys.len()
+        invariant pi <= pnames.len()
+      {
+        if pnames.get(pi) == name {
+          return ptys.get(pi) != CK_INVALID
+        }
+        pi = pi + 1
+      }
+      var ai: u32 = 0
+      while ai < args.len() {
+        if (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
+          if !ck_type_ref_is_bound(ast, ast_type_id(ast, args, ai), pnames, ptys, depth + 1) {
+            return false
+          }
+        }
+        ai = ai + 1
+      }
+      return true
+    }
+  }
+  return false
+}
+
+fn resolve_partial_ck_ty(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  decl_mod: u32,
+  tid: TypeRefId,
+  pnames: &Vec<SymId, SystemAllocator>,
+  ptys: &Vec<u32, SystemAllocator>
+) -> u32 {
+  if !ck_type_ref_is_bound(ast, tid, pnames, ptys, 0) {
+    return CK_INVALID
+  }
+  var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var i: usize = 0
+  while i < pnames.len() && i < ptys.len()
+    invariant i <= pnames.len()
+  {
+    if ptys.get(i) != CK_INVALID {
+      substs.push(CkSubst { name: pnames.get(i), ty: ptys.get(i) })
+    }
+    i = i + 1
+  }
+  let r = resolve_type_ref_silent(ck, ast, modules, table, interner, decl_mod, tid, CK_INVALID, substs, 0)
+  Vec.free(substs)
+  return r
+}
+
+// ---- Lvalue & Field Helpers ----
+
+fn lookup_struct_field_ty(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  struct_ty: u32,
+  field_name: SymId
+) -> u32 {
+  let st = ck.ty_at(struct_ty)
+  if st.kind != CkTyKind.Nominal || (st.sym_idx as usize) >= table.sym_count() {
+    return CK_INVALID
+  }
+  let sym = table.sym_at(st.sym_idx as usize)
+  if sym.kind != SymKind.Struct || (sym.decl_idx as usize) >= ast.decl_count() {
+    return CK_INVALID
+  }
+  var sfields = Range.empty()
+  match ast.decl_at(sym.decl_idx as usize).kind {
+    Struct { fields, .. } => { sfields = fields }
+    _ => { return CK_INVALID }
+  }
+  var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  build_nominal_substs(ck, ast, table, interner, struct_ty, substs)
+  var res = CK_INVALID
+  var i: u32 = 0
+  while i < sfields.len() {
+    if (sfields.start() as usize) + (i as usize) < ast_field_count(ast) {
+      let fd = ast_field(ast, sfields, i)
+      if fd.name == field_name {
+        res = resolve_type_ref_silent(ck, ast, modules, table, interner, sym.mod_idx, fd.ty, struct_ty, substs, 0)
+        break
+      }
+    }
+    i = i + 1
+  }
+  Vec.free(substs)
+  return res
+}
+
+fn check_lvalue(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  id: ExprId,
+  diags: &!DiagBag
+) -> CkLval {
+  let bad = CkLval { ok: false, is_mut: false, ty: T_ERROR, is_self_bare: false, is_let: false, is_param: false, is_const: false }
+  if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return bad
+  }
+  let expr = ast.expr(id)
+  match expr.kind {
+    Ident { name } => {
+      let li = lookup_ck_local(ck, name)
+      if li >= 0 {
+        let loc = ck.locals.get(li as usize)
+        return CkLval {
+          ok: true,
+          is_mut: loc.is_mut && !loc.is_self,
+          ty: loc.ty,
+          is_self_bare: loc.is_self,
+          is_let: !loc.is_mut && !loc.is_param && !loc.is_self,
+          is_param: loc.is_param && !loc.is_mut,
+          is_const: false,
+        }
+      }
+      let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+      if sidx >= 0 && table.sym_at(sidx as usize).kind == SymKind.Const {
+        let cty = check_const_by_sym(ck, ast, modules, table, interner, sidx as u32, diags)
+        return CkLval { ok: true, is_mut: false, ty: cty, is_self_bare: false, is_let: false, is_param: false, is_const: true }
+      }
+      return bad
+    }
+    Field { object, field } => {
+      let base = check_lvalue(ck, ast, modules, table, interner, object, diags)
+      if !base.ok {
+        return bad
+      }
+      let bt = ck.ty_at(base.ty)
+      if bt.kind != CkTyKind.Nominal || (bt.sym_idx as usize) >= table.sym_count() {
+        return bad
+      }
+      let sym = table.sym_at(bt.sym_idx as usize)
+      if sym.kind != SymKind.Struct {
+        return bad
+      }
+      if !are_struct_fields_visible(ast, sym.mod_idx, ck.cur_mod, sym.decl_idx) {
+        ck_err_sym(diags, interner, expr.span, "field '", field, "' is private to its defining module")
+        return bad
+      }
+      let fty = lookup_struct_field_ty(ck, ast, modules, table, interner, base.ty, field)
+      if fty == CK_INVALID {
+        ck_err_sym(diags, interner, expr.span, "unknown field '", field, "'")
+        return bad
+      }
+      // Note: `self.field` IS mutable when `self` is `&!self`!
+      var base_mut = base.is_mut
+      if base.is_self_bare {
+        if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+          match ast.expr(object).kind {
+            Ident { name } => {
+              let li = lookup_ck_local(ck, name)
+              if li >= 0 {
+                base_mut = ck.locals.get(li as usize).is_mut
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      return CkLval {
+        ok: true,
+        is_mut: base_mut,
+        ty: fty,
+        is_self_bare: false,
+        is_let: base.is_let,
+        is_param: base.is_param,
+        is_const: base.is_const,
+      }
+    }
+    _ => {
+      return bad
+    }
+  }
+  return bad
+}
+
+fn check_mut_receiver_ok(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  recv: ExprId,
+  diags: &!DiagBag
+) -> bool {
+  let lv = check_lvalue(ck, ast, modules, table, interner, recv, diags)
+  if !lv.ok {
+    return false
+  }
+  if lv.is_self_bare {
+    if recv.is_valid() && (recv.index() as usize) < ast.expr_count() {
+      match ast.expr(recv).kind {
+        Ident { name } => {
+          let li = lookup_ck_local(ck, name)
+          if li >= 0 {
+            return ck.locals.get(li as usize).is_mut
+          }
+        }
+        _ => {}
+      }
+    }
+    return false
+  }
+  return lv.is_mut
+}
+
+// ---- Expression Checking ----
+
+fn check_literal_val_fits(
+  ck: &Checker,
+  v: CkVal,
+  target_ty: u32,
+  span: Span,
+  diags: &!DiagBag
+) {
+  if v.is_lit && is_int_ty(ck, target_ty) {
+    if !int_lit_fits_type(ck, v.lit_val, v.lit_neg, target_ty) {
+      diags.error(span, "integer literal out of range for target type")
+    }
+  }
+}
+
+fn check_binary_expr(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  op: BinaryOp,
+  left: ExprId,
+  right: ExprId,
+  expected_ty: u32,
+  span: Span,
+  diags: &!DiagBag
+) -> CkVal {
+  if op == BinaryOp.And || op == BinaryOp.Or {
+    let lv = check_expr(ck, ast, modules, table, interner, left, T_BOOL, diags)
+    if lv.ty != T_ERROR && !is_cond_ty(ck, lv.ty) {
+      diags.error(span, "logical operator requires 'bool' or integer operands")
+    }
+    var short_circuit = false
+    if ck.in_const && left.is_valid() && (left.index() as usize) < ast.expr_count() {
+      match ast.expr(left).kind {
+        BoolLit { value } => {
+          if (op == BinaryOp.And && !value) || (op == BinaryOp.Or && value) {
+            short_circuit = true
+          }
+        }
+        _ => {}
+      }
+    }
+    if short_circuit {
+      let saved_c = ck.in_const
+      ck.in_const = false
+      let rv = check_expr(ck, ast, modules, table, interner, right, T_BOOL, diags)
+      ck.in_const = saved_c
+      if rv.ty != T_ERROR && !is_cond_ty(ck, rv.ty) {
+        diags.error(span, "logical operator requires 'bool' or integer operands")
+      }
+      return ck_val(T_BOOL)
+    }
+    let rv = check_expr(ck, ast, modules, table, interner, right, T_BOOL, diags)
+    if rv.ty != T_ERROR && !is_cond_ty(ck, rv.ty) {
+      diags.error(span, "logical operator requires 'bool' or integer operands")
+    }
+    return ck_val(T_BOOL)
+  }
+
+  if op == BinaryOp.Eq || op == BinaryOp.Ne {
+    let lv = check_expr(ck, ast, modules, table, interner, left, CK_INVALID, diags)
+    var r_exp = lv.ty
+    if lv.ty == T_INT_LIT || lv.ty == T_ERROR {
+      r_exp = CK_INVALID
+    }
+    let rv = check_expr(ck, ast, modules, table, interner, right, r_exp, diags)
+    if lv.ty != T_ERROR && rv.ty != T_ERROR {
+      if !types_equal(ck, lv.ty, rv.ty, 0) {
+        diags.error(span, "comparison operands must have matching types")
+      } else {
+        var cmp_ty = lv.ty
+        if cmp_ty == T_INT_LIT { cmp_ty = rv.ty }
+        if cmp_ty == T_INT_LIT { cmp_ty = T_I32 }
+        check_literal_val_fits(ck, lv, cmp_ty, span, diags)
+        check_literal_val_fits(ck, rv, cmp_ty, span, diags)
+        if !type_supports_eq(ck, ast, table, interner, cmp_ty) {
+          diags.error(span, "type does not support equality comparison")
+        }
+        if ck.in_const && ck.ty_at(cmp_ty).kind == CkTyKind.Nominal {
+          diags.error(span, "equality on composite types is not allowed in const initializers")
+        }
+      }
+    }
+    return ck_val(T_BOOL)
+  }
+
+  if op == BinaryOp.Shl || op == BinaryOp.Shr {
+    var l_exp = CK_INVALID
+    if expected_ty != CK_INVALID && is_int_ty(ck, expected_ty) {
+      l_exp = expected_ty
+    }
+    let lv = check_expr(ck, ast, modules, table, interner, left, l_exp, diags)
+    let rv = check_expr(ck, ast, modules, table, interner, right, CK_INVALID, diags)
+    if lv.ty != T_ERROR && !is_int_or_lit(ck, lv.ty) {
+      diags.error(span, "shift left operand must be an integer")
+      return ck_val(T_ERROR)
+    }
+    if rv.ty != T_ERROR && !is_int_or_lit(ck, rv.ty) {
+      diags.error(span, "shift amount must be an integer")
+      return ck_val(T_ERROR)
+    }
+    var res_ty = lv.ty
+    if res_ty == T_INT_LIT && l_exp != CK_INVALID {
+      res_ty = l_exp
+    }
+    return ck_val(res_ty)
+  }
+
+  var int_exp = CK_INVALID
+  if expected_ty != CK_INVALID && is_int_ty(ck, expected_ty) &&
+     op != BinaryOp.Lt && op != BinaryOp.Le && op != BinaryOp.Gt && op != BinaryOp.Ge {
+    int_exp = expected_ty
+  }
+  let lv = check_expr(ck, ast, modules, table, interner, left, int_exp, diags)
+  var r_exp = lv.ty
+  if lv.ty == T_INT_LIT || lv.ty == T_ERROR {
+    r_exp = int_exp
+  }
+  let rv = check_expr(ck, ast, modules, table, interner, right, r_exp, diags)
+  if lv.ty == T_ERROR || rv.ty == T_ERROR {
+    if op == BinaryOp.Lt || op == BinaryOp.Le || op == BinaryOp.Gt || op == BinaryOp.Ge {
+      return ck_val(T_BOOL)
+    }
+    return ck_val(T_ERROR)
+  }
+  if !is_int_or_lit(ck, lv.ty) || !is_int_or_lit(ck, rv.ty) {
+    diags.error(span, "arithmetic/bitwise/ordering operator requires integer operands")
+    return ck_val(T_ERROR)
+  }
+  if !types_equal(ck, lv.ty, rv.ty, 0) {
+    diags.error(span, "binary operands must have the same integer type")
+    return ck_val(T_ERROR)
+  }
+  var op_ty = lv.ty
+  if op_ty == T_INT_LIT { op_ty = rv.ty }
+  if op_ty == T_INT_LIT && int_exp != CK_INVALID { op_ty = int_exp }
+
+  if (op == BinaryOp.Div || op == BinaryOp.Mod) && rv.is_lit && rv.lit_val == 0 {
+    if ck.in_const {
+      diags.error(span, "division by zero in constant expression")
+    }
+  }
+  if ck.in_const && (op == BinaryOp.Div || op == BinaryOp.Mod) &&
+     lv.is_lit && rv.is_lit && lv.lit_neg && rv.lit_neg && rv.lit_val == 1 {
+    let t = ck.ty_at(op_ty)
+    if t.kind == CkTyKind.Int && !t.is_unsigned {
+      let min_hit = (t.bits == 8 && lv.lit_val == 128) ||
+                    (t.bits == 16 && lv.lit_val == 32768) ||
+                    (t.bits == 32 && lv.lit_val == 2147483648) ||
+                    (t.bits == 64 && lv.lit_val == 9223372036854775808)
+      if min_hit {
+        diags.error(span, "signed division overflow in constant expression")
+      }
+    }
+  }
+
+  let both_untyped = lv.ty == T_INT_LIT && rv.ty == T_INT_LIT
+  if !both_untyped && op_ty != T_INT_LIT {
+    check_literal_val_fits(ck, lv, op_ty, span, diags)
+    check_literal_val_fits(ck, rv, op_ty, span, diags)
+  }
+  if op == BinaryOp.Lt || op == BinaryOp.Le || op == BinaryOp.Gt || op == BinaryOp.Ge {
+    return ck_val(T_BOOL)
+  }
+  // Fold positive integer literal expressions for const range checking (e.g. `300 / 2` -> `150`).
+  if lv.is_lit && rv.is_lit && !lv.lit_neg && !rv.lit_neg {
+    let max_u64: u64 = -1 as u64
+    if op == BinaryOp.Add && lv.lit_val <= max_u64 - rv.lit_val {
+      return ck_lit(op_ty, lv.lit_val + rv.lit_val, false)
+    }
+    if op == BinaryOp.Sub {
+      if lv.lit_val >= rv.lit_val {
+        return ck_lit(op_ty, lv.lit_val - rv.lit_val, false)
+      }
+      return ck_lit(op_ty, rv.lit_val - lv.lit_val, true)
+    }
+    if op == BinaryOp.Div && rv.lit_val != 0 {
+      return ck_lit(op_ty, lv.lit_val / rv.lit_val, false)
+    }
+    if op == BinaryOp.Mod && rv.lit_val != 0 {
+      return ck_lit(op_ty, lv.lit_val % rv.lit_val, false)
+    }
+  }
+  return ck_val(op_ty)
+}
+
+fn check_call_args_against_fn(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  fn_mod: u32,
+  fn_idx: u32,
+  self_ty: u32,
+  substs: &Vec<CkSubst, SystemAllocator>,
+  args: Range,
+  span: Span,
+  diags: &!DiagBag
+) -> u32 {
+  if (fn_idx as usize) >= ast.fn_count() {
+    return T_ERROR
+  }
+  let f = ast.fn_decl(fn_idx)
+  if args.len() != f.params.len() {
+    ck_err_sym(diags, interner, span, "wrong number of arguments in call to '", f.name, "'")
+  }
+  var ai: u32 = 0
+  while ai < args.len() && ai < f.params.len() {
+    if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+       (f.params.start() as usize) + (ai as usize) < ast.param_count() {
+      let arg_eid = ast_expr_id(ast, args, ai)
+      let p = ast_param(ast, f.params, ai)
+      let pty = resolve_type_ref_silent(ck, ast, modules, table, interner, fn_mod, p.ty, self_ty, substs, 0)
+      let av = check_expr(ck, ast, modules, table, interner, arg_eid, pty, diags)
+      if p.is_borrow && p.is_mut {
+        if !check_mut_receiver_ok(ck, ast, modules, table, interner, arg_eid, diags) {
+          ck_err_sym(diags, interner, span, "mutable borrow parameter '", p.name, "' requires a mutable lvalue")
+        }
+      }
+      if pty != T_ERROR && av.ty != T_ERROR {
+        if !types_equal(ck, av.ty, pty, 0) {
+          ck_err_sym(diags, interner, span, "argument type mismatch in call to '", f.name, "'")
+        } else {
+          check_literal_val_fits(ck, av, pty, span, diags)
+        }
+      }
+    }
+    ai = ai + 1
+  }
+  return resolve_type_ref_silent(ck, ast, modules, table, interner, fn_mod, f.ret_type, self_ty, substs, 0)
+}
+
+fn check_type_method_call(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  type_name: SymId,
+  method_name: SymId,
+  args: Range,
+  expected_ty: u32,
+  span: Span,
+  diags: &!DiagBag
+) -> CkVal {
+  // Handle `Self.method(...)` and `T.method(...)` (where `T` is a type param).
+  if sym_equals(interner, type_name, "Self") {
+    if ck.cur_self_ty == CK_INVALID {
+      diags.error(span, "'Self' is only valid inside a struct or enum method")
+      return ck_val(T_ERROR)
+    }
+    let st = ck.ty_at(ck.cur_self_ty)
+    if (st.sym_idx as usize) >= table.sym_count() {
+      return ck_val(T_ERROR)
+    }
+    let sym = table.sym_at(st.sym_idx as usize)
+    let mid = find_decl_method(ast, sym.decl_idx, method_name)
+    if mid == CK_INVALID {
+      ck_err_sym(diags, interner, span, "unknown method '", method_name, "' on Self")
+      return ck_val(T_ERROR)
+    }
+    if (mid as usize) < ast.fn_count() && ast.fn_decl(mid).has_self {
+      ck_err_sym(diags, interner, span, "cannot call instance method '", method_name, "' as a type method")
+    }
+    var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+    build_nominal_substs(ck, ast, table, interner, ck.cur_self_ty, substs)
+    let rty = check_call_args_against_fn(ck, ast, modules, table, interner, sym.mod_idx, mid, ck.cur_self_ty, substs, args, span, diags)
+    Vec.free(substs)
+    return ck_val(rty)
+  }
+
+  let tp_i = lookup_ck_tparam(ck, type_name)
+  if tp_i >= 0 {
+    let tp = ck.tparams.get(tp_i as usize)
+    let self_t = make_tparam_ty(ck, type_name, tp_i as u32)
+    var bi: u32 = 0
+    while bi < tp.bounds_len
+      invariant bi <= tp.bounds_len
+    {
+      let pos = (tp.bounds_start as usize) + (bi as usize)
+      if pos < ck.tp_bounds.len() {
+        let isym_idx = ck.tp_bounds.get(pos)
+        if (isym_idx as usize) < table.sym_count() {
+          let isym = table.sym_at(isym_idx as usize)
+          let mid = find_decl_method(ast, isym.decl_idx, method_name)
+          if mid != CK_INVALID {
+            if (mid as usize) < ast.fn_count() && ast.fn_decl(mid).has_self {
+              ck_err_sym(diags, interner, span, "cannot call instance method '", method_name, "' as a type method")
+            }
+            var empty_s: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+            let rty = check_call_args_against_fn(ck, ast, modules, table, interner, isym.mod_idx, mid, self_t, empty_s, args, span, diags)
+            Vec.free(empty_s)
+            return ck_val(rty)
+          }
+        }
+      }
+      bi = bi + 1
+    }
+    ck_err_sym(diags, interner, span, "unknown method '", method_name, "' on type parameter")
+    return ck_val(T_ERROR)
+  }
+
+  let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, type_name)
+  if sidx < 0 {
+    ck_err_sym(diags, interner, span, "unknown type '", type_name, "'")
+    return ck_val(T_ERROR)
+  }
+  let sym = table.sym_at(sidx as usize)
+  if sym.kind != SymKind.Struct && sym.kind != SymKind.Enum {
+    ck_err_sym(diags, interner, span, "'", type_name, "' is not a struct or enum")
+    return ck_val(T_ERROR)
+  }
+  let mid = find_decl_method(ast, sym.decl_idx, method_name)
+  if mid == CK_INVALID || (mid as usize) >= ast.fn_count() {
+    ck_err_sym(diags, interner, span, "unknown method '", method_name, "'")
+    return ck_val(T_ERROR)
+  }
+  if !is_method_visible(table, sym.mod_idx, ck.cur_mod, sym.name, method_name) {
+    ck_err_sym(diags, interner, span, "method '", method_name, "' is not exported")
+    return ck_val(T_ERROR)
+  }
+  let mfn = ast.fn_decl(mid)
+  if mfn.has_self {
+    ck_err_sym(diags, interner, span, "cannot call instance method '", method_name, "' as a type method")
+    return ck_val(T_ERROR)
+  }
+
+  var tparams = Range.empty()
+  if (sym.decl_idx as usize) < ast.decl_count() {
+    match ast.decl_at(sym.decl_idx as usize).kind {
+      Struct { type_params, .. } => { tparams = type_params }
+      Enum { type_params, .. } => { tparams = type_params }
+      _ => {}
+    }
+  }
+
+  var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var tp_indices: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ti: u32 = 0
+  while ti < tparams.len() {
+    if (tparams.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, ti)
+      if !ast_tp_is_region(ast, interner, tp) {
+        pnames.push(tp.name)
+        ptys.push(CK_INVALID)
+        tp_indices.push(ti)
+      }
+    }
+    ti = ti + 1
+  }
+
+  if pnames.is_empty() {
+    var empty_a: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let oty = make_nominal_ty(ck, sidx as u32, empty_a)
+    Vec.free(empty_a)
+    Vec.free(pnames)
+    Vec.free(ptys)
+    Vec.free(tp_indices)
+    var empty_s: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let rty = check_call_args_against_fn(ck, ast, modules, table, interner, sym.mod_idx, mid, oty, empty_s, args, span, diags)
+    Vec.free(empty_s)
+    return ck_val(rty)
+  }
+
+  if args.len() != mfn.params.len() {
+    ck_err_sym(diags, interner, span, "wrong number of arguments in call to '", method_name, "'")
+  }
+  var conflict = false
+  if expected_ty != CK_INVALID && expected_ty != T_ERROR {
+    unify_ck_type_ref(ck, ast, modules, table, interner, sym.mod_idx, mfn.ret_type, expected_ty, pnames, ptys, conflict, 0)
+  }
+  var arg_vals: Vec<CkVal, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ai: u32 = 0
+  while ai < args.len() && ai < mfn.params.len() {
+    if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+       (mfn.params.start() as usize) + (ai as usize) < ast.param_count() {
+      let arg_eid = ast_expr_id(ast, args, ai)
+      let p = ast_param(ast, mfn.params, ai)
+      let arg_exp = resolve_partial_ck_ty(ck, ast, modules, table, interner, sym.mod_idx, p.ty, pnames, ptys)
+      let av = check_expr(ck, ast, modules, table, interner, arg_eid, arg_exp, diags)
+      if p.is_borrow && p.is_mut {
+        if !check_mut_receiver_ok(ck, ast, modules, table, interner, arg_eid, diags) {
+          ck_err_sym(diags, interner, span, "mutable borrow parameter '", p.name, "' requires a mutable lvalue")
+        }
+      }
+      unify_ck_type_ref(ck, ast, modules, table, interner, sym.mod_idx, p.ty, av.ty, pnames, ptys, conflict, 0)
+      arg_vals.push(av)
+    }
+    ai = ai + 1
+  }
+  if conflict {
+    ck_err_sym(diags, interner, span, "conflicting type argument inference in call to '", method_name, "'")
+  }
+
+  var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var pi: usize = 0
+  while pi < pnames.len() && pi < ptys.len() && pi < tp_indices.len()
+    invariant pi <= pnames.len()
+  {
+    var t = ptys.get(pi)
+    if t == T_INT_LIT {
+      t = T_I32
+    }
+    if t == CK_INVALID {
+      ck_err_sym(diags, interner, span, "cannot infer type parameter '", pnames.get(pi), "'")
+      t = T_ERROR
+    } else if t != T_ERROR {
+      let tp_pos = tp_indices.get(pi)
+      if (tparams.start() as usize) + (tp_pos as usize) < ast_type_param_count(ast) {
+        let tp = ast_type_param(ast, tparams, tp_pos)
+        check_generic_arg_bounds(ck, ast, modules, table, interner, sym.mod_idx, ck.cur_mod, tp, t, span, diags)
+      }
+    }
+    ptys.set(pi, t)
+    substs.push(CkSubst { name: pnames.get(pi), ty: t })
+    pi = pi + 1
+  }
+
+  let oty = make_nominal_ty(ck, sidx as u32, ptys)
+  // Verify each argument matches the resolved parameter type.
+  var k: usize = 0
+  while k < arg_vals.len() && k < (mfn.params.len() as usize)
+    invariant k <= arg_vals.len()
+  {
+    let ku = k as u32
+    if ku < mfn.params.len() && (mfn.params.start() as usize) + (ku as usize) < ast.param_count() {
+      let p = ast_param(ast, mfn.params, ku)
+      let pty = resolve_type_ref_silent(ck, ast, modules, table, interner, sym.mod_idx, p.ty, oty, substs, 0)
+      let av = arg_vals.get(k)
+      if pty != T_ERROR && av.ty != T_ERROR {
+        if !types_equal(ck, av.ty, pty, 0) {
+          ck_err_sym(diags, interner, span, "argument type mismatch in call to '", method_name, "'")
+        } else {
+          check_literal_val_fits(ck, av, pty, span, diags)
+        }
+      }
+    }
+    k = k + 1
+  }
+  let rty = resolve_type_ref_silent(ck, ast, modules, table, interner, sym.mod_idx, mfn.ret_type, oty, substs, 0)
+  Vec.free(arg_vals)
+  Vec.free(substs)
+  Vec.free(pnames)
+  Vec.free(ptys)
+  Vec.free(tp_indices)
+  return ck_val(rty)
+}
+
+fn check_instance_method_call(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  recv: ExprId,
+  method_name: SymId,
+  args: Range,
+  span: Span,
+  diags: &!DiagBag
+) -> CkVal {
+  let rv = check_expr(ck, ast, modules, table, interner, recv, CK_INVALID, diags)
+  if rv.ty == T_ERROR {
+    return ck_val(T_ERROR)
+  }
+  let rt = ck.ty_at(rv.ty)
+  if rt.kind == CkTyKind.TypeParam {
+    if (rt.tp_idx as usize) >= ck.tparams.len() {
+      return ck_val(T_ERROR)
+    }
+    let tp = ck.tparams.get(rt.tp_idx as usize)
+    var found_mid: u32 = CK_INVALID
+    var found_mod: u32 = 0
+    var bi: u32 = 0
+    while bi < tp.bounds_len
+      invariant bi <= tp.bounds_len
+    {
+      let pos = (tp.bounds_start as usize) + (bi as usize)
+      if pos < ck.tp_bounds.len() {
+        let isym_idx = ck.tp_bounds.get(pos)
+        if (isym_idx as usize) < table.sym_count() {
+          let isym = table.sym_at(isym_idx as usize)
+          let mid = find_decl_method(ast, isym.decl_idx, method_name)
+          if mid != CK_INVALID && (mid as usize) < ast.fn_count() {
+            if found_mid == CK_INVALID {
+              found_mid = mid
+              found_mod = isym.mod_idx
+            } else {
+              var empty_c: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+              let ok_same = check_method_matches_required(
+                ck, ast, modules, table, interner,
+                found_mid, found_mod, mid, isym.mod_idx, rv.ty, empty_c, false
+              ) || check_method_matches_required(
+                ck, ast, modules, table, interner,
+                mid, isym.mod_idx, found_mid, found_mod, rv.ty, empty_c, false
+              )
+              Vec.free(empty_c)
+              if !ok_same {
+                ck_err_sym(diags, interner, span, "method '", method_name, "' has conflicting signatures across interface bounds")
+                return ck_val(T_ERROR)
+              }
+              if !ast.fn_decl(mid).self_mut {
+                found_mid = mid
+                found_mod = isym.mod_idx
+              }
+            }
+          }
+        }
+      }
+      bi = bi + 1
+    }
+    if found_mid != CK_INVALID && (found_mid as usize) < ast.fn_count() {
+      let mfn = ast.fn_decl(found_mid)
+      if !mfn.has_self {
+        ck_err_sym(diags, interner, span, "cannot call type method '", method_name, "' on a value")
+        return ck_val(T_ERROR)
+      }
+      if mfn.self_mut && !check_mut_receiver_ok(ck, ast, modules, table, interner, recv, diags) {
+        ck_err_sym(diags, interner, span, "cannot call mutating method '", method_name, "' on immutable receiver")
+      }
+      var empty_s: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+      let rty = check_call_args_against_fn(ck, ast, modules, table, interner, found_mod, found_mid, rv.ty, empty_s, args, span, diags)
+      Vec.free(empty_s)
+      return ck_val(rty)
+    }
+    if sym_equals(interner, method_name, "eq") && tp.has_eq {
+      if args.len() != 1 {
+        diags.error(span, "'eq' expects 1 argument")
+      } else if (args.start() as usize) < ast.expr_id_count() {
+        let av = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, args, 0), rv.ty, diags)
+        if av.ty != T_ERROR && !types_equal(ck, av.ty, rv.ty, 0) {
+          diags.error(span, "argument type mismatch in call to 'eq'")
+        }
+      }
+      return ck_val(T_BOOL)
+    }
+    ck_err_sym(diags, interner, span, "unknown method '", method_name, "' on type parameter")
+    return ck_val(T_ERROR)
+  }
+
+  if rt.kind != CkTyKind.Nominal || (rt.sym_idx as usize) >= table.sym_count() {
+    if sym_equals(interner, method_name, "eq") && type_supports_eq(ck, ast, table, interner, rv.ty) {
+      if args.len() != 1 {
+        diags.error(span, "'eq' expects 1 argument")
+      } else if (args.start() as usize) < ast.expr_id_count() {
+        let av = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, args, 0), rv.ty, diags)
+        if av.ty != T_ERROR && !types_equal(ck, av.ty, rv.ty, 0) {
+          diags.error(span, "argument type mismatch in call to 'eq'")
+        }
+      }
+      return ck_val(T_BOOL)
+    }
+    ck_err_sym(diags, interner, span, "cannot call method '", method_name, "' on primitive value")
+    return ck_val(T_ERROR)
+  }
+
+  let sym = table.sym_at(rt.sym_idx as usize)
+  let mid = find_decl_method(ast, sym.decl_idx, method_name)
+  if mid == CK_INVALID || (mid as usize) >= ast.fn_count() {
+    if sym_equals(interner, method_name, "eq") && type_supports_eq(ck, ast, table, interner, rv.ty) {
+      if args.len() != 1 {
+        diags.error(span, "'eq' expects 1 argument")
+      } else if (args.start() as usize) < ast.expr_id_count() {
+        let av = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, args, 0), rv.ty, diags)
+        if av.ty != T_ERROR && !types_equal(ck, av.ty, rv.ty, 0) {
+          diags.error(span, "argument type mismatch in call to 'eq'")
+        }
+      }
+      return ck_val(T_BOOL)
+    }
+    ck_err_sym(diags, interner, span, "unknown method '", method_name, "'")
+    return ck_val(T_ERROR)
+  }
+  if !is_method_visible(table, sym.mod_idx, ck.cur_mod, sym.name, method_name) {
+    ck_err_sym(diags, interner, span, "method '", method_name, "' is not exported")
+    return ck_val(T_ERROR)
+  }
+  let mfn = ast.fn_decl(mid)
+  if !mfn.has_self {
+    ck_err_sym(diags, interner, span, "cannot call type method '", method_name, "' on a value")
+    return ck_val(T_ERROR)
+  }
+  if mfn.self_mut {
+    if !check_mut_receiver_ok(ck, ast, modules, table, interner, recv, diags) {
+      ck_err_sym(diags, interner, span, "cannot call mutating method '", method_name, "' on immutable receiver")
+    }
+  }
+  var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  build_nominal_substs(ck, ast, table, interner, rv.ty, substs)
+  let rty = check_call_args_against_fn(ck, ast, modules, table, interner, sym.mod_idx, mid, rv.ty, substs, args, span, diags)
+  Vec.free(substs)
+  return ck_val(rty)
+}
+
+fn check_free_fn_call(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  sym: Symbol,
+  args: Range,
+  expected_ty: u32,
+  span: Span,
+  diags: &!DiagBag
+) -> CkVal {
+  if (sym.fn_idx as usize) >= ast.fn_count() {
+    return ck_val(T_ERROR)
+  }
+  let f = ast.fn_decl(sym.fn_idx)
+
+  var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var tp_indices: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ti: u32 = 0
+  while ti < f.type_params.len() {
+    if (f.type_params.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, f.type_params, ti)
+      if !ast_tp_is_region(ast, interner, tp) {
+        pnames.push(tp.name)
+        ptys.push(CK_INVALID)
+        tp_indices.push(ti)
+      }
+    }
+    ti = ti + 1
+  }
+
+  if pnames.is_empty() {
+    Vec.free(pnames)
+    Vec.free(ptys)
+    Vec.free(tp_indices)
+    var empty_s: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let rty = check_call_args_against_fn(ck, ast, modules, table, interner, sym.mod_idx, sym.fn_idx, CK_INVALID, empty_s, args, span, diags)
+    Vec.free(empty_s)
+    return ck_val(rty)
+  }
+
+  if args.len() != f.params.len() {
+    ck_err_sym(diags, interner, span, "wrong number of arguments in call to '", f.name, "'")
+  }
+  var conflict = false
+  if expected_ty != CK_INVALID && expected_ty != T_ERROR {
+    unify_ck_type_ref(ck, ast, modules, table, interner, sym.mod_idx, f.ret_type, expected_ty, pnames, ptys, conflict, 0)
+  }
+  // Two-pass argument checking: check args that don't require deferred generic
+  // enum inference first (e.g. `unwrap_or(Option.None, 2)` infers `T` from `2`).
+  var arg_vals: Vec<CkVal, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var deferred: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ai: u32 = 0
+  while ai < args.len() && ai < f.params.len() {
+    arg_vals.push(ck_val(T_ERROR))
+    var defer_this = false
+    if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+       (f.params.start() as usize) + (ai as usize) < ast.param_count() {
+      let arg_eid = ast_expr_id(ast, args, ai)
+      let p = ast_param(ast, f.params, ai)
+      let arg_exp = resolve_partial_ck_ty(ck, ast, modules, table, interner, sym.mod_idx, p.ty, pnames, ptys)
+      if arg_exp == CK_INVALID && arg_eid.is_valid() && (arg_eid.index() as usize) < ast.expr_count() {
+        match ast.expr(arg_eid).kind {
+          Field { .. } => { defer_this = true }
+          EnumCtor { .. } => { defer_this = true }
+          StructLit { .. } => { defer_this = true }
+          _ => {}
+        }
+      }
+      if !defer_this {
+        let av = check_expr(ck, ast, modules, table, interner, arg_eid, arg_exp, diags)
+        if p.is_borrow && p.is_mut {
+          if !check_mut_receiver_ok(ck, ast, modules, table, interner, arg_eid, diags) {
+            ck_err_sym(diags, interner, span, "mutable borrow parameter '", p.name, "' requires a mutable lvalue")
+          }
+        }
+        unify_ck_type_ref(ck, ast, modules, table, interner, sym.mod_idx, p.ty, av.ty, pnames, ptys, conflict, 0)
+        if (ai as usize) < arg_vals.len() {
+          arg_vals.set(ai as usize, av)
+        }
+      }
+    }
+    deferred.push(defer_this)
+    ai = ai + 1
+  }
+  ai = 0
+  while ai < args.len() && ai < f.params.len() && (ai as usize) < deferred.len() {
+    if deferred.get(ai as usize) {
+      if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+         (f.params.start() as usize) + (ai as usize) < ast.param_count() {
+        let arg_eid = ast_expr_id(ast, args, ai)
+        let p = ast_param(ast, f.params, ai)
+        let arg_exp = resolve_partial_ck_ty(ck, ast, modules, table, interner, sym.mod_idx, p.ty, pnames, ptys)
+        let av = check_expr(ck, ast, modules, table, interner, arg_eid, arg_exp, diags)
+        if p.is_borrow && p.is_mut {
+          if !check_mut_receiver_ok(ck, ast, modules, table, interner, arg_eid, diags) {
+            ck_err_sym(diags, interner, span, "mutable borrow parameter '", p.name, "' requires a mutable lvalue")
+          }
+        }
+        unify_ck_type_ref(ck, ast, modules, table, interner, sym.mod_idx, p.ty, av.ty, pnames, ptys, conflict, 0)
+        if (ai as usize) < arg_vals.len() {
+          arg_vals.set(ai as usize, av)
+        }
+      }
+    }
+    ai = ai + 1
+  }
+  Vec.free(deferred)
+  if conflict {
+    ck_err_sym(diags, interner, span, "conflicting type argument inference in call to '", f.name, "'")
+  }
+
+  var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var pi: usize = 0
+  while pi < pnames.len() && pi < ptys.len() && pi < tp_indices.len()
+    invariant pi <= pnames.len()
+  {
+    var t = ptys.get(pi)
+    if t == T_INT_LIT {
+      t = T_I32
+    }
+    if t == CK_INVALID {
+      ck_err_sym(diags, interner, span, "cannot infer type parameter '", pnames.get(pi), "'")
+      t = T_ERROR
+    } else if t != T_ERROR {
+      let tp_pos = tp_indices.get(pi)
+      if (f.type_params.start() as usize) + (tp_pos as usize) < ast_type_param_count(ast) {
+        let tp = ast_type_param(ast, f.type_params, tp_pos)
+        check_generic_arg_bounds(ck, ast, modules, table, interner, sym.mod_idx, ck.cur_mod, tp, t, span, diags)
+      }
+    }
+    substs.push(CkSubst { name: pnames.get(pi), ty: t })
+    pi = pi + 1
+  }
+
+  var k: usize = 0
+  while k < arg_vals.len() && k < (f.params.len() as usize)
+    invariant k <= arg_vals.len()
+  {
+    let ku = k as u32
+    if ku < f.params.len() && (f.params.start() as usize) + (ku as usize) < ast.param_count() {
+      let p = ast_param(ast, f.params, ku)
+      let pty = resolve_type_ref_silent(ck, ast, modules, table, interner, sym.mod_idx, p.ty, CK_INVALID, substs, 0)
+      let av = arg_vals.get(k)
+      if pty != T_ERROR && av.ty != T_ERROR {
+        if !types_equal(ck, av.ty, pty, 0) {
+          ck_err_sym(diags, interner, span, "argument type mismatch in call to '", f.name, "'")
+        } else {
+          check_literal_val_fits(ck, av, pty, span, diags)
+        }
+      }
+    }
+    k = k + 1
+  }
+  let rty = resolve_type_ref_silent(ck, ast, modules, table, interner, sym.mod_idx, f.ret_type, CK_INVALID, substs, 0)
+  Vec.free(arg_vals)
+  Vec.free(substs)
+  Vec.free(pnames)
+  Vec.free(ptys)
+  Vec.free(tp_indices)
+  return ck_val(rty)
+}
+
+fn check_c_call(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  member: SymId,
+  args: Range,
+  span: Span,
+  diags: &!DiagBag
+) -> CkVal {
+  if (ck.cur_mod as usize) < modules.len() && !modules.get(ck.cur_mod as usize).import_c {
+    diags.error(span, "C function call requires 'import C'")
+    return ck_val(T_ERROR)
+  }
+  // Evaluate argument expressions.
+  var ai: u32 = 0
+  while ai < args.len() {
+    if (args.start() as usize) + (ai as usize) < ast.expr_id_count() {
+      check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, args, ai), CK_INVALID, diags)
+    }
+    ai = ai + 1
+  }
+  if sym_equals(interner, member, "free") {
+    return ck_val(T_VOID)
+  }
+  if sym_equals(interner, member, "malloc") || sym_equals(interner, member, "aligned_alloc") || sym_equals(interner, member, "realloc") {
+    // Look up RawPtr symbol for return type.
+    var mi: usize = 0
+    while mi < table.sym_count()
+      invariant mi <= table.sym_count()
+    {
+      if sym_equals(interner, table.sym_at(mi).name, "RawPtr") {
+        var empty_a: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+        let rty = make_nominal_ty(ck, mi as u32, empty_a)
+        Vec.free(empty_a)
+        return ck_val(rty)
+      }
+      mi = mi + 1
+    }
+  }
+  return ck_val(T_I32)
+}
+
+fn check_call_expr(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  callee: ExprId,
+  args: Range,
+  expected_ty: u32,
+  span: Span,
+  diags: &!DiagBag
+) -> CkVal {
+  if ck.in_const {
+    diags.error(span, "function calls are not allowed in constant expressions")
+    return ck_val(T_ERROR)
+  }
+  if !callee.is_valid() || (callee.index() as usize) >= ast.expr_count() {
+    return ck_val(T_ERROR)
+  }
+  match ast.expr(callee).kind {
+    Ident { name } => {
+      if sym_equals(interner, name, "print") {
+        if args.len() != 1 {
+          diags.error(span, "'print' expects 1 argument")
+        } else if (args.start() as usize) < ast.expr_id_count() {
+          var slice_u8 = CK_INVALID
+          if ck.slice_sym_idx != CK_INVALID {
+            var sa: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+            sa.push(T_U8)
+            slice_u8 = make_nominal_ty(ck, ck.slice_sym_idx, sa)
+            Vec.free(sa)
+          }
+          let av = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, args, 0), slice_u8, diags)
+          if slice_u8 != CK_INVALID && av.ty != T_ERROR && !types_equal(ck, av.ty, slice_u8, 0) {
+            diags.error(span, "'print' expects a Slice<u8, _> argument")
+          }
+        }
+        return ck_val(T_VOID)
+      }
+      if sym_equals(interner, name, "assert") {
+        if args.len() != 1 {
+          diags.error(span, "'assert' expects 1 argument")
+        } else if (args.start() as usize) < ast.expr_id_count() {
+          let av = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, args, 0), T_BOOL, diags)
+          if av.ty != T_ERROR && !is_cond_ty(ck, av.ty) {
+            diags.error(span, "'assert' expects a 'bool' or integer argument")
+          }
+        }
+        return ck_val(T_VOID)
+      }
+      if sym_equals(interner, name, "bitcast") {
+        let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+        if sidx < 0 {
+          diags.error(span, "function 'bitcast' requires 'import unsafe'")
+          return ck_val(T_ERROR)
+        }
+        if args.len() != 1 {
+          diags.error(span, "'bitcast' expects 1 argument")
+          return ck_val(T_ERROR)
+        }
+        if (args.start() as usize) < ast.expr_id_count() {
+          let av = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, args, 0), CK_INVALID, diags)
+          if expected_ty != CK_INVALID && expected_ty != T_ERROR {
+            return ck_val(expected_ty)
+          }
+          return av
+        }
+        return ck_val(T_ERROR)
+      }
+      let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+      if sidx < 0 {
+        ck_err_sym(diags, interner, span, "unknown function '", name, "'")
+        return ck_val(T_ERROR)
+      }
+      let sym = table.sym_at(sidx as usize)
+      if sym.kind != SymKind.Fn {
+        ck_err_sym(diags, interner, span, "'", name, "' is not a function")
+        return ck_val(T_ERROR)
+      }
+      return check_free_fn_call(ck, ast, modules, table, interner, sym, args, expected_ty, span, diags)
+    }
+    Field { object, field } => {
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        match ast.expr(object).kind {
+          Ident { name } => {
+            if lookup_ck_local(ck, name) < 0 {
+              if sym_equals(interner, name, "C") {
+                return check_c_call(ck, ast, modules, table, interner, field, args, span, diags)
+              }
+              if sym_equals(interner, name, "Self") || lookup_ck_tparam(ck, name) >= 0 {
+                return check_type_method_call(ck, ast, modules, table, interner, name, field, args, expected_ty, span, diags)
+              }
+              let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+              if sidx >= 0 {
+                let sym = table.sym_at(sidx as usize)
+                if sym.kind == SymKind.Effect {
+                  // Effect op call `Effect.op(...)`.
+                  if (sym.decl_idx as usize) < ast.decl_count() {
+                    match ast.decl_at(sym.decl_idx as usize).kind {
+                      Effect { ops, .. } => {
+                        var oi: u32 = 0
+                        while oi < ops.len() {
+                          if (ops.start() as usize) + (oi as usize) < ast_u32_id_count(ast) {
+                            let op_fidx = ast_u32_id(ast, ops, oi)
+                            if (op_fidx as usize) < ast.fn_count() && ast.fn_decl(op_fidx).name == field {
+                              var empty_s: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+                              let rty = check_call_args_against_fn(ck, ast, modules, table, interner, sym.mod_idx, op_fidx, CK_INVALID, empty_s, args, span, diags)
+                              Vec.free(empty_s)
+                              return ck_val(rty)
+                            }
+                          }
+                          oi = oi + 1
+                        }
+                      }
+                      _ => {}
+                    }
+                  }
+                  ck_err_sym(diags, interner, span, "unknown effect operation '", field, "'")
+                  return ck_val(T_ERROR)
+                }
+                if sym.kind == SymKind.Struct || sym.kind == SymKind.Enum {
+                  return check_type_method_call(ck, ast, modules, table, interner, name, field, args, expected_ty, span, diags)
+                }
+                if sym.kind == SymKind.Interface {
+                  ck_err_sym(diags, interner, span, "cannot call method directly on interface '", name, "'")
+                  return ck_val(T_ERROR)
+                }
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      return check_instance_method_call(ck, ast, modules, table, interner, object, field, args, span, diags)
+    }
+    _ => {
+      diags.error(span, "callee expression is not callable")
+      return ck_val(T_ERROR)
+    }
+  }
+  return ck_val(T_ERROR)
+}
+
+fn check_struct_lit_expr(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  type_name: SymId,
+  fields: Range,
+  expected_ty: u32,
+  span: Span,
+  diags: &!DiagBag
+) -> CkVal {
+  var sym_idx: u32 = CK_INVALID
+  if sym_equals(interner, type_name, "Self") {
+    if ck.cur_self_ty == CK_INVALID {
+      diags.error(span, "'Self' is only valid inside a struct or enum method")
+      return ck_val(T_ERROR)
+    }
+    sym_idx = ck.ty_at(ck.cur_self_ty).sym_idx
+  } else {
+    if lookup_ck_tparam(ck, type_name) >= 0 {
+      ck_err_sym(diags, interner, span, "cannot construct type parameter '", type_name, "'")
+      return ck_val(T_ERROR)
+    }
+    let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, type_name)
+    if sidx < 0 {
+      ck_err_sym(diags, interner, span, "unknown struct '", type_name, "'")
+      return ck_val(T_ERROR)
+    }
+    sym_idx = sidx as u32
+  }
+  if (sym_idx as usize) >= table.sym_count() {
+    return ck_val(T_ERROR)
+  }
+  let sym = table.sym_at(sym_idx as usize)
+  if sym.kind != SymKind.Struct || (sym.decl_idx as usize) >= ast.decl_count() {
+    ck_err_sym(diags, interner, span, "'", type_name, "' is not a struct")
+    return ck_val(T_ERROR)
+  }
+  if !are_struct_fields_visible(ast, sym.mod_idx, ck.cur_mod, sym.decl_idx) {
+    ck_err_sym(diags, interner, span, "cannot construct struct '", type_name, "' with private fields outside its defining module")
+    return ck_val(T_ERROR)
+  }
+
+  var tparams = Range.empty()
+  var sfields = Range.empty()
+  match ast.decl_at(sym.decl_idx as usize).kind {
+    Struct { type_params, fields as sf, intrinsic, .. } => {
+      if intrinsic.len() > 0 {
+        ck_err_sym(diags, interner, span, "cannot construct intrinsic struct '", type_name, "' with a struct literal")
+        return ck_val(T_ERROR)
+      }
+      tparams = type_params
+      sfields = sf
+    }
+    _ => { return ck_val(T_ERROR) }
+  }
+
+  // Collect non-region type parameters.
+  var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var tp_indices: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ti: u32 = 0
+  while ti < tparams.len() {
+    if (tparams.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, ti)
+      if !ast_tp_is_region(ast, interner, tp) {
+        pnames.push(tp.name)
+        ptys.push(CK_INVALID)
+        tp_indices.push(ti)
+      }
+    }
+    ti = ti + 1
+  }
+
+  // Seed type params from expected_ty or cur_self_ty if same struct.
+  var seed_ty = CK_INVALID
+  if expected_ty != CK_INVALID && ck.ty_at(expected_ty).kind == CkTyKind.Nominal && ck.ty_at(expected_ty).sym_idx == sym_idx {
+    seed_ty = expected_ty
+  } else if ck.cur_self_ty != CK_INVALID && ck.ty_at(ck.cur_self_ty).kind == CkTyKind.Nominal && ck.ty_at(ck.cur_self_ty).sym_idx == sym_idx {
+    seed_ty = ck.cur_self_ty
+  }
+  if seed_ty != CK_INVALID {
+    let st = ck.ty_at(seed_ty)
+    var pi: usize = 0
+    while pi < ptys.len() && (pi as u32) < st.args_len
+      invariant pi <= ptys.len()
+    {
+      let pos = (st.args_start as usize) + pi
+      if pos < ck.type_args.len() {
+        ptys.set(pi, ck.type_args.get(pos))
+      }
+      pi = pi + 1
+    }
+  }
+
+  // Check fields provided: unknown, duplicate, types, and infer remaining type params.
+  var seen: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var si: u32 = 0
+  while si < sfields.len() {
+    seen.push(false)
+    si = si + 1
+  }
+  var conflict = false
+  var fi: u32 = 0
+  while fi < fields.len() {
+    if (fields.start() as usize) + (fi as usize) < ast_field_init_count(ast) {
+      let init_f = ast_field_init(ast, fields, fi)
+      var found_idx: i32 = -1
+      var k: u32 = 0
+      while k < sfields.len() {
+        if (sfields.start() as usize) + (k as usize) < ast_field_count(ast) {
+          if ast_field(ast, sfields, k).name == init_f.name {
+            found_idx = k as i32
+            break
+          }
+        }
+        k = k + 1
+      }
+      if found_idx < 0 {
+        ck_err_sym(diags, interner, init_f.span, "unknown field '", init_f.name, "' in struct literal")
+      } else {
+        if (found_idx as usize) < seen.len() {
+          if seen.get(found_idx as usize) {
+            ck_err_sym(diags, interner, init_f.span, "duplicate field '", init_f.name, "' in struct literal")
+          }
+          seen.set(found_idx as usize, true)
+        }
+        if (sfields.start() as usize) + (found_idx as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, sfields, found_idx as u32)
+          let fexp = resolve_partial_ck_ty(ck, ast, modules, table, interner, sym.mod_idx, fd.ty, pnames, ptys)
+          let fv = check_expr(ck, ast, modules, table, interner, init_f.value, fexp, diags)
+          unify_ck_type_ref(ck, ast, modules, table, interner, sym.mod_idx, fd.ty, fv.ty, pnames, ptys, conflict, 0)
+          if fexp != CK_INVALID && fexp != T_ERROR && fv.ty != T_ERROR {
+            if !types_equal(ck, fv.ty, fexp, 0) {
+              ck_err_sym(diags, interner, init_f.span, "type mismatch for field '", init_f.name, "'")
+            } else {
+              check_literal_val_fits(ck, fv, fexp, init_f.span, diags)
+            }
+          }
+        }
+      }
+    }
+    fi = fi + 1
+  }
+
+  // Check missing fields.
+  si = 0
+  while si < sfields.len() && (si as usize) < seen.len() {
+    if !seen.get(si as usize) && (sfields.start() as usize) + (si as usize) < ast_field_count(ast) {
+      ck_err_sym(diags, interner, span, "missing field '", ast_field(ast, sfields, si).name, "' in struct literal")
+    }
+    si = si + 1
+  }
+  Vec.free(seen)
+
+  if conflict {
+    ck_err_sym(diags, interner, span, "conflicting type arguments for struct '", type_name, "'")
+  }
+  var pi: usize = 0
+  while pi < pnames.len() && pi < ptys.len() && pi < tp_indices.len()
+    invariant pi <= pnames.len()
+  {
+    var t = ptys.get(pi)
+    if t == T_INT_LIT {
+      t = T_I32
+    }
+    if t == CK_INVALID {
+      ck_err_sym(diags, interner, span, "cannot infer type parameter '", pnames.get(pi), "'")
+      t = T_ERROR
+    } else if t != T_ERROR {
+      let tp_pos = tp_indices.get(pi)
+      if (tparams.start() as usize) + (tp_pos as usize) < ast_type_param_count(ast) {
+        check_generic_arg_bounds(ck, ast, modules, table, interner, sym.mod_idx, ck.cur_mod, ast_type_param(ast, tparams, tp_pos), t, span, diags)
+      }
+    }
+    ptys.set(pi, t)
+    pi = pi + 1
+  }
+
+  let res_ty = make_nominal_ty(ck, sym_idx, ptys)
+  Vec.free(pnames)
+  Vec.free(ptys)
+  Vec.free(tp_indices)
+  return ck_val(res_ty)
+}
+
+fn check_enum_ctor_expr(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  enum_name: SymId,
+  variant_name: SymId,
+  fields: Range,
+  has_fields: bool,
+  expected_ty: u32,
+  span: Span,
+  diags: &!DiagBag
+) -> CkVal {
+  let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, enum_name)
+  if sidx < 0 {
+    ck_err_sym(diags, interner, span, "unknown enum '", enum_name, "'")
+    return ck_val(T_ERROR)
+  }
+  let sym = table.sym_at(sidx as usize)
+  if sym.kind != SymKind.Enum || (sym.decl_idx as usize) >= ast.decl_count() {
+    ck_err_sym(diags, interner, span, "'", enum_name, "' is not an enum")
+    return ck_val(T_ERROR)
+  }
+
+  var tparams = Range.empty()
+  var evariants = Range.empty()
+  match ast.decl_at(sym.decl_idx as usize).kind {
+    Enum { type_params, variants, .. } => {
+      tparams = type_params
+      evariants = variants
+    }
+    _ => { return ck_val(T_ERROR) }
+  }
+
+  var found_v = false
+  var vfields = Range.empty()
+  var vi: u32 = 0
+  while vi < evariants.len() {
+    if (evariants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+      let vd = ast_variant(ast, evariants, vi)
+      if vd.name == variant_name {
+        found_v = true
+        vfields = vd.fields
+        break
+      }
+    }
+    vi = vi + 1
+  }
+  if !found_v {
+    ck_err_sym(diags, interner, span, "unknown enum variant '", variant_name, "'")
+    return ck_val(T_ERROR)
+  }
+  if vfields.len() == 0 && has_fields {
+    ck_err_sym(diags, interner, span, "unit variant '", variant_name, "' does not take fields")
+  }
+  if vfields.len() > 0 && !has_fields {
+    ck_err_sym(diags, interner, span, "payload variant '", variant_name, "' requires field initializer braces")
+  }
+
+  var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var tp_indices: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ti: u32 = 0
+  while ti < tparams.len() {
+    if (tparams.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, ti)
+      if !ast_tp_is_region(ast, interner, tp) {
+        pnames.push(tp.name)
+        ptys.push(CK_INVALID)
+        tp_indices.push(ti)
+      }
+    }
+    ti = ti + 1
+  }
+
+  var seed_ty = CK_INVALID
+  if expected_ty != CK_INVALID && ck.ty_at(expected_ty).kind == CkTyKind.Nominal && ck.ty_at(expected_ty).sym_idx == (sidx as u32) {
+    seed_ty = expected_ty
+  } else if ck.cur_self_ty != CK_INVALID && ck.ty_at(ck.cur_self_ty).kind == CkTyKind.Nominal && ck.ty_at(ck.cur_self_ty).sym_idx == (sidx as u32) {
+    seed_ty = ck.cur_self_ty
+  }
+  if seed_ty != CK_INVALID {
+    let st = ck.ty_at(seed_ty)
+    var pi: usize = 0
+    while pi < ptys.len() && (pi as u32) < st.args_len
+      invariant pi <= ptys.len()
+    {
+      let pos = (st.args_start as usize) + pi
+      if pos < ck.type_args.len() {
+        ptys.set(pi, ck.type_args.get(pos))
+      }
+      pi = pi + 1
+    }
+  }
+
+  var seen: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var si: u32 = 0
+  while si < vfields.len() {
+    seen.push(false)
+    si = si + 1
+  }
+  var conflict = false
+  var fi: u32 = 0
+  while fi < fields.len() {
+    if (fields.start() as usize) + (fi as usize) < ast_field_init_count(ast) {
+      let init_f = ast_field_init(ast, fields, fi)
+      var found_idx: i32 = -1
+      var k: u32 = 0
+      while k < vfields.len() {
+        if (vfields.start() as usize) + (k as usize) < ast_field_count(ast) {
+          if ast_field(ast, vfields, k).name == init_f.name {
+            found_idx = k as i32
+            break
+          }
+        }
+        k = k + 1
+      }
+      if found_idx < 0 {
+        ck_err_sym(diags, interner, init_f.span, "unknown field '", init_f.name, "' in enum constructor")
+      } else {
+        if (found_idx as usize) < seen.len() {
+          if seen.get(found_idx as usize) {
+            ck_err_sym(diags, interner, init_f.span, "duplicate field '", init_f.name, "' in enum constructor")
+          }
+          seen.set(found_idx as usize, true)
+        }
+        if (vfields.start() as usize) + (found_idx as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, vfields, found_idx as u32)
+          let fexp = resolve_partial_ck_ty(ck, ast, modules, table, interner, sym.mod_idx, fd.ty, pnames, ptys)
+          let fv = check_expr(ck, ast, modules, table, interner, init_f.value, fexp, diags)
+          unify_ck_type_ref(ck, ast, modules, table, interner, sym.mod_idx, fd.ty, fv.ty, pnames, ptys, conflict, 0)
+          if fexp != CK_INVALID && fexp != T_ERROR && fv.ty != T_ERROR {
+            if !types_equal(ck, fv.ty, fexp, 0) {
+              ck_err_sym(diags, interner, init_f.span, "type mismatch for field '", init_f.name, "'")
+            } else {
+              check_literal_val_fits(ck, fv, fexp, init_f.span, diags)
+            }
+          }
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  si = 0
+  while si < vfields.len() && (si as usize) < seen.len() {
+    if !seen.get(si as usize) && (vfields.start() as usize) + (si as usize) < ast_field_count(ast) {
+      ck_err_sym(diags, interner, span, "missing field '", ast_field(ast, vfields, si).name, "' in enum constructor")
+    }
+    si = si + 1
+  }
+  Vec.free(seen)
+
+  if conflict {
+    ck_err_sym(diags, interner, span, "conflicting type arguments for enum '", enum_name, "'")
+  }
+  var pi: usize = 0
+  while pi < pnames.len() && pi < ptys.len() && pi < tp_indices.len()
+    invariant pi <= pnames.len()
+  {
+    var t = ptys.get(pi)
+    if t == T_INT_LIT {
+      t = T_I32
+    }
+    if t == CK_INVALID {
+      ck_err_sym(diags, interner, span, "cannot infer type parameter '", pnames.get(pi), "'")
+      t = T_ERROR
+    } else if t != T_ERROR {
+      let tp_pos = tp_indices.get(pi)
+      if (tparams.start() as usize) + (tp_pos as usize) < ast_type_param_count(ast) {
+        check_generic_arg_bounds(ck, ast, modules, table, interner, sym.mod_idx, ck.cur_mod, ast_type_param(ast, tparams, tp_pos), t, span, diags)
+      }
+    }
+    ptys.set(pi, t)
+    pi = pi + 1
+  }
+
+  let res_ty = make_nominal_ty(ck, sidx as u32, ptys)
+  Vec.free(pnames)
+  Vec.free(ptys)
+  Vec.free(tp_indices)
+  return ck_val(res_ty)
+}
+
+fn check_expr(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  id: ExprId,
+  expected_ty: u32,
+  diags: &!DiagBag
+) -> CkVal {
+  if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return ck_val(T_ERROR)
+  }
+  let expr = ast.expr(id)
+  match expr.kind {
+    IntLit { value } => {
+      return ck_lit(T_INT_LIT, value, false)
+    }
+    ByteLit { value } => {
+      return ck_lit(T_INT_LIT, value, false)
+    }
+    BoolLit { .. } => {
+      return ck_val(T_BOOL)
+    }
+    StrLit { .. } => {
+      if ck.slice_sym_idx != CK_INVALID {
+        var sa: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+        sa.push(T_U8)
+        let sty = make_nominal_ty(ck, ck.slice_sym_idx, sa)
+        Vec.free(sa)
+        return ck_val(sty)
+      }
+      return ck_val(T_ERROR)
+    }
+    Ident { name } => {
+      let li = lookup_ck_local(ck, name)
+      if li >= 0 {
+        return ck_val(ck.locals.get(li as usize).ty)
+      }
+      let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+      if sidx >= 0 {
+        let sym = table.sym_at(sidx as usize)
+        if sym.kind == SymKind.Const {
+          let cty = check_const_by_sym(ck, ast, modules, table, interner, sidx as u32, diags)
+          let cslot = find_const_slot(ck, sidx as u32)
+          if cslot >= 0 {
+            let ci = ck.consts.get(cslot as usize)
+            if ci.is_scalar {
+              return ck_lit(cty, ci.val, ci.is_neg)
+            }
+          }
+          return ck_val(cty)
+        }
+        ck_err_sym(diags, interner, expr.span, "'", name, "' cannot be used as a value")
+        return ck_val(T_ERROR)
+      }
+      ck_err_sym(diags, interner, expr.span, "unknown identifier '", name, "'")
+      return ck_val(T_ERROR)
+    }
+    Unary { op, operand } => {
+      if op == UnaryOp.Not {
+        let v = check_expr(ck, ast, modules, table, interner, operand, T_BOOL, diags)
+        if v.ty != T_ERROR && !is_cond_ty(ck, v.ty) {
+          diags.error(expr.span, "logical '!' requires a 'bool' or integer operand")
+        }
+        return ck_val(T_BOOL)
+      }
+      var sub_exp = CK_INVALID
+      if expected_ty != CK_INVALID && is_int_ty(ck, expected_ty) {
+        sub_exp = expected_ty
+      }
+      let v = check_expr(ck, ast, modules, table, interner, operand, sub_exp, diags)
+      if v.ty != T_ERROR && !is_int_or_lit(ck, v.ty) {
+        diags.error(expr.span, "unary operator requires an integer operand")
+        return ck_val(T_ERROR)
+      }
+      if op == UnaryOp.Neg && v.is_lit {
+        return ck_lit(v.ty, v.lit_val, !v.lit_neg)
+      }
+      if op == UnaryOp.Plus && v.is_lit {
+        return v
+      }
+      return ck_val(v.ty)
+    }
+    Cast { operand, target } => {
+      let dst_ty = resolve_type_ref_checked(ck, ast, modules, table, interner, target, true, diags, 0)
+      let v = check_expr(ck, ast, modules, table, interner, operand, CK_INVALID, diags)
+      if dst_ty != T_ERROR && !is_int_ty(ck, dst_ty) {
+        diags.error(expr.span, "'as' cast target must be an integer type")
+        return ck_val(T_ERROR)
+      }
+      if v.ty != T_ERROR && !is_int_or_lit(ck, v.ty) {
+        diags.error(expr.span, "'as' cast operand must be an integer")
+        return ck_val(T_ERROR)
+      }
+      return ck_val(dst_ty)
+    }
+    Binary { op, left, right } => {
+      return check_binary_expr(ck, ast, modules, table, interner, op, left, right, expected_ty, expr.span, diags)
+    }
+    Call { callee, args, .. } => {
+      return check_call_expr(ck, ast, modules, table, interner, callee, args, expected_ty, expr.span, diags)
+    }
+    Field { object, field } => {
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        match ast.expr(object).kind {
+          Ident { name } => {
+            if lookup_ck_local(ck, name) < 0 {
+              let sidx = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+              if sidx >= 0 && table.sym_at(sidx as usize).kind == SymKind.Enum {
+                return check_enum_ctor_expr(
+                  ck, ast, modules, table, interner, name, field, Range.empty(), false, expected_ty, expr.span, diags
+                )
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      let ov = check_expr(ck, ast, modules, table, interner, object, CK_INVALID, diags)
+      if ov.ty == T_ERROR {
+        return ck_val(T_ERROR)
+      }
+      let ot = ck.ty_at(ov.ty)
+      if ot.kind != CkTyKind.Nominal || (ot.sym_idx as usize) >= table.sym_count() {
+        ck_err_sym(diags, interner, expr.span, "cannot access field '", field, "' on non-struct value")
+        return ck_val(T_ERROR)
+      }
+      let sym = table.sym_at(ot.sym_idx as usize)
+      if sym.kind != SymKind.Struct {
+        ck_err_sym(diags, interner, expr.span, "cannot access field '", field, "' on enum value")
+        return ck_val(T_ERROR)
+      }
+      if !are_struct_fields_visible(ast, sym.mod_idx, ck.cur_mod, sym.decl_idx) {
+        ck_err_sym(diags, interner, expr.span, "field '", field, "' is private to its defining module")
+        return ck_val(T_ERROR)
+      }
+      let fty = lookup_struct_field_ty(ck, ast, modules, table, interner, ov.ty, field)
+      if fty == CK_INVALID {
+        ck_err_sym(diags, interner, expr.span, "unknown field '", field, "'")
+        return ck_val(T_ERROR)
+      }
+      return ck_val(fty)
+    }
+    StructLit { type_name, fields } => {
+      return check_struct_lit_expr(ck, ast, modules, table, interner, type_name, fields, expected_ty, expr.span, diags)
+    }
+    EnumCtor { enum_name, variant, fields, has_fields } => {
+      return check_enum_ctor_expr(ck, ast, modules, table, interner, enum_name, variant, fields, has_fields, expected_ty, expr.span, diags)
+    }
+    Old { operand } => {
+      if !ck.in_ensures {
+        diags.error(expr.span, "'old(...)' is only allowed in 'ensures' postconditions")
+      } else if ck.in_old {
+        diags.error(expr.span, "nested 'old(...)' is not allowed")
+      }
+      let prev = ck.in_old
+      ck.in_old = true
+      let v = check_expr(ck, ast, modules, table, interner, operand, expected_ty, diags)
+      ck.in_old = prev
+      return v
+    }
+  }
+  return ck_val(T_ERROR)
+}
+
+// ---- Statements, Match, With, and Return Analysis ----
+
+fn check_match_struct(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  subj_ty: u32,
+  sym: Symbol,
+  arms: Range,
+  span: Span,
+  diags: &!DiagBag
+) {
+  if !are_struct_fields_visible(ast, sym.mod_idx, ck.cur_mod, sym.decl_idx) {
+    ck_err_sym(diags, interner, span, "cannot match private fields of struct '", sym.name, "'")
+    return
+  }
+  if arms.len() != 1 || (arms.start() as usize) >= ast_match_arm_count(ast) {
+    diags.error(span, "struct match must have exactly one destructuring arm")
+    return
+  }
+  let arm = ast_match_arm(ast, arms, 0)
+  if arm.is_wildcard {
+    diags.error(arm.span, "wildcard pattern is not allowed when matching a struct")
+    return
+  }
+  if arm.variant != sym.name {
+    ck_err_sym(diags, interner, arm.span, "match pattern '", arm.variant, "' does not match struct type")
+    return
+  }
+  var sfields = Range.empty()
+  if (sym.decl_idx as usize) < ast.decl_count() {
+    match ast.decl_at(sym.decl_idx as usize).kind {
+      Struct { fields, .. } => { sfields = fields }
+      _ => {}
+    }
+  }
+
+  var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  build_nominal_substs(ck, ast, table, interner, subj_ty, substs)
+
+  var seen_fields: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var si: u32 = 0
+  while si < sfields.len() {
+    seen_fields.push(false)
+    si = si + 1
+  }
+
+  let saved_locals = ck.locals.len()
+  var bi: u32 = 0
+  while bi < arm.bindings.len() {
+    if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+      let fb = ast_field_binding(ast, arm.bindings, bi)
+      var fidx: i32 = -1
+      var k: u32 = 0
+      while k < sfields.len() {
+        if (sfields.start() as usize) + (k as usize) < ast_field_count(ast) {
+          if ast_field(ast, sfields, k).name == fb.field {
+            fidx = k as i32
+            break
+          }
+        }
+        k = k + 1
+      }
+      if fidx < 0 {
+        ck_err_sym(diags, interner, fb.span, "unknown field '", fb.field, "' in struct pattern")
+      } else {
+        if (fidx as usize) < seen_fields.len() {
+          if seen_fields.get(fidx as usize) {
+            ck_err_sym(diags, interner, fb.span, "duplicate field '", fb.field, "' in struct pattern")
+          }
+          seen_fields.set(fidx as usize, true)
+        }
+        // Check duplicate binding name within this arm.
+        var dup_b = false
+        var li = saved_locals
+        while li < ck.locals.len()
+        {
+          if ck.locals.get(li).name == fb.binding {
+            dup_b = true
+            break
+          }
+          li = li + 1
+        }
+        if dup_b {
+          ck_err_sym(diags, interner, fb.span, "duplicate binding '", fb.binding, "' in match arm")
+        }
+        if (sfields.start() as usize) + (fidx as usize) < ast_field_count(ast) {
+          let fty = resolve_type_ref_silent(
+            ck, ast, modules, table, interner, sym.mod_idx, ast_field(ast, sfields, fidx as u32).ty, subj_ty, substs, 0
+          )
+          ck.locals.push(CkLocal { name: fb.binding, ty: fty, is_mut: false, is_borrow: false, is_param: false, is_self: false })
+        }
+      }
+    }
+    bi = bi + 1
+  }
+  if !arm.has_rest {
+    si = 0
+    while si < sfields.len() && (si as usize) < seen_fields.len() {
+      if !seen_fields.get(si as usize) && (sfields.start() as usize) + (si as usize) < ast_field_count(ast) {
+        ck_err_sym(diags, interner, arm.span, "missing field '", ast_field(ast, sfields, si).name, "' in struct pattern")
+      }
+      si = si + 1
+    }
+  }
+  Vec.free(seen_fields)
+  Vec.free(substs)
+
+  check_block(ck, ast, modules, table, interner, arm.body, diags)
+  ck.locals.truncate(saved_locals)
+}
+
+fn check_match_enum(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  subj_ty: u32,
+  sym: Symbol,
+  arms: Range,
+  span: Span,
+  diags: &!DiagBag
+) {
+  var evariants = Range.empty()
+  if (sym.decl_idx as usize) < ast.decl_count() {
+    match ast.decl_at(sym.decl_idx as usize).kind {
+      Enum { variants, .. } => { evariants = variants }
+      _ => {}
+    }
+  }
+  var substs: Vec<CkSubst, SystemAllocator> = Vec.new(SystemAllocator.new())
+  build_nominal_substs(ck, ast, table, interner, subj_ty, substs)
+
+  var covered: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var vi: u32 = 0
+  while vi < evariants.len() {
+    covered.push(false)
+    vi = vi + 1
+  }
+  var has_wildcard = false
+
+  var ai: u32 = 0
+  while ai < arms.len() {
+    if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+      let arm = ast_match_arm(ast, arms, ai)
+      if arm.is_wildcard {
+        if ai + 1 < arms.len() {
+          diags.error(arm.span, "wildcard '_' arm must be the last arm of a match")
+        }
+        if arm.has_bindings {
+          diags.error(arm.span, "wildcard '_' arm cannot have field bindings")
+        }
+        has_wildcard = true
+        let saved_l = ck.locals.len()
+        check_block(ck, ast, modules, table, interner, arm.body, diags)
+        ck.locals.truncate(saved_l)
+      } else {
+        var vidx: i32 = -1
+        var vfields = Range.empty()
+        var vk: u32 = 0
+        while vk < evariants.len() {
+          if (evariants.start() as usize) + (vk as usize) < ast_variant_count(ast) {
+            let vd = ast_variant(ast, evariants, vk)
+            if vd.name == arm.variant {
+              vidx = vk as i32
+              vfields = vd.fields
+              break
+            }
+          }
+          vk = vk + 1
+        }
+        if vidx < 0 {
+          ck_err_sym(diags, interner, arm.span, "unknown enum variant '", arm.variant, "' in match")
+        } else {
+          if (vidx as usize) < covered.len() {
+            if covered.get(vidx as usize) {
+              ck_err_sym(diags, interner, arm.span, "duplicate match arm for variant '", arm.variant, "'")
+            }
+            covered.set(vidx as usize, true)
+          }
+          if vfields.len() == 0 {
+            if arm.has_bindings || arm.has_rest {
+              ck_err_sym(diags, interner, arm.span, "unit variant '", arm.variant, "' cannot have braces in pattern")
+            }
+          } else {
+            if !arm.has_bindings {
+              ck_err_sym(diags, interner, arm.span, "payload variant '", arm.variant, "' requires braces in pattern")
+            } else if arm.bindings.len() == 0 && !arm.has_rest {
+              ck_err_sym(diags, interner, arm.span, "payload variant '", arm.variant, "' pattern cannot be empty without '..'")
+            }
+          }
+
+          var seen_vf: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new())
+          var sfi: u32 = 0
+          while sfi < vfields.len() {
+            seen_vf.push(false)
+            sfi = sfi + 1
+          }
+          let saved_locals = ck.locals.len()
+          var bi: u32 = 0
+          while bi < arm.bindings.len() {
+            if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+              let fb = ast_field_binding(ast, arm.bindings, bi)
+              var fidx: i32 = -1
+              var fk: u32 = 0
+              while fk < vfields.len() {
+                if (vfields.start() as usize) + (fk as usize) < ast_field_count(ast) {
+                  if ast_field(ast, vfields, fk).name == fb.field {
+                    fidx = fk as i32
+                    break
+                  }
+                }
+                fk = fk + 1
+              }
+              if fidx < 0 {
+                ck_err_sym(diags, interner, fb.span, "unknown field '", fb.field, "' in variant pattern")
+              } else {
+                if (fidx as usize) < seen_vf.len() {
+                  if seen_vf.get(fidx as usize) {
+                    ck_err_sym(diags, interner, fb.span, "duplicate field '", fb.field, "' in variant pattern")
+                  }
+                  seen_vf.set(fidx as usize, true)
+                }
+                var dup_b = false
+                var li = saved_locals
+                while li < ck.locals.len()
+                {
+                  if ck.locals.get(li).name == fb.binding {
+                    dup_b = true
+                    break
+                  }
+                  li = li + 1
+                }
+                if dup_b {
+                  ck_err_sym(diags, interner, fb.span, "duplicate binding '", fb.binding, "' in match arm")
+                }
+                if (vfields.start() as usize) + (fidx as usize) < ast_field_count(ast) {
+                  let fty = resolve_type_ref_silent(
+                    ck, ast, modules, table, interner, sym.mod_idx, ast_field(ast, vfields, fidx as u32).ty, subj_ty, substs, 0
+                  )
+                  ck.locals.push(CkLocal { name: fb.binding, ty: fty, is_mut: false, is_borrow: false, is_param: false, is_self: false })
+                }
+              }
+            }
+            bi = bi + 1
+          }
+          if vfields.len() > 0 && arm.has_bindings && !arm.has_rest {
+            sfi = 0
+            while sfi < vfields.len() && (sfi as usize) < seen_vf.len() {
+              if !seen_vf.get(sfi as usize) && (vfields.start() as usize) + (sfi as usize) < ast_field_count(ast) {
+                ck_err_sym(diags, interner, arm.span, "missing field '", ast_field(ast, vfields, sfi).name, "' in variant pattern")
+              }
+              sfi = sfi + 1
+            }
+          }
+          Vec.free(seen_vf)
+          check_block(ck, ast, modules, table, interner, arm.body, diags)
+          ck.locals.truncate(saved_locals)
+        }
+      }
+    }
+    ai = ai + 1
+  }
+
+  if !has_wildcard {
+    vi = 0
+    while vi < evariants.len() && (vi as usize) < covered.len() {
+      if !covered.get(vi as usize) && (evariants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+        ck_err_sym(diags, interner, span, "non-exhaustive match: missing variant '", ast_variant(ast, evariants, vi).name, "'")
+      }
+      vi = vi + 1
+    }
+  }
+  Vec.free(covered)
+  Vec.free(substs)
+}
+
+fn check_with_stmt(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  handlers: Range,
+  borrows: Range,
+  body: Range,
+  diags: &!DiagBag
+) {
+  let saved_locals = ck.locals.len()
+
+  var bi: u32 = 0
+  while bi < borrows.len() {
+    if (borrows.start() as usize) + (bi as usize) < ast_borrow_count(ast) {
+      let bb = ast_borrow(ast, borrows, bi)
+      let lv = check_lvalue(ck, ast, modules, table, interner, bb.target, diags)
+      if !lv.ok {
+        diags.error(bb.span, "'with' borrow target must be an lvalue")
+      } else if bb.is_mut && !check_mut_receiver_ok(ck, ast, modules, table, interner, bb.target, diags) {
+        diags.error(bb.span, "mutable 'with' borrow requires a mutable lvalue")
+      }
+      ck.locals.push(CkLocal {
+        name: bb.name,
+        ty: lv.ty,
+        is_mut: bb.is_mut,
+        is_borrow: true,
+        is_param: false,
+        is_self: false,
+      })
+    }
+    bi = bi + 1
+  }
+
+  var hi: u32 = 0
+  while hi < handlers.len() {
+    if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
+      let hb = ast_handler(ast, handlers, hi)
+      let li = lookup_ck_local(ck, hb.binding)
+      if li < 0 {
+        ck_err_sym(diags, interner, hb.span, "handler '", hb.binding, "' must be a local variable")
+      } else {
+        let hty = ck.locals.get(li as usize).ty
+        var ei: u32 = 0
+        while ei < hb.effects.len() {
+          if (hb.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+            let eff_name = ast_sym_id(ast, hb.effects, ei)
+            let esym = lookup_visible_symbol(table, modules, ck.cur_mod, eff_name)
+            if esym < 0 {
+              ck_err_sym(diags, interner, hb.span, "unknown effect '", eff_name, "'")
+            } else if table.sym_at(esym as usize).kind != SymKind.Effect {
+              ck_err_sym(diags, interner, hb.span, "'", eff_name, "' is not an effect")
+            } else if !type_satisfies_contract(ck, ast, modules, table, interner, ck.cur_mod, hty, esym as u32, true) {
+              ck_err_sym(diags, interner, hb.span, "handler does not implement effect '", eff_name, "'")
+            }
+          }
+          ei = ei + 1
+        }
+      }
+    }
+    hi = hi + 1
+  }
+
+  check_block(ck, ast, modules, table, interner, body, diags)
+  ck.locals.truncate(saved_locals)
+}
+
+fn check_stmt(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  id: StmtId,
+  diags: &!DiagBag
+) {
+  if !id.is_valid() || (id.index() as usize) >= ast.stmt_count() {
+    return
+  }
+  let st = ast.stmt(id)
+  match st.kind {
+    Let { name, ty, init } => {
+      let sh = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+      if sh >= 0 && table.sym_at(sh as usize).kind == SymKind.Enum {
+        ck_err_sym(diags, interner, st.span, "local binding '", name, "' cannot shadow enum name")
+      }
+      var ann_ty = CK_INVALID
+      if ty.is_valid() {
+        ann_ty = resolve_type_ref_checked(ck, ast, modules, table, interner, ty, true, diags, 0)
+        if ann_ty == T_VOID {
+          diags.error(st.span, "variable cannot have void type")
+          ann_ty = T_ERROR
+        }
+      }
+      let v = check_expr(ck, ast, modules, table, interner, init, ann_ty, diags)
+      var final_ty = v.ty
+      if ann_ty != CK_INVALID {
+        final_ty = ann_ty
+        if ann_ty != T_ERROR && v.ty != T_ERROR {
+          if !types_equal(ck, v.ty, ann_ty, 0) {
+            ck_err_sym(diags, interner, st.span, "type mismatch in let binding '", name, "'")
+          } else {
+            check_literal_val_fits(ck, v, ann_ty, st.span, diags)
+          }
+        }
+      } else {
+        if v.ty == T_VOID {
+          ck_err_sym(diags, interner, st.span, "let binding '", name, "' initializer has no value")
+          final_ty = T_ERROR
+        } else if v.ty == T_INT_LIT {
+          final_ty = T_I32
+          check_literal_val_fits(ck, v, T_I32, st.span, diags)
+        }
+      }
+      ck.locals.push(CkLocal { name: name, ty: final_ty, is_mut: false, is_borrow: false, is_param: false, is_self: false })
+    }
+    Var { name, ty, init } => {
+      let sh = lookup_visible_symbol(table, modules, ck.cur_mod, name)
+      if sh >= 0 && table.sym_at(sh as usize).kind == SymKind.Enum {
+        ck_err_sym(diags, interner, st.span, "local binding '", name, "' cannot shadow enum name")
+      }
+      var ann_ty = CK_INVALID
+      if ty.is_valid() {
+        ann_ty = resolve_type_ref_checked(ck, ast, modules, table, interner, ty, true, diags, 0)
+        if ann_ty == T_VOID {
+          diags.error(st.span, "variable cannot have void type")
+          ann_ty = T_ERROR
+        }
+      }
+      let v = check_expr(ck, ast, modules, table, interner, init, ann_ty, diags)
+      var final_ty = v.ty
+      if ann_ty != CK_INVALID {
+        final_ty = ann_ty
+        if ann_ty != T_ERROR && v.ty != T_ERROR {
+          if !types_equal(ck, v.ty, ann_ty, 0) {
+            ck_err_sym(diags, interner, st.span, "type mismatch in var binding '", name, "'")
+          } else {
+            check_literal_val_fits(ck, v, ann_ty, st.span, diags)
+          }
+        }
+      } else {
+        if v.ty == T_VOID {
+          ck_err_sym(diags, interner, st.span, "var binding '", name, "' initializer has no value")
+          final_ty = T_ERROR
+        } else if v.ty == T_INT_LIT {
+          final_ty = T_I32
+          check_literal_val_fits(ck, v, T_I32, st.span, diags)
+        }
+      }
+      ck.locals.push(CkLocal { name: name, ty: final_ty, is_mut: true, is_borrow: false, is_param: false, is_self: false })
+    }
+    Assign { lhs, rhs } => {
+      let lv = check_lvalue(ck, ast, modules, table, interner, lhs, diags)
+      if !lv.ok {
+        diags.error(st.span, "cannot assign to non-lvalue expression")
+        check_expr(ck, ast, modules, table, interner, rhs, CK_INVALID, diags)
+        return
+      }
+      if lv.is_self_bare {
+        diags.error(st.span, "cannot assign to 'self' directly")
+      } else if !lv.is_mut {
+        if lv.is_const {
+          diags.error(st.span, "cannot assign to constant")
+        } else if lv.is_let {
+          diags.error(st.span, "cannot assign to immutable 'let' binding")
+        } else {
+          diags.error(st.span, "cannot assign to immutable binding")
+        }
+      }
+      let rv = check_expr(ck, ast, modules, table, interner, rhs, lv.ty, diags)
+      if lv.ty != T_ERROR && rv.ty != T_ERROR {
+        if !types_equal(ck, rv.ty, lv.ty, 0) {
+          diags.error(st.span, "type mismatch in assignment")
+        } else {
+          check_literal_val_fits(ck, rv, lv.ty, st.span, diags)
+        }
+      }
+    }
+    If { cond, then_stmts, else_stmts } => {
+      let cv = check_expr(ck, ast, modules, table, interner, cond, T_BOOL, diags)
+      if cv.ty != T_ERROR && !is_cond_ty(ck, cv.ty) {
+        diags.error(st.span, "'if' condition must be 'bool' or integer")
+      }
+      let s1 = ck.locals.len()
+      check_block(ck, ast, modules, table, interner, then_stmts, diags)
+      ck.locals.truncate(s1)
+      let s2 = ck.locals.len()
+      check_block(ck, ast, modules, table, interner, else_stmts, diags)
+      ck.locals.truncate(s2)
+    }
+    While { cond, invariants, body } => {
+      let cv = check_expr(ck, ast, modules, table, interner, cond, T_BOOL, diags)
+      if cv.ty != T_ERROR && !is_cond_ty(ck, cv.ty) {
+        diags.error(st.span, "'while' condition must be 'bool' or integer")
+      }
+      let prev_c = ck.in_contract
+      ck.in_contract = true
+      var ii: u32 = 0
+      while ii < invariants.len() {
+        if (invariants.start() as usize) + (ii as usize) < ast.expr_id_count() {
+          let iv = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, invariants, ii), T_BOOL, diags)
+          if iv.ty != T_ERROR && iv.ty != T_BOOL {
+            diags.error(st.span, "loop invariant must be 'bool'")
+          }
+        }
+        ii = ii + 1
+      }
+      ck.in_contract = prev_c
+
+      ck.loop_depth = ck.loop_depth + 1
+      let sl = ck.locals.len()
+      check_block(ck, ast, modules, table, interner, body, diags)
+      ck.locals.truncate(sl)
+      if ck.loop_depth > 0 {
+        ck.loop_depth = ck.loop_depth - 1
+      }
+    }
+    Break => {
+      if ck.loop_depth == 0 {
+        diags.error(st.span, "'break' outside of a loop")
+      }
+    }
+    Continue => {
+      if ck.loop_depth == 0 {
+        diags.error(st.span, "'continue' outside of a loop")
+      }
+    }
+    Match { subject, arms } => {
+      let sv = check_expr(ck, ast, modules, table, interner, subject, CK_INVALID, diags)
+      if sv.ty == T_ERROR {
+        return
+      }
+      let st_ty = ck.ty_at(sv.ty)
+      if st_ty.kind != CkTyKind.Nominal || (st_ty.sym_idx as usize) >= table.sym_count() {
+        diags.error(st.span, "match subject must be a struct or enum")
+        return
+      }
+      let sym = table.sym_at(st_ty.sym_idx as usize)
+      if sym.kind == SymKind.Struct {
+        check_match_struct(ck, ast, modules, table, interner, sv.ty, sym, arms, st.span, diags)
+      } else if sym.kind == SymKind.Enum {
+        check_match_enum(ck, ast, modules, table, interner, sv.ty, sym, arms, st.span, diags)
+      } else {
+        diags.error(st.span, "match subject must be a struct or enum")
+      }
+    }
+    With { handlers, borrows, body } => {
+      check_with_stmt(ck, ast, modules, table, interner, handlers, borrows, body, diags)
+    }
+    Return { value } => {
+      if ck.cur_ret_ty == T_VOID {
+        if value.is_valid() {
+          diags.error(st.span, "function without a return type cannot return a value")
+        }
+      } else {
+        if !value.is_valid() {
+          diags.error(st.span, "missing return value in function with return type")
+        } else {
+          let rv = check_expr(ck, ast, modules, table, interner, value, ck.cur_ret_ty, diags)
+          if ck.cur_ret_ty != T_ERROR && rv.ty != T_ERROR {
+            if !types_equal(ck, rv.ty, ck.cur_ret_ty, 0) {
+              diags.error(st.span, "return value type does not match function return type")
+            } else {
+              check_literal_val_fits(ck, rv, ck.cur_ret_ty, st.span, diags)
+            }
+          }
+        }
+      }
+    }
+    Expr { expr } => {
+      check_expr(ck, ast, modules, table, interner, expr, CK_INVALID, diags)
+    }
+  }
+}
+
+fn check_block(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  stmts: Range,
+  diags: &!DiagBag
+) {
+  var i: u32 = 0
+  while i < stmts.len() {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      check_stmt(ck, ast, modules, table, interner, ast_stmt_id(ast, stmts, i), diags)
+    }
+    i = i + 1
+  }
+}
+
+fn block_contains_break(ast: &Ast, stmts: Range, depth: u32) -> bool {
+  if depth > 32 {
+    return true
+  }
+  var i: u32 = 0
+  while i < stmts.len() {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      let sid = ast_stmt_id(ast, stmts, i)
+      if sid.is_valid() && (sid.index() as usize) < ast.stmt_count() {
+        match ast.stmt(sid).kind {
+          Break => { return true }
+          If { then_stmts, else_stmts, .. } => {
+            if block_contains_break(ast, then_stmts, depth + 1) ||
+               block_contains_break(ast, else_stmts, depth + 1) {
+              return true
+            }
+          }
+          Match { arms, .. } => {
+            var ai: u32 = 0
+            while ai < arms.len() {
+              if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+                if block_contains_break(ast, ast_match_arm(ast, arms, ai).body, depth + 1) {
+                  return true
+                }
+              }
+              ai = ai + 1
+            }
+          }
+          With { body, .. } => {
+            if block_contains_break(ast, body, depth + 1) {
+              return true
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn stmt_always_returns(ast: &Ast, id: StmtId, depth: u32) -> bool {
+  if depth > 32 || !id.is_valid() || (id.index() as usize) >= ast.stmt_count() {
+    return false
+  }
+  match ast.stmt(id).kind {
+    Return { .. } => { return true }
+    If { then_stmts, else_stmts, .. } => {
+      if else_stmts.len() == 0 {
+        return false
+      }
+      return block_always_returns(ast, then_stmts, depth + 1) &&
+             block_always_returns(ast, else_stmts, depth + 1)
+    }
+    While { cond, body, .. } => {
+      if cond.is_valid() && (cond.index() as usize) < ast.expr_count() {
+        match ast.expr(cond).kind {
+          BoolLit { value } => {
+            if value && !block_contains_break(ast, body, 0) {
+              return true
+            }
+          }
+          _ => {}
+        }
+      }
+      return false
+    }
+    Match { arms, .. } => {
+      if arms.len() == 0 {
+        return false
+      }
+      var i: u32 = 0
+      while i < arms.len() {
+        if (arms.start() as usize) + (i as usize) < ast_match_arm_count(ast) {
+          if !block_always_returns(ast, ast_match_arm(ast, arms, i).body, depth + 1) {
+            return false
+          }
+        }
+        i = i + 1
+      }
+      return true
+    }
+    With { body, .. } => {
+      return block_always_returns(ast, body, depth + 1)
+    }
+    _ => { return false }
+  }
+  return false
+}
+
+fn block_always_returns(ast: &Ast, stmts: Range, depth: u32) -> bool {
+  var i: u32 = 0
+  while i < stmts.len() {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      if stmt_always_returns(ast, ast_stmt_id(ast, stmts, i), depth + 1) {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  return false
+}
+
+// ---- Function, Declaration, and Module Drivers ----
+
+fn type_ref_mentions_name(ast: &Ast, tid: TypeRefId, target: SymId, depth: u32) -> bool {
+  if depth > 24 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return false
+  }
+  match ast.type_ref(tid).kind {
+    Named { name, args } => {
+      if name == target {
+        return true
+      }
+      var i: u32 = 0
+      while i < args.len() {
+        if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+          if type_ref_mentions_name(ast, ast_type_id(ast, args, i), target, depth + 1) {
+            return true
+          }
+        }
+        i = i + 1
+      }
+      return false
+    }
+    _ => { return false }
+  }
+  return false
+}
+
+fn check_fn_decl(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  fn_idx: u32,
+  self_sym: SymId,
+  diags: &!DiagBag
+) {
+  if (fn_idx as usize) >= ast.fn_count() {
+    return
+  }
+  let f = ast.fn_decl(fn_idx)
+  let saved_tp = ck.tparams.len()
+  let saved_tpb = ck.tp_bounds.len()
+  let saved_locals = ck.locals.len()
+  let saved_ret = ck.cur_ret_ty
+  let saved_loop = ck.loop_depth
+
+  push_tparams_scope(ck, ast, modules, table, interner, f.type_params)
+
+  // Validate effects listed in `uses ...` resolve to visible effects (not interfaces/types).
+  var ef_i: u32 = 0
+  while ef_i < f.effects.len() {
+    if (f.effects.start() as usize) + (ef_i as usize) < ast_sym_id_count(ast) {
+      let ename = ast_sym_id(ast, f.effects, ef_i)
+      let esidx = lookup_visible_symbol(table, modules, ck.cur_mod, ename)
+      if esidx < 0 {
+        ck_err_sym(diags, interner, f.span, "unknown effect '", ename, "'")
+      } else if table.sym_at(esidx as usize).kind != SymKind.Effect {
+        ck_err_sym(diags, interner, f.span, "'", ename, "' is not an effect")
+      }
+    }
+    ef_i = ef_i + 1
+  }
+
+  // Every non-region type parameter on a free function must appear in a param or return type.
+  if ck.cur_self_ty == CK_INVALID && !f.has_self {
+    var tpi: u32 = 0
+    while tpi < f.type_params.len() {
+      if (f.type_params.start() as usize) + (tpi as usize) < ast_type_param_count(ast) {
+        let tp = ast_type_param(ast, f.type_params, tpi)
+        if !ast_tp_is_region(ast, interner, tp) {
+          var used = type_ref_mentions_name(ast, f.ret_type, tp.name, 0)
+          var pki: u32 = 0
+          while pki < f.params.len() && !used {
+            if (f.params.start() as usize) + (pki as usize) < ast.param_count() {
+              if type_ref_mentions_name(ast, ast_param(ast, f.params, pki).ty, tp.name, 0) {
+                used = true
+              }
+            }
+            pki = pki + 1
+          }
+          if !used {
+            ck_err_sym(diags, interner, tp.span, "type parameter '", tp.name, "' appears in neither a parameter type nor the return type")
+          }
+        }
+      }
+      tpi = tpi + 1
+    }
+  }
+
+  let ret_ty = resolve_type_ref_checked(ck, ast, modules, table, interner, f.ret_type, true, diags, 0)
+  ck.cur_ret_ty = ret_ty
+  ck.loop_depth = 0
+
+  if f.has_self && ck.cur_self_ty != CK_INVALID {
+    ck.locals.push(CkLocal {
+      name: self_sym,
+      ty: ck.cur_self_ty,
+      is_mut: f.self_mut,
+      is_borrow: true,
+      is_param: true,
+      is_self: true,
+    })
+  }
+
+  var pi: u32 = 0
+  while pi < f.params.len() {
+    if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+      let p = ast_param(ast, f.params, pi)
+      let pty = resolve_type_ref_checked(ck, ast, modules, table, interner, p.ty, true, diags, 0)
+      if pty == T_VOID {
+        ck_err_sym(diags, interner, p.span, "parameter '", p.name, "' cannot have void type")
+      }
+      ck.locals.push(CkLocal {
+        name: p.name,
+        ty: pty,
+        is_mut: p.is_borrow && p.is_mut,
+        is_borrow: p.is_borrow,
+        is_param: true,
+        is_self: false,
+      })
+    }
+    pi = pi + 1
+  }
+
+  // Check preconditions (`requires`).
+  ck.in_contract = true
+  ck.in_ensures = false
+  var ci: u32 = 0
+  while ci < f.preconditions.len() {
+    if (f.preconditions.start() as usize) + (ci as usize) < ast.expr_id_count() {
+      let pv = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, f.preconditions, ci), T_BOOL, diags)
+      if pv.ty != T_ERROR && pv.ty != T_BOOL {
+        diags.error(f.span, "'requires' precondition must be 'bool'")
+      }
+    }
+    ci = ci + 1
+  }
+
+  // Check postconditions (`ensures`), binding `ret_name` if present.
+  let saved_pre_ret = ck.locals.len()
+  if f.ret_name.is_valid() {
+    ck.locals.push(CkLocal { name: f.ret_name, ty: ret_ty, is_mut: false, is_borrow: false, is_param: false, is_self: false })
+  }
+  ck.in_ensures = true
+  ci = 0
+  while ci < f.postconditions.len() {
+    if (f.postconditions.start() as usize) + (ci as usize) < ast.expr_id_count() {
+      let pv = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, f.postconditions, ci), T_BOOL, diags)
+      if pv.ty != T_ERROR && pv.ty != T_BOOL {
+        diags.error(f.span, "'ensures' postcondition must be 'bool'")
+      }
+    }
+    ci = ci + 1
+  }
+  ck.locals.truncate(saved_pre_ret)
+  ck.in_ensures = false
+  ck.in_contract = false
+
+  if f.has_body {
+    check_block(ck, ast, modules, table, interner, f.body, diags)
+    if ret_ty != T_VOID && ret_ty != T_ERROR && !block_always_returns(ast, f.body, 0) {
+      ck_err_sym(diags, interner, f.span, "not all paths in '", f.name, "' return a value")
+    }
+  }
+
+  ck.loop_depth = saved_loop
+  ck.cur_ret_ty = saved_ret
+  ck.locals.truncate(saved_locals)
+  ck.tp_bounds.truncate(saved_tpb)
+  ck.tparams.truncate(saved_tp)
+}
+
+fn check_struct_or_enum_decl(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  sym_idx: u32,
+  self_sym: SymId,
+  diags: &!DiagBag
+) {
+  if (sym_idx as usize) >= table.sym_count() {
+    return
+  }
+  let sym = table.sym_at(sym_idx as usize)
+  if (sym.decl_idx as usize) >= ast.decl_count() {
+    return
+  }
+  let decl = ast.decl_at(sym.decl_idx as usize)
+
+  let saved_tp = ck.tparams.len()
+  let saved_tpb = ck.tp_bounds.len()
+  let saved_self = ck.cur_self_ty
+
+  var tparams = Range.empty()
+  var conf_list = Range.empty()
+  var mlist = Range.empty()
+  var is_struct = false
+  match decl.kind {
+    Struct { type_params, conformances, methods, .. } => {
+      tparams = type_params
+      conf_list = conformances
+      mlist = methods
+      is_struct = true
+    }
+    Enum { type_params, conformances, methods, .. } => {
+      tparams = type_params
+      conf_list = conformances
+      mlist = methods
+    }
+    _ => { return }
+  }
+
+  push_tparams_scope(ck, ast, modules, table, interner, tparams)
+
+  // Build `Self` nominal type parameterized by its own non-region type params.
+  var self_args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var ti = saved_tp
+  while ti < ck.tparams.len()
+  {
+    let tp = ck.tparams.get(ti)
+    if !tp.is_region {
+      self_args.push(make_tparam_ty(ck, tp.name, ti as u32))
+    }
+    ti = ti + 1
+  }
+  let self_ty = make_nominal_ty(ck, sym_idx, self_args)
+  Vec.free(self_args)
+  ck.cur_self_ty = self_ty
+
+  // Check field / variant types & recursive containment.
+  match decl.kind {
+    Struct { fields, invariants, intrinsic, .. } => {
+      if intrinsic.len() == 0 {
+        var fi: u32 = 0
+        while fi < fields.len() {
+          if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+            let fd = ast_field(ast, fields, fi)
+            let fty = resolve_type_ref_checked(ck, ast, modules, table, interner, fd.ty, true, diags, 0)
+            if fty == T_VOID {
+              ck_err_sym(diags, interner, fd.span, "field '", fd.name, "' cannot have void type")
+            }
+            var visited: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+            if check_type_contains_self(ast, modules, table, interner, sym_idx, sym.mod_idx, fd.ty, visited, 0) {
+              ck_err_sym(diags, interner, fd.span, "struct '", sym.name, "' contains itself by value")
+            }
+            Vec.free(visited)
+          }
+          fi = fi + 1
+        }
+        // Check struct invariants with `self` in scope.
+        let saved_l = ck.locals.len()
+        ck.locals.push(CkLocal { name: self_sym, ty: self_ty, is_mut: false, is_borrow: true, is_param: true, is_self: true })
+        ck.in_contract = true
+        var ii: u32 = 0
+        while ii < invariants.len() {
+          if (invariants.start() as usize) + (ii as usize) < ast.expr_id_count() {
+            let iv = check_expr(ck, ast, modules, table, interner, ast_expr_id(ast, invariants, ii), T_BOOL, diags)
+            if iv.ty != T_ERROR && iv.ty != T_BOOL {
+              diags.error(decl.span, "struct invariant must be 'bool'")
+            }
+          }
+          ii = ii + 1
+        }
+        ck.in_contract = false
+        ck.locals.truncate(saved_l)
+      }
+    }
+    Enum { variants, .. } => {
+      var vi: u32 = 0
+      while vi < variants.len() {
+        if (variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+          let vd = ast_variant(ast, variants, vi)
+          var fi: u32 = 0
+          while fi < vd.fields.len() {
+            if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+              let fd = ast_field(ast, vd.fields, fi)
+              let fty = resolve_type_ref_checked(ck, ast, modules, table, interner, fd.ty, true, diags, 0)
+              if fty == T_VOID {
+                ck_err_sym(diags, interner, fd.span, "variant field '", fd.name, "' cannot have void type")
+              }
+              var visited: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+              if check_type_contains_self(ast, modules, table, interner, sym_idx, sym.mod_idx, fd.ty, visited, 0) {
+                ck_err_sym(diags, interner, fd.span, "enum '", sym.name, "' contains itself by value")
+              }
+              Vec.free(visited)
+            }
+            fi = fi + 1
+          }
+        }
+        vi = vi + 1
+      }
+    }
+    _ => {}
+  }
+
+  // Check declared interface / effect conformances.
+  var ci: u32 = 0
+  while ci < conf_list.len() {
+    if (conf_list.start() as usize) + (ci as usize) < ast_sym_id_count(ast) {
+      let cname = ast_sym_id(ast, conf_list, ci)
+      if !is_universe_name(interner, cname) && !sym_equals(interner, cname, "Eq") {
+        let csidx = lookup_visible_symbol(table, modules, ck.cur_mod, cname)
+        if csidx >= 0 {
+          let csym = table.sym_at(csidx as usize)
+          if csym.kind == SymKind.Interface {
+            if !type_satisfies_contract(ck, ast, modules, table, interner, ck.cur_mod, self_ty, csidx as u32, false) {
+              ck_err_sym(diags, interner, decl.span, "type does not satisfy declared interface '", cname, "'")
+            }
+          } else if csym.kind == SymKind.Effect && is_struct {
+            if !type_satisfies_contract(ck, ast, modules, table, interner, ck.cur_mod, self_ty, csidx as u32, true) {
+              ck_err_sym(diags, interner, decl.span, "handler struct does not satisfy declared effect '", cname, "'")
+            }
+          }
+        }
+      }
+    }
+    ci = ci + 1
+  }
+
+  // Check method bodies.
+  var mi: u32 = 0
+  while mi < mlist.len() {
+    if (mlist.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+      check_fn_decl(ck, ast, modules, table, interner, ast_u32_id(ast, mlist, mi), self_sym, diags)
+    }
+    mi = mi + 1
+  }
+
+  ck.cur_self_ty = saved_self
+  ck.tp_bounds.truncate(saved_tpb)
+  ck.tparams.truncate(saved_tp)
+}
+
+fn check_module(
+  ck: &!Checker,
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  mod_idx: u32,
+  self_sym: SymId,
+  diags: &!DiagBag
+) {
+  if (mod_idx as usize) >= table.mod_range_count() {
+    return
+  }
+  ck.cur_mod = mod_idx
+  ck.cur_self_ty = CK_INVALID
+  let mr = table.mod_range_at(mod_idx as usize)
+
+  var i: u32 = 0
+  while i < mr.len
+    invariant i <= mr.len
+  {
+    let sidx = (mr.start as usize) + (i as usize)
+    if sidx < table.sym_count() {
+      let sym = table.sym_at(sidx)
+      match sym.kind {
+        Const => {
+          check_const_by_sym(ck, ast, modules, table, interner, sidx as u32, diags)
+        }
+        Struct => {
+          check_struct_or_enum_decl(ck, ast, modules, table, interner, sidx as u32, self_sym, diags)
+        }
+        Enum => {
+          check_struct_or_enum_decl(ck, ast, modules, table, interner, sidx as u32, self_sym, diags)
+        }
+        Fn => {
+          check_fn_decl(ck, ast, modules, table, interner, sym.fn_idx, self_sym, diags)
+        }
+        Effect => {
+          if (sym.decl_idx as usize) < ast.decl_count() {
+            match ast.decl_at(sym.decl_idx as usize).kind {
+              Effect { ops, .. } => {
+                var oi: u32 = 0
+                while oi < ops.len() {
+                  if (ops.start() as usize) + (oi as usize) < ast_u32_id_count(ast) {
+                    check_fn_decl(ck, ast, modules, table, interner, ast_u32_id(ast, ops, oi), self_sym, diags)
+                  }
+                  oi = oi + 1
+                }
+              }
+              _ => {}
+            }
+          }
+        }
+        Interface => {
+          if (sym.decl_idx as usize) < ast.decl_count() {
+            match ast.decl_at(sym.decl_idx as usize).kind {
+              Interface { methods, .. } => {
+                // Use T_ERROR as placeholder Self inside interface signatures.
+                ck.cur_self_ty = T_ERROR
+                var mi: u32 = 0
+                while mi < methods.len() {
+                  if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+                    check_fn_decl(ck, ast, modules, table, interner, ast_u32_id(ast, methods, mi), self_sym, diags)
+                  }
+                  mi = mi + 1
+                }
+                ck.cur_self_ty = CK_INVALID
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+/// Resolve symbols and type-check every loaded module in `ast`.
+///
+/// On failure, records the offending module index in `modules` and populates
+/// `diags` with diagnostics whose spans are byte offsets into that module.
+fn check_program(
+  ast: &Ast,
+  modules: &!ModuleTable,
+  interner: &!Interner,
+  diags: &!DiagBag
+) -> bool {
+  var table = SymbolTable.new()
+  if !resolve_program(ast, modules, interner, diags, table) {
+    SymbolTable.free(table)
+    return false
+  }
+
+  var ck = Checker.new()
+  init_checker_types(ck)
+
+  // Locate prelude `Slice` symbol if loaded.
+  var si: usize = 0
+  while si < table.sym_count()
+    invariant si <= table.sym_count()
+  {
+    let s = table.sym_at(si)
+    if s.kind == SymKind.Struct && sym_equals(interner, s.name, "Slice") {
+      ck.slice_sym_idx = si as u32
+      break
+    }
+    si = si + 1
+  }
+
+  let self_sym = interner.intern("self")
+  var mi: usize = 0
+  while mi < modules.len()
+    invariant mi <= modules.len()
+  {
+    check_module(ck, ast, modules, table, interner, mi as u32, self_sym, diags)
+    if diags.has_errors() {
+      modules.set_error_module(mi as u32)
+      Checker.free(ck)
+      SymbolTable.free(table)
+      return false
+    }
+    mi = mi + 1
+  }
+
+  Checker.free(ck)
+  SymbolTable.free(table)
+  return true
+}
