@@ -4,11 +4,15 @@ BINDIR ?= $(HOME)/bin
 
 install:
 	@$(MAKE) -s -C hc
-	@mkdir -p $(BINDIR) $(BINDIR)/../share/hermit/prelude $(BINDIR)/../share/hermit/std
+	@$(MAKE) -s -C hermit
+	@mkdir -p $(BINDIR) $(BINDIR)/../share/hermit/prelude $(BINDIR)/../share/hermit/std $(BINDIR)/../share/hermit/runtime
+	@echo "  INSTALL $(BINDIR)/hc"
 	@install -m 755 hc/hc $(BINDIR)/hc
+	@echo "  INSTALL $(BINDIR)/hermit"
+	@install -m 755 hermit/hermit $(BINDIR)/hermit
 	@install -m 644 prelude/*.hm $(BINDIR)/../share/hermit/prelude/
 	@install -m 644 std/*.hm $(BINDIR)/../share/hermit/std/
-	@echo "Installed hc to $(BINDIR)/hc"
+	@install -m 644 hermit/runtime/hermit_rt.c $(BINDIR)/../share/hermit/runtime/
 
 conformance:
 	@./testing/conformance/all.sh
@@ -19,6 +23,7 @@ fuzz:
 verify:
 	@$(MAKE) -s -C hc
 	@./tools/hermit-verify prelude/*.hm std/*.hm
+	@$(MAKE) -s -C hermit verify
 
 test-tools:
 	@python3 -B -m unittest discover -s tools -p 'test_*.py'
@@ -27,6 +32,10 @@ check:
 	@./testing/conformance/all.sh
 	@echo
 	@./testing/fuzz/run.sh
+	@echo
+	@$(MAKE) -s -C hermit test
+	@echo
+	@$(MAKE) -s -C hermit bootstrap
 	@echo
 	@$(MAKE) -s verify
 	@echo
