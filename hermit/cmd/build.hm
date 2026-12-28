@@ -77,6 +77,10 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
     push_arg(&!arg_bytes, &!ranges, "-Xclang")
     push_arg(&!arg_bytes, &!ranges, "-fmerge-functions")
   }
+  if slice_eq(opt_flag, "-Os") || slice_eq(opt_flag, "-Oz") {
+    push_arg(&!arg_bytes, &!ranges, "-mllvm")
+    push_arg(&!arg_bytes, &!ranges, "-enable-machine-outliner=always")
+  }
   if strip_syms {
     push_arg(&!arg_bytes, &!ranges, "-Wl,-s")
   }
