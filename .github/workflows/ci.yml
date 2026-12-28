@@ -42,7 +42,12 @@ jobs:
       - name: Run fuzz tests
         run: make fuzz
 
-      - name: Verify standard library contracts
+      - name: Run hermit compiler tests and 3-stage bootstrap
+        run: |
+          make -C hermit test
+          make -C hermit bootstrap
+
+      - name: Verify standard library and compiler contracts
         run: make verify
 
       - name: Verify make install
@@ -54,6 +59,10 @@ jobs:
             testing/conformance/allocator/pass_system.hm \
             -o "$install_prefix/test_alloc"
           "$install_prefix/test_alloc"
+          "$install_prefix/bin/hermit" build \
+            testing/conformance/hello/hello.hm \
+            -o "$install_prefix/test_hello"
+          "$install_prefix/test_hello"
 
       - name: Run tools unit tests
         run: make test-tools
