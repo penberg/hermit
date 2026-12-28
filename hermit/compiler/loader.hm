@@ -432,6 +432,11 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
 }
 
 /// Load prelude, `entry_path`, and all transitive imports into `ast`.
+///
+/// On failure, returns `false` after printing the reason: the diagnostics of
+/// the module that failed to parse, with that module's path and source, or
+/// the path of a module that could not be read. The caller must not print
+/// `diags` again, since its spans are offsets into that module's source.
 fn load_program<R: Region>(
   entry_path: Slice<u8, R>,
   ast: &!Ast,

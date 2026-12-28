@@ -173,12 +173,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   var exit_code: i32 = 0
 
   if !load_program(input_path, ast, interner, diags) {
-    var src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-    read_file(input_path, src)
-    with sr = &src {
-      print_diagnostics(input_path, sr.as_slice(), diags)
-    }
-    Vec.free(src)
+    // The loader has already reported why, against the module at fault.
     exit_code = 1
   } else if !emit_llvm_module(ast, interner, diags, ir) {
     print_diagnostics(input_path, "", diags)
