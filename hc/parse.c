@@ -64,6 +64,16 @@ static void parse_error(struct parser *parser, struct token *token, const char *
 	error("%s:%d:%d: error: %s", parser->stream->path, line, column, msg);
 }
 
+static void copy_str(char *dst, size_t size, const char *src)
+{
+	if (size == 0) {
+		return;
+	}
+	size_t len = strnlen(src, size - 1);
+	memcpy(dst, src, len);
+	dst[len] = '\0';
+}
+
 static bool is_space(int ch)
 {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
@@ -840,8 +850,7 @@ static struct type_ref parse_type(struct parser *parser, bool allow_args)
 			return out;
 		}
 		out.primitive = TYPE_STRUCT;
-		strncpy(out.struct_name, token.value, MAX_IDENT_LEN - 1);
-		out.struct_name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(out.struct_name, sizeof(out.struct_name), token.value);
 		return out;
 	}
 	parse_error(parser, &token, "expected type annotation");
@@ -1021,8 +1030,7 @@ static int parse_field_init_list(struct parser *parser, struct field_init *out, 
 			parse_error(parser, NULL, "expected field initializer expression");
 		}
 
-		strncpy(out[n].name, name.value, MAX_IDENT_LEN - 1);
-		out[n].name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(out[n].name, sizeof(out[n].name), name.value);
 		out[n].value = value;
 		n++;
 
@@ -1055,8 +1063,8 @@ static struct expression *parse_struct_literal(struct parser *parser,
 	expr->type = EXPR_STRUCT_LITERAL;
 	expr->line = name_tok->line;
 	expr->column = name_tok->column;
-	strncpy(expr->struct_literal_expression.type_name, name_tok->value, MAX_IDENT_LEN - 1);
-	expr->struct_literal_expression.type_name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(expr->struct_literal_expression.type_name,
+	         sizeof(expr->struct_literal_expression.type_name), name_tok->value);
 	expr->struct_literal_expression.nr_fields = parse_field_init_list(
 		parser, expr->struct_literal_expression.fields, MAX_FIELDS);
 	return expr;
@@ -1127,8 +1135,7 @@ static struct expression *parse_primary(struct parser *parser)
 		expr->type = EXPR_IDENT;
 		expr->line = token.line;
 		expr->column = token.column;
-		strncpy(expr->ident_expression.name, token.value, MAX_IDENT_LEN - 1);
-		expr->ident_expression.name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(expr->ident_expression.name, sizeof(expr->ident_expression.name), token.value);
 		return expr;
 	}
 
@@ -1137,8 +1144,7 @@ static struct expression *parse_primary(struct parser *parser)
 		expr->type = EXPR_STRING;
 		expr->line = token.line;
 		expr->column = token.column;
-		strncpy(expr->string_expression.value, token.value, MAX_STRING_LEN - 1);
-		expr->string_expression.value[MAX_STRING_LEN - 1] = '\0';
+		copy_str(expr->string_expression.value, sizeof(expr->string_expression.value), token.value);
 		return expr;
 	}
 
@@ -1259,12 +1265,12 @@ static struct expression *parse_postfix(struct parser *parser)
 					ctor->type = EXPR_ENUM_CONSTRUCTOR;
 					ctor->line = expr->line;
 					ctor->column = expr->column;
-					strncpy(ctor->enum_constructor_expression.enum_name,
-					        expr->ident_expression.name, MAX_IDENT_LEN - 1);
-					ctor->enum_constructor_expression.enum_name[MAX_IDENT_LEN - 1] = '\0';
-					strncpy(ctor->enum_constructor_expression.variant_name,
-					        name.value, MAX_IDENT_LEN - 1);
-					ctor->enum_constructor_expression.variant_name[MAX_IDENT_LEN - 1] = '\0';
+					copy_str(ctor->enum_constructor_expression.enum_name,
+					         sizeof(ctor->enum_constructor_expression.enum_name),
+					         expr->ident_expression.name);
+					copy_str(ctor->enum_constructor_expression.variant_name,
+					         sizeof(ctor->enum_constructor_expression.variant_name),
+					         name.value);
 					expression__delete(expr);
 					ctor->enum_constructor_expression.nr_fields = parse_field_init_list(
 						parser, ctor->enum_constructor_expression.fields, MAX_FIELDS);
@@ -1278,8 +1284,8 @@ static struct expression *parse_postfix(struct parser *parser)
 			access->line = expr->line;
 			access->column = expr->column;
 			access->field_access_expression.object = expr;
-			strncpy(access->field_access_expression.field_name, name.value, MAX_IDENT_LEN - 1);
-			access->field_access_expression.field_name[MAX_IDENT_LEN - 1] = '\0';
+			copy_str(access->field_access_expression.field_name,
+			         sizeof(access->field_access_expression.field_name), name.value);
 			expr = access;
 			continue;
 		}
@@ -1304,8 +1310,7 @@ static struct expression *parse_unary(struct parser *parser)
 		expr->type = EXPR_UNARY;
 		expr->line = token.line;
 		expr->column = token.column;
-		strncpy(expr->unary_expression.op, token.value, sizeof(expr->unary_expression.op) - 1);
-		expr->unary_expression.op[sizeof(expr->unary_expression.op) - 1] = '\0';
+		copy_str(expr->unary_expression.op, sizeof(expr->unary_expression.op), token.value);
 		if (parser->expr_nesting >= MAX_NESTING) {
 			parse_error(parser, &token, "expression is nested too deeply");
 		}
@@ -1379,8 +1384,7 @@ static struct expression *parse_multiplicative(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1409,8 +1413,7 @@ static struct expression *parse_additive(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1439,8 +1442,7 @@ static struct expression *parse_shift(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1469,8 +1471,7 @@ static struct expression *parse_bitwise_and(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1499,8 +1500,7 @@ static struct expression *parse_bitwise_xor(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1529,8 +1529,7 @@ static struct expression *parse_bitwise_or(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1576,8 +1575,7 @@ static struct expression *parse_comparison(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1606,8 +1604,7 @@ static struct expression *parse_logical_and(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1636,8 +1633,7 @@ static struct expression *parse_logical_or(struct parser *parser)
 		binary->type = EXPR_BINARY;
 		binary->line = left->line;
 		binary->column = left->column;
-		strncpy(binary->binary_expression.op, token.value, sizeof(binary->binary_expression.op) - 1);
-		binary->binary_expression.op[sizeof(binary->binary_expression.op) - 1] = '\0';
+		copy_str(binary->binary_expression.op, sizeof(binary->binary_expression.op), token.value);
 		binary->binary_expression.left = left;
 		binary->binary_expression.right = right;
 		left = binary;
@@ -1769,8 +1765,7 @@ static struct statement *parse_binding(struct parser *parser, int stmt_type, con
 	if (is_reserved_ident(name.value)) {
 		parse_error(parser, &name, invalid_msg);
 	}
-	strncpy(stmt->binding_statement.name, name.value, MAX_IDENT_LEN - 1);
-	stmt->binding_statement.name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(stmt->binding_statement.name, sizeof(stmt->binding_statement.name), name.value);
 
 	struct token colon;
 	stmt->binding_statement.has_type = false;
@@ -2000,8 +1995,7 @@ static struct statement *parse_match_statement(struct parser *parser)
 
 		struct match_arm *arm = &stmt->match_statement.arms[stmt->match_statement.nr_arms];
 		memset(arm, 0, sizeof(*arm));
-		strncpy(arm->variant_name, tok.value, MAX_IDENT_LEN - 1);
-		arm->variant_name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(arm->variant_name, sizeof(arm->variant_name), tok.value);
 
 		struct token after_name;
 		if (!parser_peek(parser, &after_name)) {
@@ -2054,8 +2048,7 @@ static struct statement *parse_match_statement(struct parser *parser)
 					}
 				}
 				struct field_binding *b = &arm->bindings[arm->nr_bindings];
-				strncpy(b->field_name, fname.value, MAX_IDENT_LEN - 1);
-				b->field_name[MAX_IDENT_LEN - 1] = '\0';
+				copy_str(b->field_name, sizeof(b->field_name), fname.value);
 
 				struct token maybe_as;
 				if (!parser_peek(parser, &maybe_as)) {
@@ -2070,11 +2063,9 @@ static struct statement *parse_match_statement(struct parser *parser)
 					if (is_reserved_ident(alias.value)) {
 						parse_error(parser, &alias, "invalid identifier after 'as'");
 					}
-					strncpy(b->binding_name, alias.value, MAX_IDENT_LEN - 1);
-					b->binding_name[MAX_IDENT_LEN - 1] = '\0';
+					copy_str(b->binding_name, sizeof(b->binding_name), alias.value);
 				} else {
-					strncpy(b->binding_name, fname.value, MAX_IDENT_LEN - 1);
-					b->binding_name[MAX_IDENT_LEN - 1] = '\0';
+					copy_str(b->binding_name, sizeof(b->binding_name), fname.value);
 				}
 				for (int i = 0; i < arm->nr_bindings; i++) {
 					if (strcmp(arm->bindings[i].binding_name, b->binding_name) == 0) {
@@ -2177,9 +2168,8 @@ static struct statement *parse_with_statement(struct parser *parser)
 			target->type = EXPR_IDENT;
 			target->line = root.line;
 			target->column = root.column;
-			strncpy(target->ident_expression.name, root.value,
-			        sizeof(target->ident_expression.name) - 1);
-			target->ident_expression.name[sizeof(target->ident_expression.name) - 1] = '\0';
+			copy_str(target->ident_expression.name,
+			         sizeof(target->ident_expression.name), root.value);
 
 			struct token dot_peek;
 			while (parser_peek(parser, &dot_peek) && token_is_op(&dot_peek, ".")) {
@@ -2194,9 +2184,8 @@ static struct statement *parse_with_statement(struct parser *parser)
 				fa->line = field.line;
 				fa->column = field.column;
 				fa->field_access_expression.object = target;
-				strncpy(fa->field_access_expression.field_name, field.value,
-				        sizeof(fa->field_access_expression.field_name) - 1);
-				fa->field_access_expression.field_name[sizeof(fa->field_access_expression.field_name) - 1] = '\0';
+				copy_str(fa->field_access_expression.field_name,
+				         sizeof(fa->field_access_expression.field_name), field.value);
 				target = fa;
 			}
 
@@ -2210,16 +2199,14 @@ static struct statement *parse_with_statement(struct parser *parser)
 				}
 			}
 			struct borrow_binding *bb = &w->borrows[w->nr_borrows++];
-			strncpy(bb->name, lhs.value, MAX_IDENT_LEN - 1);
-			bb->name[MAX_IDENT_LEN - 1] = '\0';
+			copy_str(bb->name, sizeof(bb->name), lhs.value);
 			bb->is_mut = is_mut;
 			bb->target = target;
 			bb->line = lhs.line;
 			bb->column = lhs.column;
 		} else {
 			char binding_name[MAX_IDENT_LEN] = "";
-			strncpy(binding_name, lhs.value, MAX_IDENT_LEN - 1);
-			binding_name[MAX_IDENT_LEN - 1] = '\0';
+			copy_str(binding_name, sizeof(binding_name), lhs.value);
 
 			bool first_effect = true;
 			while (1) {
@@ -2241,10 +2228,8 @@ static struct statement *parse_with_statement(struct parser *parser)
 					}
 				}
 				struct handler_binding *h = &w->handlers[w->nr_handlers++];
-				strncpy(h->effect, effect.value, MAX_IDENT_LEN - 1);
-				h->effect[MAX_IDENT_LEN - 1] = '\0';
-				strncpy(h->binding, binding_name, MAX_IDENT_LEN - 1);
-				h->binding[MAX_IDENT_LEN - 1] = '\0';
+				copy_str(h->effect, sizeof(h->effect), effect.value);
+				copy_str(h->binding, sizeof(h->binding), binding_name);
 				h->line = effect.line;
 				h->column = effect.column;
 
@@ -2422,8 +2407,7 @@ static void parse_effect_clause(struct parser *parser, struct function_decl *fun
 			parse_error(parser, &effect, "effect is named twice in effect clause");
 		}
 		struct effect_ref *ref = &func->effects[func->nr_effects++];
-		strncpy(ref->name, effect.value, MAX_IDENT_LEN - 1);
-		ref->name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(ref->name, sizeof(ref->name), effect.value);
 		ref->line = effect.line;
 		ref->column = effect.column;
 
@@ -2481,8 +2465,8 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 		if (func->nr_params >= MAX_ARGS) {
 			parse_error(parser, &param, "too many parameters");
 		}
-		strncpy(func->params[func->nr_params].name, param.value, MAX_IDENT_LEN - 1);
-		func->params[func->nr_params].name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(func->params[func->nr_params].name,
+		         sizeof(func->params[func->nr_params].name), param.value);
 		func->params[func->nr_params].line = param.line;
 		func->params[func->nr_params].column = param.column;
 
@@ -2518,9 +2502,8 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 				    is_reserved_ident(reg.value)) {
 					parse_error(parser, &reg, "expected region name after 'in'");
 				}
-				strncpy(func->params[func->nr_params].region, reg.value,
-				        sizeof(func->params[func->nr_params].region) - 1);
-				func->params[func->nr_params].region[sizeof(func->params[func->nr_params].region) - 1] = '\0';
+				copy_str(func->params[func->nr_params].region,
+				         sizeof(func->params[func->nr_params].region), reg.value);
 			}
 		}
 		func->nr_params++;
@@ -2573,8 +2556,7 @@ static void parse_optional_return_type(struct parser *parser, struct function_de
 			}
 		}
 		parser_next(parser, &second);
-		strncpy(func->return_name, first.value, MAX_IDENT_LEN - 1);
-		func->return_name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(func->return_name, sizeof(func->return_name), first.value);
 		func->return_name_line = first.line;
 		func->return_name_column = first.column;
 	} else {
@@ -2640,8 +2622,7 @@ static struct function_decl *parse_function(struct parser *parser, bool is_unsaf
 	if (is_reserved_ident(name.value)) {
 		parse_error(parser, &name, "invalid function name");
 	}
-	strncpy(func->name, name.value, MAX_IDENT_LEN - 1);
-	func->name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(func->name, sizeof(func->name), name.value);
 	func->line = name.line;
 	func->column = name.column;
 
@@ -2718,8 +2699,7 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	if (is_reserved_ident(name.value)) {
 		parse_error(parser, &name, "invalid method name");
 	}
-	strncpy(func->name, name.value, MAX_IDENT_LEN - 1);
-	func->name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(func->name, sizeof(func->name), name.value);
 	func->line = name.line;
 	func->column = name.column;
 
@@ -2775,8 +2755,7 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 			    is_reserved_ident(reg.value)) {
 				parse_error(parser, &reg, "expected region name after 'in'");
 			}
-			strncpy(func->self_region, reg.value, sizeof(func->self_region) - 1);
-			func->self_region[sizeof(func->self_region) - 1] = '\0';
+			copy_str(func->self_region, sizeof(func->self_region), reg.value);
 		}
 
 		struct token after;
@@ -2833,8 +2812,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 	    is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
 		parse_error(parser, &name, "expected effect name");
 	}
-	strncpy(e->name, name.value, MAX_IDENT_LEN - 1);
-	e->name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(e->name, sizeof(e->name), name.value);
 	e->line = name.line;
 	e->column = name.column;
 
@@ -2870,8 +2848,7 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		    is_reserved_ident(op_name.value)) {
 			parse_error(parser, &op_name, "expected operation name");
 		}
-		strncpy(op->name, op_name.value, MAX_IDENT_LEN - 1);
-		op->name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(op->name, sizeof(op->name), op_name.value);
 		op->line = op_name.line;
 		op->column = op_name.column;
 		if (effect_decl__lookup_operation(e, op->name)) {
@@ -2947,8 +2924,7 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 	    is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
 		parse_error(parser, &name, "expected interface name");
 	}
-	strncpy(iface->name, name.value, MAX_IDENT_LEN - 1);
-	iface->name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(iface->name, sizeof(iface->name), name.value);
 	iface->line = name.line;
 	iface->column = name.column;
 
@@ -2986,8 +2962,7 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		    is_reserved_ident(m_name.value)) {
 			parse_error(parser, &m_name, "expected method name");
 		}
-		strncpy(m->name, m_name.value, MAX_IDENT_LEN - 1);
-		m->name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(m->name, sizeof(m->name), m_name.value);
 		m->line = m_name.line;
 		m->column = m_name.column;
 		if (interface_decl__lookup_method(iface, m->name)) {
@@ -3195,8 +3170,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	if (is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
 		parse_error(parser, &name, "invalid struct name");
 	}
-	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
-	t->name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(t->name, sizeof(t->name), name.value);
 	t->line = name.line;
 	t->column = name.column;
 
@@ -3299,8 +3273,7 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 		}
 
 		struct field_decl *field = &body->fields[body->nr_fields];
-		strncpy(field->name, tok.value, MAX_IDENT_LEN - 1);
-		field->name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(field->name, sizeof(field->name), tok.value);
 		for (int i = 0; i < body->nr_fields; i++) {
 			if (strcmp(body->fields[i].name, field->name) == 0) {
 				parse_error(parser, &tok, "duplicate field name in struct");
@@ -3348,8 +3321,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	if (is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
 		parse_error(parser, &name, "invalid enum name");
 	}
-	strncpy(t->name, name.value, MAX_IDENT_LEN - 1);
-	t->name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(t->name, sizeof(t->name), name.value);
 	t->line = name.line;
 	t->column = name.column;
 
@@ -3428,8 +3400,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 
 		struct variant_decl *v = &t->variants[t->nr_variants];
 		memset(v, 0, sizeof(*v));
-		strncpy(v->name, tok.value, MAX_IDENT_LEN - 1);
-		v->name[MAX_IDENT_LEN - 1] = '\0';
+		copy_str(v->name, sizeof(v->name), tok.value);
 
 		struct token after_name;
 		if (!parser_peek(parser, &after_name)) {
@@ -3469,8 +3440,7 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 					}
 
 					struct field_decl *fd = &v->fields[v->nr_fields];
-					strncpy(fd->name, fname.value, MAX_IDENT_LEN - 1);
-					fd->name[MAX_IDENT_LEN - 1] = '\0';
+					copy_str(fd->name, sizeof(fd->name), fname.value);
 					fd->line = fname.line;
 					fd->column = fname.column;
 					fd->type = parse_type_annotation(parser);
@@ -3538,8 +3508,7 @@ static struct const_decl *parse_const_decl(struct parser *parser)
 	    is_reserved_ident(name.value)) {
 		parse_error(parser, &name, "expected constant name");
 	}
-	strncpy(cd->name, name.value, MAX_IDENT_LEN - 1);
-	cd->name[MAX_IDENT_LEN - 1] = '\0';
+	copy_str(cd->name, sizeof(cd->name), name.value);
 	cd->line = name.line;
 	cd->column = name.column;
 
@@ -3603,8 +3572,7 @@ static void parse_export_decl(struct parser *parser, struct module *mod, struct 
 			    is_reserved_ident(m.value)) {
 				parse_error(parser, &m, "expected method name after '.'");
 			}
-			strncpy(member, m.value, sizeof(member) - 1);
-			member[sizeof(member) - 1] = '\0';
+			copy_str(member, sizeof(member), m.value);
 		}
 
 		module__add_export(mod, tok.value, member, tok.line, tok.column);
