@@ -1229,11 +1229,13 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 	switch (expr->type) {
 	case EXPR_IDENT: {
 		const char *name = expr->ident_expression.name;
-		if (strcmp(name, "print") == 0) {
+		if (strcmp(name, "print") == 0 && !ctx__lookup(ctx, name) &&
+		    !module__lookup_function(ctx->mod, name)) {
 			fprintf(out, "hermit_print");
 			break;
 		}
-		if (strcmp(name, "assert") == 0) {
+		if (strcmp(name, "assert") == 0 && !ctx__lookup(ctx, name) &&
+		    !module__lookup_function(ctx->mod, name)) {
 			fprintf(out, "hermit_assert");
 			break;
 		}
@@ -2011,7 +2013,9 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		for (int i = 0; i < indent + 1; i++) {
 			fprintf(out, "\t");
 		}
-		fprintf(out, has_wildcard ? ";\n" : "default: abort();\n");
+		fprintf(out, has_wildcard ? ";\n" :
+		        (ctx->mod->freestanding ? "default: hermit_panic(\"unreachable\");\n"
+		                                : "default: abort();\n"));
 		for (int i = 0; i < indent + 1; i++) {
 			fprintf(out, "\t");
 		}
@@ -2116,7 +2120,8 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 	} else if (strcmp(intr, "rawptr_from_addr") == 0) {
 		fprintf(out, "\treturn (void *)addr;\n");
 	} else if (strcmp(intr, "rawptr_copy") == 0) {
-		fprintf(out, "\tif (len > 0) {\n\t\tmemmove(dst, src, (size_t)len);\n\t}\n");
+		fprintf(out, "\tif (len > 0) {\n\t\t%s(dst, src, (size_t)len);\n\t}\n",
+		        mod->freestanding ? "hermit_memmove" : "memmove");
 	} else if (strcmp(intr, "rawptr_as_const") == 0) {
 		fprintf(out, "\treturn *self;\n");
 	} else if (strcmp(intr, "rawptr_is_null") == 0) {
@@ -2172,13 +2177,13 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 	} else if (strcmp(intr, "ptr_read") == 0 || strcmp(intr, "constptr_read") == 0) {
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\t%s value;\n", elem);
-		fprintf(out, "\tmemcpy(&value, (const uint8_t *)(*self) + index * sizeof(%s), sizeof(%s));\n",
-		        elem, elem);
+		fprintf(out, "\t%s(&value, (const uint8_t *)(*self) + index * sizeof(%s), sizeof(%s));\n",
+		        mod->freestanding ? "hermit_memcpy" : "memcpy", elem, elem);
 		fprintf(out, "\treturn value;\n");
 	} else if (strcmp(intr, "ptr_write") == 0) {
 		const char *elem = ptr_elem_c_name(func, mod);
-		fprintf(out, "\tmemcpy((uint8_t *)(*self) + index * sizeof(%s), &value, sizeof(%s));\n",
-		        elem, elem);
+		fprintf(out, "\t%s((uint8_t *)(*self) + index * sizeof(%s), &value, sizeof(%s));\n",
+		        mod->freestanding ? "hermit_memcpy" : "memcpy", elem, elem);
 	} else if (strcmp(intr, "constptr_null") == 0) {
 		fprintf(out, "\treturn NULL;\n");
 	} else if (strcmp(intr, "constptr_from_raw") == 0) {
@@ -2233,7 +2238,9 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 					}
 					fprintf(out, "\t\treturn 1;\n");
 				}
-				fprintf(out, "\tdefault:\n\t\tabort();\n");
+				fprintf(out, mod->freestanding
+				             ? "\tdefault:\n\t\thermit_panic(\"unreachable\");\n"
+				             : "\tdefault:\n\t\tabort();\n");
 				fprintf(out, "\t}\n");
 			} else {
 				fprintf(out, "\treturn 1;\n");
@@ -2652,25 +2659,31 @@ static bool module_has_intrinsic_prefix(struct module *mod, const char *prefix)
 void emit_module(struct module *mod, FILE *out)
 {
 	current_emit_mod = mod;
-	bool needs_host_fs = module_has_intrinsic_prefix(mod, "host_fs_");
-	bool needs_host_process = module_has_intrinsic_prefix(mod, "host_process_");
-	fprintf(out, "#include <stdio.h>\n");
-	fprintf(out, "#include <stdlib.h>\n");
-	fprintf(out, "#include <stdbool.h>\n");
-	fprintf(out, "#include <stdint.h>\n");
-	fprintf(out, "#include <stddef.h>\n");
-	fprintf(out, "#include <string.h>\n");
-	if (needs_host_fs || needs_host_process) {
-		fprintf(out, "#include <errno.h>\n");
-		fprintf(out, "#include <unistd.h>\n");
-	}
-	if (needs_host_fs) {
-		fprintf(out, "#include <fcntl.h>\n");
-	}
-	if (needs_host_process) {
-		fprintf(out, "#include <signal.h>\n");
-		fprintf(out, "#include <sys/types.h>\n");
-		fprintf(out, "#include <sys/wait.h>\n");
+	bool needs_host_fs = !mod->freestanding && module_has_intrinsic_prefix(mod, "host_fs_");
+	bool needs_host_process = !mod->freestanding && module_has_intrinsic_prefix(mod, "host_process_");
+	if (mod->freestanding) {
+		fprintf(out, "#include <stdbool.h>\n");
+		fprintf(out, "#include <stdint.h>\n");
+		fprintf(out, "#include <stddef.h>\n");
+	} else {
+		fprintf(out, "#include <stdio.h>\n");
+		fprintf(out, "#include <stdlib.h>\n");
+		fprintf(out, "#include <stdbool.h>\n");
+		fprintf(out, "#include <stdint.h>\n");
+		fprintf(out, "#include <stddef.h>\n");
+		fprintf(out, "#include <string.h>\n");
+		if (needs_host_fs || needs_host_process) {
+			fprintf(out, "#include <errno.h>\n");
+			fprintf(out, "#include <unistd.h>\n");
+		}
+		if (needs_host_fs) {
+			fprintf(out, "#include <fcntl.h>\n");
+		}
+		if (needs_host_process) {
+			fprintf(out, "#include <signal.h>\n");
+			fprintf(out, "#include <sys/types.h>\n");
+			fprintf(out, "#include <sys/wait.h>\n");
+		}
 	}
 	for (int i = 0; i < mod->nr_c_headers; i++) {
 		const struct c_header_import *h = &mod->c_headers[i];
@@ -2683,55 +2696,101 @@ void emit_module(struct module *mod, FILE *out)
 		}
 	}
 	fprintf(out, "\ntypedef const char *hm__c_str;\n\n");
-	if (needs_host_process) {
-		fprintf(out, "static int hermit_argc;\n");
-		fprintf(out, "static char **hermit_argv;\n\n");
-	}
-	fprintf(out, "static void hermit_assert(int cond)\n");
-	fprintf(out, "{\n");
-	fprintf(out, "\tif (!cond) {\n");
-	fprintf(out, "\t\tfputs(\"assertion failed\\n\", stderr);\n");
-	fprintf(out, "\t\texit(1);\n");
-	fprintf(out, "\t}\n");
-	fprintf(out, "}\n\n");
-	if (needs_host_fs) {
-		fprintf(out, "static int64_t hermit_errno_to_io(int err)\n");
+	if (mod->freestanding) {
+		fprintf(out, "_Noreturn void hermit_panic(const char *msg);\n");
+		fprintf(out, "__attribute__((weak)) _Noreturn void hermit_panic(const char *msg)\n");
 		fprintf(out, "{\n");
-		fprintf(out, "\tswitch (err) {\n");
-		fprintf(out, "\tcase ENOENT:\n\t\treturn -1;\n");
-		fprintf(out, "\tcase EACCES:\n\tcase EPERM:\n\t\treturn -2;\n");
-		fprintf(out, "\tcase EINVAL:\n\tcase EBADF:\n\tcase EISDIR:\n\tcase ENOTDIR:\n\tcase ENAMETOOLONG:\n\t\treturn -3;\n");
-		fprintf(out, "\tdefault:\n\t\treturn -4;\n");
+		fprintf(out, "\t(void)msg;\n");
+		fprintf(out, "\t__builtin_trap();\n");
+		fprintf(out, "\tfor (;;) {\n");
 		fprintf(out, "\t}\n");
 		fprintf(out, "}\n\n");
-	}
-	if (needs_host_fs || needs_host_process) {
-		fprintf(out, "static char *hermit_cstr(const void *ptr, size_t len)\n");
+		fprintf(out, "static inline void hermit_memcpy(void *dst, const void *src, size_t len)\n");
 		fprintf(out, "{\n");
-		fprintf(out, "\tif (len > 0 && (!ptr || memchr(ptr, '\\0', len) != NULL)) {\n");
-		fprintf(out, "\t\treturn NULL;\n");
+		fprintf(out, "\tuint8_t *d = (uint8_t *)dst;\n");
+		fprintf(out, "\tconst uint8_t *s = (const uint8_t *)src;\n");
+		fprintf(out, "\tfor (size_t i = 0; i < len; i++) {\n");
+		fprintf(out, "\t\td[i] = s[i];\n");
 		fprintf(out, "\t}\n");
-		fprintf(out, "\tchar *buf = malloc(len + 1);\n");
-		fprintf(out, "\tif (!buf) {\n");
-		fprintf(out, "\t\treturn NULL;\n");
-		fprintf(out, "\t}\n");
-		fprintf(out, "\tif (len > 0) {\n");
-		fprintf(out, "\t\tmemcpy(buf, ptr, len);\n");
-		fprintf(out, "\t}\n");
-		fprintf(out, "\tbuf[len] = '\\0';\n");
-		fprintf(out, "\treturn buf;\n");
 		fprintf(out, "}\n\n");
+		fprintf(out, "static inline void hermit_memmove(void *dst, const void *src, size_t len)\n");
+		fprintf(out, "{\n");
+		fprintf(out, "\tuint8_t *d = (uint8_t *)dst;\n");
+		fprintf(out, "\tconst uint8_t *s = (const uint8_t *)src;\n");
+		fprintf(out, "\tif ((uintptr_t)d < (uintptr_t)s) {\n");
+		fprintf(out, "\t\tfor (size_t i = 0; i < len; i++) {\n");
+		fprintf(out, "\t\t\td[i] = s[i];\n");
+		fprintf(out, "\t\t}\n");
+		fprintf(out, "\t} else if ((uintptr_t)d > (uintptr_t)s) {\n");
+		fprintf(out, "\t\tfor (size_t i = len; i > 0; i--) {\n");
+		fprintf(out, "\t\t\td[i - 1] = s[i - 1];\n");
+		fprintf(out, "\t\t}\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "}\n\n");
+		fprintf(out, "static inline void hermit_assert(int cond)\n");
+		fprintf(out, "{\n");
+		fprintf(out, "\tif (!cond) {\n");
+		fprintf(out, "\t\thermit_panic(\"assertion failed\");\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "}\n\n");
+	} else {
+		if (needs_host_process) {
+			fprintf(out, "static int hermit_argc;\n");
+			fprintf(out, "static char **hermit_argv;\n\n");
+		}
+		fprintf(out, "static void hermit_assert(int cond)\n");
+		fprintf(out, "{\n");
+		fprintf(out, "\tif (!cond) {\n");
+		fprintf(out, "\t\tfputs(\"assertion failed\\n\", stderr);\n");
+		fprintf(out, "\t\texit(1);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "}\n\n");
+		if (needs_host_fs) {
+			fprintf(out, "static int64_t hermit_errno_to_io(int err)\n");
+			fprintf(out, "{\n");
+			fprintf(out, "\tswitch (err) {\n");
+			fprintf(out, "\tcase ENOENT:\n\t\treturn -1;\n");
+			fprintf(out, "\tcase EACCES:\n\tcase EPERM:\n\t\treturn -2;\n");
+			fprintf(out, "\tcase EINVAL:\n\tcase EBADF:\n\tcase EISDIR:\n\tcase ENOTDIR:\n\tcase ENAMETOOLONG:\n\t\treturn -3;\n");
+			fprintf(out, "\tdefault:\n\t\treturn -4;\n");
+			fprintf(out, "\t}\n");
+			fprintf(out, "}\n\n");
+		}
+		if (needs_host_fs || needs_host_process) {
+			fprintf(out, "static char *hermit_cstr(const void *ptr, size_t len)\n");
+			fprintf(out, "{\n");
+			fprintf(out, "\tif (len > 0 && (!ptr || memchr(ptr, '\\0', len) != NULL)) {\n");
+			fprintf(out, "\t\treturn NULL;\n");
+			fprintf(out, "\t}\n");
+			fprintf(out, "\tchar *buf = malloc(len + 1);\n");
+			fprintf(out, "\tif (!buf) {\n");
+			fprintf(out, "\t\treturn NULL;\n");
+			fprintf(out, "\t}\n");
+			fprintf(out, "\tif (len > 0) {\n");
+			fprintf(out, "\t\tmemcpy(buf, ptr, len);\n");
+			fprintf(out, "\t}\n");
+			fprintf(out, "\tbuf[len] = '\\0';\n");
+			fprintf(out, "\treturn buf;\n");
+			fprintf(out, "}\n\n");
+		}
 	}
 	/*
 	 * Division and remainder. A zero divisor ends the program instead of
 	 * being undefined, and MIN / -1, which overflows and traps in C,
 	 * wraps to MIN with remainder 0.
 	 */
-	fprintf(out, "static _Noreturn void hermit_div_zero(void)\n");
-	fprintf(out, "{\n");
-	fprintf(out, "\tfputs(\"division by zero\\n\", stderr);\n");
-	fprintf(out, "\texit(1);\n");
-	fprintf(out, "}\n\n");
+	if (mod->freestanding) {
+		fprintf(out, "static inline _Noreturn void hermit_div_zero(void)\n");
+		fprintf(out, "{\n");
+		fprintf(out, "\thermit_panic(\"division by zero\");\n");
+		fprintf(out, "}\n\n");
+	} else {
+		fprintf(out, "static _Noreturn void hermit_div_zero(void)\n");
+		fprintf(out, "{\n");
+		fprintf(out, "\tfputs(\"division by zero\\n\", stderr);\n");
+		fprintf(out, "\texit(1);\n");
+		fprintf(out, "}\n\n");
+	}
 	fprintf(out, "#define HERMIT_DIV(T, a, b) ({ T __hc_a = (a); T __hc_b = (b); \\\n");
 	fprintf(out, "\tif (__hc_b == 0) hermit_div_zero(); \\\n");
 	fprintf(out, "\t((T)-1 < 0 && __hc_b == (T)-1) ? (T)(0 - (uint64_t)__hc_a) : (T)(__hc_a / __hc_b); })\n");
@@ -2807,7 +2866,7 @@ void emit_module(struct module *mod, FILE *out)
 		}
 	}
 
-	if (mod->slice_u8_type[0]) {
+	if (!mod->freestanding && mod->slice_u8_type[0]) {
 		fprintf(out, "static void hermit_print(hm__%s s)\n", mod->slice_u8_type);
 		fprintf(out, "{\n");
 		fprintf(out, "\tif (s.len__f > 0) {\n");
@@ -2874,7 +2933,8 @@ void emit_module(struct module *mod, FILE *out)
 		fprintf(out, "\t_Static_assert(sizeof(%s) == sizeof(%s), \"bitcast requires types of equal size\");\n",
 		        from, to);
 		fprintf(out, "\t%s dst;\n", to);
-		fprintf(out, "\tmemcpy(&dst, &src, sizeof(dst));\n");
+		fprintf(out, "\t%s(&dst, &src, sizeof(dst));\n",
+		        mod->freestanding ? "hermit_memcpy" : "memcpy");
 		fprintf(out, "\treturn dst;\n");
 		fprintf(out, "}\n\n");
 	}

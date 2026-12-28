@@ -1,0 +1,10 @@
+// RUN: %hc --freestanding %s %S/nostdlib_entry.c -Wl,-e,kstart -o %t
+// RUN: nm %t | grep -q ' T kstart$'
+// RUN: nm %t | grep -q ' T hm__kmain$'
+// RUN: ! nm -u %t | grep -q .
+// RUN: echo "nostdlib link ok"
+// CHECK: nostdlib link ok
+
+fn kmain(seed: u64) -> u64 {
+  return seed + 1
+}

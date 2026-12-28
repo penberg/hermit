@@ -29,6 +29,7 @@ _Noreturn void error(const char *fmt, ...)
 
 enum compile_mode {
 	MODE_BUILD,
+	MODE_COMPILE_OBJ,
 	MODE_EMIT_C,
 	MODE_DUMP_IR,
 	MODE_CHECK,
@@ -478,6 +479,13 @@ static void move_module_decls(struct module *dst, struct module *src)
 	src->nr_consts = 0;
 }
 
+static bool is_hosted_std_module(const char *import_name)
+{
+	return strcmp(import_name, "std.alloc") == 0 ||
+	       strcmp(import_name, "std.fs") == 0 ||
+	       strcmp(import_name, "std.process") == 0;
+}
+
 static void load_module_recursive(const char *path,
                                   bool is_prelude,
                                   bool is_unsafe_prelude,
@@ -522,6 +530,10 @@ static void load_module_recursive(const char *path,
 	}
 
 	for (int i = 0; i < mod->nr_imports; i++) {
+		if (amalgamated->freestanding && is_hosted_std_module(mod->imports[i].name)) {
+			error("%s: cannot import hosted module '%s' in --freestanding mode",
+			      mod->path, mod->imports[i].name);
+		}
 		char import_path[PATH_MAX];
 		if (!resolve_import_path(mod->imports[i].name, import_path, sizeof(import_path))) {
 			error("%s: failed to resolve import '%s'", mod->path, mod->imports[i].name);
@@ -553,7 +565,8 @@ static bool has_suffix(const char *s, const char *suffix)
 
 static bool is_c_or_object_input(const char *path)
 {
-	return has_suffix(path, ".c") || has_suffix(path, ".o") ||
+	return has_suffix(path, ".c") || has_suffix(path, ".s") ||
+	       has_suffix(path, ".S") || has_suffix(path, ".o") ||
 	       has_suffix(path, ".a") || has_suffix(path, ".so") ||
 	       has_suffix(path, ".dylib");
 }
@@ -634,7 +647,8 @@ static void run_pkg_config(const char *flag, const char *pkg, struct string_list
 static int build_with_cc(struct module *mod, const char *cc, const char *output_path,
                          const struct string_list *cflags,
                          const struct string_list *extra_inputs,
-                         const struct string_list *ldflags)
+                         const struct string_list *ldflags,
+                         bool compile_only)
 {
 	int pipe_fds[2];
 	if (pipe(pipe_fds) < 0) {
@@ -654,7 +668,7 @@ static int build_with_cc(struct module *mod, const char *cc, const char *output_
 		}
 		close(pipe_fds[0]);
 
-		int max_args = 10 + cflags->nr_items + extra_inputs->nr_items + ldflags->nr_items;
+		int max_args = 14 + cflags->nr_items + extra_inputs->nr_items + ldflags->nr_items;
 		char **cc_argv = malloc(sizeof(char *) * max_args);
 		if (!cc_argv) {
 			_exit(127);
@@ -664,10 +678,16 @@ static int build_with_cc(struct module *mod, const char *cc, const char *output_
 		for (int i = 0; i < cflags->nr_items; i++) {
 			cc_argv[n++] = cflags->items[i];
 		}
+		if (mod->freestanding) {
+			cc_argv[n++] = "-fno-stack-protector";
+		}
+		if (compile_only) {
+			cc_argv[n++] = "-c";
+		}
 		cc_argv[n++] = "-x";
 		cc_argv[n++] = "c";
 		cc_argv[n++] = "-";
-		if (extra_inputs->nr_items > 0) {
+		if (!compile_only && extra_inputs->nr_items > 0) {
 			cc_argv[n++] = "-x";
 			cc_argv[n++] = "none";
 			for (int i = 0; i < extra_inputs->nr_items; i++) {
@@ -676,8 +696,13 @@ static int build_with_cc(struct module *mod, const char *cc, const char *output_
 		}
 		cc_argv[n++] = "-o";
 		cc_argv[n++] = (char *)output_path;
-		for (int i = 0; i < ldflags->nr_items; i++) {
-			cc_argv[n++] = ldflags->items[i];
+		if (!compile_only) {
+			if (mod->freestanding) {
+				cc_argv[n++] = "-nostdlib";
+			}
+			for (int i = 0; i < ldflags->nr_items; i++) {
+				cc_argv[n++] = ldflags->items[i];
+			}
 		}
 		cc_argv[n] = NULL;
 
@@ -717,12 +742,21 @@ int main(int argc, char *argv[])
 	const char *output_path = NULL;
 	const char *inspect_header = NULL;
 	const char *inspect_filter = NULL;
+	bool freestanding = false;
 	bool sanitizer_requested = false;
 	struct string_list cflags = {0};
 	struct string_list ldflags = {0};
 	struct string_list extra_inputs = {0};
 
 	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--freestanding") == 0) {
+			freestanding = true;
+			continue;
+		}
+		if (strcmp(argv[i], "-c") == 0) {
+			mode = MODE_COMPILE_OBJ;
+			continue;
+		}
 		if (strcmp(argv[i], "-E") == 0 || strcmp(argv[i], "--emit-c") == 0) {
 			mode = MODE_EMIT_C;
 			continue;
@@ -805,6 +839,25 @@ int main(int argc, char *argv[])
 			string_list_push(&ldflags, argv[i]);
 			continue;
 		}
+		if (strcmp(argv[i], "-T") == 0) {
+			if (i + 1 >= argc) {
+				error("missing linker script after -T");
+			}
+			string_list_push(&ldflags, "-T");
+			string_list_push(&ldflags, argv[++i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-T", 2) == 0 && argv[i][2] != '\0') {
+			string_list_push(&ldflags, argv[i]);
+			continue;
+		}
+		if (strncmp(argv[i], "-Wl,", 4) == 0) {
+			if (argv[i][4] == '\0') {
+				error("missing linker argument after -Wl,");
+			}
+			string_list_push(&ldflags, argv[i]);
+			continue;
+		}
 		if (strncmp(argv[i], "-fsanitize=", 11) == 0) {
 			if (argv[i][11] == '\0') {
 				error("missing sanitizer name after -fsanitize=");
@@ -835,6 +888,9 @@ int main(int argc, char *argv[])
 		input_file = argv[i];
 	}
 
+	if (freestanding) {
+		string_list_push(&cflags, "-ffreestanding");
+	}
 	if (sanitizer_requested) {
 		string_list_push(&cflags, "-g");
 	}
@@ -857,11 +913,26 @@ int main(int argc, char *argv[])
 	if (!input_file) {
 		error("no input file");
 	}
+	if (mode == MODE_COMPILE_OBJ && extra_inputs.nr_items > 0) {
+		error("cannot combine -c with extra input files");
+	}
+	char default_obj_path[PATH_MAX];
 	if (mode == MODE_BUILD && !output_path) {
 		output_path = "a.out";
+	} else if (mode == MODE_COMPILE_OBJ && !output_path) {
+		char input_copy[PATH_MAX];
+		snprintf(input_copy, sizeof(input_copy), "%s", input_file);
+		char *base = basename(input_copy);
+		size_t blen = strlen(base);
+		if (blen > 3 && strcmp(base + blen - 3, ".hm") == 0) {
+			base[blen - 3] = '\0';
+		}
+		snprintf(default_obj_path, sizeof(default_obj_path), "%s.o", base);
+		output_path = default_obj_path;
 	}
 
 	struct module *mod = module__new();
+	mod->freestanding = freestanding;
 	struct string_list loaded = {0};
 	struct string_list loading = {0};
 
@@ -931,9 +1002,10 @@ int main(int argc, char *argv[])
 
 	if (mode == MODE_CHECK) {
 		/* Parse and type check only. */
-	} else if (mode == MODE_BUILD) {
+	} else if (mode == MODE_BUILD || mode == MODE_COMPILE_OBJ) {
 		const char *cc = c_compiler();
-		int exit_code = build_with_cc(mod, cc, output_path, &cflags, &extra_inputs, &ldflags);
+		int exit_code = build_with_cc(mod, cc, output_path, &cflags, &extra_inputs, &ldflags,
+		                              mode == MODE_COMPILE_OBJ);
 		if (exit_code != 0) {
 			error("%s failed with exit code %d", cc, exit_code);
 		}

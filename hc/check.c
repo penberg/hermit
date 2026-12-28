@@ -3049,6 +3049,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	}
 
 	if (is_print) {
+		if (c->mod->freestanding) {
+			check_error(c, expr->line, expr->column,
+			            "print() is not available in --freestanding mode");
+		}
 		if (c->in_contract) {
 			check_error(c, expr->line, expr->column,
 			            "cannot call 'print' inside a contract; contracts must be pure");
@@ -4895,6 +4899,13 @@ static void check_function(struct checker *c, struct function_decl *func,
 	}
 	check_function_contracts(c, func, self_type_name);
 	if (func->intrinsic[0]) {
+		if (c->mod->freestanding &&
+		    (strncmp(func->intrinsic, "host_fs_", 8) == 0 ||
+		     strncmp(func->intrinsic, "host_process_", 13) == 0)) {
+			check_error(c, func->line, func->column,
+			            "hosted intrinsic '%s' is not available in --freestanding mode",
+			            func->intrinsic);
+		}
 		c->nr_regions = saved_regions;
 		c->tscope = saved_tscope;
 		return;

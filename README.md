@@ -45,11 +45,30 @@ hc hello.hm -o hello
 
 Without `-o`, the executable is written to `a.out`. `hc` currently compiles via
 C using the system C compiler (`cc`, or `$CC` if set); pass `-E` to inspect the
-generated C:
+generated C, or `-c` to compile to an object file (`.o`) without linking:
 
 ```console
 hc -E hello.hm
+hc -c lib.hm -o lib.o
 ```
+
+For operating systems and bare-metal targets without a C library, pass
+`--freestanding`:
+
+```console
+hc --freestanding -c kernel.hm -o kernel.o
+hc --freestanding kernel.hm boot.S -T linker.ld -o kernel.elf
+```
+
+In `--freestanding` mode, `hc` emits C that includes only C17 freestanding
+headers (`<stdbool.h>`, `<stdint.h>`, `<stddef.h>`), passes `-ffreestanding`
+(and `-fno-stack-protector` when compiling, `-nostdlib` when linking) to `$CC`,
+rejects the hosted `print()` built-in and hosted standard library modules
+(`std.alloc`, `std.fs`, `std.process`), and routes `assert` failures, division
+by zero, and unreachable enum tags to a weak `_Noreturn void hermit_panic(const
+char *msg)` hook that defaults to `__builtin_trap()`. All prelude primitives
+(`unsafe`, `Allocator`, `Memory`, `Eq`, `Slice`, `MutSlice`) and `std.vec`
+remain available with user-defined allocators.
 
 Sanitizer runs pass straight through to the system compiler. `-fsanitize=<kind>`
 is forwarded to `cc` (e.g. `-fsanitize=address`, `-fsanitize=undefined,address`,

@@ -1,0 +1,7 @@
+// RUN: ( %hc --freestanding -c %s %S/nostdlib_entry.c -o %t.o >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot combine -c with extra input files
+// CHECK: exit=1
+
+fn kmain() -> u64 {
+  return 0
+}

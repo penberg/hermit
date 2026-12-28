@@ -1,0 +1,12 @@
+// RUN: ( cd %T && %hc --freestanding -c %s && test -f pass_default_obj_and_linker_script.o && test -z "$(nm -u pass_default_obj_and_linker_script.o)" )
+// RUN: CC=clang %hc --freestanding -c %s -o %t_clang.o && test -z "$(nm -u %t_clang.o)"
+// RUN: %hc --freestanding %s %S/nostdlib_entry.c -T %S/linker.ld -o %t
+// RUN: nm %t | grep -q ' T kstart$'
+// RUN: nm %t | grep -q ' T hm__kmain$'
+// RUN: ! nm -u %t | grep -q .
+// RUN: echo "linker script and clang ok"
+// CHECK: linker script and clang ok
+
+fn kmain(seed: u64) -> u64 {
+  return seed * 2 + 1
+}

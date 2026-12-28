@@ -1,0 +1,9 @@
+// RUN: ( %hc --freestanding --check %s >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot import hosted module 'std.fs' in --freestanding mode
+// CHECK: exit=1
+
+import std.fs
+
+fn kmain() {
+  let _ = SystemFs.new()
+}
