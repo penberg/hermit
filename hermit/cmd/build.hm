@@ -109,7 +109,7 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   return status
 }
 
-/// Implement `hermit build <input.hm> [-o <out>] [--emit-llvm] [--runtime <path>] [-O0|-O2]`.
+/// Implement `hermit build <input.hm> [-o <out>] [--emit-llvm] [--runtime <path>] [-O0|-O1|-O2|-O3|-Os|-Oz]`.
 fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   let argc = Process.arg_count()
   var input_path: Slice<u8, Static> = ""
@@ -117,7 +117,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   var has_output = false
   var emit_llvm = false
   var explicit_runtime: Slice<u8, Static> = ""
-  var opt_flag: Slice<u8, Static> = "-O0"
+  var opt_flag: Slice<u8, Static> = "-Os"
 
   var i = start_idx
   while i < argc {
@@ -146,7 +146,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 2
       continue
     }
-    if slice_eq(arg, "-O0") || slice_eq(arg, "-O1") || slice_eq(arg, "-O2") || slice_eq(arg, "-O3") {
+    if slice_eq(arg, "-O0") || slice_eq(arg, "-O1") || slice_eq(arg, "-O2") || slice_eq(arg, "-O3") || slice_eq(arg, "-Os") || slice_eq(arg, "-Oz") {
       opt_flag = arg
       i = i + 1
       continue
@@ -162,7 +162,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   }
 
   if input_path.is_empty() {
-    print("usage: hermit build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [-O0|-O2]\n")
+    print("usage: hermit build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [-O0|-O1|-O2|-O3|-Os|-Oz]\n")
     return 2
   }
 
