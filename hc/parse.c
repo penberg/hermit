@@ -767,7 +767,7 @@ static void identity_name(struct parser *parser, struct token *at, char *out, si
                           const char *base, const struct type_param *params, int n)
 {
 	if (!type_name__identity(out, size, base, params, n)) {
-		char msg[256];
+		char msg[MAX_TYPE_NAME + 128];
 		snprintf(msg, sizeof(msg),
 		         "the type parameter names of '%s' are too long: with its name they may take %d characters",
 		         base, (int)size - 1);
@@ -2461,7 +2461,10 @@ static bool parse_optional_intrinsic(struct parser *parser, char *out, size_t si
 	if (!parser_next(parser, &close) || !token_is_op(&close, ")")) {
 		parse_error(parser, &close, "expected ')' after intrinsic name");
 	}
-	snprintf(out, size, "%s", name.value);
+	int n = snprintf(out, size, "%s", name.value);
+	if (n < 0 || (size_t)n >= size) {
+		parse_error(parser, &name, "intrinsic name is too long");
+	}
 	return true;
 }
 
