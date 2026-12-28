@@ -64,6 +64,8 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   push_arg(&!arg_bytes, &!ranges, "c")
   push_arg(&!arg_bytes, &!ranges, runtime_path)
   push_arg(&!arg_bytes, &!ranges, "-Wno-override-module")
+  push_arg(&!arg_bytes, &!ranges, "-fno-unwind-tables")
+  push_arg(&!arg_bytes, &!ranges, "-fno-asynchronous-unwind-tables")
   if !opt_flag.is_empty() {
     push_arg(&!arg_bytes, &!ranges, opt_flag)
   }
