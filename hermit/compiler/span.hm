@@ -1,0 +1,153 @@
+//! Source spans and arena list ranges.
+
+export {
+  Span,
+  Span.new,
+  Span.empty,
+  Span.start,
+  Span.end,
+  Span.len,
+  Span.merge,
+  Range,
+  Range.new,
+  Range.empty,
+  Range.start,
+  Range.len,
+  Range.end,
+  Range.is_empty,
+  Location,
+  source_location,
+}
+
+/// Half-open byte range `[start, end)` within a source buffer.
+struct Span : Free + Eq {
+  start: u32,
+  end: u32,
+
+  invariant self.start <= self.end
+
+  fn new(start: u32, end: u32) -> s: Span
+    requires start <= end
+    ensures s.start == start
+    ensures s.end == end
+  {
+    return Span { start: start, end: end }
+  }
+
+  fn empty(pos: u32) -> s: Span
+    ensures s.start == pos
+    ensures s.end == pos
+  {
+    return Span { start: pos, end: pos }
+  }
+
+  fn start(&self) -> p: u32
+    ensures p == self.start
+  {
+    return self.start
+  }
+
+  fn end(&self) -> p: u32
+    ensures p == self.end
+  {
+    return self.end
+  }
+
+  fn len(&self) -> n: u32
+    ensures n == self.end - self.start
+  {
+    return self.end - self.start
+  }
+
+  fn merge(&self, other: Span) -> s: Span
+    ensures s.start <= self.start
+    ensures s.start <= other.start
+    ensures s.end >= self.end
+    ensures s.end >= other.end
+  {
+    var lo = self.start
+    if other.start < lo {
+      lo = other.start
+    }
+    var hi = self.end
+    if other.end > hi {
+      hi = other.end
+    }
+    return Span { start: lo, end: hi }
+  }
+}
+
+/// Contiguous slice `[start, start + len)` into a flat arena pool.
+struct Range : Free + Eq {
+  start: u32,
+  len: u32,
+
+  fn new(start: u32, len: u32) -> r: Range
+    ensures r.start == start
+    ensures r.len == len
+  {
+    return Range { start: start, len: len }
+  }
+
+  fn empty() -> r: Range
+    ensures r.start == 0
+    ensures r.len == 0
+  {
+    return Range { start: 0, len: 0 }
+  }
+
+  fn start(&self) -> s: u32
+    ensures s == self.start
+  {
+    return self.start
+  }
+
+  fn len(&self) -> n: u32
+    ensures n == self.len
+  {
+    return self.len
+  }
+
+  fn end(&self) -> e: u32
+    requires self.len <= 4294967295 - self.start
+    ensures e == self.start + self.len
+  {
+    return self.start + self.len
+  }
+
+  fn is_empty(&self) -> b: bool
+    ensures b == (self.len == 0)
+  {
+    return self.len == 0
+  }
+}
+
+/// 1-based line and column computed on demand from a byte offset.
+struct Location : Free + Eq {
+  line: u32,
+  column: u32,
+}
+
+/// Compute the 1-based `(line, column)` for byte offset `offset` in `src`.
+fn source_location<R: Region>(src: Slice<u8, R>, offset: u32) -> Location {
+  var line: u32 = 1
+  var col: u32 = 1
+  var limit: usize = offset as usize
+  if limit > src.len() {
+    limit = src.len()
+  }
+  var i: usize = 0
+  while i < limit
+    invariant i <= limit
+    invariant limit <= src.len()
+  {
+    if src.get(i) == '\n' {
+      line = line + 1
+      col = 1
+    } else {
+      col = col + 1
+    }
+    i = i + 1
+  }
+  return Location { line: line, column: col }
+}

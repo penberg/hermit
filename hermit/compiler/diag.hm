@@ -1,0 +1,147 @@
+//! Compiler diagnostics backed by a flat arena of messages and spans.
+
+import std.alloc
+import std.vec
+import compiler.span
+import compiler.buffer
+
+export {
+  Severity,
+  Diagnostic,
+  DiagBag,
+  DiagBag.new,
+  DiagBag.error,
+  DiagBag.warning,
+  DiagBag.count,
+  DiagBag.has_errors,
+  DiagBag.format_all,
+  DiagBag.free,
+}
+
+enum Severity : Free + Eq {
+  Error,
+  Warning,
+}
+
+struct Diagnostic : Free {
+  severity: Severity,
+  span: Span,
+  msg_start: u32,
+  msg_len: u32,
+}
+
+/// Linear collector for compiler diagnostics.
+struct DiagBag : Linear {
+  items: Vec<Diagnostic, SystemAllocator>,
+  messages: Vec<u8, SystemAllocator>,
+  error_count: usize,
+
+  invariant self.error_count <= self.items.len()
+
+  fn new() -> d: DiagBag
+    ensures d.items.len() == 0
+    ensures d.error_count == 0
+  {
+    return DiagBag {
+      items: Vec.new(SystemAllocator.new()),
+      messages: Vec.new(SystemAllocator.new()),
+      error_count: 0,
+    }
+  }
+
+  fn push_diag<R: Region>(&!self, severity: Severity, span: Span, msg: Slice<u8, R>) -> bool {
+    let start = self.messages.len() as u32
+    if !self.messages.reserve(msg.len()) {
+      return false
+    }
+    var i: usize = 0
+    while i < msg.len()
+      invariant i <= msg.len()
+    {
+      if !self.messages.push(msg.get(i)) {
+        return false
+      }
+      i = i + 1
+    }
+    let diag = Diagnostic {
+      severity: severity,
+      span: span,
+      msg_start: start,
+      msg_len: msg.len() as u32,
+    }
+    let max_usize: usize = -1 as usize
+    if self.items.len() == max_usize {
+      return false
+    }
+    if !self.items.push(diag) {
+      return false
+    }
+    if severity == Severity.Error {
+      self.error_count = self.error_count + 1
+    }
+    return true
+  }
+
+  fn error<R: Region>(&!self, span: Span, msg: Slice<u8, R>) -> bool {
+    return self.push_diag(Severity.Error, span, msg)
+  }
+
+  fn warning<R: Region>(&!self, span: Span, msg: Slice<u8, R>) -> bool {
+    return self.push_diag(Severity.Warning, span, msg)
+  }
+
+  fn count(&self) -> n: usize
+    ensures n == self.items.len()
+  {
+    return self.items.len()
+  }
+
+  fn has_errors(&self) -> b: bool
+    ensures b == (self.error_count > 0)
+  {
+    return self.error_count > 0
+  }
+
+  fn format_all<R1: Region, R2: Region>(
+    &self,
+    path: Slice<u8, R1>,
+    src: Slice<u8, R2>,
+    out: &!ByteBuffer
+  ) {
+    var i: usize = 0
+    while i < self.items.len()
+      invariant i <= self.items.len()
+    {
+      let d = self.items.get(i)
+      let loc = source_location(src, d.span.start())
+      out.push_slice(path)
+      out.push(':')
+      out.push_u64(loc.line as u64)
+      out.push(':')
+      out.push_u64(loc.column as u64)
+      if d.severity == Severity.Error {
+        out.push_slice(": error: ")
+      } else {
+        out.push_slice(": warning: ")
+      }
+      let start = d.msg_start as usize
+      let end = start + (d.msg_len as usize)
+      if end <= self.messages.len() {
+        with m = &self.messages {
+          out.push_slice(m.as_slice().slice(start, end))
+        }
+      }
+      out.push('\n')
+      i = i + 1
+    }
+  }
+
+  fn free(bag: DiagBag) {
+    match bag {
+      DiagBag { items, messages, .. } => {
+        Vec.free(items)
+        Vec.free(messages)
+      }
+    }
+  }
+}

@@ -1,0 +1,155 @@
+//! Growable UTF-8/byte output buffer for formatting diagnostics and LLVM IR.
+
+import std.alloc
+import std.vec
+
+export {
+  ByteBuffer,
+  ByteBuffer.new,
+  ByteBuffer.len,
+  ByteBuffer.is_empty,
+  ByteBuffer.clear,
+  ByteBuffer.push,
+  ByteBuffer.push_slice,
+  ByteBuffer.push_u64,
+  ByteBuffer.push_i64,
+  ByteBuffer.push_hex_u8,
+  ByteBuffer.as_slice,
+  ByteBuffer.free,
+}
+
+/// Linear byte buffer wrapping `Vec<u8, SystemAllocator>` with formatting helpers.
+struct ByteBuffer : Linear {
+  bytes: Vec<u8, SystemAllocator>,
+
+  fn new() -> b: ByteBuffer
+    ensures b.bytes.len() == 0
+  {
+    return ByteBuffer {
+      bytes: Vec.new(SystemAllocator.new()),
+    }
+  }
+
+  fn len(&self) -> n: usize
+    ensures n == self.bytes.len()
+  {
+    return self.bytes.len()
+  }
+
+  fn is_empty(&self) -> e: bool
+    ensures e == (self.bytes.len() == 0)
+  {
+    return self.bytes.is_empty()
+  }
+
+  fn clear(&!self)
+    ensures self.bytes.len() == 0
+  {
+    self.bytes.clear()
+  }
+
+  fn push(&!self, byte: u8) -> bool {
+    return self.bytes.push(byte)
+  }
+
+  fn push_slice<R: Region>(&!self, s: Slice<u8, R>) -> bool
+    ensures self.bytes.len() >= old(self.bytes.len())
+  {
+    let start_len = self.bytes.len()
+    let max_usize: usize = -1 as usize
+    if !self.bytes.reserve(s.len()) {
+      return false
+    }
+    var i: usize = 0
+    while i < s.len()
+      invariant i <= s.len()
+      invariant self.bytes.len() >= start_len
+    {
+      if self.bytes.len() == max_usize {
+        return false
+      }
+      if !self.bytes.push(s.get(i)) {
+        return false
+      }
+      i = i + 1
+    }
+    return true
+  }
+
+  fn push_u64(&!self, value: u64) -> bool {
+    if value == 0 {
+      return self.bytes.push('0')
+    }
+    var tmp: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var v = value
+    var ok = true
+    while v > 0 {
+      let digit: u8 = ((v % 10) as u8) + '0'
+      if !tmp.push(digit) {
+        ok = false
+        break
+      }
+      v = v / 10
+    }
+    if ok {
+      var i = tmp.len()
+      while i > 0
+        invariant i <= tmp.len()
+      {
+        i = i - 1
+        if !self.bytes.push(tmp.get(i)) {
+          ok = false
+          break
+        }
+      }
+    }
+    Vec.free(tmp)
+    return ok
+  }
+
+  fn push_i64(&!self, value: i64) -> bool {
+    if value < 0 {
+      if !self.bytes.push('-') {
+        return false
+      }
+      // Compute magnitude in u64 without overflowing on i64::MIN.
+      let mag: u64 = (0 as u64) - (value as u64)
+      return self.push_u64(mag)
+    }
+    return self.push_u64(value as u64)
+  }
+
+  fn push_hex_u8(&!self, byte: u8) -> bool {
+    let hi: u8 = (byte >> 4) & 15
+    let lo: u8 = byte & 15
+    let hi_ch: u8 = ByteBuffer.hex_digit(hi)
+    let lo_ch: u8 = ByteBuffer.hex_digit(lo)
+    if !self.bytes.push(hi_ch) {
+      return false
+    }
+    return self.bytes.push(lo_ch)
+  }
+
+  fn hex_digit(nibble: u8) -> u8
+    requires nibble < 16
+  {
+    if nibble < 10 {
+      return '0' + nibble
+    }
+    return 'A' + (nibble - 10)
+  }
+
+  fn as_slice<R: Region>(&self in R) -> s: Slice<u8, R>
+    ensures s.len() == self.bytes.len()
+  {
+    return self.bytes.as_slice()
+  }
+
+  fn free(buf: ByteBuffer) {
+    match buf {
+      ByteBuffer { bytes } => {
+        Vec.free(bytes)
+      }
+    }
+  }
+}
