@@ -14,19 +14,38 @@
 Most code today is written by coding agents, yet many existing programming
 languages remain relaxed by design: they prioritize human ergonomics, implicit
 behavior, and typing shortcuts. That makes it hard to produce correct,
-verifiable code.
+verifiable code. Implicit behavior hides what the code actually does when you
+review it, relaxed boundaries let agents couple modules together, and
+invariants are left to tests instead of being proven by the compiler.
+
+Hermit takes a different approach. It trades off human typing ergonomics for
+strict, compiler-enforced modularity and verification built into the language:
+
+- **Correctness and verifiability** are built into the language, not bolted on.
+- **Modularity** is a hard compiler rule, preventing agents from coupling code
+  across boundaries.
+- **Auditability** stays local: explicit ownership, effects, and module
+  boundaries keep the code understandable as it scales.
+- **Human typing ergonomics** is explicitly not a goal.
 
 ## Features
 
-- **Linear types.** Memory model foundation with explicit ownership and no GC.
-- **Lexical regions.** Explicit, zero-cost borrow checking — no lifetime
-  inference, nothing at runtime.
-- **Safe allocators.** Allocation through a safe interface.
-- **Generic types.** Generic over types and regions — inferred, checked once.
-- **Typed effects.** Pure by default; side effects are explicit.
-- **Explicit `unsafe` boundary.** Unsafe operations are explicit and isolated.
-- **C FFI support.** Link and call C from Hermit.
-- **Contracts and SMT verification.** Pre/postconditions verified with Z3.
+The Hermit compiler enforces the goals with:
+
+- **Ownership.** Linear types (no GC, no implicit drop, no hidden copies),
+  explicit zero-cost lexical regions (no lifetime inference), and safe
+  allocators.
+- **Effects.** Pure by default; side effects and host I/O are declared with
+  `uses` and supplied with `with` handlers.
+- **Modules.** Private-by-default `export` lists, acyclic imports, private
+  fields on structs with methods, and per-module `import unsafe`.
+- **Contracts.** `requires`, `ensures`, and `invariant` verified modularly
+  with Z3.
+
+The Hermit compiler also supports:
+
+- C FFI with the `import C` statement
+- Freestanding builds for bare metal use cases such as operating systems.
 
 ## Getting Started
 
