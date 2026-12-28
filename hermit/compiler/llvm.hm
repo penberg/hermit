@@ -349,7 +349,7 @@ struct Emitter : Linear {
   locals: Vec<LocalSlot, SystemAllocator>,
   loops: Vec<LoopTarget, SystemAllocator>,
   active_effects: Vec<ActiveEffect, SystemAllocator>,
-  globals: ByteBuffer,
+  str_pool: ByteBuffer,
   funcs_ir: ByteBuffer,
   allocas: ByteBuffer,
   body: ByteBuffer,
@@ -362,7 +362,6 @@ struct Emitter : Linear {
   next_reg: u32,
   next_bb: u32,
   next_slot: u32,
-  next_str: u32,
   cur_owner_ty: u32,
   cur_subst_start: u32,
   cur_subst_len: u32,
@@ -384,7 +383,7 @@ struct Emitter : Linear {
       locals: Vec.new(SystemAllocator.new()),
       loops: Vec.new(SystemAllocator.new()),
       active_effects: Vec.new(SystemAllocator.new()),
-      globals: ByteBuffer.new(),
+      str_pool: ByteBuffer.new(),
       funcs_ir: ByteBuffer.new(),
       allocas: ByteBuffer.new(),
       body: ByteBuffer.new(),
@@ -394,7 +393,6 @@ struct Emitter : Linear {
       next_reg: 0,
       next_bb: 0,
       next_slot: 0,
-      next_str: 0,
       cur_owner_ty: TY_INVALID,
       cur_subst_start: 0,
       cur_subst_len: 0,
@@ -447,29 +445,76 @@ struct Emitter : Linear {
     }
   }
 
-  fn add_string_global<R: Region>(self: Mut<Self>, bytes: Slice<u8, R>) -> u32 {
-    let id = self.next_str
-    self.next_str = self.next_str + 1
-    self.globals.push_slice("@.str.")
-    self.globals.push_u64(id as u64)
-    self.globals.push_slice(" = private unnamed_addr constant [")
-    self.globals.push_u64(bytes.len() as u64)
-    self.globals.push_slice(" x i8] c\"")
-    var i: usize = 0
-    while i < bytes.len()
-      invariant i <= bytes.len()
-    {
-      let b = bytes.get(i)
-      if b >= 32 && b <= 126 && b != '"' && b != '\\' {
-        self.globals.push(b)
-      } else {
-        self.globals.push('\\')
-        self.globals.push_hex_u8(b)
-      }
-      i = i + 1
+  fn add_string_global<R: Region>(self: Mut<Self>, bytes: Slice<u8, R>) -> usize {
+    let nlen = bytes.len()
+    if nlen == 0 {
+      return 0
     }
-    self.globals.push_slice("\"\n")
-    return id
+    var found = false
+    var off: usize = 0
+    var overlap: usize = 0
+    with p = &self.str_pool {
+      let pool = p.as_slice()
+      let plen = pool.len()
+      off = plen
+      if nlen <= plen {
+        let first = bytes.get(0)
+        let limit = plen - nlen
+        var pos: usize = 0
+        while pos <= limit
+          invariant pos <= limit
+        {
+          if pool.get(pos) == first {
+            var j: usize = 1
+            while j < nlen && pool.get(pos + j) == bytes.get(j)
+              invariant j <= nlen
+            {
+              j = j + 1
+            }
+            if j == nlen {
+              found = true
+              off = pos
+              break
+            }
+          }
+          if pos == limit {
+            break
+          }
+          pos = pos + 1
+        }
+      }
+      if !found && plen > 0 && nlen > 1 {
+        var max_ov = plen
+        if nlen - 1 < max_ov {
+          max_ov = nlen - 1
+        }
+        var k = max_ov
+        while k > 0
+          invariant k <= max_ov
+        {
+          let start = plen - k
+          var j: usize = 0
+          while j < k && pool.get(start + j) == bytes.get(j)
+            invariant j <= k
+          {
+            j = j + 1
+          }
+          if j == k {
+            overlap = k
+            off = start
+            break
+          }
+          k = k - 1
+        }
+      }
+    }
+    if found {
+      return off
+    }
+    if overlap < nlen {
+      self.str_pool.push_slice(bytes.slice(overlap, nlen))
+    }
+    return off
   }
 
   fn free(e: Emitter) {
@@ -487,7 +532,7 @@ struct Emitter : Linear {
         locals,
         loops,
         active_effects,
-        globals,
+        str_pool,
         funcs_ir,
         allocas,
         body,
@@ -505,7 +550,7 @@ struct Emitter : Linear {
         Vec.free(locals)
         Vec.free(loops)
         Vec.free(active_effects)
-        ByteBuffer.free(globals)
+        ByteBuffer.free(str_pool)
         ByteBuffer.free(funcs_ir)
         ByteBuffer.free(allocas)
         ByteBuffer.free(body)
@@ -3508,12 +3553,14 @@ fn emit_expr(
       return val_const(TY_BOOL, 0)
     }
     StrLit { bytes } => {
-      var gid: u32 = 0
+      var off: usize = 0
       var blen: u64 = 0
       with ar = &ast {
         let s = ar.string_slice(bytes)
-        gid = e.add_string_global(s)
         blen = s.len() as u64
+        if blen > 0 {
+          off = e.add_string_global(s)
+        }
       }
       let sty = e.slice_u8_ty
       let r1 = e.fresh_reg()
@@ -3522,8 +3569,15 @@ fn emit_expr(
       e.body.push_u64(r1 as u64)
       e.body.push_slice(" = insertvalue ")
       emit_ty_body(e, sty)
-      e.body.push_slice(" poison, ptr @.str.")
-      e.body.push_u64(gid as u64)
+      if blen == 0 {
+        e.body.push_slice(" poison, ptr null")
+      } else if off == 0 {
+        e.body.push_slice(" poison, ptr @.strpool")
+      } else {
+        e.body.push_slice(" poison, ptr getelementptr inbounds (i8, ptr @.strpool, i64 ")
+        e.body.push_u64(off as u64)
+        e.body.push(')')
+      }
       e.body.push_slice(", 0\n  %v")
       e.body.push_u64(r2 as u64)
       e.body.push_slice(" = insertvalue ")
@@ -4880,6 +4934,31 @@ fn emit_type_defs(e: Ref<Emitter>, interner: Ref<Interner>, out: Mut<ByteBuffer>
   out.push('\n')
 }
 
+fn emit_str_pool(e: Ref<Emitter>, out: Mut<ByteBuffer>) {
+  with p = &e.str_pool {
+    let pool = p.as_slice()
+    if !pool.is_empty() {
+      out.push_slice("@.strpool = private unnamed_addr constant [")
+      out.push_u64(pool.len() as u64)
+      out.push_slice(" x i8] c\"")
+      var i: usize = 0
+      while i < pool.len()
+        invariant i <= pool.len()
+      {
+        let b = pool.get(i)
+        if b >= 32 && b <= 126 && b != '"' && b != '\\' {
+          out.push(b)
+        } else {
+          out.push('\\')
+          out.push_hex_u8(b)
+        }
+        i = i + 1
+      }
+      out.push_slice("\", align 1\n\n")
+    }
+  }
+}
+
 /// Emit textual LLVM IR for all reachable functions starting from `main`.
 fn emit_llvm_module(
   ast: Ref<Ast>,
@@ -4926,12 +5005,7 @@ fn emit_llvm_module_opt(
 
   emit_runtime_decls(out)
   emit_type_defs(&e, &interner, out)
-  with g = &e.globals {
-    if !g.is_empty() {
-      out.push_slice(g.as_slice())
-      out.push('\n')
-    }
-  }
+  emit_str_pool(&e, out)
   with f = &e.funcs_ir {
     out.push_slice(f.as_slice())
   }
