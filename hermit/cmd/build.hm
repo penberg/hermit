@@ -207,6 +207,11 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
           clang_status = invoke_clang(ir_slice, rt.as_slice(), output_path, opt_flag)
         }
         ByteBuffer.free(runtime_buf)
+        if clang_status == 127 {
+          print("hermit build: failed to run clang\n")
+        } else if clang_status < 0 {
+          print("hermit build: clang did not exit normally\n")
+        }
         if clang_status != 0 {
           exit_code = 1
         }

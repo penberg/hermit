@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -220,6 +221,10 @@ int32_t hermit_process_run(const void *argv_ptr, size_t argv_len,
     _exit(127);
   }
   close(fds[0]);
+  /* The child may exit before it reads all of its input, for example when
+   * the program cannot be executed. Writing to the pipe then raises SIGPIPE,
+   * which would kill this process, so ignore it and stop at EPIPE. */
+  void (*old_pipe)(int) = signal(SIGPIPE, SIG_IGN);
   const uint8_t *p = (const uint8_t *)input_ptr;
   size_t rem = input_len;
   while (rem > 0) {
@@ -234,14 +239,15 @@ int32_t hermit_process_run(const void *argv_ptr, size_t argv_len,
     rem -= (size_t)n;
   }
   close(fds[1]);
+  signal(SIGPIPE, old_pipe);
   int status = 0;
   int r = -1;
-  while (waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) {
-      break;
-    }
-  }
-  if (WIFEXITED(status)) {
+  pid_t waited;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  /* `status` is only meaningful when waitpid succeeded. */
+  if (waited == pid && WIFEXITED(status)) {
     r = WEXITSTATUS(status);
   }
   for (size_t i = 0; i < argv_len; i++) {
