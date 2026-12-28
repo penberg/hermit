@@ -72,6 +72,10 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   if !opt_flag.is_empty() {
     push_arg(&!arg_bytes, &!ranges, opt_flag)
   }
+  if !slice_eq(opt_flag, "-O0") {
+    push_arg(&!arg_bytes, &!ranges, "-Xclang")
+    push_arg(&!arg_bytes, &!ranges, "-fmerge-functions")
+  }
   push_arg(&!arg_bytes, &!ranges, "-o")
   push_arg(&!arg_bytes, &!ranges, output_path)
 
