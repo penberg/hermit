@@ -1,0 +1,1097 @@
+//! Module-scoped symbol tables, declaration validation, and `export`
+//! visibility resolution for the self-hosted Hermit compiler.
+
+import std.alloc
+import std.vec
+import compiler.span
+import compiler.buffer
+import compiler.interner
+import compiler.diag
+import compiler.ast
+import compiler.loader
+
+export {
+  SymKind,
+  Symbol,
+  ExportedMethod,
+  ModSymRange,
+  SymbolTable,
+  SymbolTable.new,
+  SymbolTable.sym_count,
+  SymbolTable.sym_at,
+  SymbolTable.mod_range_count,
+  SymbolTable.mod_range_at,
+  SymbolTable.exported_method_count,
+  SymbolTable.exported_method_at,
+  SymbolTable.free,
+  resolve_program,
+  lookup_local_symbol,
+  lookup_visible_symbol,
+  is_method_visible,
+  are_struct_fields_visible,
+  is_primitive_name,
+  is_universe_name,
+  find_decl_method,
+  decl_has_conformance_name,
+  sym_equals,
+}
+
+const RESOLVE_INVALID: u32 = 4294967295
+
+enum SymKind : Free + Eq {
+  Struct,
+  Enum,
+  Interface,
+  Effect,
+  Fn,
+  Const,
+}
+
+struct Symbol : Free + Eq {
+  name: SymId,
+  kind: SymKind,
+  mod_idx: u32,
+  decl_idx: u32,
+  fn_idx: u32,
+  exported: bool,
+  span: Span,
+}
+
+struct ExportedMethod : Free + Eq {
+  mod_idx: u32,
+  type_name: SymId,
+  method_name: SymId,
+}
+
+struct ModSymRange : Free + Eq {
+  start: u32,
+  len: u32,
+  has_export_block: bool,
+}
+
+struct SymbolTable : Linear {
+  syms: Vec<Symbol, SystemAllocator>,
+  mod_ranges: Vec<ModSymRange, SystemAllocator>,
+  exported_methods: Vec<ExportedMethod, SystemAllocator>,
+
+  fn new() -> SymbolTable {
+    return SymbolTable {
+      syms: Vec.new(SystemAllocator.new()),
+      mod_ranges: Vec.new(SystemAllocator.new()),
+      exported_methods: Vec.new(SystemAllocator.new()),
+    }
+  }
+
+  fn sym_count(&self) -> n: usize
+    ensures n == self.syms.len()
+  {
+    return self.syms.len()
+  }
+
+  fn sym_at(&self, idx: usize) -> Symbol
+    requires idx < self.syms.len()
+  {
+    return self.syms.get(idx)
+  }
+
+  fn mod_range_count(&self) -> n: usize
+    ensures n == self.mod_ranges.len()
+  {
+    return self.mod_ranges.len()
+  }
+
+  fn mod_range_at(&self, idx: usize) -> ModSymRange
+    requires idx < self.mod_ranges.len()
+  {
+    return self.mod_ranges.get(idx)
+  }
+
+  fn exported_method_count(&self) -> n: usize
+    ensures n == self.exported_methods.len()
+  {
+    return self.exported_methods.len()
+  }
+
+  fn exported_method_at(&self, idx: usize) -> ExportedMethod
+    requires idx < self.exported_methods.len()
+  {
+    return self.exported_methods.get(idx)
+  }
+
+  fn free(t: SymbolTable) {
+    match t {
+      SymbolTable { syms, mod_ranges, exported_methods } => {
+        Vec.free(syms)
+        Vec.free(mod_ranges)
+        Vec.free(exported_methods)
+      }
+    }
+  }
+}
+
+fn sym_equals(interner: &Interner, sym: SymId, s: Slice<u8, Static>) -> bool {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return false
+  }
+  var eq = false
+  with it = &interner {
+    eq = slice_eq(it.get(sym), s)
+  }
+  return eq
+}
+
+fn is_primitive_name(interner: &Interner, sym: SymId) -> bool {
+  return sym_equals(interner, sym, "bool") ||
+         sym_equals(interner, sym, "i8") ||
+         sym_equals(interner, sym, "i16") ||
+         sym_equals(interner, sym, "i32") ||
+         sym_equals(interner, sym, "i64") ||
+         sym_equals(interner, sym, "isize") ||
+         sym_equals(interner, sym, "u8") ||
+         sym_equals(interner, sym, "u16") ||
+         sym_equals(interner, sym, "u32") ||
+         sym_equals(interner, sym, "u64") ||
+         sym_equals(interner, sym, "usize") ||
+         sym_equals(interner, sym, "f32") ||
+         sym_equals(interner, sym, "f64")
+}
+
+fn is_universe_name(interner: &Interner, sym: SymId) -> bool {
+  return sym_equals(interner, sym, "Free") ||
+         sym_equals(interner, sym, "Linear") ||
+         sym_equals(interner, sym, "Region")
+}
+
+fn push_sym_name(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
+  if sym.is_valid() && (sym.index() as usize) < interner.len() {
+    with it = &interner {
+      out.push_slice(it.get(sym))
+    }
+  } else {
+    out.push_slice("<unknown>")
+  }
+}
+
+fn emit_err_sym(
+  diags: &!DiagBag,
+  interner: &Interner,
+  span: Span,
+  prefix: Slice<u8, Static>,
+  sym: SymId,
+  suffix: Slice<u8, Static>
+) {
+  var msg = ByteBuffer.new()
+  msg.push_slice(prefix)
+  push_sym_name(msg, interner, sym)
+  msg.push_slice(suffix)
+  with r = &msg {
+    diags.error(span, r.as_slice())
+  }
+  ByteBuffer.free(msg)
+}
+
+fn find_decl_method(ast: &Ast, decl_idx: u32, method_name: SymId) -> u32 {
+  if (decl_idx as usize) >= ast.decl_count() {
+    return RESOLVE_INVALID
+  }
+  let d = ast.decl_at(decl_idx as usize)
+  var mlist = Range.empty()
+  match d.kind {
+    Struct { methods, .. } => { mlist = methods }
+    Enum { methods, .. } => { mlist = methods }
+    Interface { methods, .. } => { mlist = methods }
+    _ => { return RESOLVE_INVALID }
+  }
+  var i: u32 = 0
+  while i < mlist.len() {
+    if (mlist.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, mlist, i)
+      if (fidx as usize) < ast.fn_count() && ast.fn_decl(fidx).name == method_name {
+        return fidx
+      }
+    }
+    i = i + 1
+  }
+  return RESOLVE_INVALID
+}
+
+fn decl_has_conformance_name(
+  ast: &Ast,
+  interner: &Interner,
+  conformances: Range,
+  target: Slice<u8, Static>
+) -> bool {
+  var i: u32 = 0
+  while i < conformances.len() {
+    if (conformances.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      if sym_equals(interner, ast_sym_id(ast, conformances, i), target) {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn lookup_local_symbol(table: &SymbolTable, mod_idx: u32, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < table.syms.len()
+{
+  if (mod_idx as usize) >= table.mod_ranges.len() {
+    return -1
+  }
+  let mr = table.mod_ranges.get(mod_idx as usize)
+  var i: u32 = 0
+  while i < mr.len
+    invariant i <= mr.len
+  {
+    let pos = (mr.start as usize) + (i as usize)
+    if pos < table.syms.len() && table.syms.get(pos).name == name {
+      if pos <= 2147483647 {
+        return pos as i32
+      }
+      return -1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn lookup_exported_in_module(table: &SymbolTable, mod_idx: u32, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < table.syms.len()
+{
+  let idx = lookup_local_symbol(table, mod_idx, name)
+  if idx >= 0 && table.syms.get(idx as usize).exported {
+    return idx
+  }
+  return -1
+}
+
+fn lookup_visible_symbol(
+  table: &SymbolTable,
+  modules: &ModuleTable,
+  mod_idx: u32,
+  name: SymId
+) -> idx: i32
+  ensures idx < 0 || (idx as usize) < table.syms.len()
+{
+  let local = lookup_local_symbol(table, mod_idx, name)
+  if local >= 0 {
+    return local
+  }
+  if (mod_idx as usize) >= modules.len() {
+    return -1
+  }
+  let m = modules.get(mod_idx as usize)
+
+  // Check directly imported modules.
+  var ii: u32 = 0
+  while ii < m.imports_len
+    invariant ii <= m.imports_len
+  {
+    let pos = (m.imports_start as usize) + (ii as usize)
+    if pos < modules.import_count() {
+      let target_mod = modules.import_at(pos)
+      let found = lookup_exported_in_module(table, target_mod, name)
+      if found >= 0 {
+        return found
+      }
+    }
+    ii = ii + 1
+  }
+
+  // Check implicit prelude modules (and unsafe prelude when `import unsafe`).
+  var mi: usize = 0
+  while mi < modules.len()
+    invariant mi <= modules.len()
+  {
+    let pm = modules.get(mi)
+    if pm.is_prelude || (pm.is_unsafe_prelude && m.import_unsafe) {
+      let found = lookup_exported_in_module(table, mi as u32, name)
+      if found >= 0 {
+        return found
+      }
+    }
+    mi = mi + 1
+  }
+  return -1
+}
+
+fn is_method_visible(
+  table: &SymbolTable,
+  owner_mod: u32,
+  caller_mod: u32,
+  type_name: SymId,
+  method_name: SymId
+) -> bool {
+  if owner_mod == caller_mod {
+    return true
+  }
+  var i: usize = 0
+  while i < table.exported_methods.len()
+    invariant i <= table.exported_methods.len()
+  {
+    let em = table.exported_methods.get(i)
+    if em.mod_idx == owner_mod && em.type_name == type_name && em.method_name == method_name {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn are_struct_fields_visible(
+  ast: &Ast,
+  owner_mod: u32,
+  caller_mod: u32,
+  decl_idx: u32
+) -> bool {
+  if owner_mod == caller_mod {
+    return true
+  }
+  if (decl_idx as usize) >= ast.decl_count() {
+    return false
+  }
+  let d = ast.decl_at(decl_idx as usize)
+  match d.kind {
+    Struct { methods, intrinsic, .. } => {
+      return methods.len() == 0 && intrinsic.len() == 0
+    }
+    _ => { return false }
+  }
+  return false
+}
+
+// ---- Declaration Structural Validation ----
+
+fn validate_type_params(
+  ast: &Ast,
+  interner: &Interner,
+  tparams: Range,
+  diags: &!DiagBag
+) {
+  var i: u32 = 0
+  while i < tparams.len() {
+    if (tparams.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, i)
+      if is_primitive_name(interner, tp.name) ||
+         is_universe_name(interner, tp.name) ||
+         sym_equals(interner, tp.name, "Self") ||
+         sym_equals(interner, tp.name, "Eq") {
+        emit_err_sym(diags, interner, tp.span, "invalid type parameter name '", tp.name, "'")
+      }
+      var j: u32 = 0
+      while j < i
+        invariant j <= i
+      {
+        if (tparams.start() as usize) + (j as usize) < ast_type_param_count(ast) {
+          if ast_type_param(ast, tparams, j).name == tp.name {
+            emit_err_sym(diags, interner, tp.span, "duplicate type parameter '", tp.name, "'")
+            break
+          }
+        }
+        j = j + 1
+      }
+      // Check bounds on this type param: cannot have Linear bound or both Free and Region.
+      var has_free = false
+      var has_region = false
+      var bi: u32 = 0
+      while bi < tp.bounds.len() {
+        if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+          let b = ast_sym_id(ast, tp.bounds, bi)
+          if sym_equals(interner, b, "Linear") {
+            diags.error(tp.span, "cannot bound type parameter by 'Linear'")
+          } else if sym_equals(interner, b, "Free") {
+            if has_free {
+              diags.error(tp.span, "duplicate 'Free' bound on type parameter")
+            }
+            has_free = true
+          } else if sym_equals(interner, b, "Region") {
+            if has_region {
+              diags.error(tp.span, "duplicate 'Region' bound on type parameter")
+            }
+            has_region = true
+          } else {
+            var bj: u32 = 0
+            while bj < bi
+              invariant bj <= bi
+            {
+              if (tp.bounds.start() as usize) + (bj as usize) < ast_sym_id_count(ast) {
+                if ast_sym_id(ast, tp.bounds, bj) == b {
+                  emit_err_sym(diags, interner, tp.span, "duplicate interface bound '", b, "' on type parameter")
+                  break
+                }
+              }
+              bj = bj + 1
+            }
+          }
+        }
+        bi = bi + 1
+      }
+      if has_free && has_region {
+        diags.error(tp.span, "type parameter cannot have both 'Free' and 'Region' bounds")
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn validate_conformances(
+  ast: &Ast,
+  interner: &Interner,
+  conformances: Range,
+  span: Span,
+  diags: &!DiagBag
+) {
+  var has_free = false
+  var has_linear = false
+  var i: u32 = 0
+  while i < conformances.len() {
+    if (conformances.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      let c = ast_sym_id(ast, conformances, i)
+      if sym_equals(interner, c, "Free") {
+        if has_free {
+          diags.error(span, "duplicate 'Free' conformance")
+        }
+        has_free = true
+      } else if sym_equals(interner, c, "Linear") {
+        if has_linear {
+          diags.error(span, "duplicate 'Linear' conformance")
+        }
+        has_linear = true
+      } else if sym_equals(interner, c, "Region") {
+        diags.error(span, "type cannot conform to 'Region'")
+      }
+      var j: u32 = 0
+      while j < i
+        invariant j <= i
+      {
+        if (conformances.start() as usize) + (j as usize) < ast_sym_id_count(ast) {
+          if ast_sym_id(ast, conformances, j) == c {
+            emit_err_sym(diags, interner, span, "duplicate conformance '", c, "'")
+            break
+          }
+        }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  if has_free && has_linear {
+    diags.error(span, "type cannot be both 'Free' and 'Linear'")
+  }
+}
+
+fn validate_fn_header(
+  ast: &Ast,
+  interner: &Interner,
+  fn_idx: u32,
+  is_method: bool,
+  is_interface_method: bool,
+  diags: &!DiagBag
+) {
+  if (fn_idx as usize) >= ast.fn_count() {
+    return
+  }
+  let f = ast.fn_decl(fn_idx)
+  validate_type_params(ast, interner, f.type_params, diags)
+
+  if is_interface_method {
+    if f.has_body {
+      emit_err_sym(diags, interner, f.span, "interface method '", f.name, "' cannot have a body")
+    }
+    if f.type_params.len() > 0 {
+      emit_err_sym(diags, interner, f.span, "interface method '", f.name, "' cannot have type parameters")
+    }
+  }
+
+  // Non-region type params are not allowed on methods (only region params `<R: Region>`).
+  if is_method && !is_interface_method {
+    var ti: u32 = 0
+    while ti < f.type_params.len() {
+      if (f.type_params.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
+        let tp = ast_type_param(ast, f.type_params, ti)
+        var is_reg = false
+        var bi: u32 = 0
+        while bi < tp.bounds.len() {
+          if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+            if sym_equals(interner, ast_sym_id(ast, tp.bounds, bi), "Region") {
+              is_reg = true
+            }
+          }
+          bi = bi + 1
+        }
+        if !is_reg {
+          emit_err_sym(diags, interner, tp.span, "method cannot declare non-region type parameter '", tp.name, "'")
+        }
+      }
+      ti = ti + 1
+    }
+  }
+
+  if !is_method && sym_equals(interner, f.name, "main") {
+    if f.type_params.len() > 0 {
+      diags.error(f.span, "'main' cannot have type parameters")
+    }
+    if f.params.len() > 0 {
+      diags.error(f.span, "'main' cannot take parameters")
+    }
+    if f.ret_type.is_valid() && (f.ret_type.index() as usize) < ast.type_ref_count() {
+      match ast.type_ref(f.ret_type).kind {
+        Void => {}
+        _ => {
+          diags.error(f.span, "'main' cannot have a return type")
+        }
+      }
+    }
+  }
+
+  // Duplicate parameter names.
+  var pi: u32 = 0
+  while pi < f.params.len() {
+    if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+      let p = ast_param(ast, f.params, pi)
+      if sym_equals(interner, p.name, "self") {
+        diags.error(p.span, "parameter cannot be named 'self'")
+      }
+      var pj: u32 = 0
+      while pj < pi
+        invariant pj <= pi
+      {
+        if (f.params.start() as usize) + (pj as usize) < ast.param_count() {
+          if ast_param(ast, f.params, pj).name == p.name {
+            emit_err_sym(diags, interner, p.span, "duplicate parameter '", p.name, "'")
+            break
+          }
+        }
+        pj = pj + 1
+      }
+    }
+    pi = pi + 1
+  }
+}
+
+fn validate_fields_unique(ast: &Ast, interner: &Interner, fields: Range, diags: &!DiagBag) {
+  var i: u32 = 0
+  while i < fields.len() {
+    if (fields.start() as usize) + (i as usize) < ast_field_count(ast) {
+      let f = ast_field(ast, fields, i)
+      var j: u32 = 0
+      while j < i
+        invariant j <= i
+      {
+        if (fields.start() as usize) + (j as usize) < ast_field_count(ast) {
+          if ast_field(ast, fields, j).name == f.name {
+            emit_err_sym(diags, interner, f.span, "duplicate field '", f.name, "'")
+            break
+          }
+        }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn validate_methods_unique(
+  ast: &Ast,
+  interner: &Interner,
+  methods: Range,
+  is_interface: bool,
+  diags: &!DiagBag
+) {
+  var i: u32 = 0
+  while i < methods.len() {
+    if (methods.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, methods, i)
+      validate_fn_header(ast, interner, fidx, true, is_interface, diags)
+      if (fidx as usize) < ast.fn_count() {
+        let fn_d = ast.fn_decl(fidx)
+        var j: u32 = 0
+        while j < i
+          invariant j <= i
+        {
+          if (methods.start() as usize) + (j as usize) < ast_u32_id_count(ast) {
+            let prev = ast_u32_id(ast, methods, j)
+            if (prev as usize) < ast.fn_count() && ast.fn_decl(prev).name == fn_d.name {
+              emit_err_sym(diags, interner, fn_d.span, "duplicate method '", fn_d.name, "'")
+              break
+            }
+          }
+          j = j + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn validate_enum_decl(
+  ast: &Ast,
+  interner: &Interner,
+  type_params: Range,
+  conformances: Range,
+  variants: Range,
+  methods: Range,
+  span: Span,
+  diags: &!DiagBag
+) {
+  validate_type_params(ast, interner, type_params, diags)
+  validate_conformances(ast, interner, conformances, span, diags)
+  var vi: u32 = 0
+  while vi < variants.len() {
+    if (variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+      let v = ast_variant(ast, variants, vi)
+      validate_fields_unique(ast, interner, v.fields, diags)
+      var vj: u32 = 0
+      while vj < vi
+        invariant vj <= vi
+      {
+        if (variants.start() as usize) + (vj as usize) < ast_variant_count(ast) {
+          if ast_variant(ast, variants, vj).name == v.name {
+            emit_err_sym(diags, interner, v.span, "duplicate variant '", v.name, "'")
+            break
+          }
+        }
+        vj = vj + 1
+      }
+    }
+    vi = vi + 1
+  }
+  validate_methods_unique(ast, interner, methods, false, diags)
+  // Methods cannot collide with variant names.
+  var mi: u32 = 0
+  while mi < methods.len() {
+    if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, methods, mi)
+      if (fidx as usize) < ast.fn_count() {
+        let mname = ast.fn_decl(fidx).name
+        var vk: u32 = 0
+        while vk < variants.len() {
+          if (variants.start() as usize) + (vk as usize) < ast_variant_count(ast) {
+            if ast_variant(ast, variants, vk).name == mname {
+              emit_err_sym(diags, interner, ast.fn_decl(fidx).span, "method '", mname, "' collides with enum variant")
+              break
+            }
+          }
+          vk = vk + 1
+        }
+      }
+    }
+    mi = mi + 1
+  }
+}
+
+fn add_local_symbol(
+  table: &!SymbolTable,
+  interner: &Interner,
+  mod_idx: u32,
+  range_start: u32,
+  name: SymId,
+  kind: SymKind,
+  decl_idx: u32,
+  fn_idx: u32,
+  span: Span,
+  diags: &!DiagBag
+) {
+  if is_primitive_name(interner, name) ||
+     is_universe_name(interner, name) ||
+     sym_equals(interner, name, "Self") {
+    emit_err_sym(diags, interner, span, "cannot declare reserved name '", name, "'")
+    return
+  }
+  var i = range_start as usize
+  while i < table.syms.len()
+  {
+    if table.syms.get(i).name == name {
+      emit_err_sym(diags, interner, span, "duplicate declaration '", name, "'")
+      return
+    }
+    i = i + 1
+  }
+  table.syms.push(Symbol {
+    name: name,
+    kind: kind,
+    mod_idx: mod_idx,
+    decl_idx: decl_idx,
+    fn_idx: fn_idx,
+    exported: false,
+    span: span,
+  })
+}
+
+fn collect_module_symbols(
+  ast: &Ast,
+  modules: &ModuleTable,
+  interner: &Interner,
+  mod_idx: u32,
+  table: &!SymbolTable,
+  diags: &!DiagBag
+) {
+  if (mod_idx as usize) >= modules.len() {
+    return
+  }
+  let m = modules.get(mod_idx as usize)
+  let sym_start = table.syms.len() as u32
+  var has_export = false
+
+  var d = m.decl_start as usize
+  let d_end = m.decl_end as usize
+  while d < d_end && d < ast.decl_count() {
+    let decl = ast.decl_at(d)
+    match decl.kind {
+      Export { .. } => {
+        if has_export {
+          diags.error(decl.span, "duplicate 'export' block in module")
+        }
+        has_export = true
+      }
+      Const { name, .. } => {
+        add_local_symbol(table, interner, mod_idx, sym_start, name, SymKind.Const, d as u32, RESOLVE_INVALID, decl.span, diags)
+      }
+      Fn { fn_idx } => {
+        if (fn_idx as usize) < ast.fn_count() {
+          let f = ast.fn_decl(fn_idx)
+          add_local_symbol(table, interner, mod_idx, sym_start, f.name, SymKind.Fn, d as u32, fn_idx, decl.span, diags)
+          validate_fn_header(ast, interner, fn_idx, false, false, diags)
+        }
+      }
+      Struct { name, type_params, conformances, fields, methods, .. } => {
+        add_local_symbol(table, interner, mod_idx, sym_start, name, SymKind.Struct, d as u32, RESOLVE_INVALID, decl.span, diags)
+        validate_type_params(ast, interner, type_params, diags)
+        validate_conformances(ast, interner, conformances, decl.span, diags)
+        validate_fields_unique(ast, interner, fields, diags)
+        validate_methods_unique(ast, interner, methods, false, diags)
+      }
+      Enum { name, type_params, conformances, variants, methods } => {
+        add_local_symbol(table, interner, mod_idx, sym_start, name, SymKind.Enum, d as u32, RESOLVE_INVALID, decl.span, diags)
+        validate_enum_decl(ast, interner, type_params, conformances, variants, methods, decl.span, diags)
+      }
+      Effect { name, ops } => {
+        add_local_symbol(table, interner, mod_idx, sym_start, name, SymKind.Effect, d as u32, RESOLVE_INVALID, decl.span, diags)
+        validate_methods_unique(ast, interner, ops, false, diags)
+      }
+      Interface { name, methods } => {
+        add_local_symbol(table, interner, mod_idx, sym_start, name, SymKind.Interface, d as u32, RESOLVE_INVALID, decl.span, diags)
+        if methods.len() == 0 {
+          emit_err_sym(diags, interner, decl.span, "interface '", name, "' must declare at least one method")
+        }
+        validate_methods_unique(ast, interner, methods, true, diags)
+      }
+      _ => {}
+    }
+    d = d + 1
+  }
+
+  let sym_len = (table.syms.len() - (sym_start as usize)) as u32
+  table.mod_ranges.push(ModSymRange {
+    start: sym_start,
+    len: sym_len,
+    has_export_block: has_export,
+  })
+}
+
+fn validate_module_exports(
+  ast: &Ast,
+  modules: &ModuleTable,
+  interner: &Interner,
+  mod_idx: u32,
+  table: &!SymbolTable,
+  diags: &!DiagBag
+) {
+  if (mod_idx as usize) >= modules.len() {
+    return
+  }
+  let m = modules.get(mod_idx as usize)
+  // Check local declarations do not collide with exported symbols from imported modules.
+  if (mod_idx as usize) < table.mod_ranges.len() {
+    let mr = table.mod_ranges.get(mod_idx as usize)
+    var si: u32 = 0
+    while si < mr.len
+      invariant si <= mr.len
+    {
+      let spos = (mr.start as usize) + (si as usize)
+      if spos < table.syms.len() {
+        let local_sym = table.syms.get(spos)
+        var ii: u32 = 0
+        while ii < m.imports_len
+          invariant ii <= m.imports_len
+        {
+          let ipos = (m.imports_start as usize) + (ii as usize)
+          if ipos < modules.import_count() {
+            let target_mod = modules.import_at(ipos)
+            if target_mod != mod_idx && lookup_exported_in_module(table, target_mod, local_sym.name) >= 0 {
+              emit_err_sym(diags, interner, local_sym.span, "duplicate declaration '", local_sym.name, "' conflicts with imported symbol")
+              break
+            }
+          }
+          ii = ii + 1
+        }
+      }
+      si = si + 1
+    }
+  }
+  var d = m.decl_start as usize
+  let d_end = m.decl_end as usize
+  while d < d_end && d < ast.decl_count() {
+    let decl = ast.decl_at(d)
+    match decl.kind {
+      Export { items } => {
+        // First pass: mark top-level exported symbols so `Type.method` can check `Type` is exported.
+        var i: u32 = 0
+        while i < items.len() {
+          if (items.start() as usize) + (i as usize) < ast_export_item_count(ast) {
+            let item = ast_export_item(ast, items, i)
+            if !item.member.is_valid() {
+              let sidx = lookup_local_symbol(table, mod_idx, item.name)
+              if sidx < 0 {
+                emit_err_sym(diags, interner, item.span, "cannot export unknown or non-local item '", item.name, "'")
+              } else {
+                var sym = table.syms.get(sidx as usize)
+                if sym.exported {
+                  emit_err_sym(diags, interner, item.span, "duplicate export item '", item.name, "'")
+                } else {
+                  // Cannot export methodless struct with explicit `: Linear`.
+                  if sym.kind == SymKind.Struct && (sym.decl_idx as usize) < ast.decl_count() {
+                    match ast.decl_at(sym.decl_idx as usize).kind {
+                      Struct { conformances, methods, intrinsic, .. } => {
+                        if methods.len() == 0 && intrinsic.len() == 0 &&
+                           decl_has_conformance_name(ast, interner, conformances, "Linear") {
+                          emit_err_sym(
+                            diags, interner, item.span,
+                            "cannot export methodless struct '", item.name, "' with explicit ':Linear' universe"
+                          )
+                        }
+                      }
+                      _ => {}
+                    }
+                  }
+                  sym.exported = true
+                  table.syms.set(sidx as usize, sym)
+                }
+              }
+            }
+          }
+          i = i + 1
+        }
+
+        // Second pass: validate `Type.method` exports.
+        i = 0
+        while i < items.len() {
+          if (items.start() as usize) + (i as usize) < ast_export_item_count(ast) {
+            let item = ast_export_item(ast, items, i)
+            if item.member.is_valid() {
+              let sidx = lookup_local_symbol(table, mod_idx, item.name)
+              if sidx < 0 {
+                emit_err_sym(diags, interner, item.span, "cannot export member of unknown or non-local '", item.name, "'")
+              } else {
+                let sym = table.syms.get(sidx as usize)
+                if sym.kind != SymKind.Struct && sym.kind != SymKind.Enum {
+                  emit_err_sym(diags, interner, item.span, "cannot export member of non-type '", item.name, "'")
+                } else if !sym.exported {
+                  emit_err_sym(diags, interner, item.span, "cannot export method of unexported type '", item.name, "'")
+                } else if find_decl_method(ast, sym.decl_idx, item.member) == RESOLVE_INVALID {
+                  emit_err_sym(diags, interner, item.span, "unknown exported method '", item.member, "'")
+                } else if is_method_visible(table, mod_idx, 4294967294, item.name, item.member) {
+                  emit_err_sym(diags, interner, item.span, "duplicate exported method '", item.member, "'")
+                } else {
+                  table.exported_methods.push(ExportedMethod {
+                    mod_idx: mod_idx,
+                    type_name: item.name,
+                    method_name: item.member,
+                  })
+                }
+              }
+            }
+          }
+          i = i + 1
+        }
+      }
+      _ => {}
+    }
+    d = d + 1
+  }
+}
+
+fn validate_type_param_shadowing(
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  mod_idx: u32,
+  tparams: Range,
+  diags: &!DiagBag
+) {
+  var i: u32 = 0
+  while i < tparams.len() {
+    if (tparams.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, i)
+      let vis = lookup_visible_symbol(table, modules, mod_idx, tp.name)
+      if vis >= 0 {
+        let sk = table.syms.get(vis as usize).kind
+        if sk == SymKind.Struct || sk == SymKind.Enum || sk == SymKind.Interface || sk == SymKind.Effect {
+          emit_err_sym(diags, interner, tp.span, "type parameter '", tp.name, "' shadows visible declaration")
+        }
+      }
+      // Check interface bounds resolve to visible interfaces (not types/effects/unknown).
+      var bi: u32 = 0
+      while bi < tp.bounds.len() {
+        if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+          let b = ast_sym_id(ast, tp.bounds, bi)
+          if !is_universe_name(interner, b) && !sym_equals(interner, b, "Eq") {
+            let bidx = lookup_visible_symbol(table, modules, mod_idx, b)
+            if bidx < 0 {
+              emit_err_sym(diags, interner, tp.span, "unknown type parameter bound '", b, "'")
+            } else if table.syms.get(bidx as usize).kind != SymKind.Interface {
+              emit_err_sym(diags, interner, tp.span, "type parameter bound '", b, "' is not an interface")
+            }
+          }
+        }
+        bi = bi + 1
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn validate_module_references(
+  ast: &Ast,
+  modules: &ModuleTable,
+  table: &SymbolTable,
+  interner: &Interner,
+  mod_idx: u32,
+  diags: &!DiagBag
+) {
+  if (mod_idx as usize) >= modules.len() {
+    return
+  }
+  let m = modules.get(mod_idx as usize)
+  // Check local declarations do not collide with exported symbols from imported modules.
+  if (mod_idx as usize) < table.mod_ranges.len() {
+    let mr = table.mod_ranges.get(mod_idx as usize)
+    var si: u32 = 0
+    while si < mr.len
+      invariant si <= mr.len
+    {
+      let spos = (mr.start as usize) + (si as usize)
+      if spos < table.syms.len() {
+        let local_sym = table.syms.get(spos)
+        var ii: u32 = 0
+        while ii < m.imports_len
+          invariant ii <= m.imports_len
+        {
+          let ipos = (m.imports_start as usize) + (ii as usize)
+          if ipos < modules.import_count() {
+            let target_mod = modules.import_at(ipos)
+            if target_mod != mod_idx && lookup_exported_in_module(table, target_mod, local_sym.name) >= 0 {
+              emit_err_sym(diags, interner, local_sym.span, "duplicate declaration '", local_sym.name, "' conflicts with imported symbol")
+              break
+            }
+          }
+          ii = ii + 1
+        }
+      }
+      si = si + 1
+    }
+  }
+  var d = m.decl_start as usize
+  let d_end = m.decl_end as usize
+  while d < d_end && d < ast.decl_count() {
+    let decl = ast.decl_at(d)
+    match decl.kind {
+      Struct { type_params, conformances, .. } => {
+        validate_type_param_shadowing(ast, modules, table, interner, mod_idx, type_params, diags)
+        var ci: u32 = 0
+        while ci < conformances.len() {
+          if (conformances.start() as usize) + (ci as usize) < ast_sym_id_count(ast) {
+            let c = ast_sym_id(ast, conformances, ci)
+            if !is_universe_name(interner, c) && !sym_equals(interner, c, "Eq") {
+              let cidx = lookup_visible_symbol(table, modules, mod_idx, c)
+              if cidx < 0 {
+                emit_err_sym(diags, interner, decl.span, "unknown conformance '", c, "'")
+              } else {
+                let ck = table.syms.get(cidx as usize).kind
+                if ck != SymKind.Interface && ck != SymKind.Effect {
+                  emit_err_sym(diags, interner, decl.span, "conformance '", c, "' must be an interface or effect")
+                }
+              }
+            }
+          }
+          ci = ci + 1
+        }
+      }
+      Enum { type_params, conformances, .. } => {
+        validate_type_param_shadowing(ast, modules, table, interner, mod_idx, type_params, diags)
+        var ci: u32 = 0
+        while ci < conformances.len() {
+          if (conformances.start() as usize) + (ci as usize) < ast_sym_id_count(ast) {
+            let c = ast_sym_id(ast, conformances, ci)
+            if !is_universe_name(interner, c) && !sym_equals(interner, c, "Eq") {
+              let cidx = lookup_visible_symbol(table, modules, mod_idx, c)
+              if cidx < 0 {
+                emit_err_sym(diags, interner, decl.span, "unknown conformance '", c, "'")
+              } else if table.syms.get(cidx as usize).kind != SymKind.Interface {
+                emit_err_sym(diags, interner, decl.span, "enum conformance '", c, "' must be an interface")
+              }
+            }
+          }
+          ci = ci + 1
+        }
+      }
+      Fn { fn_idx } => {
+        if (fn_idx as usize) < ast.fn_count() {
+          validate_type_param_shadowing(ast, modules, table, interner, mod_idx, ast.fn_decl(fn_idx).type_params, diags)
+        }
+      }
+      _ => {}
+    }
+    d = d + 1
+  }
+}
+
+/// Build per-module symbol tables and validate declarations, exports, and
+/// type-parameter / conformance visibility across all loaded modules.
+fn resolve_program(
+  ast: &Ast,
+  modules: &!ModuleTable,
+  interner: &Interner,
+  diags: &!DiagBag,
+  table: &!SymbolTable
+) -> bool {
+  var mi: usize = 0
+  while mi < modules.len()
+    invariant mi <= modules.len()
+  {
+    collect_module_symbols(ast, modules, interner, mi as u32, table, diags)
+    if diags.has_errors() {
+      modules.set_error_module(mi as u32)
+      return false
+    }
+    mi = mi + 1
+  }
+
+  mi = 0
+  while mi < modules.len()
+    invariant mi <= modules.len()
+  {
+    validate_module_exports(ast, modules, interner, mi as u32, table, diags)
+    if diags.has_errors() {
+      modules.set_error_module(mi as u32)
+      return false
+    }
+    mi = mi + 1
+  }
+
+  mi = 0
+  while mi < modules.len()
+    invariant mi <= modules.len()
+  {
+    validate_module_references(ast, modules, table, interner, mi as u32, diags)
+    if diags.has_errors() {
+      modules.set_error_module(mi as u32)
+      return false
+    }
+    mi = mi + 1
+  }
+
+  return true
+}

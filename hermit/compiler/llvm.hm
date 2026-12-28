@@ -4852,6 +4852,55 @@ fn emit_type_defs(e: &Emitter, interner: &Interner, out: &!ByteBuffer) {
   out.push('\n')
 }
 
+fn ty_nesting_depth(e: &Emitter, ty: u32, guard: u32) -> u32 {
+  if guard > 24 || (ty as usize) >= e.types.len() {
+    return guard
+  }
+  let info = e.types.get(ty as usize)
+  if info.kind == TyKind.Ptr {
+    return 1 + ty_nesting_depth(e, info.elem_ty, guard + 1)
+  }
+  if info.targs_len == 0 {
+    return 0
+  }
+  var max_d: u32 = 0
+  var i: u32 = 0
+  while i < info.targs_len
+    invariant i <= info.targs_len
+  {
+    let idx = (info.targs_start as usize) + (i as usize)
+    if idx < e.substs.len() {
+      let d = 1 + ty_nesting_depth(e, e.substs.get(idx).ty, guard + 1)
+      if d > max_d {
+        max_d = d
+      }
+    }
+    i = i + 1
+  }
+  return max_d
+}
+
+fn inst_exceeds_depth(e: &Emitter, inst_idx: usize) -> bool {
+  if inst_idx >= e.inst_fns.len() {
+    return false
+  }
+  let inst = e.inst_fns.get(inst_idx)
+  if inst.owner_ty != TY_INVALID && ty_nesting_depth(e, inst.owner_ty, 0) > 16 {
+    return true
+  }
+  var i: u32 = 0
+  while i < inst.subst_len
+    invariant i <= inst.subst_len
+  {
+    let idx = (inst.subst_start as usize) + (i as usize)
+    if idx < e.substs.len() && ty_nesting_depth(e, e.substs.get(idx).ty, 0) > 16 {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
 /// Emit textual LLVM IR for all reachable functions starting from `main`.
 fn emit_llvm_module(
   ast: &Ast,
@@ -4876,6 +4925,10 @@ fn emit_llvm_module(
   var wi: usize = 0
   while wi < e.inst_fns.len()
   {
+    if wi >= 4096 || inst_exceeds_depth(e, wi) {
+      diags.error(Span.new(0, 0), "type arguments nest more than 16 deep")
+      break
+    }
     emit_inst_fn(e, ast, interner, diags, wi)
     wi = wi + 1
   }
