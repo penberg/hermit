@@ -364,7 +364,7 @@ static void canonicalize_type_name(struct checker *c, char *name, size_t size)
 	size_t len = (size_t)snprintf(out, sizeof(out), "%s<", base);
 	for (int i = 0; i < nr_args; i++) {
 		char arg_buf[MAX_TYPE_NAME];
-		snprintf(arg_buf, sizeof(arg_buf), "%s", args[i]);
+		copy_str(arg_buf, sizeof(arg_buf), args[i]);
 		if (g->type_params[i].is_region) {
 			char canon[MAX_IDENT_LEN];
 			if (lookup_region(c, arg_buf, canon, sizeof(canon), NULL)) {
@@ -4925,7 +4925,7 @@ static void check_function(struct checker *c, struct function_decl *func,
 		                                func->params[i].line, func->params[i].column);
 		b->is_param = true;
 		b->is_borrow = func->params[i].is_borrow;
-		snprintf(b->region, sizeof(b->region), "%s", param_reg_canon[i]);
+		copy_str(b->region, sizeof(b->region), param_reg_canon[i]);
 	}
 	check_block(c, func->body);
 	if (func->return_type.primitive != TYPE_VOID && body_falls_through(func->body)) {
