@@ -1,6 +1,6 @@
 PROGRAM = hc
 
-CFLAGS = -g -Wall -Wextra -std=c17 -D_XOPEN_SOURCE=700
+CFLAGS = -O3 -g -Wall -Wextra -std=c17 -D_XOPEN_SOURCE=700
 
 OBJS = ast.o check.o cimport.o generic.o ir.o main.o parse.o stream.o target-c.o
 
