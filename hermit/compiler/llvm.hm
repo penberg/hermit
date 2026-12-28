@@ -4528,7 +4528,11 @@ fn emit_inst_fn(
   e.terminated = false
 
   var hdr = ByteBuffer.new()
-  hdr.push_slice("define ")
+  if sym_eq_str(&interner, inst.llvm_name, "hm_main") {
+    hdr.push_slice("define ")
+  } else {
+    hdr.push_slice("define internal ")
+  }
   push_llvm_ty(&e.types, &!hdr, inst.ret_ty)
   hdr.push_slice(" @")
   push_sym(&!hdr, &interner, inst.llvm_name)
