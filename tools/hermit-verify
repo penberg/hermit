@@ -118,6 +118,13 @@ def format_expr(e: dict[str, Any] | None) -> str:
         return f"({format_expr(e['left'])} {e['op']} {format_expr(e['right'])})"
     if k == "field_access":
         return f"{format_expr(e['object'])}.{e['field']}"
+    if k == "index":
+        return f"{format_expr(e['object'])}[{format_expr(e['index'])}]"
+    if k == "array_literal":
+        if e.get("is_repeat"):
+            return f"[{format_expr(e.get('repeat_value'))}; {e.get('array_len', 0)}]"
+        elems = ", ".join(format_expr(el) for el in e.get("elements", []))
+        return f"[{elems}]"
     if k == "call":
         args = ", ".join(format_expr(a) for a in e["args"])
         prefix = "unsafe " if e.get("is_unsafe") else ""
@@ -198,21 +205,54 @@ def format_smt_val(v: Any) -> str:
     return str(v)
 
 
+def split_array_type(name: str) -> tuple[str, int] | None:
+    if len(name) < 4 or not name.startswith("[") or not name.endswith("]"):
+        return None
+    inner = name[1:-1]
+    adepth = 0
+    bdepth = 0
+    semi = -1
+    for i, ch in enumerate(inner):
+        if ch == "<":
+            adepth += 1
+        elif ch == ">":
+            adepth -= 1
+        elif ch == "[":
+            bdepth += 1
+        elif ch == "]":
+            bdepth -= 1
+        elif ch == ";" and adepth == 0 and bdepth == 0:
+            semi = i
+            break
+    if semi <= 0 or semi >= len(inner) - 1:
+        return None
+    elem = inner[:semi].strip()
+    len_s = inner[semi + 1 :].strip()
+    if not len_s.isdigit():
+        return None
+    return elem, int(len_s)
+
+
 def split_generic_type(name: str) -> tuple[str, list[str]]:
-    if "<" not in name or not name.endswith(">"):
+    if name.startswith("[") or "<" not in name or not name.endswith(">"):
         return name, []
     idx = name.index("<")
     base = name[:idx]
     inner = name[idx + 1 : -1]
     args: list[str] = []
     depth = 0
+    bdepth = 0
     start = 0
     for i, ch in enumerate(inner):
         if ch == "<":
             depth += 1
         elif ch == ">":
             depth -= 1
-        elif ch == "," and depth == 0:
+        elif ch == "[":
+            bdepth += 1
+        elif ch == "]":
+            bdepth -= 1
+        elif ch == "," and depth == 0 and bdepth == 0:
             args.append(inner[start:i].strip())
             start = i + 1
     if start < len(inner):
@@ -223,6 +263,10 @@ def split_generic_type(name: str) -> tuple[str, list[str]]:
 def subst_type_name(ty: str, mapping: dict[str, str]) -> str:
     if not mapping:
         return ty
+    arr = split_array_type(ty)
+    if arr is not None:
+        elem, n = arr
+        return f"[{subst_type_name(elem, mapping)};{n}]"
     base, args = split_generic_type(ty)
     if not args:
         return mapping.get(ty, ty)
@@ -368,6 +412,10 @@ class ProgramIndex:
 
     def normalize_type(self, ty: str) -> str:
         """Erase distinct region parameter names to 'Static' for SMT sort uniformity."""
+        arr = split_array_type(ty)
+        if arr is not None:
+            elem, n = arr
+            return f"[{self.normalize_type(elem)};{n}]"
         base, args = split_generic_type(ty)
         if not args:
             return ty
@@ -398,7 +446,7 @@ class ProgramIndex:
 
     def struct_fields(self, type_name: str) -> list[tuple[str, str]]:
         decl = self.lookup_type(type_name)
-        if not decl or decl["kind"] != "struct" or decl["intrinsic"]:
+        if not decl or decl["kind"] != "struct" or decl["intrinsic"] or decl.get("is_array") or not decl.get("variants"):
             return []
         if decl["name"] == type_name and decl["variants"]:
             return [(f["name"], f["type"]) for f in decl["variants"][0]["fields"]]
@@ -544,6 +592,8 @@ class FunctionVerifier:
         """
         if ty == "integer literal" or ty == "bool" or is_int_type(ty) or self.is_ptr_type(ty):
             return True
+        if split_array_type(ty) is not None:
+            return False
         ty = self.index.normalize_type(ty)
         if ty in seen:
             return True
@@ -569,6 +619,9 @@ class FunctionVerifier:
         """
         if ty in ("bool", "integer literal") or is_int_type(ty):
             return False
+        arr = split_array_type(ty)
+        if arr is not None:
+            return self.may_reach_memory(arr[0], seen)
         if self.is_ptr_type(ty) or ty in self.type_params:
             return True
         ty = self.index.normalize_type(ty)
@@ -596,6 +649,11 @@ class FunctionVerifier:
             return "Ptr"
         if ty in self.type_params:
             return smt_ident(f"TP_{ty}")
+
+        arr = split_array_type(ty)
+        if arr is not None:
+            elem_sort = self.ensure_sort(arr[0])
+            return f"(Array Int {elem_sort})"
 
         decl = self.index.lookup_type(ty)
         if not decl or decl.get("intrinsic"):
@@ -635,8 +693,10 @@ class FunctionVerifier:
         if ty in INT_RANGES:
             lo, hi = INT_RANGES[ty]
             return f"(and (>= {sym} {smt_int(lo)}) (<= {sym} {smt_int(hi)}))"
+        if split_array_type(ty) is not None:
+            return None
         decl = self.index.lookup_type(ty)
-        if decl and decl["kind"] == "struct" and not decl.get("intrinsic"):
+        if decl and decl["kind"] == "struct" and not decl.get("intrinsic") and not decl.get("is_array"):
             sname = self.ensure_sort(ty)
             parts = []
             for fn, ft in self.index.struct_fields(ty):
@@ -721,9 +781,11 @@ class FunctionVerifier:
                 queries.append((name, sym))
             elif self.is_ptr_type(ty):
                 queries.append((f"{name}.is_null()", f"(Ptr__is_null {sym})"))
+            elif split_array_type(ty) is not None:
+                continue
             else:
                 decl = self.index.lookup_type(ty)
-                if decl and decl["kind"] == "struct" and not decl.get("intrinsic"):
+                if decl and decl["kind"] == "struct" and not decl.get("intrinsic") and not decl.get("is_array"):
                     sname = self.ensure_sort(ty)
                     for fn, ft in self.index.struct_fields(ty):
                         acc = f"({sname}__{smt_ident(fn)} {sym})"
@@ -833,13 +895,18 @@ class FunctionVerifier:
         self,
         root_s: str,
         root_ty: str,
-        chain: list[str],
+        chain: list[Any],
         new_val: str,
     ) -> str:
         if not chain:
             return new_val
         head = chain[0]
         rest = chain[1:]
+        if isinstance(head, tuple) and head[0] == "index":
+            _, idx_s, elem_ty = head
+            cur = f"(select {root_s} {idx_s})"
+            updated_elem = self._update_field_chain(cur, elem_ty, rest, new_val)
+            return f"(store {root_s} {idx_s} {updated_elem})"
         sname = self.ensure_sort(root_ty)
         fields = self.index.struct_fields(root_ty)
         args = []
@@ -855,7 +922,7 @@ class FunctionVerifier:
     def _check_enclosing_invariants(
         self,
         root: str,
-        chain: list[str],
+        chain: list[Any],
         env: dict[str, tuple[str, str]],
         pc: str,
         line: int,
@@ -870,10 +937,10 @@ class FunctionVerifier:
         if root not in env:
             return pc
         sym, ty = env[root]
+        place = root
         for i in range(len(chain)):
             decl = self.index.lookup_type(ty)
-            if decl and decl["kind"] == "struct" and decl.get("invariants"):
-                place = ".".join([root] + chain[:i])
+            if decl and decl["kind"] == "struct" and not decl.get("is_array") and decl.get("invariants"):
                 for inv in decl["invariants"]:
                     inv_smt, _, pc = self.encode_expr(
                         inv, {"self": (sym, ty)}, pc, check_obligations=False
@@ -884,24 +951,76 @@ class FunctionVerifier:
                         f"after writing to `{place}`",
                         line, column,
                     )
-            sym, ty = self._field_access_smt(sym, ty, chain[i])
+            step = chain[i]
+            if isinstance(step, tuple) and step[0] == "index":
+                _, idx_s, elem_ty = step
+                sym, ty = f"(select {sym} {idx_s})", elem_ty
+                place = f"{place}[...]"
+            else:
+                sym, ty = self._field_access_smt(sym, ty, step)
+                place = f"{place}.{step}"
         return pc
 
-    def _extract_lvalue_chain(self, expr: dict[str, Any]) -> tuple[str, list[str]] | None:
-        chain: list[str] = []
+    def _extract_lvalue_chain(self, expr: dict[str, Any]) -> tuple[str, list[Any]] | None:
+        chain: list[Any] = []
         cur = expr
-        while cur["kind"] == "field_access":
-            chain.append(cur["field"])
-            cur = cur["object"]
+        while cur["kind"] in ("field_access", "index"):
+            if cur["kind"] == "field_access":
+                chain.append(cur["field"])
+                cur = cur["object"]
+            else:
+                chain.append(("index_expr", cur["index"], cur["line"], cur["column"]))
+                cur = cur["object"]
         if cur["kind"] != "ident":
             return None
         chain.reverse()
         return cur["name"], chain
 
-    def _eval_lvalue_type(self, env: dict[str, tuple[str, str]], root: str, chain: list[str]) -> tuple[str, str]:
+    def _resolve_lvalue_chain(
+        self,
+        root: str,
+        raw_chain: list[Any],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool = True,
+        mutate_env: bool = False,
+    ) -> tuple[list[Any], str, str, str]:
         sym, ty = env[root]
-        for f in chain:
-            sym, ty = self._field_access_smt(sym, ty, f)
+        resolved: list[Any] = []
+        for step in raw_chain:
+            if isinstance(step, tuple) and step[0] == "index_expr":
+                _, idx_expr, line, col = step
+                idx_s, _, pc = self.encode_expr(
+                    idx_expr, env, pc, check_obligations, expected_ty="usize", mutate_env=mutate_env
+                )
+                arr = split_array_type(ty)
+                if arr is None:
+                    return resolved, sym, "unknown", pc
+                elem_ty, n = arr
+                if check_obligations:
+                    pc = self.check_assert(
+                        f"(and (>= {idx_s} 0) (< {idx_s} {smt_int(n)}))",
+                        pc, env,
+                        f"array index `{format_expr(idx_expr)}` out of bounds for length {n}",
+                        line, col,
+                    )
+                resolved.append(("index", idx_s, elem_ty))
+                sym, ty = f"(select {sym} {idx_s})", elem_ty
+            else:
+                resolved.append(step)
+                sym, ty = self._field_access_smt(sym, ty, step)
+        return resolved, sym, ty, pc
+
+    def _eval_lvalue_type(self, env: dict[str, tuple[str, str]], root: str, chain: list[Any]) -> tuple[str, str]:
+        sym, ty = env[root]
+        for step in chain:
+            if isinstance(step, tuple):
+                arr = split_array_type(ty)
+                if arr is None:
+                    return sym, "unknown"
+                ty = arr[0]
+            else:
+                sym, ty = self._field_access_smt(sym, ty, step)
         return sym, ty
 
     def encode_expr(
@@ -1005,6 +1124,12 @@ class FunctionVerifier:
                 e["left"], env, pc, check_obligations, mutate_env=mutate_env
             )
             if op in ("==", "!=") and not self.is_structural_eq(l_ty):
+                if split_array_type(l_ty) is not None:
+                    r_s, _, pc = self.encode_expr(
+                        e["right"], env, pc, check_obligations, expected_ty=l_ty, mutate_env=mutate_env
+                    )
+                    eq_s = self._encode_array_eq(l_s, r_s, l_ty)
+                    return (eq_s if op == "==" else f"(not {eq_s})"), "bool", pc
                 # `a == b` is `a.eq(b)`, and `eq` is not equality of the
                 # values in the model: call it like any other method.
                 m, mapping = self.index.lookup_method(l_ty, "eq")
@@ -1125,6 +1250,49 @@ class FunctionVerifier:
             obj_s, obj_ty, pc = self.encode_expr(obj, env, pc, check_obligations, mutate_env=mutate_env)
             val_s, val_ty = self._field_access_smt(obj_s, obj_ty, fname)
             return val_s, val_ty, pc
+        if k == "array_literal":
+            arr_ty = e.get("array_type") or (expected_ty or "unknown")
+            elem_ty = e.get("elem_type") or "Int"
+            arr_info = split_array_type(arr_ty)
+            if arr_info is not None:
+                elem_ty = arr_info[0]
+            elem_sort = self.ensure_sort(elem_ty)
+            if e.get("is_repeat"):
+                val_s, _, pc = self.encode_expr(
+                    e["repeat_value"], env, pc, check_obligations,
+                    expected_ty=elem_ty, mutate_env=mutate_env,
+                )
+                return f"((as const (Array Int {elem_sort})) {val_s})", arr_ty, pc
+            arr_s = self.fresh("arr_lit", arr_ty)
+            for idx, el in enumerate(e.get("elements", [])):
+                el_s, _, pc = self.encode_expr(
+                    el, env, pc, check_obligations, expected_ty=elem_ty, mutate_env=mutate_env
+                )
+                arr_s = f"(store {arr_s} {idx} {el_s})"
+            return arr_s, arr_ty, pc
+        if k == "index":
+            obj_s, obj_ty, pc = self.encode_expr(
+                e["object"], env, pc, check_obligations, mutate_env=mutate_env
+            )
+            idx_s, _, pc = self.encode_expr(
+                e["index"], env, pc, check_obligations, expected_ty="usize", mutate_env=mutate_env
+            )
+            arr_info = split_array_type(obj_ty)
+            if arr_info is not None:
+                elem_ty, n = arr_info
+            else:
+                elem_ty, n = e.get("elem_type", "Int"), int(e.get("array_len", 0))
+            if check_obligations and n > 0:
+                pc = self.check_assert(
+                    f"(and (>= {idx_s} 0) (< {idx_s} {smt_int(n)}))",
+                    pc, env,
+                    f"array index `{format_expr(e['index'])}` out of bounds for length {n}",
+                    e["line"], e["column"],
+                )
+            res = self.fresh("arr_elem", elem_ty)
+            self.z3.send(f"(assert (= {res} (select {obj_s} {idx_s})))")
+            pc = self.assume_type_constraints(res, elem_ty, pc, assume_inv=True)
+            return res, elem_ty, pc
         if k == "struct_literal":
             ty = e["type"]
             sname = self.ensure_sort(ty)
@@ -1273,6 +1441,10 @@ class FunctionVerifier:
 
             # Instance method: `recv.method(...)`
             recv_s, recv_ty, pc = self.encode_expr(recv, env, pc, check_obligations, mutate_env=mutate_env)
+            if split_array_type(recv_ty) is not None:
+                return self._encode_array_instance_method(
+                    e, recv, recv_s, recv_ty, member, args, env, pc, check_obligations, mutate_env
+                )
             if self.is_ptr_type(recv_ty):
                 return self._encode_ptr_instance_method(
                     recv_s, recv_ty, member, args, env, pc, check_obligations, mutate_env
@@ -1305,6 +1477,117 @@ class FunctionVerifier:
             return self._call_uninterpreted(f"{recv_ty}_{member}", arg_vals, "Int"), "unknown", pc
 
         return self.fresh("call", "Int"), "unknown", pc
+
+    def _encode_array_eq(self, a_s: str, b_s: str, arr_ty: str) -> str:
+        arr = split_array_type(arr_ty)
+        if arr is None:
+            return f"(= {a_s} {b_s})"
+        elem_ty, n = arr
+        if not self.is_structural_eq(elem_ty):
+            return self.fresh("arr_eq", "bool")
+        if n <= 16:
+            parts = [f"(= (select {a_s} {i}) (select {b_s} {i}))" for i in range(n)]
+            return parts[0] if len(parts) == 1 else f"(and {' '.join(parts)})"
+        return f"(forall ((__hc_i Int)) (=> (and (>= __hc_i 0) (< __hc_i {smt_int(n)})) (= (select {a_s} __hc_i) (select {b_s} __hc_i))))"
+
+    def _encode_array_instance_method(
+        self,
+        call_expr: dict[str, Any],
+        recv_expr: dict[str, Any],
+        recv_s: str,
+        recv_ty: str,
+        member: str,
+        args: list[dict[str, Any]],
+        env: dict[str, tuple[str, str]],
+        pc: str,
+        check_obligations: bool,
+        mutate_env: bool,
+    ) -> tuple[str, str, str]:
+        arr = split_array_type(recv_ty)
+        assert arr is not None
+        elem_ty, n = arr
+        if member == "len":
+            return smt_int(n), "usize", pc
+        if member == "get" and len(args) == 1:
+            idx_s, _, pc = self.encode_expr(
+                args[0], env, pc, check_obligations, expected_ty="usize", mutate_env=mutate_env
+            )
+            if check_obligations:
+                pc = self.check_assert(
+                    f"(and (>= {idx_s} 0) (< {idx_s} {smt_int(n)}))",
+                    pc, env,
+                    f"precondition `index < {n}` of `{recv_ty}.get`",
+                    call_expr["line"], call_expr["column"],
+                )
+            res = self.fresh("arr_get", elem_ty)
+            self.z3.send(f"(assert (= {res} (select {recv_s} {idx_s})))")
+            pc = self.assume_type_constraints(res, elem_ty, pc, assume_inv=True)
+            return res, elem_ty, pc
+        if member in ("set", "replace") and len(args) == 2:
+            idx_s, _, pc = self.encode_expr(
+                args[0], env, pc, check_obligations, expected_ty="usize", mutate_env=mutate_env
+            )
+            val_s, _, pc = self.encode_expr(
+                args[1], env, pc, check_obligations, expected_ty=elem_ty, mutate_env=mutate_env
+            )
+            if check_obligations:
+                pc = self.check_assert(
+                    f"(and (>= {idx_s} 0) (< {idx_s} {smt_int(n)}))",
+                    pc, env,
+                    f"precondition `index < {n}` of `{recv_ty}.{member}`",
+                    call_expr["line"], call_expr["column"],
+                )
+            old_val = "0"
+            if member == "replace":
+                old_val = self.fresh("arr_old", elem_ty)
+                self.z3.send(f"(assert (= {old_val} (select {recv_s} {idx_s})))")
+                pc = self.assume_type_constraints(old_val, elem_ty, pc, assume_inv=True)
+            if mutate_env:
+                lv = self._extract_lvalue_chain(recv_expr)
+                if lv is not None and lv[0] in env:
+                    root, raw_chain = lv
+                    res_chain, _, _, pc = self._resolve_lvalue_chain(
+                        root, raw_chain, env, pc, check_obligations=False, mutate_env=False
+                    )
+                    new_arr = f"(store {recv_s} {idx_s} {val_s})"
+                    root_s, root_ty = env[root]
+                    updated = self._update_field_chain(root_s, root_ty, res_chain, new_arr)
+                    sym = self.fresh(f"{root}_arr", root_ty)
+                    self.z3.send(f"(assert (= {sym} {updated}))")
+                    env[root] = (sym, root_ty)
+                    if check_obligations:
+                        pc = self._check_enclosing_invariants(
+                            root, res_chain, env, pc, call_expr["line"], call_expr["column"]
+                        )
+            return (old_val, elem_ty, pc) if member == "replace" else ("0", "void", pc)
+        if member in ("as_slice", "as_mut_slice"):
+            slice_base = "Slice" if member == "as_slice" else "MutSlice"
+            ret_ty = f"{slice_base}<{elem_ty},Static>"
+            sname = self.ensure_sort(ret_ty)
+            fields = self.index.struct_fields(ret_ty)
+            if fields:
+                fargs = []
+                for fn, ft in fields:
+                    if fn == "len":
+                        fargs.append(smt_int(n))
+                    else:
+                        fargs.append(self.fresh(f"arr_{fn}", ft))
+                return f"(mk_{sname} {' '.join(fargs)})", ret_ty, pc
+            return self.fresh(f"arr_{member}", ret_ty), ret_ty, pc
+        if member in ("as_ptr", "as_const_ptr"):
+            ptr_base = "Ptr" if member == "as_ptr" else "ConstPtr"
+            ret_ty = f"{ptr_base}<{elem_ty}>"
+            p = self.fresh(f"arr_{member}", ret_ty)
+            pc = self.and_bool(pc, f"(not (Ptr__is_null {p}))")
+            return p, ret_ty, pc
+        if member == "eq" and len(args) == 1:
+            other_s, _, pc = self.encode_expr(
+                args[0], env, pc, check_obligations, expected_ty=recv_ty, mutate_env=mutate_env
+            )
+            return self._encode_array_eq(recv_s, other_s, recv_ty), "bool", pc
+        for a in args:
+            _, _, pc = self.encode_expr(a, env, pc, check_obligations, mutate_env=mutate_env)
+        return self.fresh(f"arr_{member}", "Int"), "unknown", pc
 
     def _lookup_type_param_method(self, tp_name: str, method_name: str) -> dict[str, Any] | None:
         all_tps = list(self.func.get("type_params", []))
@@ -1469,27 +1752,33 @@ class FunctionVerifier:
             if callee_fn.get("self_mut") and recv_expr is not None and recv_val is not None:
                 lv = self._extract_lvalue_chain(recv_expr)
                 if lv is not None and lv[0] in env:
-                    root, chain = lv
+                    root, raw_chain = lv
+                    res_chain, _, _, pc = self._resolve_lvalue_chain(
+                        root, raw_chain, env, pc, check_obligations=False, mutate_env=False
+                    )
                     new_self = self.fresh(f"{root}_mut", recv_val[1])
                     pc = self.assume_type_constraints(new_self, recv_val[1], pc, assume_inv=True)
                     root_s, root_ty = env[root]
-                    updated_root = self._update_field_chain(root_s, root_ty, chain, new_self)
+                    updated_root = self._update_field_chain(root_s, root_ty, res_chain, new_self)
                     env[root] = (updated_root, root_ty)
                     post_env["self"] = (new_self, recv_val[1])
-                    written.append((root, chain))
+                    written.append((root, res_chain))
             for i, p in enumerate(params):
                 if p.get("is_mut") and i < len(args):
                     lv = self._extract_lvalue_chain(args[i])
                     if lv is not None and lv[0] in env:
-                        root, chain = lv
+                        root, raw_chain = lv
+                        res_chain, _, _, pc = self._resolve_lvalue_chain(
+                            root, raw_chain, env, pc, check_obligations=False, mutate_env=False
+                        )
                         pty = arg_vals[i][1]
                         new_arg = self.fresh(f"{p['name']}_mut", pty)
                         pc = self.assume_type_constraints(new_arg, pty, pc, assume_inv=True)
                         root_s, root_ty = env[root]
-                        updated_root = self._update_field_chain(root_s, root_ty, chain, new_arg)
+                        updated_root = self._update_field_chain(root_s, root_ty, res_chain, new_arg)
                         env[root] = (updated_root, root_ty)
                         post_env[p["name"]] = (new_arg, pty)
-                        written.append((root, chain))
+                        written.append((root, res_chain))
 
         # 4. Produce return value: an uninterpreted function of the arguments
         # if the callee can depend on nothing else, a fresh havoc otherwise.
@@ -1617,6 +1906,15 @@ class FunctionVerifier:
             self._collect_mutated_in_expr(e["operand"], env, out)
         elif k == "field_access":
             self._collect_mutated_in_expr(e["object"], env, out)
+        elif k == "index":
+            self._collect_mutated_in_expr(e["object"], env, out)
+            self._collect_mutated_in_expr(e["index"], env, out)
+        elif k == "array_literal":
+            if e.get("is_repeat"):
+                self._collect_mutated_in_expr(e.get("repeat_value"), env, out)
+            else:
+                for el in e.get("elements", []):
+                    self._collect_mutated_in_expr(el, env, out)
         elif k in ("struct_literal", "enum_constructor"):
             for f in e["fields"]:
                 self._collect_mutated_in_expr(f["value"], env, out)
@@ -1777,8 +2075,10 @@ class FunctionVerifier:
                 if lv is None or lv[0] not in env:
                     _, _, pc = self.encode_expr(rhs, env, pc, True, mutate_env=True)
                     continue
-                root, chain = lv
-                _, target_ty = self._eval_lvalue_type(env, root, chain)
+                root, raw_chain = lv
+                chain, _, target_ty, pc = self._resolve_lvalue_chain(
+                    root, raw_chain, env, pc, check_obligations=True, mutate_env=True
+                )
                 rhs_s, _, pc = self.encode_expr(
                     rhs, env, pc, True, expected_ty=target_ty, mutate_env=True
                 )
@@ -1851,7 +2151,10 @@ class FunctionVerifier:
                     if bb.get("is_mut"):
                         lv = self._extract_lvalue_chain(bb["target"])
                         if lv is not None and lv[0] in env:
-                            mut_targets.append((bname, lv[0], lv[1]))
+                            res_chain, _, _, pc = self._resolve_lvalue_chain(
+                                lv[0], lv[1], with_env, pc, check_obligations=False, mutate_env=False
+                            )
+                            mut_targets.append((bname, lv[0], res_chain))
                 frame = {
                     "kind": "with",
                     "saved": {bb["name"]: env.get(bb["name"]) for bb in borrows},
@@ -1971,6 +2274,22 @@ class FunctionVerifier:
         decl = self.index.lookup_type(subj_ty)
         sname = self.ensure_sort(subj_ty)
         outer_keys = set(env.keys())
+
+        arr_info = split_array_type(subj_ty)
+        if arr_info is not None:
+            elem_ty, _ = arr_info
+            arm = s["arms"][0]
+            arm_env = dict(env)
+            for idx, b in enumerate(arm["bindings"]):
+                bn = b["binding"]
+                if bn == "_":
+                    continue
+                el = self.fresh(bn, elem_ty)
+                self.z3.send(f"(assert (= {el} (select {subj_s} {idx})))")
+                pc = self.assume_type_constraints(el, elem_ty, pc, assume_inv=True)
+                arm_env[bn] = (el, elem_ty)
+            out_env, out_pc = self._walk_arm(arm, env, arm_env, pc)
+            return {k: out_env[k] for k in outer_keys if k in out_env}, out_pc
 
         if decl and decl["kind"] == "struct":
             # Single-arm struct destructuring.

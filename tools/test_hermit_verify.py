@@ -1159,6 +1159,64 @@ fn pure_call(x: i32) -> r: bool
         self.assertEqual(res["reread_generic"], "failed")
         self.assertEqual(res["pure_call"], "proved")
 
+    def test_fixed_size_arrays(self):
+        res = self._statuses("""
+fn read_checked(a: &[u32; 4], i: usize) -> u32
+  requires i < a.len()
+{
+  return a[i]
+}
+
+fn read_unchecked(a: &[u32; 4], i: usize) -> u32 {
+  return a[i]
+}
+
+fn get_oob(a: &[u32; 4]) -> u32 {
+  return a.get(4)
+}
+
+fn write_and_read() -> r: u32
+  ensures r == 49
+{
+  var a: [u32; 4] = [5; 4]
+  assert(a[3] == 5)
+  a[1] = 42
+  a.set(0, 7)
+  assert(a.get(0) == 7)
+  let prev = a.replace(1, 99)
+  assert(prev == 42)
+  assert(a[1] == 99)
+  return prev + a[0]
+}
+
+fn fill_loop(a: &![u8; 8]) {
+  var i: usize = 0
+  while i < a.len()
+    invariant i <= a.len()
+  {
+    a[i] = 0
+    i = i + 1
+  }
+}
+
+fn slice_len_ok(a: &[u8; 14]) -> r: usize
+  ensures r == 14
+{
+  with r = &a {
+    let s = r.as_slice()
+    return s.len()
+  }
+}
+""")
+        self.assertEqual(res, {
+            "read_checked": "proved",
+            "read_unchecked": "failed",
+            "get_oob": "failed",
+            "write_and_read": "proved",
+            "fill_loop": "proved",
+            "slice_len_ok": "proved",
+        })
+
     def test_cli_json_and_dump_smt(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "prog.hm"
