@@ -1,0 +1,91 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: array linear pass
+
+struct Handle : Linear {
+  fd: i32,
+
+  fn open(fd: i32) -> Handle {
+    return Handle { fd: fd }
+  }
+
+  fn get_fd(&self) -> i32 {
+    return self.fd
+  }
+
+  fn bump(&!self) {
+    self.fd = self.fd + 10
+  }
+
+  fn close(h: Handle) -> i32 {
+    match h {
+      Handle { fd } => { return fd }
+    }
+  }
+}
+
+enum Slot {
+  Empty,
+  Used { handle: Handle },
+}
+
+struct FileTable {
+  slots: [Slot; 3],
+}
+
+fn close_slot(s: Slot) -> i32 {
+  match s {
+    Empty => { return 0 }
+    Used { handle } => { return Handle.close(handle) }
+  }
+}
+
+fn main() {
+  // Direct array of Linear handles: borrow elements in place, then destructure.
+  var handles: [Handle; 3] = [Handle.open(1), Handle.open(2), Handle.open(3)]
+  assert(handles.len() == 3)
+  assert(handles[0].get_fd() == 1)
+  handles[1].bump()
+  assert(handles[1].get_fd() == 12)
+
+  with r = &handles[2] {
+    assert(r.get_fd() == 3)
+  }
+  with m = &!handles[2] {
+    m.bump()
+  }
+  assert(handles[2].get_fd() == 13)
+
+  match handles {
+    [a, b, c] => {
+      assert(Handle.close(a) == 1)
+      assert(Handle.close(b) == 12)
+      assert(Handle.close(c) == 13)
+    }
+  }
+
+  // xv6 ftable-style fixed-size table of Option/Slot<Linear> using replace().
+  var ft = FileTable {
+    slots: [Slot.Empty, Slot.Empty, Slot.Empty],
+  }
+  let old0 = ft.slots.replace(0, Slot.Used { handle: Handle.open(100) })
+  assert(close_slot(old0) == 0)
+  let old2 = ft.slots.replace(2, Slot.Used { handle: Handle.open(200) })
+  assert(close_slot(old2) == 0)
+
+  let taken0 = ft.slots.replace(0, Slot.Empty)
+  assert(close_slot(taken0) == 100)
+
+  match ft {
+    FileTable { slots } => {
+      match slots {
+        [s0, s1, s2] => {
+          assert(close_slot(s0) == 0)
+          assert(close_slot(s1) == 0)
+          assert(close_slot(s2) == 200)
+        }
+      }
+    }
+  }
+
+  print("array linear pass\n")
+}

@@ -37,6 +37,7 @@ struct parser {
 	int expr_nesting;
 	int block_nesting;
 	bool import_c;
+	bool import_unsafe;
 	bool has_c_headers;
 	bool is_prelude;
 	bool no_struct_literal;
@@ -82,6 +83,7 @@ static bool is_ident_continue(int ch)
 static bool is_op_char(int ch)
 {
 	return ch == '(' || ch == ')' || ch == '{' || ch == '}' ||
+	       ch == '[' || ch == ']' ||
 	       ch == ',' || ch == ';' || ch == '=' || ch == ':' || ch == '>' ||
 	       ch == '<' || ch == '.' || ch == '^' || ch == '~';
 }
@@ -775,6 +777,8 @@ static void identity_name(struct parser *parser, struct token *at, char *out, si
 	}
 }
 
+static struct expression *parse_expression(struct parser *parser);
+
 static struct type_ref parse_type(struct parser *parser, bool allow_args)
 {
 	struct token token;
@@ -783,6 +787,42 @@ static struct type_ref parse_type(struct parser *parser, bool allow_args)
 
 	if (!parser_next(parser, &token)) {
 		parse_error(parser, NULL, "expected type annotation");
+	}
+	if (token_is_op(&token, "[")) {
+		struct type_ref elem = parse_type_annotation(parser);
+		struct token semi;
+		if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+			parse_error(parser, &semi, "expected ';' after array element type");
+		}
+		bool saved_no_struct_literal = parser->no_struct_literal;
+		parser->no_struct_literal = false;
+		struct expression *len_expr = parse_expression(parser);
+		parser->no_struct_literal = saved_no_struct_literal;
+		if (!len_expr) {
+			parse_error(parser, NULL, "expected array length expression");
+		}
+		struct token close;
+		if (!parser_next(parser, &close) || !token_is_op(&close, "]")) {
+			parse_error(parser, &close, "expected ']' after array length");
+		}
+		out.primitive = TYPE_STRUCT;
+		const char *elem_name = type_ref__name(&elem);
+		int n;
+		if (len_expr->type == EXPR_INTEGER) {
+			unsigned long long len_val = len_expr->integer_expression.value;
+			expression__delete(len_expr);
+			n = snprintf(out.struct_name, sizeof(out.struct_name),
+			             "[%s;%llu]", elem_name, len_val);
+		} else {
+			int id = array_len_expr__register(len_expr, parser->stream->path,
+			                                  parser->import_c, parser->import_unsafe);
+			n = snprintf(out.struct_name, sizeof(out.struct_name),
+			             "[%s;#%d]", elem_name, id);
+		}
+		if (n < 0 || (size_t)n >= sizeof(out.struct_name)) {
+			parse_error(parser, &token, "array type name is too long");
+		}
+		return out;
 	}
 	if (token_to_primitive_type(&token, &prim)) {
 		out.primitive = prim;
@@ -1156,6 +1196,107 @@ static struct expression *parse_primary(struct parser *parser)
 		return expr;
 	}
 
+	if (token_is_op(&token, "[")) {
+		struct token maybe_close;
+		if (!parser_peek(parser, &maybe_close)) {
+			parse_error(parser, NULL, "expected array element or ']'");
+		}
+		if (token_is_op(&maybe_close, "]")) {
+			parse_error(parser, &token, "empty array literal; array length must be at least 1");
+		}
+
+		bool saved_no_struct_literal = parser->no_struct_literal;
+		parser->no_struct_literal = false;
+		struct expression *first = parse_expression(parser);
+		if (!first) {
+			parser->no_struct_literal = saved_no_struct_literal;
+			parse_error(parser, NULL, "expected array element expression");
+		}
+
+		struct expression *expr = expression__new();
+		expr->type = EXPR_ARRAY_LITERAL;
+		expr->line = token.line;
+		expr->column = token.column;
+
+		struct token sep;
+		if (!parser_next(parser, &sep)) {
+			parser->no_struct_literal = saved_no_struct_literal;
+			parse_error(parser, NULL, "expected ',', ';', or ']' in array literal");
+		}
+		if (token_is_op(&sep, ";")) {
+			struct expression *len_expr = parse_expression(parser);
+			parser->no_struct_literal = saved_no_struct_literal;
+			if (!len_expr) {
+				parse_error(parser, NULL, "expected array length expression after ';'");
+			}
+			struct token close;
+			if (!parser_next(parser, &close) || !token_is_op(&close, "]")) {
+				parse_error(parser, &close, "expected ']' after array repeat length");
+			}
+			expr->array_literal_expression.is_repeat = true;
+			expr->array_literal_expression.repeat_value = first;
+			expr->array_literal_expression.repeat_len_expr = len_expr;
+			return expr;
+		}
+
+		int cap = 4;
+		struct expression **elems = malloc(sizeof(*elems) * cap);
+		if (!elems) {
+			error("out of memory");
+		}
+		int nr = 0;
+		elems[nr++] = first;
+
+		if (!token_is_op(&sep, "]")) {
+			if (!token_is_op(&sep, ",")) {
+				parser->no_struct_literal = saved_no_struct_literal;
+				parse_error(parser, &sep, "expected ',', ';', or ']' in array literal");
+			}
+			while (1) {
+				struct token peek;
+				if (!parser_peek(parser, &peek)) {
+					parser->no_struct_literal = saved_no_struct_literal;
+					parse_error(parser, NULL, "expected array element or ']'");
+				}
+				if (token_is_op(&peek, "]")) {
+					parser_next(parser, &peek);
+					break;
+				}
+				struct expression *elem = parse_expression(parser);
+				if (!elem) {
+					parser->no_struct_literal = saved_no_struct_literal;
+					parse_error(parser, NULL, "expected array element expression");
+				}
+				if (nr >= cap) {
+					cap *= 2;
+					elems = realloc(elems, sizeof(*elems) * cap);
+					if (!elems) {
+						error("out of memory");
+					}
+				}
+				elems[nr++] = elem;
+
+				struct token next;
+				if (!parser_next(parser, &next)) {
+					parser->no_struct_literal = saved_no_struct_literal;
+					parse_error(parser, NULL, "expected ',' or ']' in array literal");
+				}
+				if (token_is_op(&next, "]")) {
+					break;
+				}
+				if (!token_is_op(&next, ",")) {
+					parser->no_struct_literal = saved_no_struct_literal;
+					parse_error(parser, &next, "expected ',' or ']' in array literal");
+				}
+			}
+		}
+		parser->no_struct_literal = saved_no_struct_literal;
+		expr->array_literal_expression.is_repeat = false;
+		expr->array_literal_expression.elements = elems;
+		expr->array_literal_expression.nr_elements = nr;
+		return expr;
+	}
+
 	if (token_is_op(&token, "(")) {
 		bool saved_no_struct_literal = parser->no_struct_literal;
 		parser->no_struct_literal = false;
@@ -1235,6 +1376,28 @@ static struct expression *parse_postfix(struct parser *parser)
 
 		if (token_is_op(&token, "(")) {
 			expr = parse_call(parser, expr);
+			continue;
+		}
+
+		if (token_is_op(&token, "[")) {
+			bool saved_no_struct_literal = parser->no_struct_literal;
+			parser->no_struct_literal = false;
+			struct expression *idx = parse_expression(parser);
+			parser->no_struct_literal = saved_no_struct_literal;
+			if (!idx) {
+				parse_error(parser, NULL, "expected index expression");
+			}
+			struct token close;
+			if (!parser_next(parser, &close) || !token_is_op(&close, "]")) {
+				parse_error(parser, &close, "expected ']' after index expression");
+			}
+			struct expression *index_expr = expression__new();
+			index_expr->type = EXPR_INDEX;
+			index_expr->line = expr->line;
+			index_expr->column = expr->column;
+			index_expr->index_expression.object = expr;
+			index_expr->index_expression.index = idx;
+			expr = index_expr;
 			continue;
 		}
 
@@ -1706,6 +1869,31 @@ static bool expression_too_deep(struct expression *root)
 				kids[nr_kids++] = f.expr->enum_constructor_expression.fields[i].value;
 			}
 			break;
+		case EXPR_ARRAY_LITERAL:
+			if (f.expr->array_literal_expression.is_repeat) {
+				kids[nr_kids++] = f.expr->array_literal_expression.repeat_value;
+				kids[nr_kids++] = f.expr->array_literal_expression.repeat_len_expr;
+			} else {
+				int nr_el = f.expr->array_literal_expression.nr_elements;
+				if (n + nr_el > cap) {
+					cap = (n + nr_el) * 2;
+					stack = realloc(stack, sizeof(*stack) * cap);
+					if (!stack) {
+						error("out of memory");
+					}
+				}
+				for (int i = 0; i < nr_el; i++) {
+					stack[n++] = (struct frame){
+						f.expr->array_literal_expression.elements[i],
+						f.depth + 1
+					};
+				}
+			}
+			break;
+		case EXPR_INDEX:
+			kids[nr_kids++] = f.expr->index_expression.object;
+			kids[nr_kids++] = f.expr->index_expression.index;
+			break;
 		case EXPR_OLD:
 			kids[nr_kids++] = f.expr->old_expression.operand;
 			break;
@@ -1988,18 +2176,85 @@ static struct statement *parse_match_statement(struct parser *parser)
 		if (token_is_op(&tok, "}")) {
 			break;
 		}
+		if (stmt->match_statement.nr_arms >= MAX_VARIANTS) {
+			parse_error(parser, &tok, "too many match arms");
+		}
+		struct match_arm *arm = &stmt->match_statement.arms[stmt->match_statement.nr_arms];
+		memset(arm, 0, sizeof(*arm));
+		if (token_is_op(&tok, "[")) {
+			arm->is_array_pattern = true;
+			arm->has_bindings = true;
+			struct token first;
+			if (!parser_peek(parser, &first)) {
+				parse_error(parser, NULL, "expected binding or '..' in array pattern");
+			}
+			if (token_is_op(&first, "]")) {
+				parser_next(parser, &first);
+				goto arm_done;
+			}
+			while (1) {
+				struct token next;
+				if (!parser_peek(parser, &next)) {
+					parse_error(parser, NULL, "expected binding or '..' in array pattern");
+				}
+				if (token_is_op(&next, "..")) {
+					parser_next(parser, &next);
+					arm->has_rest = true;
+					struct token close;
+					if (!parser_next(parser, &close) || !token_is_op(&close, "]")) {
+						parse_error(parser, &close, "expected ']' after '..' in array pattern");
+					}
+					break;
+				}
+				struct token bname;
+				if (!parser_next(parser, &bname) || bname.type != TOKEN_IDENT) {
+					parse_error(parser, &bname, "expected binding name in array pattern");
+				}
+				if (is_reserved_ident(bname.value)) {
+					parse_error(parser, &bname, "invalid binding name in array pattern");
+				}
+				if (arm->nr_bindings >= MAX_FIELDS) {
+					parse_error(parser, &bname, "too many bindings in array pattern");
+				}
+				if (strcmp(bname.value, "_") != 0) {
+					for (int i = 0; i < arm->nr_bindings; i++) {
+						if (strcmp(arm->bindings[i].binding_name, bname.value) == 0) {
+							parse_error(parser, &bname, "duplicate binding name in array pattern");
+						}
+					}
+				}
+				struct field_binding *b = &arm->bindings[arm->nr_bindings++];
+				snprintf(b->field_name, sizeof(b->field_name), "%d", arm->nr_bindings - 1);
+				strncpy(b->binding_name, bname.value, MAX_IDENT_LEN - 1);
+				b->binding_name[MAX_IDENT_LEN - 1] = '\0';
+
+				struct token sep;
+				if (!parser_next(parser, &sep)) {
+					parse_error(parser, NULL, "expected ',' or ']' in array pattern");
+				}
+				if (token_is_op(&sep, "]")) {
+					break;
+				}
+				if (!token_is_op(&sep, ",")) {
+					parse_error(parser, &sep, "expected ',' or ']' in array pattern");
+				}
+				struct token maybe_close;
+				if (!parser_peek(parser, &maybe_close)) {
+					parse_error(parser, NULL, "expected binding, '..', or ']' in array pattern");
+				}
+				if (token_is_op(&maybe_close, "]")) {
+					parser_next(parser, &maybe_close);
+					break;
+				}
+			}
+			goto arm_done;
+		}
 		if (tok.type != TOKEN_IDENT) {
 			parse_error(parser, &tok, "expected variant name");
 		}
 		if (is_reserved_ident(tok.value)) {
 			parse_error(parser, &tok, "invalid variant name");
 		}
-		if (stmt->match_statement.nr_arms >= MAX_VARIANTS) {
-			parse_error(parser, &tok, "too many match arms");
-		}
-
-		struct match_arm *arm = &stmt->match_statement.arms[stmt->match_statement.nr_arms];
-		memset(arm, 0, sizeof(*arm));
 		strncpy(arm->variant_name, tok.value, MAX_IDENT_LEN - 1);
 		arm->variant_name[MAX_IDENT_LEN - 1] = '\0';
 
@@ -2181,23 +2436,46 @@ static struct statement *parse_with_statement(struct parser *parser)
 			        sizeof(target->ident_expression.name) - 1);
 			target->ident_expression.name[sizeof(target->ident_expression.name) - 1] = '\0';
 
-			struct token dot_peek;
-			while (parser_peek(parser, &dot_peek) && token_is_op(&dot_peek, ".")) {
-				parser_next(parser, &dot_peek);
-				struct token field;
-				if (!parser_next(parser, &field) || field.type != TOKEN_IDENT ||
-				    is_reserved_ident(field.value)) {
-					parse_error(parser, &field, "expected field name after '.'");
+			struct token postfix_peek;
+			while (parser_peek(parser, &postfix_peek) &&
+			       (token_is_op(&postfix_peek, ".") || token_is_op(&postfix_peek, "["))) {
+				if (token_is_op(&postfix_peek, ".")) {
+					parser_next(parser, &postfix_peek);
+					struct token field;
+					if (!parser_next(parser, &field) || field.type != TOKEN_IDENT ||
+					    is_reserved_ident(field.value)) {
+						parse_error(parser, &field, "expected field name after '.'");
+					}
+					struct expression *fa = expression__new();
+					fa->type = EXPR_FIELD_ACCESS;
+					fa->line = field.line;
+					fa->column = field.column;
+					fa->field_access_expression.object = target;
+					strncpy(fa->field_access_expression.field_name, field.value,
+					        sizeof(fa->field_access_expression.field_name) - 1);
+					fa->field_access_expression.field_name[sizeof(fa->field_access_expression.field_name) - 1] = '\0';
+					target = fa;
+				} else {
+					parser_next(parser, &postfix_peek);
+					bool saved_no_struct_literal = parser->no_struct_literal;
+					parser->no_struct_literal = false;
+					struct expression *idx = parse_expression(parser);
+					parser->no_struct_literal = saved_no_struct_literal;
+					if (!idx) {
+						parse_error(parser, NULL, "expected index expression");
+					}
+					struct token close;
+					if (!parser_next(parser, &close) || !token_is_op(&close, "]")) {
+						parse_error(parser, &close, "expected ']' after index expression");
+					}
+					struct expression *ix = expression__new();
+					ix->type = EXPR_INDEX;
+					ix->line = target->line;
+					ix->column = target->column;
+					ix->index_expression.object = target;
+					ix->index_expression.index = idx;
+					target = ix;
 				}
-				struct expression *fa = expression__new();
-				fa->type = EXPR_FIELD_ACCESS;
-				fa->line = field.line;
-				fa->column = field.column;
-				fa->field_access_expression.object = target;
-				strncpy(fa->field_access_expression.field_name, field.value,
-				        sizeof(fa->field_access_expression.field_name) - 1);
-				fa->field_access_expression.field_name[sizeof(fa->field_access_expression.field_name) - 1] = '\0';
-				target = fa;
 			}
 
 			if (w->nr_borrows >= MAX_EFFECTS) {
@@ -3715,6 +3993,7 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 					parse_error(&parser, &import_name,
 					            "'unsafe' is a built-in namespace and cannot have submodules");
 				}
+				parser.import_unsafe = true;
 				mod->import_unsafe = true;
 				if (parser_peek(&parser, &maybe_semi) && token_is_op(&maybe_semi, ";")) {
 					parser_next(&parser, &maybe_semi);

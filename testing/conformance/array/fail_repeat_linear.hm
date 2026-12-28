@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot repeat a value of Linear type
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  let _ = [Handle { fd: 1 }; 2]
+}

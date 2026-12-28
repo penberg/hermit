@@ -3,6 +3,37 @@
 #include <stdlib.h>
 #include <string.h>
 
+static struct array_len_entry *array_len_entries;
+static int nr_array_len_entries;
+
+int array_len_expr__register(struct expression *expr, const char *path,
+                             bool import_c, bool import_unsafe)
+{
+	array_len_entries = realloc(array_len_entries,
+	                            sizeof(*array_len_entries) * (nr_array_len_entries + 1));
+	if (!array_len_entries) {
+		error("out of memory");
+	}
+	int id = nr_array_len_entries++;
+	struct array_len_entry *e = &array_len_entries[id];
+	memset(e, 0, sizeof(*e));
+	e->expr = expr;
+	if (path) {
+		snprintf(e->path, sizeof(e->path), "%s", path);
+	}
+	e->import_c = import_c;
+	e->import_unsafe = import_unsafe;
+	return id;
+}
+
+const struct array_len_entry *array_len_expr__get(int id)
+{
+	if (id < 0 || id >= nr_array_len_entries) {
+		return NULL;
+	}
+	return &array_len_entries[id];
+}
+
 struct module *module__new(void)
 {
 	struct module *mod = malloc(sizeof(*mod));
@@ -647,6 +678,18 @@ void expression__delete(struct expression *expr)
 		break;
 	case EXPR_FIELD_ACCESS:
 		expression__delete(expr->field_access_expression.object);
+		break;
+	case EXPR_ARRAY_LITERAL:
+		for (int i = 0; i < expr->array_literal_expression.nr_elements; i++) {
+			expression__delete(expr->array_literal_expression.elements[i]);
+		}
+		free(expr->array_literal_expression.elements);
+		expression__delete(expr->array_literal_expression.repeat_value);
+		expression__delete(expr->array_literal_expression.repeat_len_expr);
+		break;
+	case EXPR_INDEX:
+		expression__delete(expr->index_expression.object);
+		expression__delete(expr->index_expression.index);
 		break;
 	case EXPR_OLD:
 		expression__delete(expr->old_expression.operand);

@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: array literal has 2 element(s), expected 3
+// CHECK: exit=1
+
+fn main() {
+  let _: [u8; 3] = [1, 2]
+}

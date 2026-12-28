@@ -1,0 +1,53 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: array const pass
+
+const NDIRECT: usize = 12
+const NADDRS: usize = NDIRECT + 1
+const TABLE_LEN: usize = 4
+
+struct Dinode {
+  kind: u16,
+  size: u32,
+  addrs: [u32; NDIRECT + 1],
+}
+
+const SCANCODES: [u8; TABLE_LEN] = ['a', 'b', 'c', 'd']
+const ZERO_SECTOR: [u8; 512] = [0; 512]
+const FILLED: [u32; 4] = [42; 4]
+const THIRD_CODE: u8 = SCANCODES[2]
+const ZERO_BYTE: u8 = ZERO_SECTOR[511]
+const FILLED_VAL: u32 = FILLED[3]
+
+const EMPTY_INODE: Dinode = Dinode {
+  kind: 1,
+  size: 0,
+  addrs: [0; NADDRS],
+}
+
+fn main() {
+  assert(SCANCODES.len() == 4)
+  assert(SCANCODES[0] == 'a')
+  assert(THIRD_CODE == 'c')
+  assert(ZERO_SECTOR.len() == 512)
+  assert(ZERO_BYTE == 0)
+  assert(FILLED_VAL == 42)
+  assert(EMPTY_INODE.kind == 1)
+  assert(EMPTY_INODE.addrs.len() == 13)
+  assert(EMPTY_INODE.addrs[12] == 0)
+
+  var inode = EMPTY_INODE
+  inode.addrs[0] = 100
+  inode.addrs[12] = 999
+  assert(inode.addrs[0] == 100)
+  assert(inode.addrs[12] == 999)
+  assert(EMPTY_INODE.addrs[0] == 0)
+
+  // Shared regional borrow of a module-level const array.
+  with r = &SCANCODES {
+    let s = r.as_slice()
+    assert(s.len() == 4)
+    assert(slice_eq(s, "abcd"))
+  }
+
+  print("array const pass\n")
+}

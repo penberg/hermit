@@ -1,0 +1,21 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot move out of array element of Linear type
+// CHECK: exit=1
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn main() {
+  let handles: [Handle; 2] = [Handle { fd: 1 }, Handle { fd: 2 }]
+  let h = handles[0]
+  match h {
+    Handle { .. } => {}
+  }
+  match handles {
+    [a, b] => {
+      match a { Handle { .. } => {} }
+      match b { Handle { .. } => {} }
+    }
+  }
+}

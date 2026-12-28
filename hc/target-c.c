@@ -656,6 +656,10 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		return infer_type(expr->unary_expression.operand, ctx);
 	case EXPR_CAST:
 		return expr->cast_expression.type;
+	case EXPR_ARRAY_LITERAL:
+		return expr->array_literal_expression.array_type;
+	case EXPR_INDEX:
+		return expr->index_expression.elem_type;
 	}
 	return out;
 }
@@ -667,6 +671,46 @@ static bool ident_is_pointer(struct expression *expr, struct emit_ctx *ctx)
 	}
 	struct symbol *sym = ctx__lookup(ctx, expr->ident_expression.name);
 	return sym && sym->is_pointer;
+}
+
+static bool expr_is_raw_c_array(struct expression *expr, struct emit_ctx *ctx)
+{
+	if (!expr) {
+		return false;
+	}
+	if (expr->type == EXPR_FIELD_ACCESS &&
+	    (expr->field_access_expression.is_c_field || expr->field_access_expression.is_c_value)) {
+		struct type_ref ty = infer_type(expr, ctx);
+		if (ty.primitive == TYPE_STRUCT) {
+			struct type_decl *td = module__lookup_type(ctx->mod, ty.struct_name);
+			return td && td->is_array;
+		}
+		return false;
+	}
+	if (expr->type == EXPR_INDEX && expr->index_expression.is_c_array) {
+		struct type_ref ty = expr->index_expression.elem_type;
+		if (ty.primitive == TYPE_STRUCT) {
+			struct type_decl *td = module__lookup_type(ctx->mod, ty.struct_name);
+			return td && td->is_array;
+		}
+		return false;
+	}
+	return false;
+}
+
+static bool expr_is_c_global_lvalue(struct expression *expr)
+{
+	while (expr && (expr->type == EXPR_FIELD_ACCESS || expr->type == EXPR_INDEX)) {
+		if (expr->type == EXPR_FIELD_ACCESS) {
+			if (expr->field_access_expression.is_c_value) {
+				return true;
+			}
+			expr = expr->field_access_expression.object;
+		} else {
+			expr = expr->index_expression.object;
+		}
+	}
+	return false;
 }
 
 static bool expression_is_lvalue(struct expression *expr, struct emit_ctx *ctx)
@@ -682,7 +726,12 @@ static bool expression_is_lvalue(struct expression *expr, struct emit_ctx *ctx)
 	case EXPR_STRUCT_LITERAL:
 		return true;
 	case EXPR_FIELD_ACCESS:
+		if (expr->field_access_expression.is_c_value) {
+			return true;
+		}
 		return expression_is_lvalue(expr->field_access_expression.object, ctx);
+	case EXPR_INDEX:
+		return expression_is_lvalue(expr->index_expression.object, ctx);
 	default:
 		return false;
 	}
@@ -695,8 +744,10 @@ static bool expression_is_lvalue(struct expression *expr, struct emit_ctx *ctx)
  */
 static struct symbol *lvalue_root_symbol(struct expression *expr, struct emit_ctx *ctx)
 {
-	while (expr->type == EXPR_FIELD_ACCESS) {
-		expr = expr->field_access_expression.object;
+	while (expr->type == EXPR_FIELD_ACCESS || expr->type == EXPR_INDEX) {
+		expr = expr->type == EXPR_FIELD_ACCESS
+			? expr->field_access_expression.object
+			: expr->index_expression.object;
 	}
 	if (expr->type != EXPR_IDENT) {
 		return NULL;
@@ -798,6 +849,21 @@ static void collect_helpers_expr(struct expression *expr, struct bitcast_list *b
 	case EXPR_FIELD_ACCESS:
 		collect_helpers_expr(expr->field_access_expression.object, bitcasts, shifts);
 		break;
+	case EXPR_ARRAY_LITERAL:
+		if (expr->array_literal_expression.is_repeat) {
+			collect_helpers_expr(expr->array_literal_expression.repeat_value,
+			                     bitcasts, shifts);
+		} else {
+			for (int i = 0; i < expr->array_literal_expression.nr_elements; i++) {
+				collect_helpers_expr(expr->array_literal_expression.elements[i],
+				                     bitcasts, shifts);
+			}
+		}
+		break;
+	case EXPR_INDEX:
+		collect_helpers_expr(expr->index_expression.object, bitcasts, shifts);
+		collect_helpers_expr(expr->index_expression.index, bitcasts, shifts);
+		break;
 	case EXPR_IDENT:
 	case EXPR_STRING:
 	case EXPR_INTEGER:
@@ -890,9 +956,43 @@ static void emit_shift_helper(const struct shift_helper *h, FILE *out)
 
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out);
 
+static void emit_raw_c_array_place(struct expression *expr, struct emit_ctx *ctx, FILE *out)
+{
+	if (expr->type == EXPR_FIELD_ACCESS) {
+		if (expr->field_access_expression.is_c_value) {
+			fprintf(out, "%s", expr->field_access_expression.field_name);
+			return;
+		}
+		struct expression *obj = expr->field_access_expression.object;
+		if (ident_is_pointer(obj, ctx)) {
+			struct symbol *sym = ctx__lookup(ctx, obj->ident_expression.name);
+			fprintf(out, "%s->%s", sym->c_name, expr->field_access_expression.field_name);
+		} else {
+			emit_expression(obj, ctx, out);
+			fprintf(out, ".%s", expr->field_access_expression.field_name);
+		}
+		return;
+	}
+	if (expr->type == EXPR_INDEX) {
+		fprintf(out, "(");
+		emit_raw_c_array_place(expr->index_expression.object, ctx, out);
+		fprintf(out, ")[hermit_bounds_check((size_t)(");
+		emit_expression(expr->index_expression.index, ctx, out);
+		fprintf(out, "), %lluULL)]", (unsigned long long)expr->index_expression.array_len);
+		return;
+	}
+	emit_expression(expr, ctx, out);
+}
+
 static void emit_borrow_arg(struct expression *expr, const struct type_ref *param_type,
                             struct emit_ctx *ctx, FILE *out)
 {
+	if (expr_is_raw_c_array(expr, ctx)) {
+		fprintf(out, "((%s *)(void *)(", type_ref_c_name(param_type));
+		emit_raw_c_array_place(expr, ctx, out);
+		fprintf(out, "))");
+		return;
+	}
 	if (ident_is_pointer(expr, ctx)) {
 		struct symbol *sym = ctx__lookup(ctx, expr->ident_expression.name);
 		fprintf(out, "%s", sym->c_name);
@@ -968,6 +1068,19 @@ static bool expression_has_call(struct expression *expr)
 			}
 		}
 		return false;
+	case EXPR_ARRAY_LITERAL:
+		if (expr->array_literal_expression.is_repeat) {
+			return expression_has_call(expr->array_literal_expression.repeat_value);
+		}
+		for (int i = 0; i < expr->array_literal_expression.nr_elements; i++) {
+			if (expression_has_call(expr->array_literal_expression.elements[i])) {
+				return true;
+			}
+		}
+		return false;
+	case EXPR_INDEX:
+		return expression_has_call(expr->index_expression.object) ||
+		       expression_has_call(expr->index_expression.index);
 	case EXPR_OLD:
 		return expression_has_call(expr->old_expression.operand);
 	default:
@@ -1180,7 +1293,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 		error("unknown instance method %s on %s", method_name, t->name);
 	}
 
-	if (m->self_mut) {
+	if (m->self_mut && !expr_is_c_global_lvalue(recv)) {
 		/* Same mutability rule as assignment: the receiver's root must be a
 		 * mutable binding. A `&!self` method on a let/param/&self receiver
 		 * would silently mutate storage the spec forbids us from mutating. */
@@ -1515,6 +1628,49 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 				break;
 			}
 			int nc = expr->enum_constructor_expression.nr_fields;
+			bool has_array_field = false;
+			for (int i = 0; i < nc; i++) {
+				struct field_init *f = &expr->enum_constructor_expression.fields[i];
+				for (int j = 0; j < ct->variants[0].nr_fields; j++) {
+					if (strcmp(ct->variants[0].fields[j].name, f->name) == 0 &&
+					    ct->variants[0].fields[j].type.primitive == TYPE_STRUCT) {
+						struct type_decl *ftd = module__lookup_type(
+							ctx->mod, ct->variants[0].fields[j].type.struct_name);
+						if (ftd && ftd->is_array) {
+							has_array_field = true;
+						}
+					}
+				}
+			}
+			if (has_array_field) {
+				fprintf(out, "({ %s __hc_cs = {0}; ", ct->c_spelling);
+				for (int i = 0; i < nc; i++) {
+					struct field_init *f = &expr->enum_constructor_expression.fields[i];
+					struct type_decl *ftd = NULL;
+					for (int j = 0; j < ct->variants[0].nr_fields; j++) {
+						if (strcmp(ct->variants[0].fields[j].name, f->name) == 0 &&
+						    ct->variants[0].fields[j].type.primitive == TYPE_STRUCT) {
+							struct type_decl *cand = module__lookup_type(
+								ctx->mod, ct->variants[0].fields[j].type.struct_name);
+							if (cand && cand->is_array) {
+								ftd = cand;
+							}
+						}
+					}
+					if (ftd) {
+						fprintf(out, "{ hm__%s __hc_af = ", ftd->name);
+						emit_expression(f->value, ctx, out);
+						fprintf(out, "; memcpy(__hc_cs.%s, __hc_af.data, sizeof(__hc_cs.%s)); } ",
+						        f->name, f->name);
+					} else {
+						fprintf(out, "__hc_cs.%s = ", f->name);
+						emit_expression(f->value, ctx, out);
+						fprintf(out, "; ");
+					}
+				}
+				fprintf(out, "__hc_cs; })");
+				break;
+			}
 			struct operand cops[MAX_FIELDS];
 			for (int i = 0; i < nc; i++) {
 				cops[i] = (struct operand){
@@ -1572,6 +1728,14 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		break;
 	}
 	case EXPR_FIELD_ACCESS: {
+		if (expr_is_raw_c_array(expr, ctx)) {
+			struct type_ref aty = infer_type(expr, ctx);
+			const char *ac = type_ref_c_name(&aty);
+			fprintf(out, "({ %s __hc_ca; memcpy(__hc_ca.data, (", ac);
+			emit_raw_c_array_place(expr, ctx, out);
+			fprintf(out, "), sizeof(__hc_ca.data)); __hc_ca; })");
+			break;
+		}
 		if (expr->field_access_expression.is_c_value) {
 			fprintf(out, "(%s)", expr->field_access_expression.field_name);
 			break;
@@ -1606,6 +1770,90 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		emit_expression(obj, ctx, out);
 		fprintf(out, ".%s%s", expr->field_access_expression.field_name,
 		        expr->field_access_expression.is_c_field ? "" : "__f");
+		break;
+	}
+	case EXPR_ARRAY_LITERAL: {
+		struct array_literal_expression *lit = &expr->array_literal_expression;
+		const char *ac = type_ref_c_name(&lit->array_type);
+		if (lit->is_repeat) {
+			bool is_zero = (lit->repeat_value->type == EXPR_INTEGER &&
+			                lit->repeat_value->integer_expression.value == 0) ||
+			               (lit->repeat_value->type == EXPR_BOOL &&
+			                !lit->repeat_value->bool_expression.value);
+			if (is_zero) {
+				fprintf(out, "((%s){ .data = {0} })", ac);
+			} else {
+				const char *ec = type_ref_c_name(&lit->elem_type);
+				fprintf(out, "({ %s __hc_a; %s __hc_v = (", ac, ec);
+				emit_expression(lit->repeat_value, ctx, out);
+				fprintf(out, "); for (size_t __hc_i = 0; __hc_i < %lluULL; __hc_i++) __hc_a.data[__hc_i] = __hc_v; __hc_a; })",
+				        (unsigned long long)lit->array_len);
+			}
+			break;
+		}
+		bool any_call = false;
+		for (int i = 0; i < lit->nr_elements; i++) {
+			if (expression_has_call(lit->elements[i])) {
+				any_call = true;
+				break;
+			}
+		}
+		if (any_call) {
+			fprintf(out, "({ %s __hc_a; ", ac);
+			for (int i = 0; i < lit->nr_elements; i++) {
+				fprintf(out, "__hc_a.data[%d] = ", i);
+				emit_expression(lit->elements[i], ctx, out);
+				fprintf(out, "; ");
+			}
+			fprintf(out, "__hc_a; })");
+		} else {
+			fprintf(out, "((%s){ .data = {", ac);
+			for (int i = 0; i < lit->nr_elements; i++) {
+				if (i > 0) {
+					fprintf(out, ", ");
+				}
+				emit_expression(lit->elements[i], ctx, out);
+			}
+			fprintf(out, "} })");
+		}
+		break;
+	}
+	case EXPR_INDEX: {
+		if (expr_is_raw_c_array(expr, ctx)) {
+			const char *ac = type_ref_c_name(&expr->index_expression.elem_type);
+			fprintf(out, "({ %s __hc_ca; memcpy(__hc_ca.data, (", ac);
+			emit_raw_c_array_place(expr, ctx, out);
+			fprintf(out, "), sizeof(__hc_ca.data)); __hc_ca; })");
+			break;
+		}
+		struct expression *obj = expr->index_expression.object;
+		struct expression *idx = expr->index_expression.index;
+		unsigned long long alen = (unsigned long long)expr->index_expression.array_len;
+		if (expr->index_expression.is_c_array) {
+			fprintf(out, "(");
+			emit_raw_c_array_place(obj, ctx, out);
+			fprintf(out, ")[hermit_bounds_check((size_t)(");
+			emit_expression(idx, ctx, out);
+			fprintf(out, "), %lluULL)]", alen);
+		} else if (ident_is_pointer(obj, ctx)) {
+			struct symbol *sym = ctx__lookup(ctx, obj->ident_expression.name);
+			fprintf(out, "%s->data[hermit_bounds_check((size_t)(", sym->c_name);
+			emit_expression(idx, ctx, out);
+			fprintf(out, "), %lluULL)]", alen);
+		} else if (expression_is_lvalue(obj, ctx)) {
+			fprintf(out, "(");
+			emit_expression(obj, ctx, out);
+			fprintf(out, ").data[hermit_bounds_check((size_t)(");
+			emit_expression(idx, ctx, out);
+			fprintf(out, "), %lluULL)]", alen);
+		} else {
+			struct type_ref oty = infer_type(obj, ctx);
+			fprintf(out, "({ %s __hc_atmp = (", type_ref_c_name(&oty));
+			emit_expression(obj, ctx, out);
+			fprintf(out, "); __hc_atmp.data[hermit_bounds_check((size_t)(");
+			emit_expression(idx, ctx, out);
+			fprintf(out, "), %lluULL)]; })", alen);
+		}
 		break;
 	}
 	}
@@ -1709,6 +1957,51 @@ static void emit_struct_match(struct statement *stmt, struct type_decl *s,
 	fprintf(out, "}\n");
 }
 
+static void emit_array_match(struct statement *stmt, struct type_decl *a,
+                             struct emit_ctx *ctx, int indent, FILE *out)
+{
+	struct expression *subject = stmt->match_statement.subject;
+	struct match_arm *arm = &stmt->match_statement.arms[0];
+	bool subject_is_pointer = ident_is_pointer(subject, ctx);
+	const char *deref = subject_is_pointer ? "->" : ".";
+	fprintf(out, "{\n");
+	for (int i = 0; i < indent + 1; i++) {
+		fprintf(out, "\t");
+	}
+	if (subject_is_pointer) {
+		struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
+		fprintf(out, "const hm__%s *__hc_match = %s;\n", a->name, sym->c_name);
+	} else {
+		fprintf(out, "hm__%s __hc_match = ", a->name);
+		emit_expression(subject, ctx, out);
+		fprintf(out, ";\n");
+	}
+	int saved_locals = ctx->nr_locals;
+	for (int j = 0; j < arm->nr_bindings; j++) {
+		const char *bname = arm->bindings[j].binding_name;
+		if (strcmp(bname, "_") == 0) {
+			continue;
+		}
+		for (int k = 0; k < indent + 1; k++) {
+			fprintf(out, "\t");
+		}
+		char binding_c_name[MAX_C_NAME_LEN];
+		snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
+		         bname, ctx__next_local_id(ctx));
+		fprintf(out, "%s %s = __hc_match%sdata[%d];\n",
+		        type_ref_c_name(&a->array_elem), binding_c_name, deref, j);
+		ctx__push(ctx, bname, binding_c_name, a->array_elem, false, BINDING_LET);
+	}
+	for (struct statement *body = arm->body; body; body = body->next) {
+		emit_statement(body, ctx, indent + 1, out);
+	}
+	ctx->nr_locals = saved_locals;
+	for (int i = 0; i < indent; i++) {
+		fprintf(out, "\t");
+	}
+	fprintf(out, "}\n");
+}
+
 static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int indent, FILE *out)
 {
 	for (int i = 0; i < indent; i++) {
@@ -1740,43 +2033,59 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 	case STMT_ASSIGN: {
 		struct expression *lhs = stmt->assign_statement.lhs;
 		int line = stmt->assign_statement.line;
-		struct expression *root = lhs;
-		while (root->type == EXPR_FIELD_ACCESS) {
-			root = root->field_access_expression.object;
-		}
-		if (root->type != EXPR_IDENT) {
-			error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
-		}
-		struct symbol *sym = ctx__lookup(ctx, root->ident_expression.name);
-		if (!sym) {
-			error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
-		}
-		bool root_is_bare = (lhs == root);
-		switch (sym->kind) {
-		case BINDING_LET:
-			error("%s:%d: error: cannot assign to let binding '%s'",
-			      ctx->mod->path, line, sym->name);
-		case BINDING_PARAM:
-			error("%s:%d: error: cannot assign to value parameter '%s'",
-			      ctx->mod->path, line, sym->name);
-		case BINDING_BORROW_IMMUT:
-			error("%s:%d: error: cannot assign through immutable borrow '%s'",
-			      ctx->mod->path, line, sym->name);
-		case BINDING_SELF_IMMUT:
-			error("%s:%d: error: cannot assign through immutable '&self' receiver",
-			      ctx->mod->path, line);
-		case BINDING_SELF_MUT:
-			if (root_is_bare) {
-				/* `self = e` would only reassign our local pointer copy
-				 * — not the caller's value — so it is meaningless. The
-				 * spec lets `&!self` mutate _fields reachable from_
-				 * self, not the receiver name itself. */
-				error("%s:%d: error: cannot assign to receiver 'self'; assign to a field instead",
-				      ctx->mod->path, line);
+		bool is_c_global = expr_is_c_global_lvalue(lhs);
+		if (!is_c_global) {
+			struct expression *root = lhs;
+			while (root->type == EXPR_FIELD_ACCESS || root->type == EXPR_INDEX) {
+				root = root->type == EXPR_FIELD_ACCESS
+					? root->field_access_expression.object
+					: root->index_expression.object;
 			}
-			break;
-		case BINDING_BORROW_MUT:
-		case BINDING_VAR:
+			if (root->type != EXPR_IDENT) {
+				error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
+			}
+			struct symbol *sym = ctx__lookup(ctx, root->ident_expression.name);
+			if (!sym) {
+				error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
+			}
+			bool root_is_bare = (lhs == root);
+			switch (sym->kind) {
+			case BINDING_LET:
+				error("%s:%d: error: cannot assign to let binding '%s'",
+				      ctx->mod->path, line, sym->name);
+			case BINDING_PARAM:
+				error("%s:%d: error: cannot assign to value parameter '%s'",
+				      ctx->mod->path, line, sym->name);
+			case BINDING_BORROW_IMMUT:
+				error("%s:%d: error: cannot assign through immutable borrow '%s'",
+				      ctx->mod->path, line, sym->name);
+			case BINDING_SELF_IMMUT:
+				error("%s:%d: error: cannot assign through immutable '&self' receiver",
+				      ctx->mod->path, line);
+			case BINDING_SELF_MUT:
+				if (root_is_bare) {
+					/* `self = e` would only reassign our local pointer copy
+					 * — not the caller's value — so it is meaningless. The
+					 * spec lets `&!self` mutate _fields reachable from_
+					 * self, not the receiver name itself. */
+					error("%s:%d: error: cannot assign to receiver 'self'; assign to a field instead",
+					      ctx->mod->path, line);
+				}
+				break;
+			case BINDING_BORROW_MUT:
+			case BINDING_VAR:
+				break;
+			}
+		}
+		if (expr_is_raw_c_array(lhs, ctx)) {
+			struct type_ref aty = infer_type(lhs, ctx);
+			fprintf(out, "{ %s __hc_rhs = ", type_ref_c_name(&aty));
+			emit_expression(stmt->assign_statement.rhs, ctx, out);
+			fprintf(out, "; memcpy(");
+			emit_raw_c_array_place(lhs, ctx, out);
+			fprintf(out, ", __hc_rhs.data, sizeof(");
+			emit_raw_c_array_place(lhs, ctx, out);
+			fprintf(out, ")); }\n");
 			break;
 		}
 		emit_expression(lhs, ctx, out);
@@ -1860,6 +2169,10 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			error("match subject is not an enum or struct type");
 		}
 		struct type_decl *s = module__lookup_struct(ctx->mod, subject_type.struct_name);
+		if (s && s->is_array) {
+			emit_array_match(stmt, s, ctx, indent, out);
+			break;
+		}
 		if (s) {
 			emit_struct_match(stmt, s, ctx, indent, out);
 			break;
@@ -2195,6 +2508,47 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\treturn (*self) == (*other);\n");
 	} else if (strcmp(intr, "constptr_cast_mut") == 0) {
 		fprintf(out, "\treturn (%s)(*self);\n", type_ref_c_name(&func->return_type));
+	} else if (strcmp(intr, "array_len") == 0) {
+		struct type_decl *owner = module__lookup_type(mod, func->self_type);
+		fprintf(out, "\t(void)self;\n");
+		fprintf(out, "\treturn %lluULL;\n", (unsigned long long)owner->array_len);
+	} else if (strcmp(intr, "array_get") == 0) {
+		struct type_decl *owner = module__lookup_type(mod, func->self_type);
+		fprintf(out, "\treturn self->data[hermit_bounds_check((size_t)index, %lluULL)];\n",
+		        (unsigned long long)owner->array_len);
+	} else if (strcmp(intr, "array_set") == 0) {
+		struct type_decl *owner = module__lookup_type(mod, func->self_type);
+		fprintf(out, "\tself->data[hermit_bounds_check((size_t)index, %lluULL)] = value;\n",
+		        (unsigned long long)owner->array_len);
+	} else if (strcmp(intr, "array_replace") == 0) {
+		struct type_decl *owner = module__lookup_type(mod, func->self_type);
+		const char *ec = type_ref_c_name(&owner->array_elem);
+		fprintf(out, "\tsize_t __hc_idx = hermit_bounds_check((size_t)index, %lluULL);\n",
+		        (unsigned long long)owner->array_len);
+		fprintf(out, "\t%s __hc_old = self->data[__hc_idx];\n", ec);
+		fprintf(out, "\tself->data[__hc_idx] = value;\n");
+		fprintf(out, "\treturn __hc_old;\n");
+	} else if (strcmp(intr, "array_as_slice") == 0 || strcmp(intr, "array_as_mut_slice") == 0) {
+		struct type_decl *owner = module__lookup_type(mod, func->self_type);
+		const char *rc = type_ref_c_name(&func->return_type);
+		const char *ec = type_ref_c_name(&owner->array_elem);
+		fprintf(out, "\treturn ((%s){ .ptr__f = (%s *)(self->data), .len__f = %lluULL });\n",
+		        rc, ec, (unsigned long long)owner->array_len);
+	} else if (strcmp(intr, "array_as_ptr") == 0 || strcmp(intr, "array_as_const_ptr") == 0) {
+		const char *rc = type_ref_c_name(&func->return_type);
+		fprintf(out, "\treturn (%s)(self->data);\n", rc);
+	} else if (strcmp(intr, "array_eq") == 0) {
+		struct type_decl *owner = module__lookup_type(mod, func->self_type);
+		fprintf(out, "\tfor (size_t __hc_i = 0; __hc_i < %lluULL; __hc_i++) {\n",
+		        (unsigned long long)owner->array_len);
+		if (owner->array_elem.primitive == TYPE_STRUCT) {
+			fprintf(out, "\t\tif (!hm__%s__eq(&self->data[__hc_i], &other->data[__hc_i])) return 0;\n",
+			        owner->array_elem.struct_name);
+		} else {
+			fprintf(out, "\t\tif (self->data[__hc_i] != other->data[__hc_i]) return 0;\n");
+		}
+		fprintf(out, "\t}\n");
+		fprintf(out, "\treturn 1;\n");
 	} else if (strcmp(intr, "derive_eq") == 0) {
 		struct type_decl *owner = module__lookup_type(mod, func->self_type);
 		if (!owner) {
@@ -2437,6 +2791,13 @@ static void emit_function(struct function_decl *func, struct module *mod,
 
 static void emit_struct_decl(struct type_decl *t, FILE *out)
 {
+	if (t->is_array) {
+		fprintf(out, "typedef struct hm__%s {\n", t->name);
+		fprintf(out, "\t%s data[%llu];\n", type_ref_c_name(&t->array_elem),
+		        (unsigned long long)t->array_len);
+		fprintf(out, "} hm__%s;\n\n", t->name);
+		return;
+	}
 	struct variant_decl *body = &t->variants[0];
 	fprintf(out, "typedef struct hm__%s {\n", t->name);
 	if (body->nr_fields == 0) {
@@ -2536,6 +2897,36 @@ static void emit_handler_thunks(struct effect_decl *e, struct type_decl *t, FILE
 	}
 }
 
+static bool const_val_is_zero(const struct const_val *val)
+{
+	switch (val->kind) {
+	case CONST_VAL_BOOL:
+		return !val->bool_val;
+	case CONST_VAL_INT:
+		return val->u64 == 0;
+	case CONST_VAL_FLOAT:
+		return val->float_val == 0.0;
+	case CONST_VAL_STRUCT:
+		for (int i = 0; i < val->nr_fields; i++) {
+			if (!const_val_is_zero(&val->fields[i])) {
+				return false;
+			}
+		}
+		return true;
+	case CONST_VAL_ARRAY:
+		for (int i = 0; i < val->nr_fields; i++) {
+			if (!const_val_is_zero(&val->fields[i])) {
+				return false;
+			}
+		}
+		return true;
+	case CONST_VAL_ENUM:
+	case CONST_VAL_NONE:
+		return false;
+	}
+	return false;
+}
+
 static void emit_const_val(const struct const_val *val, const struct type_ref *ty, FILE *out)
 {
 	switch (val->kind) {
@@ -2591,6 +2982,37 @@ static void emit_const_val(const struct const_val *val, const struct type_ref *t
 			fprintf(out, "}");
 		}
 		fprintf(out, "}");
+		break;
+	}
+	case CONST_VAL_ARRAY: {
+		struct type_decl *td = val->type_decl;
+		if (!td && ty && ty->primitive == TYPE_STRUCT && current_emit_mod) {
+			td = module__lookup_type(current_emit_mod, ty->struct_name);
+		}
+		if (!td || !td->is_array) {
+			error("internal error: missing array type in const emission");
+		}
+		if (val->is_repeat && val->nr_fields == 1 && const_val_is_zero(&val->fields[0])) {
+			fprintf(out, "{.data = {0}}");
+			break;
+		}
+		fprintf(out, "{.data = {");
+		if (val->is_repeat) {
+			for (uint64_t i = 0; i < val->array_len; i++) {
+				if (i > 0) {
+					fprintf(out, ", ");
+				}
+				emit_const_val(&val->fields[0], &td->array_elem, out);
+			}
+		} else {
+			for (int i = 0; i < val->nr_fields; i++) {
+				if (i > 0) {
+					fprintf(out, ", ");
+				}
+				emit_const_val(&val->fields[i], &td->array_elem, out);
+			}
+		}
+		fprintf(out, "}}");
 		break;
 	}
 	case CONST_VAL_NONE:
@@ -2693,6 +3115,14 @@ void emit_module(struct module *mod, FILE *out)
 	fprintf(out, "\t\tfputs(\"assertion failed\\n\", stderr);\n");
 	fprintf(out, "\t\texit(1);\n");
 	fprintf(out, "\t}\n");
+	fprintf(out, "}\n\n");
+	fprintf(out, "static inline size_t hermit_bounds_check(size_t idx, size_t len)\n");
+	fprintf(out, "{\n");
+	fprintf(out, "\tif (idx >= len) {\n");
+	fprintf(out, "\t\tfputs(\"index out of bounds\\n\", stderr);\n");
+	fprintf(out, "\t\texit(1);\n");
+	fprintf(out, "\t}\n");
+	fprintf(out, "\treturn idx;\n");
 	fprintf(out, "}\n\n");
 	if (needs_host_fs) {
 		fprintf(out, "static int64_t hermit_errno_to_io(int err)\n");

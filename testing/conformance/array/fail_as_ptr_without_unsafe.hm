@@ -1,0 +1,8 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: requires 'import unsafe'
+// CHECK: exit=1
+
+fn main() {
+  var a: [u8; 4] = [0; 4]
+  let _ = a.as_ptr()
+}

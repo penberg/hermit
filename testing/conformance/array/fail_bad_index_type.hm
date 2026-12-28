@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: array index must have type 'usize'
+// CHECK: exit=1
+
+fn main() {
+  let a = [1, 2, 3]
+  let i: i32 = 1
+  let _ = a[i]
+}

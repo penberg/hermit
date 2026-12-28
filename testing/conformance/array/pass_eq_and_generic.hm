@@ -1,0 +1,81 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: array eq generic pass
+
+import std.alloc
+import std.vec
+
+struct DirEnt : Eq {
+  inum: u16,
+  name: [u8; 4],
+}
+
+struct Ring<T: Free> {
+  buf: [T; 4],
+  head: usize,
+
+  fn new(init: T) -> Ring<T> {
+    return Ring { buf: [init; 4], head: 0 }
+  }
+
+  fn put(&!self, v: T) {
+    self.buf[self.head] = v
+    self.head = (self.head + 1) % 4
+  }
+
+  fn at(&self, i: usize) -> T {
+    return self.buf[i]
+  }
+}
+
+fn first<T: Free>(a: &[T; 4]) -> T {
+  return a[0]
+}
+
+fn same<T: Eq>(a: &T, b: &T) -> bool {
+  return a == b
+}
+
+fn main() {
+  let a: [u8; 4] = [1, 2, 3, 4]
+  let b: [u8; 4] = [1, 2, 3, 4]
+  let c: [u8; 4] = [1, 2, 3, 5]
+  assert(a == b)
+  assert(a != c)
+  assert(a == [1, 2, 3, 4])
+  assert([1, 2, 3, 4] == a)
+  assert(same(a, b))
+  assert(!same(a, c))
+  assert(first(a) == 1)
+
+  // Nested array Eq.
+  let m1: [[u16; 2]; 2] = [[1, 2], [3, 4]]
+  let m2: [[u16; 2]; 2] = [[1, 2], [3, 4]]
+  let m3: [[u16; 2]; 2] = [[1, 2], [3, 9]]
+  assert(m1 == m2)
+  assert(m1 != m3)
+
+  // Struct deriving Eq with array field.
+  let d1 = DirEnt { inum: 7, name: ['i', 'n', 'i', 't'] }
+  let d2 = DirEnt { inum: 7, name: ['i', 'n', 'i', 't'] }
+  let d3 = DirEnt { inum: 7, name: ['b', 'o', 'o', 't'] }
+  assert(d1 == d2)
+  assert(d1 != d3)
+
+  // Generic struct containing [T; 4].
+  var ring = Ring.new(0 as u32)
+  ring.put(10)
+  ring.put(20)
+  assert(ring.at(0) == 10)
+  assert(ring.at(1) == 20)
+  assert(ring.at(2) == 0)
+
+  // Arrays as generic type arguments (Vec<[u8; 4], SystemAllocator>).
+  var v: Vec<[u8; 4], SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(v.push([1, 2, 3, 4]))
+  assert(v.push([5, 6, 7, 8]))
+  assert(v.get(0) == [1, 2, 3, 4])
+  assert(v.get(1)[2] == 7)
+  Vec.free(v)
+
+  print("array eq generic pass\n")
+}

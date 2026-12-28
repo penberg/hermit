@@ -132,6 +132,8 @@ enum expression_type {
 	EXPR_STRUCT_LITERAL,
 	EXPR_ENUM_CONSTRUCTOR,
 	EXPR_FIELD_ACCESS,
+	EXPR_ARRAY_LITERAL,
+	EXPR_INDEX,
 	EXPR_OLD,
 };
 
@@ -226,6 +228,28 @@ struct field_access_expression {
 	bool is_c_field;
 };
 
+struct array_literal_expression {
+	bool is_repeat;
+	struct expression **elements;
+	int nr_elements;
+	struct expression *repeat_value;
+	struct expression *repeat_len_expr;
+	/* Set by the checker: resolved array type `[T;N]`, element type `T`, and length `N`. */
+	struct type_ref array_type;
+	struct type_ref elem_type;
+	uint64_t array_len;
+};
+
+struct index_expression {
+	struct expression *object;
+	struct expression *index;
+	/* Set by the checker: element type and array length. */
+	struct type_ref elem_type;
+	uint64_t array_len;
+	/* Set by the checker when `object` is a raw C array (C struct field or C global). */
+	bool is_c_array;
+};
+
 struct expression {
 	int type;
 	int line;
@@ -242,6 +266,8 @@ struct expression {
 		struct struct_literal_expression struct_literal_expression;
 		struct enum_constructor_expression enum_constructor_expression;
 		struct field_access_expression field_access_expression;
+		struct array_literal_expression array_literal_expression;
+		struct index_expression index_expression;
 		struct old_expression old_expression;
 	};
 };
@@ -309,6 +335,7 @@ struct field_binding {
 
 struct match_arm {
 	char variant_name[MAX_TYPE_NAME];
+	bool is_array_pattern;
 	bool has_bindings;
 	bool has_rest;
 	int nr_bindings;
@@ -503,6 +530,9 @@ struct function_decl {
 	bool exported;
 	/* Non-empty for compiler-intrinsic functions/methods declared in prelude/. */
 	char intrinsic[MAX_IDENT_LEN];
+	/* Set on compiler-synthesized array methods that are only lowered if used. */
+	bool is_synthesized;
+	bool used;
 	/* A generic function has type parameters and is never emitted itself. */
 	int nr_type_params;
 	struct type_param type_params[MAX_TYPE_PARAMS];
@@ -570,6 +600,10 @@ struct type_decl {
 	int derives_eq_column;
 	/* Non-empty for opaque compiler-backed types declared in prelude/. */
 	char intrinsic[MAX_IDENT_LEN];
+	/* Set on fixed-size array types `[T; N]`. */
+	bool is_array;
+	struct type_ref array_elem;
+	uint64_t array_len;
 	/* A generic type has type parameters and is never emitted itself. */
 	int nr_type_params;
 	struct type_param type_params[MAX_TYPE_PARAMS];
@@ -655,6 +689,7 @@ enum const_val_kind {
 	CONST_VAL_FLOAT,
 	CONST_VAL_STRUCT,
 	CONST_VAL_ENUM,
+	CONST_VAL_ARRAY,
 };
 
 struct const_val {
@@ -668,6 +703,8 @@ struct const_val {
 	double float_val;
 	struct type_decl *type_decl;
 	int variant_idx;
+	bool is_repeat;
+	uint64_t array_len;
 	int nr_fields;
 	struct const_val *fields;
 };
@@ -750,6 +787,18 @@ struct interface_decl *module__lookup_interface(struct module *mod, const char *
 void module__add_const(struct module *mod, struct const_decl *cd);
 struct const_decl *module__lookup_const(struct module *mod, const char *name);
 
+/* Pool of unevaluated array length expressions from `[T; expr]` types. */
+struct array_len_entry {
+	struct expression *expr;
+	char path[256];
+	bool import_c;
+	bool import_unsafe;
+};
+
+int array_len_expr__register(struct expression *expr, const char *path,
+                             bool import_c, bool import_unsafe);
+const struct array_len_entry *array_len_expr__get(int id);
+
 bool type_ref__equal(const struct type_ref *a, const struct type_ref *b);
 /* Whether a primitive or C ABI type conforms to the prelude `Eq` interface. */
 bool type_ref__is_primitive_eq(const struct type_ref *ty);
@@ -761,6 +810,14 @@ struct type_ref type_ref__from_name(const char *name);
 /* ======================================================================== */
 /* Generics                                                                 */
 /* ======================================================================== */
+
+/*
+ * Splits `[T;N]` into its element type name `T` and length token `N` (which
+ * may be `#<id>` before constant evaluation). Returns false if `name` is not
+ * an array type name.
+ */
+bool array_type__split(const char *name, char *elem, size_t elem_size,
+                       char *len_str, size_t len_size);
 
 /*
  * Splits `Base<A,B<C>>` into `Base` and its top-level type arguments.

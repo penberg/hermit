@@ -259,7 +259,7 @@ static const char *display_type_name(char *buf, size_t size, const char *name)
 			while (*q >= '0' && *q <= '9') {
 				q++;
 			}
-			if (*q == '\0' || *q == ',' || *q == '>') {
+			if (*q == '\0' || *q == ',' || *q == '>' || *q == ';' || *q == ']') {
 				p = q;
 				continue;
 			}
@@ -350,6 +350,13 @@ static struct type_decl *lookup_generic_type_template(struct checker *c, const c
  */
 static void canonicalize_type_name(struct checker *c, char *name, size_t size)
 {
+	char elem[MAX_TYPE_NAME];
+	char len_str[64];
+	if (array_type__split(name, elem, sizeof(elem), len_str, sizeof(len_str))) {
+		canonicalize_type_name(c, elem, sizeof(elem));
+		snprintf(name, size, "[%s;%s]", elem, len_str);
+		return;
+	}
 	char base[MAX_TYPE_NAME];
 	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
 	int nr_args = 0;
@@ -381,7 +388,8 @@ static void canonicalize_type_name(struct checker *c, char *name, size_t size)
 
 static void canonicalize_type_ref(struct checker *c, struct type_ref *ty)
 {
-	if (ty->primitive == TYPE_STRUCT && strchr(ty->struct_name, '<')) {
+	if (ty->primitive == TYPE_STRUCT &&
+	    (strchr(ty->struct_name, '<') || strchr(ty->struct_name, '['))) {
 		canonicalize_type_name(c, ty->struct_name, sizeof(ty->struct_name));
 	}
 }
@@ -389,6 +397,11 @@ static void canonicalize_type_ref(struct checker *c, struct type_ref *ty)
 /* Whether a type carries any region argument (directly or in a nested type arg). */
 static bool type_name_has_region(struct checker *c, const char *name)
 {
+	char elem[MAX_TYPE_NAME];
+	char len_str[64];
+	if (array_type__split(name, elem, sizeof(elem), len_str, sizeof(len_str))) {
+		return type_name_has_region(c, elem);
+	}
 	char base[MAX_TYPE_NAME];
 	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
 	int nr_args = 0;
@@ -573,6 +586,10 @@ static void check_field_visible(struct checker *c, const struct type_decl *t,
  * of an instantiation that does not exist yet creates it.
  */
 static void resolve_c_type_ref(struct checker *c, struct type_ref *ty, int line, int column);
+static uint64_t eval_array_len_expr(struct checker *c, struct expression *expr,
+                                    const char *path, bool import_c, bool import_unsafe);
+static struct type_decl *instantiate_array_type(struct checker *c, const char *name);
+static bool type_implements_eq(struct checker *c, const struct type_ref *ty);
 
 static struct type_decl *materialize_c_record(struct checker *c,
                                               const struct c_record_decl *rec)
@@ -612,6 +629,43 @@ static struct type_decl *materialize_c_record(struct checker *c,
 static void resolve_c_type_ref(struct checker *c, struct type_ref *ty, int line, int column)
 {
 	if (!ty || ty->primitive != TYPE_STRUCT) {
+		return;
+	}
+	if (ty->struct_name[0] == '[') {
+		char elem_name[MAX_TYPE_NAME];
+		char len_str[64];
+		if (!array_type__split(ty->struct_name, elem_name, sizeof(elem_name),
+		                       len_str, sizeof(len_str))) {
+			return;
+		}
+		struct type_ref elem = type_ref__from_name(elem_name);
+		char before[MAX_TYPE_NAME];
+		snprintf(before, sizeof(before), "%s", type_ref__name(&elem));
+		resolve_c_type_ref(c, &elem, line, column);
+		bool changed = strcmp(before, type_ref__name(&elem)) != 0;
+		char resolved_len[64];
+		if (len_str[0] == '#') {
+			int id = atoi(len_str + 1);
+			const struct array_len_entry *entry = array_len_expr__get(id);
+			if (!entry || !entry->expr) {
+				check_error(c, line, column, "invalid array length expression");
+			}
+			uint64_t n = eval_array_len_expr(c, entry->expr, entry->path,
+			                                 entry->import_c, entry->import_unsafe);
+			snprintf(resolved_len, sizeof(resolved_len), "%llu", (unsigned long long)n);
+			changed = true;
+		} else {
+			snprintf(resolved_len, sizeof(resolved_len), "%s", len_str);
+		}
+		if (changed) {
+			char rebuilt[MAX_TYPE_NAME];
+			int w = snprintf(rebuilt, sizeof(rebuilt), "[%s;%s]",
+			                 type_ref__name(&elem), resolved_len);
+			if (w < 0 || (size_t)w >= sizeof(rebuilt)) {
+				check_error(c, line, column, "array type name is too long");
+			}
+			snprintf(ty->struct_name, sizeof(ty->struct_name), "%s", rebuilt);
+		}
 		return;
 	}
 	if (strncmp(ty->struct_name, "C.", 2) == 0) {
@@ -700,6 +754,9 @@ static struct type_decl *lookup_type(struct checker *c, const char *name)
 			return materialize_c_record(c, rec);
 		}
 	}
+	if (name[0] == '[') {
+		return instantiate_array_type(c, name);
+	}
 	return strchr(name, '<') ? instantiate_type(c, name) : NULL;
 }
 
@@ -739,10 +796,14 @@ static enum universe type_universe(struct checker *c, const struct type_ref *ty)
 /* The strictest universe among the fields of a type. */
 static enum universe strictest_field_universe(struct checker *c, struct type_decl *t)
 {
+	if (t->is_array) {
+		return type_universe(c, &t->array_elem);
+	}
 	enum universe strictest = UNIV_FREE;
 	for (int v = 0; v < t->nr_variants; v++) {
 		struct variant_decl *var = &t->variants[v];
 		for (int f = 0; f < var->nr_fields; f++) {
+			resolve_c_type_ref(c, &var->fields[f].type, var->fields[f].line, var->fields[f].column);
 			enum universe u = type_universe(c, &var->fields[f].type);
 			if (u > strictest) {
 				strictest = u;
@@ -903,6 +964,203 @@ static void resolve_type_args(struct checker *c, const char *name, const char *b
 		check_bound(c, arg_names[i], u, &params[i], base);
 		check_interface_bounds(c, arg_names[i], &args[i], d, &params[i], base);
 	}
+}
+
+static struct function_decl *add_array_method(struct type_decl *t, const char *name,
+                                              const char *intrinsic, bool self_mut,
+                                              const char *self_region,
+                                              struct type_ref return_type,
+                                              bool is_synthesized)
+{
+	struct function_decl *m = function_decl__new();
+	snprintf(m->name, sizeof(m->name), "%s", name);
+	snprintf(m->intrinsic, sizeof(m->intrinsic), "%s", intrinsic);
+	m->has_self = true;
+	m->self_mut = self_mut;
+	if (self_region && self_region[0]) {
+		snprintf(m->self_region, sizeof(m->self_region), "%s", self_region);
+		m->nr_type_params = 1;
+		snprintf(m->type_params[0].name, sizeof(m->type_params[0].name), "%s", self_region);
+		m->type_params[0].is_region = true;
+		m->type_params[0].bound = UNIV_FREE;
+	}
+	snprintf(m->self_type, sizeof(m->self_type), "%s", t->name);
+	m->return_type = return_type;
+	m->exported = true;
+	m->checked = true;
+	m->is_synthesized = is_synthesized;
+	m->used = !is_synthesized;
+	t->methods[t->nr_methods++] = m;
+	return m;
+}
+
+static struct type_decl *instantiate_array_type(struct checker *c, const char *name)
+{
+	if (type_name__depth(name) > MAX_TYPE_DEPTH) {
+		check_error(c, c->line, c->column,
+		            "types nest more than %d deep in '%s'",
+		            MAX_TYPE_DEPTH, name);
+	}
+	char elem_name[MAX_TYPE_NAME];
+	char len_str[64];
+	if (!array_type__split(name, elem_name, sizeof(elem_name), len_str, sizeof(len_str))) {
+		return NULL;
+	}
+	if (len_str[0] == '#') {
+		struct type_ref tmp = struct_type_ref(name);
+		resolve_c_type_ref(c, &tmp, c->line, c->column);
+		return lookup_type(c, tmp.struct_name);
+	}
+	char *end = NULL;
+	unsigned long long len = strtoull(len_str, &end, 10);
+	if (!end || *end != '\0') {
+		check_error(c, c->line, c->column, "invalid array length '%s' in '%s'", len_str, name);
+	}
+	if (len == 0) {
+		check_error(c, c->line, c->column, "array length must be greater than zero");
+	}
+
+	struct type_ref elem_ty = type_ref__from_name(elem_name);
+	resolve_c_type_ref(c, &elem_ty, c->line, c->column);
+	enum universe elem_univ = UNIV_FREE;
+	bool abstract = false;
+	if (elem_ty.primitive == TYPE_STRUCT) {
+		if (strcmp(elem_ty.struct_name, "Region") == 0 ||
+		    lookup_region(c, elem_ty.struct_name, NULL, 0, NULL)) {
+			check_error(c, c->line, c->column,
+			            "region '%s' is not a type", elem_ty.struct_name);
+		}
+		if (module__lookup_effect(c->mod, elem_ty.struct_name)) {
+			check_error(c, c->line, c->column,
+			            "effect '%s' is not a type", elem_ty.struct_name);
+		}
+		if (module__lookup_interface(c->mod, elem_ty.struct_name)) {
+			check_error(c, c->line, c->column,
+			            "interface '%s' is not a type", elem_ty.struct_name);
+		}
+		if (module__lookup_const(c->mod, elem_ty.struct_name)) {
+			check_error(c, c->line, c->column,
+			            "const '%s' is not a type", elem_ty.struct_name);
+		}
+		struct type_decl *elem_decl = lookup_type(c, elem_ty.struct_name);
+		if (!elem_decl) {
+			check_error(c, c->line, c->column,
+			            "unknown element type '%s' in array type '%s'",
+			            elem_ty.struct_name, name);
+		}
+		if (elem_decl->nr_type_params > 0) {
+			check_error(c, c->line, c->column,
+			            "generic type '%s' needs type arguments, as in '%s<...>'",
+			            elem_decl->name, elem_decl->name);
+		}
+		if (elem_decl->is_c_opaque) {
+			check_error(c, c->line, c->column,
+			            "opaque C type '%s' cannot be used as an array element type; use 'Ptr<%s>' or 'ConstPtr<%s>'",
+			            elem_decl->name, elem_decl->name, elem_decl->name);
+		}
+		check_type_visible(c, elem_decl, c->line, c->column);
+		elem_univ = elem_decl->universe;
+		if (elem_decl->scope) {
+			abstract = true;
+		}
+	}
+
+	/* Re-check in case resolving the element already registered this array. */
+	char canon_name[MAX_TYPE_NAME];
+	snprintf(canon_name, sizeof(canon_name), "[%s;%llu]", type_ref__name(&elem_ty), len);
+	for (int i = 0; i < c->mod->nr_types; i++) {
+		struct type_decl *existing = c->mod->types[i];
+		if (strcmp(existing->name, canon_name) == 0 &&
+		    (!existing->scope || existing->scope == c->tscope)) {
+			return existing;
+		}
+	}
+
+	struct type_decl *t = type_decl__new();
+	snprintf(t->name, sizeof(t->name), "%s", canon_name);
+	t->kind = TYPE_KIND_STRUCT;
+	t->is_array = true;
+	t->array_elem = elem_ty;
+	t->array_len = (uint64_t)len;
+	t->universe = elem_univ;
+	t->exported = true;
+	t->scope = abstract ? c->tscope : NULL;
+	module__add_type(c->mod, t);
+
+	const char *en = type_ref__name(&elem_ty);
+
+	/* len(&self) -> usize */
+	add_array_method(t, "len", "array_len", false, NULL,
+	                 primitive_type_ref(TYPE_USIZE), false);
+
+	/* replace(&!self, index: usize, value: T) -> T */
+	struct function_decl *m_rep = add_array_method(t, "replace", "array_replace",
+	                                               true, NULL, elem_ty, false);
+	m_rep->nr_params = 2;
+	snprintf(m_rep->params[0].name, sizeof(m_rep->params[0].name), "index");
+	m_rep->params[0].type = primitive_type_ref(TYPE_USIZE);
+	snprintf(m_rep->params[1].name, sizeof(m_rep->params[1].name), "value");
+	m_rep->params[1].type = elem_ty;
+
+	/* as_ptr(&!self) -> Ptr<T> (synthesized on demand, requires import unsafe) */
+	char ptr_name[MAX_TYPE_NAME];
+	if (snprintf(ptr_name, sizeof(ptr_name), "Ptr<%s>", en) < (int)sizeof(ptr_name)) {
+		add_array_method(t, "as_ptr", "array_as_ptr", true, NULL,
+		                 struct_type_ref(ptr_name), true);
+	}
+	/* as_const_ptr(&self) -> ConstPtr<T> (synthesized on demand, requires import unsafe) */
+	if (snprintf(ptr_name, sizeof(ptr_name), "ConstPtr<%s>", en) < (int)sizeof(ptr_name)) {
+		add_array_method(t, "as_const_ptr", "array_as_const_ptr", false, NULL,
+		                 struct_type_ref(ptr_name), true);
+	}
+
+	if (elem_univ == UNIV_FREE) {
+		/* get(&self, index: usize) -> T */
+		struct function_decl *m_get = add_array_method(t, "get", "array_get",
+		                                               false, NULL, elem_ty, false);
+		m_get->nr_params = 1;
+		snprintf(m_get->params[0].name, sizeof(m_get->params[0].name), "index");
+		m_get->params[0].type = primitive_type_ref(TYPE_USIZE);
+
+		/* set(&!self, index: usize, value: T) */
+		struct function_decl *m_set = add_array_method(t, "set", "array_set",
+		                                               true, NULL,
+		                                               primitive_type_ref(TYPE_VOID), false);
+		m_set->nr_params = 2;
+		snprintf(m_set->params[0].name, sizeof(m_set->params[0].name), "index");
+		m_set->params[0].type = primitive_type_ref(TYPE_USIZE);
+		snprintf(m_set->params[1].name, sizeof(m_set->params[1].name), "value");
+		m_set->params[1].type = elem_ty;
+
+		/* as_slice<R: Region>(&self in R) -> Slice<T, R> */
+		char slice_name[MAX_TYPE_NAME];
+		if (snprintf(slice_name, sizeof(slice_name), "Slice<%s,R>", en) < (int)sizeof(slice_name)) {
+			add_array_method(t, "as_slice", "array_as_slice", false, "R",
+			                 struct_type_ref(slice_name), true);
+		}
+		/* as_mut_slice<R: Region>(&!self in R) -> MutSlice<T, R> */
+		if (snprintf(slice_name, sizeof(slice_name), "MutSlice<%s,R>", en) < (int)sizeof(slice_name)) {
+			add_array_method(t, "as_mut_slice", "array_as_mut_slice", true, "R",
+			                 struct_type_ref(slice_name), true);
+		}
+	}
+
+	bool saved_in_inst = c->in_instance;
+	c->in_instance = true;
+	bool elem_eq = type_implements_eq(c, &elem_ty);
+	c->in_instance = saved_in_inst;
+	if (elem_eq) {
+		struct function_decl *m_eq = add_array_method(t, "eq", "array_eq",
+		                                              false, NULL,
+		                                              primitive_type_ref(TYPE_BOOL), false);
+		m_eq->nr_params = 1;
+		snprintf(m_eq->params[0].name, sizeof(m_eq->params[0].name), "other");
+		m_eq->params[0].type = struct_type_ref(t->name);
+		m_eq->params[0].is_borrow = true;
+		m_eq->params[0].is_mut = false;
+	}
+
+	return t;
 }
 
 /*
@@ -1623,6 +1881,21 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 		return false;
 	}
 
+	char pelem[MAX_TYPE_NAME];
+	char plen[64];
+	if (array_type__split(pattern->struct_name, pelem, sizeof(pelem), plen, sizeof(plen))) {
+		char aelem[MAX_TYPE_NAME];
+		char alen[64];
+		if (actual->primitive != TYPE_STRUCT ||
+		    !array_type__split(actual->struct_name, aelem, sizeof(aelem), alen, sizeof(alen)) ||
+		    strcmp(plen, alen) != 0) {
+			return false;
+		}
+		struct type_ref p = type_ref__from_name(pelem);
+		struct type_ref a = type_ref__from_name(aelem);
+		return infer_unify(c, inf, &p, &a, at);
+	}
+
 	char pbase[MAX_TYPE_NAME];
 	char abase[MAX_TYPE_NAME];
 	char pargs[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
@@ -1860,6 +2133,8 @@ static bool expr_wants_expected(struct checker *c, struct expression *e)
 {
 	struct type_decl *t = NULL;
 	switch (e->type) {
+	case EXPR_ARRAY_LITERAL:
+		return true;
 	case EXPR_STRUCT_LITERAL:
 		t = lookup_type(c, e->struct_literal_expression.type_name);
 		break;
@@ -2396,15 +2671,97 @@ static struct type_ref check_c_call(struct checker *c, struct expression *expr, 
  * place without moving or copying any field along the chain, so intermediate
  * and target fields of moving type are permitted here.
  */
+static bool expr_is_c_global_root(struct checker *c, struct expression *expr,
+                                  const char **out_name)
+{
+	struct expression *cur = expr;
+	struct expression *prev = NULL;
+	while (cur->type == EXPR_FIELD_ACCESS || cur->type == EXPR_INDEX) {
+		prev = cur;
+		cur = cur->type == EXPR_FIELD_ACCESS
+			? cur->field_access_expression.object
+			: cur->index_expression.object;
+	}
+	if (cur->type == EXPR_IDENT && strcmp(cur->ident_expression.name, "C") == 0 &&
+	    !lookup_binding(c, "C") && prev && prev->type == EXPR_FIELD_ACCESS &&
+	    c->c_env && c_env__lookup_var(c->c_env, prev->field_access_expression.field_name)) {
+		if (out_name) {
+			*out_name = prev->field_access_expression.field_name;
+		}
+		return true;
+	}
+	return false;
+}
+
+static bool expr_is_raw_c_array_expr(struct expression *expr)
+{
+	if (expr->type == EXPR_FIELD_ACCESS) {
+		return expr->field_access_expression.is_c_field ||
+		       expr->field_access_expression.is_c_value;
+	}
+	if (expr->type == EXPR_INDEX) {
+		return expr->index_expression.is_c_array;
+	}
+	return false;
+}
+
+static struct type_ref check_index_access(struct checker *c, struct expression *expr,
+                                          bool allow_linear)
+{
+	struct expression *obj = expr->index_expression.object;
+	struct expression *idx = expr->index_expression.index;
+	struct type_ref obj_type = check_borrow_expr_expecting(c, obj, NULL);
+	if (type_is_param(c, &obj_type)) {
+		check_error(c, expr->line, expr->column,
+		            "cannot index a value of type parameter '%s'",
+		            obj_type.struct_name);
+	}
+	struct type_decl *td = obj_type.primitive == TYPE_STRUCT
+		? lookup_type(c, obj_type.struct_name) : NULL;
+	if (!td || !td->is_array) {
+		check_error(c, expr->line, expr->column,
+		            "cannot index a value of type '%s'; only fixed-size arrays support '[i]'",
+		            type_ref_name(&obj_type));
+	}
+	struct type_ref usize_ty = primitive_type_ref(TYPE_USIZE);
+	struct type_ref idx_type = check_expr_expecting(c, idx, &usize_ty);
+	if (idx_type.primitive == TYPE_INT_LITERAL) {
+		resolve_int_literal_expr(idx, usize_ty);
+		check_interface_arg(c, &usize_ty, &idx_type, idx);
+	} else if (idx_type.primitive != TYPE_UNKNOWN && idx_type.primitive != TYPE_USIZE) {
+		check_error(c, idx->line, idx->column,
+		            "array index must have type 'usize', found '%s'",
+		            type_ref_name(&idx_type));
+	}
+	expr->index_expression.elem_type = td->array_elem;
+	expr->index_expression.array_len = td->array_len;
+	expr->index_expression.is_c_array = expr_is_raw_c_array_expr(obj);
+	if (!allow_linear && type_is_linear(c, &td->array_elem)) {
+		check_error(c, expr->line, expr->column,
+		            "cannot move out of array element of %s type '%s'; borrow it or use 'replace'",
+		            universe_name(type_universe(c, &td->array_elem)),
+		            type_ref_name(&td->array_elem));
+	}
+	return td->array_elem;
+}
+
 static struct type_ref check_borrow_expr_expecting(struct checker *c, struct expression *recv,
                                                    const struct type_ref *expected)
 {
+	if (recv->type == EXPR_INDEX) {
+		return check_index_access(c, recv, true);
+	}
 	if (recv->type == EXPR_FIELD_ACCESS) {
 		struct expression *root = recv;
-		while (root->type == EXPR_FIELD_ACCESS) {
-			root = root->field_access_expression.object;
+		while (root->type == EXPR_FIELD_ACCESS || root->type == EXPR_INDEX) {
+			root = root->type == EXPR_FIELD_ACCESS
+				? root->field_access_expression.object
+				: root->index_expression.object;
 		}
-		if (root->type == EXPR_IDENT && lookup_binding(c, root->ident_expression.name)) {
+		if (root->type == EXPR_IDENT &&
+		    (lookup_binding(c, root->ident_expression.name) ||
+		     module__lookup_const(c->mod, root->ident_expression.name) ||
+		     (strcmp(root->ident_expression.name, "C") == 0 && recv->field_access_expression.object != root))) {
 			struct type_ref obj_type = check_borrow_expr_expecting(
 				c, recv->field_access_expression.object, NULL);
 			if (type_is_param(c, &obj_type)) {
@@ -2432,7 +2789,14 @@ static struct type_ref check_borrow_expr_expecting(struct checker *c, struct exp
 					check_type_ref(c, &fd->type, recv->line, recv->column);
 				}
 			}
-			return fd ? fd->type : free_type();
+			if (fd) {
+				return fd->type;
+			}
+			char tbuf[MAX_TYPE_NAME];
+			check_error(c, recv->line, recv->column,
+			            "a value of type '%s' has no field '%s'",
+			            display_type_name(tbuf, sizeof(tbuf), type_ref_name(&obj_type)),
+			            recv->field_access_expression.field_name);
 		}
 	}
 	struct type_ref rt = check_expr_expecting(c, recv, expected);
@@ -2455,8 +2819,19 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
 		            type_name, method_name);
 	}
 	struct expression *root_expr = recv;
-	while (root_expr->type == EXPR_FIELD_ACCESS) {
-		root_expr = root_expr->field_access_expression.object;
+	while (root_expr->type == EXPR_FIELD_ACCESS || root_expr->type == EXPR_INDEX) {
+		root_expr = root_expr->type == EXPR_FIELD_ACCESS
+			? root_expr->field_access_expression.object
+			: root_expr->index_expression.object;
+	}
+	const char *cvar_name = NULL;
+	if (expr_is_c_global_root(c, recv, &cvar_name)) {
+		if (!c->import_unsafe) {
+			check_error(c, line, column,
+			            "calling mutating method '%s.%s' on C global 'C.%s' requires 'import unsafe'",
+			            type_name, method_name, cvar_name);
+		}
+		return;
 	}
 	struct binding *root = root_expr->type == EXPR_IDENT
 		? lookup_binding(c, root_expr->ident_expression.name) : NULL;
@@ -2514,8 +2889,19 @@ static void check_mut_borrow_arg(struct checker *c, struct expression *arg,
 		            param_name, callee_name);
 	}
 	struct expression *root_expr = arg;
-	while (root_expr->type == EXPR_FIELD_ACCESS) {
-		root_expr = root_expr->field_access_expression.object;
+	while (root_expr->type == EXPR_FIELD_ACCESS || root_expr->type == EXPR_INDEX) {
+		root_expr = root_expr->type == EXPR_FIELD_ACCESS
+			? root_expr->field_access_expression.object
+			: root_expr->index_expression.object;
+	}
+	const char *cvar_name = NULL;
+	if (expr_is_c_global_root(c, arg, &cvar_name)) {
+		if (!c->import_unsafe) {
+			check_error(c, line, column,
+			            "passing C global 'C.%s' as mutable borrow parameter '%s' of '%s' requires 'import unsafe'",
+			            cvar_name, param_name, callee_name);
+		}
+		return;
 	}
 	struct binding *root = root_expr->type == EXPR_IDENT
 		? lookup_binding(c, root_expr->ident_expression.name) : NULL;
@@ -2578,7 +2964,15 @@ static bool extract_borrow_place(struct checker *c, struct expression *expr,
 	const char *rev[MAX_FIELDS];
 	int n = 0;
 	struct expression *cur = expr;
-	while (cur->type == EXPR_FIELD_ACCESS) {
+	while (cur->type == EXPR_FIELD_ACCESS || cur->type == EXPR_INDEX) {
+		if (cur->type == EXPR_INDEX) {
+			/* Indexing stops path specificity at the array itself so
+			 * `arr[i]` and `arr[j]` are conservatively treated as
+			 * overlapping on `arr`. */
+			n = 0;
+			cur = cur->index_expression.object;
+			continue;
+		}
 		if (n >= MAX_FIELDS) {
 			return false;
 		}
@@ -2903,7 +3297,36 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				recv_name = recv_type->name;
 			} else if (recv_type) {
 				fn = lookup_method(recv_type, member);
+				if (!fn && recv_type->is_array) {
+					if (strcmp(member, "get") == 0 || strcmp(member, "set") == 0) {
+						check_error(c, expr->line, expr->column,
+						            "cannot call '%s' on array '%s' with Linear element type '%s'; index with 'arr[i]' to borrow elements or use 'replace'",
+						            member, recv_type->name,
+						            type_ref_name(&recv_type->array_elem));
+					}
+					if (strcmp(member, "as_slice") == 0 || strcmp(member, "as_mut_slice") == 0) {
+						check_error(c, expr->line, expr->column,
+						            "cannot call '%s' on array '%s' with Linear element type '%s'; slices require a Free element type",
+						            member, recv_type->name,
+						            type_ref_name(&recv_type->array_elem));
+					}
+				}
 				check_method_visible(c, recv_type, fn, expr->line, expr->column);
+				if (fn && recv_type->is_array && fn->is_synthesized) {
+					if (strcmp(fn->intrinsic, "array_as_ptr") == 0 ||
+					    strcmp(fn->intrinsic, "array_as_const_ptr") == 0) {
+						if (!c->import_unsafe && !c->in_instance) {
+							check_error(c, expr->line, expr->column,
+							            "calling '%s' on array '%s' requires 'import unsafe'",
+							            member, recv_type->name);
+						}
+						bool saved_inst = c->in_instance;
+						c->in_instance = true;
+						check_type_ref(c, &fn->return_type, expr->line, expr->column);
+						c->in_instance = saved_inst;
+					}
+					fn->used = true;
+				}
 				recv_name = recv_type->name;
 			} else if (rt.primitive == TYPE_C_STR && strcmp(member, "is_null") == 0) {
 				check_unsafe_call(c, expr, false, "method", "C.Str.is_null");
@@ -3814,7 +4237,10 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 				                        NULL, 0, expected);
 			}
 		}
-		struct type_ref obj_type = check_expr(c, expr->field_access_expression.object);
+		struct type_ref obj_type =
+			(expr->field_access_expression.object->type == EXPR_INDEX)
+				? check_borrow_expr_expecting(c, expr->field_access_expression.object, NULL)
+				: check_expr(c, expr->field_access_expression.object);
 		check_linear_temporary(c, expr->field_access_expression.object, &obj_type);
 		if (type_is_param(c, &obj_type)) {
 			check_error(c, expr->line, expr->column,
@@ -3915,6 +4341,147 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return check_enum_value(c, expr, ctor->enum_name, sizeof(ctor->enum_name),
 		                        ctor->variant_name, ctor->fields, ctor->nr_fields, expected);
 	}
+	case EXPR_ARRAY_LITERAL: {
+		struct array_literal_expression *lit = &expr->array_literal_expression;
+		struct type_ref exp_elem = {0};
+		bool has_exp_array = false;
+		uint64_t exp_len = 0;
+		if (expected && expected->primitive == TYPE_STRUCT && expected->struct_name[0] == '[') {
+			struct type_decl *etd = lookup_type(c, expected->struct_name);
+			if (etd && etd->is_array) {
+				has_exp_array = true;
+				exp_elem = etd->array_elem;
+				exp_len = etd->array_len;
+			}
+		}
+
+		if (lit->is_repeat) {
+			uint64_t n = eval_array_len_expr(
+				c, lit->repeat_len_expr, c->path,
+				c->func ? c->func->import_c : false, c->import_unsafe);
+			if (has_exp_array && n != exp_len) {
+				check_error(c, expr->line, expr->column,
+				            "array literal has length %llu, expected %llu",
+				            (unsigned long long)n, (unsigned long long)exp_len);
+			}
+			struct type_ref val_ty = check_expr_expecting(
+				c, lit->repeat_value, has_exp_array ? &exp_elem : NULL);
+			struct type_ref elem_ty = val_ty;
+			if (elem_ty.primitive == TYPE_INT_LITERAL) {
+				if (has_exp_array) {
+					if (!type_is_numeric(&exp_elem)) {
+						check_error(c, lit->repeat_value->line, lit->repeat_value->column,
+						            "expected array element of type '%s', found integer literal",
+						            type_ref_name(&exp_elem));
+					}
+					if (type_is_integer(&exp_elem)) {
+						resolve_int_literal_expr(lit->repeat_value, exp_elem);
+						check_interface_arg(c, &exp_elem, &val_ty, lit->repeat_value);
+					}
+					elem_ty = exp_elem;
+				} else {
+					elem_ty = primitive_type_ref(TYPE_I32);
+					resolve_int_literal_expr(lit->repeat_value, elem_ty);
+					check_interface_arg(c, &elem_ty, &val_ty, lit->repeat_value);
+				}
+			} else if (elem_ty.primitive == TYPE_STRING_LITERAL) {
+				if (has_exp_array && exp_elem.primitive == TYPE_C_STR) {
+					elem_ty = exp_elem;
+				} else {
+					elem_ty = struct_type_ref("Slice<u8,Static>");
+				}
+			} else if (has_exp_array && !type_ref__equal(&elem_ty, &exp_elem)) {
+				check_param_slot(c, &exp_elem, &elem_ty, lit->repeat_value);
+			}
+			if (type_is_linear(c, &elem_ty)) {
+				check_error(c, expr->line, expr->column,
+				            "cannot repeat a value of Linear type '%s' in '[val; N]'; list elements explicitly",
+				            type_ref_name(&elem_ty));
+			}
+			check_not_opaque_c_type(c, &elem_ty, "as an array element type",
+			                        expr->line, expr->column);
+			char aname[MAX_TYPE_NAME];
+			int w = snprintf(aname, sizeof(aname), "[%s;%llu]",
+			                 type_ref__name(&elem_ty), (unsigned long long)n);
+			if (w < 0 || (size_t)w >= sizeof(aname)) {
+				check_error(c, expr->line, expr->column, "array type name is too long");
+			}
+			struct type_ref aty = struct_type_ref(aname);
+			lookup_type(c, aty.struct_name);
+			lit->array_type = aty;
+			lit->elem_type = elem_ty;
+			lit->array_len = n;
+			return aty;
+		}
+
+		/* Explicit element list `[e0, e1, ...]`. */
+		uint64_t n = (uint64_t)lit->nr_elements;
+		if (has_exp_array && n != exp_len) {
+			check_error(c, expr->line, expr->column,
+			            "array literal has %llu element(s), expected %llu",
+			            (unsigned long long)n, (unsigned long long)exp_len);
+		}
+		struct type_ref *elem_types = malloc(sizeof(*elem_types) * lit->nr_elements);
+		if (!elem_types) {
+			error("out of memory");
+		}
+		struct type_ref inferred_elem = has_exp_array ? exp_elem : primitive_type_ref(TYPE_UNKNOWN);
+		for (int i = 0; i < lit->nr_elements; i++) {
+			const struct type_ref *slot_exp =
+				inferred_elem.primitive != TYPE_UNKNOWN ? &inferred_elem : NULL;
+			struct type_ref et = check_expr_expecting(c, lit->elements[i], slot_exp);
+			if (type_is_linear(c, &et)) {
+				consume_if_ident(c, lit->elements[i]);
+			}
+			elem_types[i] = et;
+			if (inferred_elem.primitive == TYPE_UNKNOWN &&
+			    et.primitive != TYPE_INT_LITERAL &&
+			    et.primitive != TYPE_UNKNOWN &&
+			    et.primitive != TYPE_STRING_LITERAL) {
+				inferred_elem = et;
+			}
+		}
+		if (inferred_elem.primitive == TYPE_UNKNOWN) {
+			inferred_elem = primitive_type_ref(TYPE_I32);
+		}
+		for (int i = 0; i < lit->nr_elements; i++) {
+			struct type_ref et = elem_types[i];
+			if (et.primitive == TYPE_INT_LITERAL) {
+				if (!type_is_numeric(&inferred_elem)) {
+					free(elem_types);
+					check_error(c, lit->elements[i]->line, lit->elements[i]->column,
+					            "expected array element of type '%s', found integer literal",
+					            type_ref_name(&inferred_elem));
+				}
+				if (type_is_integer(&inferred_elem)) {
+					resolve_int_literal_expr(lit->elements[i], inferred_elem);
+					check_interface_arg(c, &inferred_elem, &et, lit->elements[i]);
+				}
+			} else if (et.primitive != TYPE_UNKNOWN && !type_ref__equal(&et, &inferred_elem)) {
+				free(elem_types);
+				check_error(c, lit->elements[i]->line, lit->elements[i]->column,
+				            "array element has type '%s', expected '%s'",
+				            type_ref_name(&et), type_ref_name(&inferred_elem));
+			}
+		}
+		free(elem_types);
+		check_not_opaque_c_type(c, &inferred_elem, "as an array element type",
+		                        expr->line, expr->column);
+		char aname[MAX_TYPE_NAME];
+		int w = snprintf(aname, sizeof(aname), "[%s;%llu]",
+		                 type_ref__name(&inferred_elem), (unsigned long long)n);
+		if (w < 0 || (size_t)w >= sizeof(aname)) {
+			check_error(c, expr->line, expr->column, "array type name is too long");
+		}
+		struct type_ref aty = struct_type_ref(aname);
+		lookup_type(c, aty.struct_name);
+		lit->array_type = aty;
+		lit->elem_type = inferred_elem;
+		lit->array_len = n;
+		return aty;
+	}
+	case EXPR_INDEX:
+		return check_index_access(c, expr, false);
 	case EXPR_OLD: {
 		bool saved_in_old = c->in_old;
 		c->in_old = true;
@@ -4136,6 +4703,53 @@ static void check_match(struct checker *c, struct match_statement *m)
 		            subject_decl->generic ? subject_decl->generic->name : subject_decl->name);
 	}
 
+	if (subject_decl && subject_decl->is_array) {
+		if (m->nr_arms != 1 || !m->arms[0].is_array_pattern) {
+			check_error(c, m->subject->line, m->subject->column,
+			            "match on array '%s' takes exactly one arm with pattern '[a, b, ...]'",
+			            subject_decl->name);
+		}
+		struct match_arm *arm = &m->arms[0];
+		if (!arm->has_rest && (uint64_t)arm->nr_bindings != subject_decl->array_len) {
+			check_error(c, m->subject->line, m->subject->column,
+			            "array pattern has %d binding(s), but '%s' has length %llu",
+			            arm->nr_bindings, subject_decl->name,
+			            (unsigned long long)subject_decl->array_len);
+		}
+		if (arm->has_rest && (uint64_t)arm->nr_bindings > subject_decl->array_len) {
+			check_error(c, m->subject->line, m->subject->column,
+			            "array pattern has %d binding(s), exceeding length %llu of '%s'",
+			            arm->nr_bindings, (unsigned long long)subject_decl->array_len,
+			            subject_decl->name);
+		}
+		if (arm->has_rest && (uint64_t)arm->nr_bindings < subject_decl->array_len &&
+		    type_is_linear(c, &subject_decl->array_elem)) {
+			check_error(c, m->subject->line, m->subject->column,
+			            "array pattern with '..' ignores Linear element(s) of '%s'; bind every element so it can be consumed",
+			            subject_decl->name);
+		}
+		push_scope(c);
+		for (int j = 0; j < arm->nr_bindings; j++) {
+			const char *bname = arm->bindings[j].binding_name;
+			if (strcmp(bname, "_") == 0) {
+				if (type_is_linear(c, &subject_decl->array_elem)) {
+					check_error(c, m->subject->line, m->subject->column,
+					            "array pattern '_' ignores a Linear element of '%s'; bind it so it can be consumed",
+					            subject_decl->name);
+				}
+				continue;
+			}
+			add_binding(c, bname, subject_decl->array_elem, false,
+			            m->subject->line, m->subject->column);
+		}
+		check_block(c, arm->body);
+		if (!body_terminates(arm->body)) {
+			check_scope_exit(c);
+		}
+		pop_scope(c);
+		return;
+	}
+
 	struct snap pre;
 	snap_take(c, &pre);
 
@@ -4144,6 +4758,11 @@ static void check_match(struct checker *c, struct match_statement *m)
 
 	for (int i = 0; i < m->nr_arms; i++) {
 		struct match_arm *arm = &m->arms[i];
+		if (arm->is_array_pattern) {
+			check_error(c, m->subject->line, m->subject->column,
+			            "array pattern '[...]' can only match an array type, found '%s'",
+			            type_ref_name(&st));
+		}
 		push_scope(c);
 
 		if (strcmp(arm->variant_name, "_") == 0 && type_is_linear(c, &st)) {
@@ -4440,11 +5059,37 @@ static void check_with(struct checker *c, struct with_statement *w)
 	for (int i = 0; i < w->nr_borrows; i++) {
 		struct borrow_binding *bb = &w->borrows[i];
 		struct expression *root_expr = bb->target;
-		while (root_expr->type == EXPR_FIELD_ACCESS) {
-			root_expr = root_expr->field_access_expression.object;
+		while (root_expr->type == EXPR_FIELD_ACCESS || root_expr->type == EXPR_INDEX) {
+			root_expr = root_expr->type == EXPR_FIELD_ACCESS
+				? root_expr->field_access_expression.object
+				: root_expr->index_expression.object;
+		}
+		const char *cvar_name = NULL;
+		if (expr_is_c_global_root(c, bb->target, &cvar_name)) {
+			if (bb->is_mut && !c->import_unsafe) {
+				check_error(c, bb->target->line, bb->target->column,
+				            "mutably borrowing C global 'C.%s' in 'with' requires 'import unsafe'",
+				            cvar_name);
+			}
+			bb->type = check_borrow_expr_expecting(c, bb->target, NULL);
+			borrow_roots[i] = NULL;
+			continue;
 		}
 		struct binding *root = root_expr->type == EXPR_IDENT
 			? lookup_binding(c, root_expr->ident_expression.name) : NULL;
+		if (!root && root_expr->type == EXPR_IDENT) {
+			struct const_decl *cd = module__lookup_const(c->mod, root_expr->ident_expression.name);
+			if (cd) {
+				check_const_visible(c, cd, bb->target->line, bb->target->column);
+				if (bb->is_mut) {
+					check_error(c, bb->target->line, bb->target->column,
+					            "cannot mutably borrow const '%s' in 'with'", cd->name);
+				}
+				bb->type = check_borrow_expr_expecting(c, bb->target, NULL);
+				borrow_roots[i] = NULL;
+				continue;
+			}
+		}
 		if (!root) {
 			check_error(c, bb->target->line, bb->target->column,
 			            "unknown binding '%s' in 'with' borrow",
@@ -4522,6 +5167,9 @@ static void check_with(struct checker *c, struct with_statement *w)
 		c->handled[c->nr_handled++] = w->handlers[i].effect;
 	}
 	for (int i = 0; i < w->nr_borrows; i++) {
+		if (!borrow_roots[i]) {
+			continue;
+		}
 		if (w->borrows[i].is_mut) {
 			borrow_roots[i]->borrow_mut++;
 		} else {
@@ -4549,6 +5197,9 @@ static void check_with(struct checker *c, struct with_statement *w)
 	c->nr_regions = saved_regions;
 
 	for (int i = 0; i < w->nr_borrows; i++) {
+		if (!borrow_roots[i]) {
+			continue;
+		}
 		if (w->borrows[i].is_mut) {
 			borrow_roots[i]->borrow_mut--;
 		} else {
@@ -4676,7 +5327,8 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			}
 		} else if (rt.primitive == TYPE_STRING_LITERAL && c->func && c->func->import_c) {
 			rt = primitive_type_ref(TYPE_C_STR);
-		} else if (rt.primitive == TYPE_STRUCT && strchr(rt.struct_name, '<')) {
+		} else if (rt.primitive == TYPE_STRUCT &&
+		           (strchr(rt.struct_name, '<') || strchr(rt.struct_name, '['))) {
 			/* Record the inferred instantiation, so the emitter need
 			 * not work it out again. */
 			stmt->binding_statement.has_type = true;
@@ -4690,10 +5342,20 @@ static void check_statement(struct checker *c, struct statement *stmt)
 	case STMT_ASSIGN: {
 		struct expression *lhs = stmt->assign_statement.lhs;
 		struct expression *root_expr = lhs;
-		while (root_expr->type == EXPR_FIELD_ACCESS) {
-			root_expr = root_expr->field_access_expression.object;
+		while (root_expr->type == EXPR_FIELD_ACCESS || root_expr->type == EXPR_INDEX) {
+			root_expr = root_expr->type == EXPR_FIELD_ACCESS
+				? root_expr->field_access_expression.object
+				: root_expr->index_expression.object;
 		}
-		if (root_expr->type == EXPR_IDENT) {
+		const char *cvar_name = NULL;
+		bool is_c_global = expr_is_c_global_root(c, lhs, &cvar_name);
+		if (is_c_global) {
+			if (!c->import_unsafe) {
+				check_error(c, lhs->line, lhs->column,
+				            "assigning to C global 'C.%s' requires 'import unsafe'",
+				            cvar_name);
+			}
+		} else if (root_expr->type == EXPR_IDENT) {
 			struct binding *root = lookup_binding(c, root_expr->ident_expression.name);
 			if (!root) {
 				struct const_decl *cd = module__lookup_const(c->mod, root_expr->ident_expression.name);
@@ -4725,7 +5387,12 @@ static void check_statement(struct checker *c, struct statement *stmt)
 				            universe_name(type_universe(c, &b->type)));
 			}
 		}
-		struct type_ref lt = check_expr(c, lhs);
+		struct type_ref lt = check_borrow_expr_expecting(c, lhs, NULL);
+		if (type_is_linear(c, &lt)) {
+			check_error(c, lhs->line, lhs->column,
+			            "cannot assign to %s place",
+			            universe_name(type_universe(c, &lt)));
+		}
 		const struct type_ref *lhs_expected =
 			(lt.primitive != TYPE_UNKNOWN && lt.primitive != TYPE_VOID) ? &lt : NULL;
 		struct type_ref rt = check_expr_expecting(c, stmt->assign_statement.rhs, lhs_expected);
@@ -5102,6 +5769,21 @@ static void finalize_universes(struct checker *c)
 				      universe_noun(strictest), universe_name(t->universe));
 			}
 			t->universe = strictest;
+			if (t->is_array && strictest == UNIV_LINEAR) {
+				int kept = 0;
+				for (int j = 0; j < t->nr_methods; j++) {
+					const char *intr = t->methods[j]->intrinsic;
+					if (strcmp(intr, "array_get") == 0 ||
+					    strcmp(intr, "array_set") == 0 ||
+					    strcmp(intr, "array_as_slice") == 0 ||
+					    strcmp(intr, "array_as_mut_slice") == 0) {
+						function_decl__delete(t->methods[j]);
+						continue;
+					}
+					t->methods[kept++] = t->methods[j];
+				}
+				t->nr_methods = kept;
+			}
 			changed = true;
 		}
 	}
@@ -5362,6 +6044,12 @@ static void check_generic_function(struct checker *c, struct function_decl *f)
  */
 static void check_final_bounds(struct checker *c, const char *name)
 {
+	char elem[MAX_TYPE_NAME];
+	char len_str[64];
+	if (array_type__split(name, elem, sizeof(elem), len_str, sizeof(len_str))) {
+		check_final_bounds(c, elem);
+		return;
+	}
 	char base[MAX_TYPE_NAME];
 	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
 	int nr_args = 0;
@@ -5696,6 +6384,20 @@ static struct const_val const_val_coerce(struct checker *c, struct const_val val
 		return val;
 	}
 	if (target->primitive == TYPE_STRUCT) {
+		struct type_decl *td = lookup_type(c, target->struct_name);
+		if (td && td->is_array) {
+			if (val.kind != CONST_VAL_ARRAY || val.array_len != td->array_len) {
+				check_error(c, line, column,
+				            "expected a constant array of type '%s'",
+				            type_ref_name(target));
+			}
+			val.type_decl = td;
+			for (int i = 0; i < val.nr_fields; i++) {
+				val.fields[i] = const_val_coerce(c, val.fields[i], &td->array_elem,
+				                                 line, column);
+			}
+			return val;
+		}
 		if ((val.kind != CONST_VAL_STRUCT && val.kind != CONST_VAL_ENUM) ||
 		    !val.type_decl || strcmp(val.type_decl->name, target->struct_name) != 0) {
 			check_error(c, line, column,
@@ -6192,12 +6894,134 @@ static struct const_val const_eval(struct checker *c, struct expression *expr)
 		check_error(c, expr->line, expr->column,
 		            "struct '%s' has no field '%s'", tname, fname);
 	}
+	case EXPR_ARRAY_LITERAL: {
+		struct array_literal_expression *lit = &expr->array_literal_expression;
+		struct type_decl *td = lookup_type(c, lit->array_type.struct_name);
+		struct const_val v = {0};
+		v.kind = CONST_VAL_ARRAY;
+		v.type_decl = td;
+		v.array_len = lit->array_len;
+		if (lit->is_repeat) {
+			v.is_repeat = true;
+			v.nr_fields = 1;
+			v.fields = malloc(sizeof(struct const_val));
+			if (!v.fields) {
+				error("out of memory");
+			}
+			struct const_val elem = const_eval(c, lit->repeat_value);
+			v.fields[0] = const_val_coerce(c, elem, &lit->elem_type,
+			                               lit->repeat_value->line,
+			                               lit->repeat_value->column);
+		} else {
+			v.is_repeat = false;
+			v.nr_fields = lit->nr_elements;
+			v.fields = malloc(sizeof(struct const_val) * (size_t)lit->nr_elements);
+			if (!v.fields) {
+				error("out of memory");
+			}
+			for (int i = 0; i < lit->nr_elements; i++) {
+				struct const_val elem = const_eval(c, lit->elements[i]);
+				v.fields[i] = const_val_coerce(c, elem, &lit->elem_type,
+				                               lit->elements[i]->line,
+				                               lit->elements[i]->column);
+			}
+		}
+		return v;
+	}
+	case EXPR_INDEX: {
+		struct const_val ov = const_eval(c, expr->index_expression.object);
+		if (ov.kind != CONST_VAL_ARRAY) {
+			const_val__free(&ov);
+			check_error(c, expr->line, expr->column,
+			            "cannot index non-array constant");
+		}
+		struct const_val iv = const_eval(c, expr->index_expression.index);
+		if (iv.kind != CONST_VAL_INT) {
+			const_val__free(&ov);
+			const_val__free(&iv);
+			check_error(c, expr->index_expression.index->line,
+			            expr->index_expression.index->column,
+			            "array index in const expression must be an integer");
+		}
+		if (iv.is_signed && iv.i64 < 0) {
+			const_val__free(&ov);
+			check_error(c, expr->index_expression.index->line,
+			            expr->index_expression.index->column,
+			            "negative array index in const expression");
+		}
+		uint64_t idx = iv.u64;
+		if (idx >= ov.array_len) {
+			uint64_t alen = ov.array_len;
+			const_val__free(&ov);
+			check_error(c, expr->index_expression.index->line,
+			            expr->index_expression.index->column,
+			            "const array index %llu out of bounds for length %llu",
+			            (unsigned long long)idx, (unsigned long long)alen);
+		}
+		struct const_val res = const_val__clone(ov.is_repeat ? &ov.fields[0] : &ov.fields[idx]);
+		const_val__free(&ov);
+		return res;
+	}
 	case EXPR_STRING:
 	case EXPR_CALL:
 		check_error(c, expr->line, expr->column,
 		            "expression is not a compile-time constant");
 	}
 	check_error(c, expr->line, expr->column, "expression is not a compile-time constant");
+}
+
+static uint64_t eval_array_len_expr(struct checker *c, struct expression *expr,
+                                    const char *path, bool import_c, bool import_unsafe)
+{
+	(void)import_c;
+	const char *saved_path = c->path;
+	bool saved_unsafe = c->import_unsafe;
+	bool saved_in_const = c->in_const;
+	struct scope *saved_scope = c->scope;
+	const void *saved_tscope = c->tscope;
+	const struct type_ref *saved_expected = c->expected;
+	struct function_decl *saved_func = c->func;
+
+	if (path && path[0]) {
+		c->path = path;
+	}
+	c->import_unsafe = import_unsafe;
+	c->in_const = true;
+	c->scope = NULL;
+	c->tscope = NULL;
+	c->expected = NULL;
+	c->func = NULL;
+
+	struct type_ref ty = check_expr(c, expr);
+	if (ty.primitive != TYPE_INT_LITERAL && !type_is_integer(&ty)) {
+		check_error(c, expr->line, expr->column,
+		            "array length must be a compile-time integer constant, found '%s'",
+		            type_ref_name(&ty));
+	}
+	struct const_val val = const_eval(c, expr);
+
+	c->path = saved_path;
+	c->import_unsafe = saved_unsafe;
+	c->in_const = saved_in_const;
+	c->scope = saved_scope;
+	c->tscope = saved_tscope;
+	c->expected = saved_expected;
+	c->func = saved_func;
+
+	if (val.kind != CONST_VAL_INT) {
+		const_val__free(&val);
+		check_error(c, expr->line, expr->column,
+		            "array length must be a compile-time integer constant");
+	}
+	if (val.is_signed && val.i64 <= 0) {
+		check_error(c, expr->line, expr->column,
+		            "array length must be greater than zero");
+	}
+	if (!val.is_signed && val.u64 == 0) {
+		check_error(c, expr->line, expr->column,
+		            "array length must be greater than zero");
+	}
+	return val.u64;
 }
 
 static void check_const(struct checker *c, struct const_decl *cd)
@@ -6225,6 +7049,7 @@ static void check_const(struct checker *c, struct const_decl *cd)
 	c->tscope = NULL;
 	c->expected = NULL;
 
+	resolve_c_type_ref(c, &cd->type, cd->line, cd->column);
 	check_not_effect_type(c, c->path, &cd->type, cd->line, cd->column);
 	if (cd->type.primitive == TYPE_STRUCT && !lookup_type(c, cd->type.struct_name)) {
 		check_error(c, cd->line, cd->column,
@@ -6284,6 +7109,17 @@ static bool elide_type_name(struct checker *c, struct function_decl *f,
                             const char *single_input_region, int nr_input_regions,
                             int *next_synth, int line, int column)
 {
+	char elem[MAX_TYPE_NAME];
+	char len_str[64];
+	if (array_type__split(name, elem, sizeof(elem), len_str, sizeof(len_str))) {
+		if (elide_type_name(c, f, elem, sizeof(elem), is_return,
+		                    single_input_region, nr_input_regions,
+		                    next_synth, line, column)) {
+			snprintf(name, size, "[%s;%s]", elem, len_str);
+			return true;
+		}
+		return false;
+	}
 	char base[MAX_TYPE_NAME];
 	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
 	int nr_args = 0;

@@ -165,6 +165,33 @@ static void dump_expr(const struct expression *e, FILE *out)
 		fputs(",\"field\":", out);
 		json_string(out, e->field_access_expression.field_name);
 		break;
+	case EXPR_ARRAY_LITERAL:
+		fprintf(out, "\"kind\":\"array_literal\",\"is_repeat\":%s,\"array_type\":",
+		        e->array_literal_expression.is_repeat ? "true" : "false");
+		json_string(out, ir_type_name(&e->array_literal_expression.array_type));
+		fputs(",\"elem_type\":", out);
+		json_string(out, ir_type_name(&e->array_literal_expression.elem_type));
+		fprintf(out, ",\"array_len\":%llu",
+		        (unsigned long long)e->array_literal_expression.array_len);
+		if (e->array_literal_expression.is_repeat) {
+			fputs(",\"repeat_value\":", out);
+			dump_expr(e->array_literal_expression.repeat_value, out);
+		} else {
+			fputs(",\"elements\":", out);
+			dump_expr_array(e->array_literal_expression.elements,
+			                e->array_literal_expression.nr_elements, out);
+		}
+		break;
+	case EXPR_INDEX:
+		fputs("\"kind\":\"index\",\"object\":", out);
+		dump_expr(e->index_expression.object, out);
+		fputs(",\"index\":", out);
+		dump_expr(e->index_expression.index, out);
+		fputs(",\"elem_type\":", out);
+		json_string(out, ir_type_name(&e->index_expression.elem_type));
+		fprintf(out, ",\"array_len\":%llu",
+		        (unsigned long long)e->index_expression.array_len);
+		break;
 	case EXPR_OLD:
 		fputs("\"kind\":\"old\",\"operand\":", out);
 		dump_expr(e->old_expression.operand, out);
@@ -230,7 +257,8 @@ static void dump_stmt(const struct statement *s, FILE *out)
 			}
 			fputs("{\"variant\":", out);
 			json_string(out, arm->variant_name);
-			fprintf(out, ",\"has_bindings\":%s,\"has_rest\":%s,\"bindings\":[",
+			fprintf(out, ",\"is_array_pattern\":%s,\"has_bindings\":%s,\"has_rest\":%s,\"bindings\":[",
+			        arm->is_array_pattern ? "true" : "false",
 			        arm->has_bindings ? "true" : "false",
 			        arm->has_rest ? "true" : "false");
 			for (int j = 0; j < arm->nr_bindings; j++) {
@@ -398,6 +426,12 @@ static void dump_type(const struct type_decl *t, FILE *out)
 	json_string(out, ir_universe_name(t->universe));
 	fputs(",\"intrinsic\":", out);
 	json_string(out, t->intrinsic);
+	fprintf(out, ",\"is_array\":%s", t->is_array ? "true" : "false");
+	if (t->is_array) {
+		fputs(",\"array_elem\":", out);
+		json_string(out, ir_type_name(&t->array_elem));
+		fprintf(out, ",\"array_len\":%llu", (unsigned long long)t->array_len);
+	}
 	fputs(",\"generic\":", out);
 	json_string(out, t->generic ? t->generic->name : "");
 	fputs(",\"type_params\":", out);

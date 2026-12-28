@@ -1,0 +1,10 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: const array index 4 out of bounds for length 4
+// CHECK: exit=1
+
+const TABLE: [u8; 4] = [1, 2, 3, 4]
+const BAD: u8 = TABLE[4]
+
+fn main() {
+  assert(BAD == 0)
+}

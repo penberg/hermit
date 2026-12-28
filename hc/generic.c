@@ -66,9 +66,48 @@ struct type_ref type_ref__from_name(const char *name)
 	return ty;
 }
 
+bool array_type__split(const char *name, char *elem, size_t elem_size,
+                       char *len_str, size_t len_size)
+{
+	size_t len = strlen(name);
+	if (len < 4 || name[0] != '[' || name[len - 1] != ']') {
+		return false;
+	}
+	int angle_depth = 0;
+	int bracket_depth = 0;
+	const char *semi = NULL;
+	for (const char *p = name + 1; p < name + len - 1; p++) {
+		if (*p == '<') {
+			angle_depth++;
+		} else if (*p == '>') {
+			angle_depth--;
+		} else if (*p == '[') {
+			bracket_depth++;
+		} else if (*p == ']') {
+			bracket_depth--;
+		} else if (*p == ';' && angle_depth == 0 && bracket_depth == 0) {
+			semi = p;
+			break;
+		}
+	}
+	if (!semi || semi == name + 1 || semi == name + len - 2) {
+		return false;
+	}
+	if (elem) {
+		snprintf(elem, elem_size, "%.*s", (int)(semi - (name + 1)), name + 1);
+	}
+	if (len_str) {
+		snprintf(len_str, len_size, "%.*s", (int)((name + len - 1) - (semi + 1)), semi + 1);
+	}
+	return true;
+}
+
 bool type_name__split(const char *name, char *base,
                       char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME], int *nr_args)
 {
+	if (!name || name[0] == '[') {
+		return false;
+	}
 	const char *open = strchr(name, '<');
 	size_t len = strlen(name);
 	if (!open || len == 0 || name[len - 1] != '>') {
@@ -78,6 +117,7 @@ bool type_name__split(const char *name, char *base,
 
 	int n = 0;
 	int depth = 0;
+	int bdepth = 0;
 	const char *start = open + 1;
 	for (const char *p = open + 1; p < name + len; p++) {
 		bool last = p == name + len - 1;
@@ -85,8 +125,12 @@ bool type_name__split(const char *name, char *base,
 			depth++;
 		} else if (*p == '>' && !last) {
 			depth--;
+		} else if (*p == '[') {
+			bdepth++;
+		} else if (*p == ']') {
+			bdepth--;
 		}
-		if ((*p == ',' && depth == 0) || last) {
+		if ((*p == ',' && depth == 0 && bdepth == 0) || last) {
 			if (n >= MAX_TYPE_PARAMS) {
 				return false;
 			}
@@ -103,12 +147,12 @@ int type_name__depth(const char *name)
 	int depth = 0;
 	int max = 0;
 	for (const char *p = name; *p; p++) {
-		if (*p == '<') {
+		if (*p == '<' || *p == '[') {
 			depth++;
 			if (depth > max) {
 				max = depth;
 			}
-		} else if (*p == '>') {
+		} else if (*p == '>' || *p == ']') {
 			depth--;
 		}
 	}
@@ -349,6 +393,44 @@ static struct expression *expression__clone(const struct expression *expr, const
 		c->field_access_expression.object =
 			expression__clone(expr->field_access_expression.object, s);
 		break;
+	case EXPR_ARRAY_LITERAL:
+		if (c->array_literal_expression.is_repeat) {
+			c->array_literal_expression.elements = NULL;
+			c->array_literal_expression.repeat_value =
+				expression__clone(expr->array_literal_expression.repeat_value, s);
+			c->array_literal_expression.repeat_len_expr =
+				expression__clone(expr->array_literal_expression.repeat_len_expr, s);
+		} else {
+			int nr = expr->array_literal_expression.nr_elements;
+			c->array_literal_expression.elements =
+				nr > 0 ? malloc(sizeof(struct expression *) * nr) : NULL;
+			if (nr > 0 && !c->array_literal_expression.elements) {
+				error("out of memory");
+			}
+			for (int i = 0; i < nr; i++) {
+				c->array_literal_expression.elements[i] =
+					expression__clone(expr->array_literal_expression.elements[i], s);
+			}
+			c->array_literal_expression.repeat_value = NULL;
+			c->array_literal_expression.repeat_len_expr = NULL;
+		}
+		if (c->array_literal_expression.array_type.primitive == TYPE_STRUCT &&
+		    c->array_literal_expression.array_type.struct_name[0]) {
+			subst_type(&c->array_literal_expression.array_type, s);
+		}
+		if (c->array_literal_expression.elem_type.primitive == TYPE_STRUCT &&
+		    c->array_literal_expression.elem_type.struct_name[0]) {
+			subst_type(&c->array_literal_expression.elem_type, s);
+		}
+		break;
+	case EXPR_INDEX:
+		c->index_expression.object = expression__clone(expr->index_expression.object, s);
+		c->index_expression.index = expression__clone(expr->index_expression.index, s);
+		if (c->index_expression.elem_type.primitive == TYPE_STRUCT &&
+		    c->index_expression.elem_type.struct_name[0]) {
+			subst_type(&c->index_expression.elem_type, s);
+		}
+		break;
 	case EXPR_OLD:
 		c->old_expression.operand = expression__clone(expr->old_expression.operand, s);
 		break;
@@ -568,6 +650,14 @@ static const struct region_mask *find_mask(const struct lowering *l, const char 
 static void erase_regions_name(const struct lowering *l, const char *src,
                                char *dst, size_t size)
 {
+	char elem[MAX_TYPE_NAME];
+	char len_str[64];
+	if (array_type__split(src, elem, sizeof(elem), len_str, sizeof(len_str))) {
+		char erased_elem[MAX_TYPE_NAME];
+		erase_regions_name(l, elem, erased_elem, sizeof(erased_elem));
+		snprintf(dst, size, "[%s;%s]", erased_elem, len_str);
+		return;
+	}
 	char base[MAX_TYPE_NAME];
 	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
 	int nr_args = 0;
@@ -621,7 +711,7 @@ static void add_rename(struct lowering *l, const char *erased, const char *base)
 
 static void rename_name(struct lowering *l, char *name, size_t size)
 {
-	if (!strchr(name, '<')) {
+	if (!strchr(name, '<') && !strchr(name, '[')) {
 		return;
 	}
 	char erased[MAX_TYPE_NAME];
@@ -643,14 +733,15 @@ static void rename_type(struct lowering *l, struct type_ref *ty)
 
 static void rename_type_if_known(struct lowering *l, struct type_ref *ty)
 {
-	if (ty->primitive != TYPE_STRUCT || !strchr(ty->struct_name, '<')) {
+	if (ty->primitive != TYPE_STRUCT ||
+	    (!strchr(ty->struct_name, '<') && !strchr(ty->struct_name, '['))) {
 		return;
 	}
-	for (int i = 0; i < l->nr_renames; i++) {
-		if (strcmp(l->renames[i].from, ty->struct_name) == 0) {
-			snprintf(ty->struct_name, sizeof(ty->struct_name), "%s", l->renames[i].to);
-			return;
-		}
+	char erased[MAX_TYPE_NAME];
+	erase_regions_name(l, ty->struct_name, erased, sizeof(erased));
+	const char *to = lookup_rename(l, erased);
+	if (to) {
+		snprintf(ty->struct_name, sizeof(ty->struct_name), "%s", to);
 	}
 }
 
@@ -712,6 +803,23 @@ static void rename_expression(struct lowering *l, struct expression *expr)
 			rename_type(l, &expr->field_access_expression.c_value_type);
 		}
 		rename_expression(l, expr->field_access_expression.object);
+		break;
+	case EXPR_ARRAY_LITERAL:
+		rename_type(l, &expr->array_literal_expression.array_type);
+		rename_type(l, &expr->array_literal_expression.elem_type);
+		if (expr->array_literal_expression.is_repeat) {
+			rename_expression(l, expr->array_literal_expression.repeat_value);
+			rename_expression(l, expr->array_literal_expression.repeat_len_expr);
+		} else {
+			for (int i = 0; i < expr->array_literal_expression.nr_elements; i++) {
+				rename_expression(l, expr->array_literal_expression.elements[i]);
+			}
+		}
+		break;
+	case EXPR_INDEX:
+		rename_type(l, &expr->index_expression.elem_type);
+		rename_expression(l, expr->index_expression.object);
+		rename_expression(l, expr->index_expression.index);
 		break;
 	case EXPR_OLD:
 		rename_expression(l, expr->old_expression.operand);
@@ -811,6 +919,16 @@ static void order_type(struct module *mod, int i, int *state, struct type_decl *
 {
 	struct type_decl *t = mod->types[i];
 	state[i] = 1;
+	if (t->is_array && t->array_elem.primitive == TYPE_STRUCT) {
+		int j = find_type(mod, t->array_elem.struct_name);
+		if (j >= 0 && state[j] != 2) {
+			if (state[j] == 1) {
+				error("%s: error: type '%s' contains itself through array type",
+				      t->path[0] ? t->path : mod->path, mod->types[j]->name);
+			}
+			order_type(mod, j, state, out, nr_out);
+		}
+	}
 	for (int v = 0; v < t->nr_variants; v++) {
 		for (int f = 0; f < t->variants[v].nr_fields; f++) {
 			struct type_ref *ty = &t->variants[v].fields[f].type;
@@ -859,20 +977,40 @@ void lower_generics(struct module *mod)
 			type_decl__delete(t);
 			continue;
 		}
-		const char *open = strchr(t->name, '<');
-		if (open) {
+		if (t->is_array) {
 			char erased[MAX_TYPE_NAME];
 			erase_regions_name(&l, t->name, erased, sizeof(erased));
 			if (lookup_rename(&l, erased)) {
 				type_decl__delete(t);
 				continue;
 			}
-			char base[MAX_TYPE_NAME];
-			snprintf(base, sizeof(base), "%.*s", (int)(open - t->name), t->name);
-			add_rename(&l, erased, base);
-			if (strcmp(erased, "Slice<u8>") == 0) {
-				snprintf(mod->slice_u8_type, sizeof(mod->slice_u8_type),
-				         "%s", lookup_rename(&l, erased));
+			add_rename(&l, erased, "arr");
+			/* Drop synthesized methods whose return types were never used. */
+			int kept_m = 0;
+			for (int j = 0; j < t->nr_methods; j++) {
+				if (t->methods[j]->is_synthesized && !t->methods[j]->used) {
+					function_decl__delete(t->methods[j]);
+					continue;
+				}
+				t->methods[kept_m++] = t->methods[j];
+			}
+			t->nr_methods = kept_m;
+		} else {
+			const char *open = strchr(t->name, '<');
+			if (open) {
+				char erased[MAX_TYPE_NAME];
+				erase_regions_name(&l, t->name, erased, sizeof(erased));
+				if (lookup_rename(&l, erased)) {
+					type_decl__delete(t);
+					continue;
+				}
+				char base[MAX_TYPE_NAME];
+				snprintf(base, sizeof(base), "%.*s", (int)(open - t->name), t->name);
+				add_rename(&l, erased, base);
+				if (strcmp(erased, "Slice<u8>") == 0) {
+					snprintf(mod->slice_u8_type, sizeof(mod->slice_u8_type),
+					         "%s", lookup_rename(&l, erased));
+				}
 			}
 		}
 		t->generic = NULL;
@@ -907,6 +1045,9 @@ void lower_generics(struct module *mod)
 		for (int i = 0; i < mod->nr_types; i++) {
 			struct type_decl *t = mod->types[i];
 			rename_name(&l, t->name, sizeof(t->name));
+			if (t->is_array) {
+				rename_type(&l, &t->array_elem);
+			}
 			for (int k = 0; k < t->nr_type_args; k++) {
 				rename_type(&l, &t->type_args[k]);
 			}

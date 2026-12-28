@@ -1,0 +1,68 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: hello
+// CHECK: array slice region pass
+
+import unsafe
+
+fn sum_slice(s: Slice<u32>) -> u32 {
+  var total: u32 = 0
+  var i: usize = 0
+  while i < s.len() {
+    total = total + s.get(i)
+    i = i + 1
+  }
+  return total
+}
+
+struct Block {
+  data: [u8; 6],
+}
+
+fn main() {
+  var msg: [u8; 6] = ['h', 'e', 'l', 'l', 'o', '\n']
+  with r = &msg {
+    let s: Slice<u8, r> = r.as_slice()
+    assert(s.len() == 6)
+    assert(slice_eq(s.slice(0, 5), "hello"))
+    print(s)
+  }
+
+  var nums: [u32; 6] = [1, 2, 3, 4, 5, 6]
+  with m = &!nums {
+    var ms: MutSlice<u32, m> = m.as_mut_slice()
+    match MutSlice.split_at(ms, 3) {
+      SplitMut { left, right } => {
+        var l = left
+        var r = right
+        l.set(0, 10)
+        r.set(2, 60)
+        MutSlice.release(l)
+        MutSlice.release(r)
+      }
+    }
+  }
+  with r = &nums {
+    assert(sum_slice(r.as_slice()) == 10 + 2 + 3 + 4 + 5 + 60)
+  }
+
+  // Regional borrow of an array element and struct array field.
+  var blocks: [Block; 2] = [
+    Block { data: [1, 2, 3, 4, 5, 6] },
+    Block { data: [10, 20, 30, 40, 50, 60] },
+  ]
+  with m = &!blocks[1].data {
+    var ms = m.as_mut_slice()
+    ms.set(0, 99)
+    MutSlice.release(ms)
+  }
+  assert(blocks[1].data[0] == 99)
+
+  // Raw pointer access with import unsafe.
+  let cp = nums.as_const_ptr()
+  assert(unsafe cp.read(0) == 10)
+  let mp = nums.as_ptr()
+  unsafe mp.write(1, 20)
+  assert(nums[1] == 20)
+
+  print("array slice region pass\n")
+}

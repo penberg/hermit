@@ -1,0 +1,9 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: array length must be greater than zero
+// CHECK: exit=1
+
+const N: i32 = -4
+
+fn main() {
+  let _: [u8; N] = [0; 4]
+}

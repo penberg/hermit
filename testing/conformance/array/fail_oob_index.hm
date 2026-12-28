@@ -1,0 +1,8 @@
+// RUN: %hc %s -o %t && ( %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -ne 0 )
+// CHECK: index out of bounds
+
+fn main() {
+  let a: [u8; 4] = [1, 2, 3, 4]
+  let i: usize = 4
+  let _ = a[i]
+}
