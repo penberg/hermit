@@ -850,7 +850,10 @@ class FunctionVerifier:
             else:
                 args.append(cur)
         ctor = f"mk_{sname}"
-        return f"({ctor} {' '.join(args)})" if args else ctor
+        expr = f"({ctor} {' '.join(args)})" if args else ctor
+        sym = self.fresh("upd", root_ty)
+        self.z3.send(f"(assert (= {sym} {expr}))")
+        return sym
 
     def _check_enclosing_invariants(
         self,
@@ -923,6 +926,16 @@ class FunctionVerifier:
         if k == "bool":
             return ("true" if e["value"] else "false"), "bool", pc
         if k == "string":
+            if expected_ty == "C.Str":
+                return self.fresh("str", "C.Str"), "C.Str", pc
+            str_ty = self.index.normalize_type("Slice<u8,Static>")
+            if self.index.lookup_type(str_ty):
+                sym = self.fresh("str", str_ty)
+                sname = self.ensure_sort(str_ty)
+                nbytes = len(e["value"].encode("utf-8"))
+                self.z3.send(f"(assert (= ({sname}__len {sym}) {smt_int(nbytes)}))")
+                self.z3.send(f"(assert (not (Ptr__is_null ({sname}__ptr {sym}))))")
+                return sym, str_ty, pc
             return self.fresh("str", "Opaque"), "Opaque", pc
         if k == "ident":
             name = e["name"]
@@ -1649,7 +1662,12 @@ class FunctionVerifier:
                 j = self.fresh(f"{k}_phi", ty)
                 self.z3.send(f"(assert (= {j} (ite {cond} {st} {se})))")
                 merged[k] = (j, ty)
-        return merged, self.or_bool(pc_t, pc_e)
+        merged_pc = self.or_bool(pc_t, pc_e)
+        if merged_pc not in ("true", "false"):
+            pc_sym = self.fresh("pc", "bool")
+            self.z3.send(f"(assert (= {pc_sym} {merged_pc}))")
+            merged_pc = pc_sym
+        return merged, merged_pc
 
     def _exit_frame(self, frame: dict[str, Any], env: dict[str, tuple[str, str]], pc: str) -> str:
         """Apply to `env` what leaving the scope `frame` does. Returns the new pc."""
