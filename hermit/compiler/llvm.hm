@@ -1610,6 +1610,34 @@ fn emit_eq_values(
 
 // ---- Expressions ----
 
+// Evaluate `id` where a truth value is required. An integer operand is true
+// exactly when it is nonzero.
+fn emit_cond_expr(
+  e: &!Emitter,
+  ast: &Ast,
+  interner: &!Interner,
+  diags: &!DiagBag,
+  id: ExprId
+) -> Val {
+  let v = emit_expr(e, ast, interner, diags, id, TY_BOOL)
+  if e.ty_info(v.ty).kind != TyKind.Int {
+    return v
+  }
+  if v.is_const {
+    if v.const_val != 0 { return val_const(TY_BOOL, 1) }
+    return val_const(TY_BOOL, 0)
+  }
+  let r = e.fresh_reg()
+  e.body.push_slice("  %v")
+  e.body.push_u64(r as u64)
+  e.body.push_slice(" = icmp ne ")
+  emit_ty_body(e, v.ty)
+  e.body.push(' ')
+  emit_val_body(e, v)
+  e.body.push_slice(", 0\n")
+  return val_reg(TY_BOOL, r)
+}
+
 fn emit_short_circuit(
   e: &!Emitter,
   ast: &Ast,
@@ -1619,7 +1647,7 @@ fn emit_short_circuit(
   left: ExprId,
   right: ExprId
 ) -> Val {
-  let lv = emit_expr(e, ast, interner, diags, left, TY_BOOL)
+  let lv = emit_cond_expr(e, ast, interner, diags, left)
   let slot = emit_alloca_slot(e, TY_BOOL)
   emit_store_slot(e, slot, lv)
   let rhs_bb = e.fresh_bb()
@@ -1630,7 +1658,7 @@ fn emit_short_circuit(
     emit_cond_br(e, lv, end_bb, rhs_bb)
   }
   emit_label(e, rhs_bb)
-  let rv = emit_expr(e, ast, interner, diags, right, TY_BOOL)
+  let rv = emit_cond_expr(e, ast, interner, diags, right)
   emit_store_slot(e, slot, rv)
   emit_br(e, end_bb)
   emit_label(e, end_bb)
@@ -2602,7 +2630,7 @@ fn emit_call(
         return val_undef(TY_VOID)
       }
       if sym_eq_str(interner, name, "assert") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
-        let av = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_BOOL)
+        let av = emit_cond_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0))
         let z = e.fresh_reg()
         e.body.push_slice("  %v")
         e.body.push_u64(z as u64)
@@ -2982,6 +3010,15 @@ fn emit_expr(
       e.body.push_u64(r as u64)
       match op {
         Not => {
+          // `!` on an integer is true exactly when the operand is zero.
+          if e.ty_info(v.ty).kind == TyKind.Int {
+            e.body.push_slice(" = icmp eq ")
+            emit_ty_body(e, v.ty)
+            e.body.push(' ')
+            emit_val_body(e, v)
+            e.body.push_slice(", 0\n")
+            return val_reg(TY_BOOL, r)
+          }
           e.body.push_slice(" = xor i1 ")
           emit_val_body(e, v)
           e.body.push_slice(", true\n")
@@ -3440,7 +3477,7 @@ fn emit_stmt(
       }
     }
     If { cond, then_stmts, else_stmts } => {
-      let cv = emit_expr(e, ast, interner, diags, cond, TY_BOOL)
+      let cv = emit_cond_expr(e, ast, interner, diags, cond)
       let then_bb = e.fresh_bb()
       let else_bb = e.fresh_bb()
       let end_bb = e.fresh_bb()
@@ -3469,7 +3506,7 @@ fn emit_stmt(
       let exit_bb = e.fresh_bb()
       emit_br(e, cond_bb)
       emit_label(e, cond_bb)
-      let cv = emit_expr(e, ast, interner, diags, cond, TY_BOOL)
+      let cv = emit_cond_expr(e, ast, interner, diags, cond)
       emit_cond_br(e, cv, body_bb, exit_bb)
       emit_label(e, body_bb)
       e.loops.push(LoopTarget { cond_bb: cond_bb, exit_bb: exit_bb })
