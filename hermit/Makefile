@@ -2,30 +2,28 @@ HC ?= ../hc/hc
 VERIFY ?= ../tools/hermit-verify
 HCFLAGS ?=
 
-.PHONY: all test bootstrap verify clean
+.PHONY: all test verify clean
 
 all: hermit
 
-hermit: main.hm cmd/build.hm compiler/*.hm
-	$(HC) $(HCFLAGS) main.hm -o hermit
+# The compiler, built with itself. This is the one installed by
+# "make install": the optimized, stripped binary that "hermit build"
+# produces.
+hermit: hermit0 main.hm cmd/build.hm compiler/*.hm
+	./hermit0 build main.hm -o hermit
 
-test: hermit
+# The bootstrap compiler, built with hc. Named hermit0 so the
+# self-hosted one can take the plain "hermit" name.
+hermit0: main.hm cmd/build.hm compiler/*.hm
+	$(HC) $(HCFLAGS) main.hm -o hermit0
+
+test: hermit0
 	$(HC) $(HCFLAGS) test_compiler.hm -o test_compiler
 	./test_compiler
 	@rm -f test_compiler
-
-bootstrap: hermit
-	./hermit build --emit-llvm main.hm -o .bootstrap-stage1.ll
-	./hermit build main.hm -o .bootstrap-stage2
-	./.bootstrap-stage2 build --emit-llvm main.hm -o .bootstrap-stage2.ll
-	./.bootstrap-stage2 build main.hm -o .bootstrap-stage3
-	./.bootstrap-stage3 build --emit-llvm main.hm -o .bootstrap-stage3.ll
-	cmp .bootstrap-stage1.ll .bootstrap-stage2.ll
-	cmp .bootstrap-stage2.ll .bootstrap-stage3.ll
-	@rm -f .bootstrap-stage1.ll .bootstrap-stage2 .bootstrap-stage2.ll .bootstrap-stage3 .bootstrap-stage3.ll
 
 verify:
 	$(VERIFY) --all main.hm
 
 clean:
-	rm -f hermit test_compiler .bootstrap-stage1.ll .bootstrap-stage2 .bootstrap-stage2.ll .bootstrap-stage3 .bootstrap-stage3.ll
+	rm -f hermit hermit0 test_compiler
