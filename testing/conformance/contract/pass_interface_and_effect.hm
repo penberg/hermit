@@ -7,7 +7,7 @@ effect Store {
 }
 
 interface Bounded {
-  fn limit(&self) -> n: i32
+  fn limit(self: Ref<Self>) -> n: i32
     ensures n >= 0
 }
 
@@ -15,13 +15,13 @@ struct Fixed : Bounded {
   n: i32,
   invariant self.n >= 0
 
-  fn limit(&self) -> r: i32
+  fn limit(self: Ref<Self>) -> r: i32
     ensures r >= 0
   {
     return self.n
   }
 
-  fn get(&self, idx: i32) -> v: i32
+  fn get(self: Ref<Self>, idx: i32) -> v: i32
     requires idx >= 0
     ensures v >= 0
   {
@@ -29,7 +29,7 @@ struct Fixed : Bounded {
   }
 }
 
-fn read_bound<T: Bounded>(b: &T) -> r: i32
+fn read_bound<T: Bounded>(b: Ref<T>) -> r: i32
   ensures r >= 0
 {
   return b.limit()
@@ -41,7 +41,7 @@ fn query() uses Store -> i32 {
 
 fn main() {
   let f = Fixed { n: 7 }
-  assert(read_bound(f) == 7)
+  assert(read_bound(&f) == 7)
   with f: Store {
     assert(query() == 7)
   }

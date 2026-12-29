@@ -54,7 +54,7 @@ struct DiagBag : Linear {
     }
   }
 
-  fn push_diag<R: Region>(&!self, severity: Severity, span: Span, msg: Slice<u8, R>) -> bool {
+  fn push_diag<R: Region>(self: Mut<Self>, severity: Severity, span: Span, msg: Slice<u8, R>) -> bool {
     if self.muted {
       return false
     }
@@ -90,42 +90,42 @@ struct DiagBag : Linear {
     return true
   }
 
-  fn error<R: Region>(&!self, span: Span, msg: Slice<u8, R>) -> bool {
+  fn error<R: Region>(self: Mut<Self>, span: Span, msg: Slice<u8, R>) -> bool {
     return self.push_diag(Severity.Error, span, msg)
   }
 
-  fn warning<R: Region>(&!self, span: Span, msg: Slice<u8, R>) -> bool {
+  fn warning<R: Region>(self: Mut<Self>, span: Span, msg: Slice<u8, R>) -> bool {
     return self.push_diag(Severity.Warning, span, msg)
   }
 
   /// Drop diagnostics reported from now on. Used once an error makes every
   /// later diagnostic a consequence of it.
-  fn mute(&!self) {
+  fn mute(self: Mut<Self>) {
     self.muted = true
   }
 
   /// Record diagnostics again.
-  fn unmute(&!self) {
+  fn unmute(self: Mut<Self>) {
     self.muted = false
   }
 
-  fn count(&self) -> n: usize
+  fn count(self: Ref<Self>) -> n: usize
     ensures n == self.items.len()
   {
     return self.items.len()
   }
 
-  fn has_errors(&self) -> b: bool
+  fn has_errors(self: Ref<Self>) -> b: bool
     ensures b == (self.error_count > 0)
   {
     return self.error_count > 0
   }
 
   fn format_all<R1: Region, R2: Region>(
-    &self,
+    self: Ref<Self>,
     path: Slice<u8, R1>,
     src: Slice<u8, R2>,
-    out: &!ByteBuffer
+    out: Mut<ByteBuffer>
   ) {
     var i: usize = 0
     while i < self.items.len()

@@ -23,7 +23,7 @@ struct QuotaAllocator : Linear + Allocator {
     }
   }
 
-  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
     let old_size = mem.size()
     if self.live_bytes - old_size + new_size > self.max_bytes {
       return false
@@ -40,7 +40,7 @@ struct QuotaAllocator : Linear + Allocator {
     return true
   }
 
-  fn free(&!self, mem: Memory) {
+  fn free(self: Mut<Self>, mem: Memory) {
     let sz = mem.size()
     if sz > 0 {
       self.live_allocs = self.live_allocs - 1

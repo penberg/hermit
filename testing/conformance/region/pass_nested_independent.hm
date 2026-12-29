@@ -9,7 +9,7 @@ enum Option<T> {
 struct View<T: Free, R: Region> : Free {
   val: T,
 
-  fn get(&self) -> T {
+  fn get(self: Ref<Self>) -> T {
     return self.val
   }
 }
@@ -17,7 +17,7 @@ struct View<T: Free, R: Region> : Free {
 struct Boxed : Linear {
   val: i32,
 
-  fn view<R: Region>(&self in R) -> View<i32, R> {
+  fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
     return View { val: self.val }
   }
 

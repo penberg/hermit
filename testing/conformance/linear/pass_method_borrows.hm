@@ -8,11 +8,11 @@
 struct Counter : Linear {
   n: i32,
 
-  fn get(&self) -> i32 {
+  fn get(self: Ref<Self>) -> i32 {
     return self.n
   }
 
-  fn bump(&!self) -> i32 {
+  fn bump(self: Mut<Self>) -> i32 {
     self.n = self.n + 1
     return self.n
   }

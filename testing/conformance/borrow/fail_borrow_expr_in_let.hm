@@ -1,0 +1,8 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: '&' and '&!' borrow expressions may only be used for borrow parameters or in 'with' statements
+// CHECK: exit=1
+
+fn main() {
+  let n = 0
+  let r = &n
+}

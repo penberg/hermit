@@ -41,25 +41,25 @@ struct Span : Free + Eq {
     return Span { start: pos, end: pos }
   }
 
-  fn start(&self) -> p: u32
+  fn start(self: Ref<Self>) -> p: u32
     ensures p == self.start
   {
     return self.start
   }
 
-  fn end(&self) -> p: u32
+  fn end(self: Ref<Self>) -> p: u32
     ensures p == self.end
   {
     return self.end
   }
 
-  fn len(&self) -> n: u32
+  fn len(self: Ref<Self>) -> n: u32
     ensures n == self.end - self.start
   {
     return self.end - self.start
   }
 
-  fn merge(&self, other: Span) -> s: Span
+  fn merge(self: Ref<Self>, other: Span) -> s: Span
     ensures s.start <= self.start
     ensures s.start <= other.start
     ensures s.end >= self.end
@@ -96,26 +96,26 @@ struct Range : Free + Eq {
     return Range { start: 0, len: 0 }
   }
 
-  fn start(&self) -> s: u32
+  fn start(self: Ref<Self>) -> s: u32
     ensures s == self.start
   {
     return self.start
   }
 
-  fn len(&self) -> n: u32
+  fn len(self: Ref<Self>) -> n: u32
     ensures n == self.len
   {
     return self.len
   }
 
-  fn end(&self) -> e: u32
+  fn end(self: Ref<Self>) -> e: u32
     requires self.len <= 4294967295 - self.start
     ensures e == self.start + self.len
   {
     return self.start + self.len
   }
 
-  fn is_empty(&self) -> b: bool
+  fn is_empty(self: Ref<Self>) -> b: bool
     ensures b == (self.len == 0)
   {
     return self.len == 0

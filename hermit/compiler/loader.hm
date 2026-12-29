@@ -21,7 +21,7 @@ export {
   load_program,
 }
 
-fn buf_exists(buf: &ByteBuffer) uses Fs -> bool {
+fn buf_exists(buf: Ref<ByteBuffer>) uses Fs -> bool {
   var ok = false
   with r = &buf {
     ok = Fs.exists(r.as_slice())
@@ -32,12 +32,12 @@ fn buf_exists(buf: &ByteBuffer) uses Fs -> bool {
 fn try_dir_file<R: Region>(
   dir: Slice<u8, R>,
   suffix: Slice<u8, Static>,
-  out: &!ByteBuffer
+  out: Mut<ByteBuffer>
 ) uses Fs -> bool {
   var cand = ByteBuffer.new()
   cand.push_slice(dir)
   cand.push_slice(suffix)
-  if buf_exists(cand) {
+  if buf_exists(&cand) {
     out.clear()
     with r = &cand {
       out.push_slice(r.as_slice())
@@ -53,14 +53,14 @@ fn try_dir_probe<R: Region>(
   dir: Slice<u8, R>,
   dir_suffix: Slice<u8, Static>,
   probe_file: Slice<u8, Static>,
-  out: &!ByteBuffer
+  out: Mut<ByteBuffer>
 ) uses Fs -> bool {
   var probe = ByteBuffer.new()
   probe.push_slice(dir)
   probe.push_slice(dir_suffix)
   probe.push_slice("/")
   probe.push_slice(probe_file)
-  let exists = buf_exists(probe)
+  let exists = buf_exists(&probe)
   ByteBuffer.free(probe)
   if exists {
     out.clear()
@@ -77,7 +77,7 @@ fn find_installed_dir(
   share_suffix: Slice<u8, Static>,
   sibling_suffix: Slice<u8, Static>,
   probe_file: Slice<u8, Static>,
-  out: &!ByteBuffer
+  out: Mut<ByteBuffer>
 ) uses Fs, Process {
   out.clear()
   match Process.env(env_name) {
@@ -135,7 +135,7 @@ fn find_installed_dir(
               var bin_cand = ByteBuffer.new()
               bin_cand.push_slice(dir)
               bin_cand.push_slice("/hermit")
-              let has_bin = buf_exists(bin_cand)
+              let has_bin = buf_exists(&bin_cand)
               ByteBuffer.free(bin_cand)
               if has_bin {
                 if try_dir_probe(dir, share_suffix, probe_file, out) {
@@ -155,7 +155,7 @@ fn find_installed_dir(
           var bin_cand = ByteBuffer.new()
           bin_cand.push_slice(dir)
           bin_cand.push_slice("/hermit")
-          let has_bin = buf_exists(bin_cand)
+          let has_bin = buf_exists(&bin_cand)
           ByteBuffer.free(bin_cand)
           if has_bin {
             if try_dir_probe(dir, share_suffix, probe_file, out) {
@@ -174,14 +174,14 @@ fn find_installed_dir(
   out.push_slice(local_dir)
 }
 
-fn try_dir_runtime<R: Region>(dir: Slice<u8, R>, out: &!ByteBuffer) uses Fs -> bool {
+fn try_dir_runtime<R: Region>(dir: Slice<u8, R>, out: Mut<ByteBuffer>) uses Fs -> bool {
   if try_dir_file(dir, "/../share/hermit/runtime/hermit_rt.c", out) {
     return true
   }
   return try_dir_file(dir, "/runtime/hermit_rt.c", out)
 }
 
-fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: &!ByteBuffer) uses Fs, Process {
+fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer>) uses Fs, Process {
   out.clear()
   if !explicit_runtime.is_empty() {
     out.push_slice(explicit_runtime)
@@ -234,7 +234,7 @@ fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: &!ByteBuffer) 
               var bin_cand = ByteBuffer.new()
               bin_cand.push_slice(dir)
               bin_cand.push_slice("/hermit")
-              let has_bin = buf_exists(bin_cand)
+              let has_bin = buf_exists(&bin_cand)
               ByteBuffer.free(bin_cand)
               if has_bin && try_dir_runtime(dir, out) {
                 return
@@ -249,7 +249,7 @@ fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: &!ByteBuffer) 
           var bin_cand = ByteBuffer.new()
           bin_cand.push_slice(dir)
           bin_cand.push_slice("/hermit")
-          let has_bin = buf_exists(bin_cand)
+          let has_bin = buf_exists(&bin_cand)
           ByteBuffer.free(bin_cand)
           if has_bin && try_dir_runtime(dir, out) {
             return
@@ -262,7 +262,7 @@ fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: &!ByteBuffer) 
   out.push_slice("hermit/runtime/hermit_rt.c")
 }
 
-fn dir_of_path<R: Region>(path: Slice<u8, R>, out: &!ByteBuffer) {
+fn dir_of_path<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) {
   out.clear()
   var i = path.len()
   while i > 0
@@ -281,7 +281,7 @@ fn dir_of_path<R: Region>(path: Slice<u8, R>, out: &!ByteBuffer) {
   out.push_slice(".")
 }
 
-fn sym_list_contains(list: &Vec<SymId, SystemAllocator>, sym: SymId) -> bool {
+fn sym_list_contains(list: Ref<Vec<SymId, SystemAllocator>>, sym: SymId) -> bool {
   var i: usize = 0
   while i < list.len()
     invariant i <= list.len()
@@ -297,10 +297,10 @@ fn sym_list_contains(list: &Vec<SymId, SystemAllocator>, sym: SymId) -> bool {
 fn print_file_diags<R1: Region, R2: Region>(
   path: Slice<u8, R1>,
   src: Slice<u8, R2>,
-  diags: &DiagBag
+  diags: Ref<DiagBag>
 ) {
   var buf = ByteBuffer.new()
-  diags.format_all(path, src, buf)
+  diags.format_all(path, src, &!buf)
   with r = &buf {
     print(r.as_slice())
   }
@@ -311,10 +311,10 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
   file_path: Slice<u8, R1>,
   entry_dir: Slice<u8, R2>,
   std_dir: Slice<u8, R3>,
-  loaded: &!Vec<SymId, SystemAllocator>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  loaded: Mut<Vec<SymId, SystemAllocator>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   depth: u32
 ) uses Fs -> bool {
   if depth > 64 {
@@ -322,7 +322,7 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
     return false
   }
   let path_sym = interner.intern(file_path)
-  if sym_list_contains(loaded, path_sym) {
+  if sym_list_contains(&loaded, path_sym) {
     return true
   }
   if !loaded.push(path_sym) {
@@ -330,7 +330,7 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
   }
 
   var src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  if !read_file(file_path, src) {
+  if !read_file(file_path, &!src) {
     print("hermit build: failed to read ")
     print(file_path)
     print("\n")
@@ -344,7 +344,7 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
     let text = sr.as_slice()
     ok = parse_source(text, ast, interner, diags)
     if !ok {
-      print_file_diags(file_path, text, diags)
+      print_file_diags(file_path, text, &diags)
     }
   }
   Vec.free(src)
@@ -358,10 +358,10 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
     let decl = ast.decl_at(d)
     match decl.kind {
       Import { path, is_unsafe, is_c, .. } => {
-        if !is_unsafe && !is_c && path.len() > 0 && (path.start() as usize) < ast_sym_id_count(ast) {
+        if !is_unsafe && !is_c && path.len() > 0 && (path.start() as usize) < ast_sym_id_count(&ast) {
           let seg_count = path.len()
           var mod_path = ByteBuffer.new()
-          let first_sym = ast_sym_id(ast, path, 0)
+          let first_sym = ast_sym_id(&ast, path, 0)
           var is_std = false
           if first_sym.is_valid() && (first_sym.index() as usize) < interner.len() {
             with it = &interner {
@@ -378,8 +378,8 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
           while seg_i < seg_count
             invariant seg_i <= seg_count
           {
-            if (path.start() as usize) + (seg_i as usize) < ast_sym_id_count(ast) {
-              let seg = ast_sym_id(ast, path, seg_i)
+            if (path.start() as usize) + (seg_i as usize) < ast_sym_id_count(&ast) {
+              let seg = ast_sym_id(&ast, path, seg_i)
               if seg.is_valid() && (seg.index() as usize) < interner.len() {
                 mod_path.push('/')
                 with it = &interner {
@@ -414,10 +414,10 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   filename: Slice<u8, Static>,
   entry_dir: Slice<u8, R2>,
   std_dir: Slice<u8, R3>,
-  loaded: &!Vec<SymId, SystemAllocator>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  loaded: Mut<Vec<SymId, SystemAllocator>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) uses Fs -> bool {
   var p = ByteBuffer.new()
   p.push_slice(prelude_dir)
@@ -439,20 +439,20 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
 /// `diags` again, since its spans are offsets into that module's source.
 fn load_program<R: Region>(
   entry_path: Slice<u8, R>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) uses Fs, Process -> bool {
   var prelude_dir = ByteBuffer.new()
   var std_dir = ByteBuffer.new()
   var entry_dir = ByteBuffer.new()
   find_installed_dir(
-    "HERMIT_PRELUDE", "/prelude", "/../share/hermit/prelude", "/../prelude", "slice.hm", prelude_dir
+    "HERMIT_PRELUDE", "/prelude", "/../share/hermit/prelude", "/../prelude", "slice.hm", &!prelude_dir
   )
   find_installed_dir(
-    "HERMIT_STD", "/std", "/../share/hermit/std", "/../std", "vec.hm", std_dir
+    "HERMIT_STD", "/std", "/../share/hermit/std", "/../std", "vec.hm", &!std_dir
   )
-  dir_of_path(entry_path, entry_dir)
+  dir_of_path(entry_path, &!entry_dir)
 
   var loaded: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
   var ok = true
@@ -460,11 +460,11 @@ fn load_program<R: Region>(
     let ps = pr.as_slice()
     let ss = sr.as_slice()
     let es = er.as_slice()
-    if ok { ok = load_prelude_file(ps, "unsafe.hm", es, ss, loaded, ast, interner, diags) }
-    if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, loaded, ast, interner, diags) }
-    if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, loaded, ast, interner, diags) }
-    if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, loaded, ast, interner, diags) }
-    if ok { ok = load_module_file(entry_path, es, ss, loaded, ast, interner, diags, 0) }
+    if ok { ok = load_prelude_file(ps, "unsafe.hm", es, ss, &!loaded, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, &!loaded, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, &!loaded, ast, interner, diags) }
+    if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, &!loaded, ast, interner, diags) }
+    if ok { ok = load_module_file(entry_path, es, ss, &!loaded, ast, interner, diags, 0) }
   }
 
   Vec.free(loaded)

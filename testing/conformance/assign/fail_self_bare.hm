@@ -5,7 +5,7 @@
 struct Counter {
   count: i32,
 
-  fn replace(&!self, other: Counter) -> i32 {
+  fn replace(self: Mut<Self>, other: Counter) -> i32 {
     // Reassigning the receiver name itself is rejected even with &!self.
     self = other
     return self.count

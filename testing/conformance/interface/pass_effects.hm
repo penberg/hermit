@@ -12,15 +12,15 @@ effect Clock {
 }
 
 interface Source {
-  fn read(&!self) uses Clock -> u64
+  fn read(self: Mut<Self>) uses Clock -> u64
 }
 
 interface RawOp {
-  unsafe fn peek(&self, addr: usize) -> usize
+  unsafe fn peek(self: Ref<Self>, addr: usize) -> usize
 }
 
 struct LiveClock {
-  fn now(&self) -> u64 {
+  fn now(self: Ref<Self>) -> u64 {
     return 100
   }
 }
@@ -28,7 +28,7 @@ struct LiveClock {
 struct ClockSource {
   offset: u64,
 
-  fn read(&!self) uses Clock -> u64 {
+  fn read(self: Mut<Self>) uses Clock -> u64 {
     let t = Clock.now() + self.offset
     self.offset = self.offset + 1
     return t
@@ -39,20 +39,20 @@ struct ClockSource {
 struct ConstSource {
   v: u64,
 
-  fn read(&self) -> u64 {
+  fn read(self: Ref<Self>) -> u64 {
     return self.v
   }
 }
 
 struct RealRaw {
-  unsafe fn peek(&self, addr: usize) -> usize {
+  unsafe fn peek(self: Ref<Self>, addr: usize) -> usize {
     let p = unsafe RawPtr.from_addr(addr)
     return p.addr()
   }
 }
 
 struct PureRaw {
-  fn peek(&self, addr: usize) -> usize {
+  fn peek(self: Ref<Self>, addr: usize) -> usize {
     return addr + 1
   }
 }

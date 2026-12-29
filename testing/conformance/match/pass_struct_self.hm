@@ -8,7 +8,7 @@ struct Point {
   x: i32,
   y: i32,
 
-  fn sum(&self) -> i32 {
+  fn sum(self: Ref<Self>) -> i32 {
     match self {
       Point { x, y } => { return x + y }
     }

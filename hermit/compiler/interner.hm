@@ -34,13 +34,13 @@ struct SymId : Free + Eq {
     return SymId { raw: SYM_INVALID }
   }
 
-  fn is_valid(&self) -> b: bool
+  fn is_valid(self: Ref<Self>) -> b: bool
     ensures b == (self.raw != SYM_INVALID)
   {
     return self.raw != SYM_INVALID
   }
 
-  fn index(&self) -> idx: u32
+  fn index(self: Ref<Self>) -> idx: u32
     ensures idx == self.raw
   {
     return self.raw
@@ -82,13 +82,13 @@ struct Interner : Linear {
     }
   }
 
-  fn len(&self) -> n: usize
+  fn len(self: Ref<Self>) -> n: usize
     ensures n == self.entries.len()
   {
     return self.entries.len()
   }
 
-  fn entry_matches<R: Region>(&self, id: u32, hash: u64, s: Slice<u8, R>) -> bool {
+  fn entry_matches<R: Region>(self: Ref<Self>, id: u32, hash: u64, s: Slice<u8, R>) -> bool {
     if (id as usize) >= self.entries.len() {
       return false
     }
@@ -107,7 +107,7 @@ struct Interner : Linear {
     }
   }
 
-  fn rehash(&!self, new_cap: usize) -> bool {
+  fn rehash(self: Mut<Self>, new_cap: usize) -> bool {
     if new_cap == 0 {
       return false
     }
@@ -161,7 +161,7 @@ struct Interner : Linear {
   }
 
   /// Look up `s` without inserting it. Returns `SymId.invalid()` if absent.
-  fn lookup<R: Region>(&self, s: Slice<u8, R>) -> SymId {
+  fn lookup<R: Region>(self: Ref<Self>, s: Slice<u8, R>) -> SymId {
     let cap = self.buckets.len()
     if cap == 0 {
       return SymId.invalid()
@@ -191,7 +191,7 @@ struct Interner : Linear {
   }
 
   /// Intern `s`, returning its canonical `SymId` (or `SymId.invalid()` on OOM).
-  fn intern<R: Region>(&!self, s: Slice<u8, R>) -> SymId {
+  fn intern<R: Region>(self: Mut<Self>, s: Slice<u8, R>) -> SymId {
     let hash = fnv1a_hash(s)
     let cur_cap = self.buckets.len()
     if cur_cap > 0 {
@@ -277,7 +277,7 @@ struct Interner : Linear {
   }
 
   /// Borrow the byte slice of an interned symbol.
-  fn get<R: Region>(&self in R, id: SymId) -> Slice<u8, R>
+  fn get<R: Region>(self: Ref<Self, R>, id: SymId) -> Slice<u8, R>
     requires (id.index() as usize) < self.entries.len()
   {
     let idx = id.index() as usize

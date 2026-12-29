@@ -16,7 +16,7 @@ This intentionally targets only the currently implemented Hermit subset:
   - logical expressions: !, &&, ||
   - struct literal expressions and field-access expressions
   - type methods (S.m()) and instance methods (s.m()) on structs
-  - mutating instance methods with &!self receivers
+  - mutating instance methods with Mut<Self> receivers
 """
 
 from __future__ import annotations
@@ -245,7 +245,7 @@ class ProgramGenerator:
         return f"({spec.name} {{ {', '.join(parts)} }}).{field}"
 
     def _callable_methods(self, spec: StructSpec) -> list[MethodSpec]:
-        # A `&!self` method requires an lvalue receiver with a mutable root.
+        # A `Mut<Self>` method requires an lvalue receiver with a mutable root.
         # The fuzz currently uses struct-literal receivers (rvalues), so we
         # filter those methods out at call sites; their definitions still
         # exercise the compiler.
@@ -438,12 +438,12 @@ class ProgramGenerator:
             for m in s.methods:
                 if m.has_self and m.self_mut:
                     field = self.rng.choice(s.fields)
-                    lines.append(f"  fn {m.name}(&!self) -> u64 {{")
+                    lines.append(f"  fn {m.name}(self: Mut<Self>) -> u64 {{")
                     lines.append(f"    self.{field} = self.{field} + 1")
                     lines.append(f"    return self.{field}")
                     lines.append("  }")
                 elif m.has_self:
-                    lines.append(f"  fn {m.name}(&self) -> u64 {{")
+                    lines.append(f"  fn {m.name}(self: Ref<Self>) -> u64 {{")
                     if s.fields:
                         lines.append(f"    return self.{self.rng.choice(s.fields)}")
                     else:

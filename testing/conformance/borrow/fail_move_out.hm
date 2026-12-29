@@ -6,7 +6,7 @@ struct Handle : Linear {
   fd: i32,
 }
 
-fn bad(h: &Handle) -> Handle {
+fn bad(h: Ref<Handle>) -> Handle {
   return h
 }
 

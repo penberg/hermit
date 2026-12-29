@@ -13,5 +13,5 @@ export {
 }
 
 interface Eq {
-  fn eq(&self, other: &Self) -> bool
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool
 }

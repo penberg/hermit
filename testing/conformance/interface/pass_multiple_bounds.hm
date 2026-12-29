@@ -2,31 +2,31 @@
 // CHECK: interface multiple bounds pass
 
 interface Readable {
-  fn value(&self) -> i32
+  fn value(self: Ref<Self>) -> i32
 }
 
 interface Writable {
-  fn value(&!self) -> i32
-  fn set(&!self, v: i32)
+  fn value(self: Mut<Self>) -> i32
+  fn set(self: Mut<Self>, v: i32)
 }
 
 interface Labelled {
-  fn tag(&self) -> i32
+  fn tag(self: Ref<Self>) -> i32
 }
 
 struct Cell {
   v: i32,
   t: i32,
 
-  fn value(&self) -> i32 {
+  fn value(self: Ref<Self>) -> i32 {
     return self.v
   }
 
-  fn set(&!self, v: i32) {
+  fn set(self: Mut<Self>, v: i32) {
     self.v = v
   }
 
-  fn tag(&self) -> i32 {
+  fn tag(self: Ref<Self>) -> i32 {
     return self.t
   }
 }

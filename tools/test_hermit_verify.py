@@ -121,7 +121,7 @@ struct Counter {
     return Counter { value: 0, max: max }
   }
 
-  fn inc(&!self)
+  fn inc(self: Mut<Self>)
     requires self.value < self.max
     ensures self.value == old(self.value) + 1
     ensures self.max == old(self.max)
@@ -147,7 +147,7 @@ struct Counter {
   invariant self.value >= 0
   invariant self.value <= self.max
 
-  fn inc_unchecked(&!self) {
+  fn inc_unchecked(self: Mut<Self>) {
     self.value = self.value + 1
   }
 }
@@ -272,7 +272,7 @@ fn slice_from_vec(xs: Vec<i32, SystemAllocator>) -> n: usize
 import std.alloc
 import std.vec
 
-fn safe_sum(xs: &Vec<i32, SystemAllocator>) -> i32 {
+fn safe_sum(xs: Ref<Vec<i32, SystemAllocator>>) -> i32 {
   var total: i32 = 0
   var i: usize = 0
   while i < xs.len()
@@ -340,14 +340,14 @@ fn f() -> r: i32
         prelude = """
 struct B { v: i32 }
 
-fn set(b: &!B)
+fn set(b: Mut<B>)
   ensures b.v == 5
 {
   b.v = 5
 }
 """
         ret = prelude + """
-fn g(b: &!B)
+fn g(b: Mut<B>)
   ensures b.v == %s
 {
   with m = &!b {
@@ -406,7 +406,7 @@ effect Log {
 struct H {
   n: i32,
 
-  fn put(&!self, x: i32)
+  fn put(self: Mut<Self>, x: i32)
     ensures self.n == x
   {
     self.n = x
@@ -555,7 +555,7 @@ fn h(e: E, x: i32) -> r: i32
         src = """
 struct Cnt { n: i32 }
 
-fn bump(c: &!Cnt) -> r: i32
+fn bump(c: Mut<Cnt>) -> r: i32
   requires c.n < 100
   ensures c.n == old(c.n) + 1
   ensures r == c.n
@@ -568,7 +568,7 @@ fn f() -> r: i32
   ensures r == %d
 {
   var c = Cnt { n: 0 }
-  while bump(c) < 3
+  while bump(&!c) < 3
     invariant c.n >= 0 && c.n < 3
   {
   }
@@ -585,7 +585,7 @@ import unsafe
 
 struct Cnt { n: i32 }
 
-fn bump(c: &!Cnt) -> r: i32
+fn bump(c: Mut<Cnt>) -> r: i32
   ensures c.n == 7
   ensures r == 1
 {
@@ -597,7 +597,7 @@ fn f(p: Ptr<i32>) -> r: i32
   ensures r == %d
 {
   var c = Cnt { n: 0 }
-  unsafe p.write(0, bump(c))
+  unsafe p.write(0, bump(&!c))
   return c.n
 }
 """
@@ -779,7 +779,7 @@ fn shl_in_range(x: u8) -> r: u8
 struct Never : Eq {
   x: i32,
 
-  fn eq(&self, other: &Never) -> bool {
+  fn eq(self: Ref<Self>, other: Ref<Never>) -> bool {
     return false
   }
 }
@@ -811,10 +811,10 @@ fn derived_over_user_eq(a: Wrap) -> r: bool
 fn derived(a: Plain, c: Color) -> r: bool
   ensures r == true
 {
-  return a == a && c == c && a.eq(a)
+  return a == a && c == c && a.eq(&a)
 }
 
-fn generic<T: Eq>(a: &T) -> r: bool
+fn generic<T: Eq>(a: Ref<T>) -> r: bool
   ensures r == true
 {
   return a == a
@@ -897,13 +897,13 @@ struct Counter {
   other: i32,
   invariant self.value >= 0
 
-  fn get(&self) -> r: i32
+  fn get(self: Ref<Self>) -> r: i32
     ensures r >= 0
   {
     return self.value
   }
 
-  fn broken_during_call(&!self) -> r: i32
+  fn broken_during_call(self: Mut<Self>) -> r: i32
     ensures r >= 0
   {
     self.value = -1
@@ -912,13 +912,13 @@ struct Counter {
     return g
   }
 
-  fn set_other(&!self, x: i32)
+  fn set_other(self: Mut<Self>, x: i32)
     ensures self.value == old(self.value)
   {
     self.other = x
   }
 
-  fn set_value(&!self, x: i32)
+  fn set_value(self: Mut<Self>, x: i32)
     requires x >= 0
   {
     self.value = x
@@ -945,37 +945,37 @@ fn returned_broken() -> Counter {
   return c
 }
 
-fn through_param(c: &!Counter) {
+fn through_param(c: Mut<Counter>) {
   c.value = -5
 }
 
-fn through_borrow(c: &!Counter) {
+fn through_borrow(c: Mut<Counter>) {
   with m = &!c.value {
     m = -5
   }
 }
 
-fn nested_ok(o: &!Outer)
+fn nested_ok(o: Mut<Outer>)
   requires o.limit >= 3
 {
   o.c.value = 3
 }
 
-fn nested_inner(o: &!Outer) {
+fn nested_inner(o: Mut<Outer>) {
   o.c.value = -1
 }
 
-fn nested_outer(o: &!Outer)
+fn nested_outer(o: Mut<Outer>)
   requires o.limit == 3
 {
   o.c.value = 4
 }
 
-fn nested_call(o: &!Outer) {
+fn nested_call(o: Mut<Outer>) {
   o.c.set_value(1000)
 }
 
-fn nested_call_ok(o: &!Outer) {
+fn nested_call_ok(o: Mut<Outer>) {
   o.c.set_other(1000)
 }
 """)
@@ -1003,7 +1003,7 @@ fn nested_call_ok(o: &!Outer) {
     def test_interface_implementation_checked_against_interface_contract(self):
         res = self._statuses("""
 interface Bounded {
-  fn limit(&self, floor: i32) -> n: i32
+  fn limit(self: Ref<Self>, floor: i32) -> n: i32
     requires floor >= 0
     ensures n >= floor
 }
@@ -1011,7 +1011,7 @@ interface Bounded {
 struct Good {
   n: i32,
 
-  fn limit(&self, lo: i32) -> r: i32
+  fn limit(self: Ref<Self>, lo: i32) -> r: i32
     ensures r >= lo
   {
     if self.n < lo {
@@ -1022,13 +1022,13 @@ struct Good {
 }
 
 struct WeakEnsures {
-  fn limit(&self, lo: i32) -> r: i32 {
+  fn limit(self: Ref<Self>, lo: i32) -> r: i32 {
     return -1
   }
 }
 
 struct StrongRequires {
-  fn limit(&self, lo: i32) -> r: i32
+  fn limit(self: Ref<Self>, lo: i32) -> r: i32
     requires lo > 0
     ensures r >= lo
   {
@@ -1038,12 +1038,12 @@ struct StrongRequires {
 }
 
 struct Unrelated {
-  fn limit(&self) -> r: i32 {
+  fn limit(self: Ref<Self>) -> r: i32 {
     return -1
   }
 }
 
-fn read_bound<T: Bounded>(b: &T) -> r: i32
+fn read_bound<T: Bounded>(b: Ref<T>) -> r: i32
   ensures r >= 0
 {
   return b.limit(0)
@@ -1072,13 +1072,13 @@ struct Good {
   n: i32,
   invariant self.n >= 0
 
-  fn get(&self, i: i32) -> r: i32 {
+  fn get(self: Ref<Self>, i: i32) -> r: i32 {
     return self.n
   }
 }
 
 struct Bad {
-  fn get(&self, idx: i32) -> v: i32 {
+  fn get(self: Ref<Self>, idx: i32) -> v: i32 {
     return -1
   }
 }
@@ -1104,11 +1104,11 @@ import std.alloc
 struct BadAlloc {
   inner: SystemAllocator,
 
-  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
     return true
   }
 
-  fn free(&!self, mem: Memory) {
+  fn free(self: Mut<Self>, mem: Memory) {
     self.inner.free(mem)
   }
 }
@@ -1121,7 +1121,7 @@ struct BadAlloc {
 import unsafe
 
 interface Reader {
-  fn read(&self) -> i32
+  fn read(self: Ref<Self>) -> i32
 }
 
 fn get(p: Ptr<i32>) -> i32 {
@@ -1143,7 +1143,7 @@ fn reread(p: Ptr<i32>) -> r: bool
   return a == b
 }
 
-fn reread_generic<T: Reader>(x: &T) -> r: bool
+fn reread_generic<T: Reader>(x: Ref<T>) -> r: bool
   ensures r == true
 {
   return x.read() == x.read()
@@ -1194,7 +1194,7 @@ fn abs_val(x: i32) -> r: i32
 struct Acc {
   n: i32,
 
-  fn bump(&!self)
+  fn bump(self: Mut<Self>)
     ensures self.n == old(self.n) + 1
   {
     self.n = self.n + 1
@@ -1214,7 +1214,7 @@ struct Wide {
   f9: i32,
 }
 
-fn bump_ten(w: &!Wide, c: bool)
+fn bump_ten(w: Mut<Wide>, c: bool)
   requires w.a.n >= 0 && w.a.n < 100
   ensures w.a.n == old(w.a.n) + 10
 {

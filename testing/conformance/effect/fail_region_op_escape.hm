@@ -8,7 +8,7 @@ effect Slicer {
 }
 
 struct IdentitySlicer {
-  fn head(&self, data: Slice<u8>) -> Slice<u8> {
+  fn head(self: Ref<Self>, data: Slice<u8>) -> Slice<u8> {
     return data
   }
 }

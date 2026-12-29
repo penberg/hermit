@@ -8,7 +8,7 @@
 struct Handle : Linear {
   fd: i32,
 
-  fn give(&self) -> i32 {
+  fn give(self: Ref<Self>) -> i32 {
     // ERROR: cannot move borrowed self into take().
     return take(self)
   }

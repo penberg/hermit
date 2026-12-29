@@ -5,11 +5,11 @@ import std.alloc
 import std.vec
 
 struct FailAllocator : Allocator {
-  fn resize(&self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+  fn resize(self: Ref<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
     return false
   }
 
-  fn free(&self, mem: Memory) {
+  fn free(self: Ref<Self>, mem: Memory) {
     let sys = SystemAllocator.new()
     sys.free(mem)
   }

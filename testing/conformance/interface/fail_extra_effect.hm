@@ -9,11 +9,11 @@ effect Clock {
 }
 
 interface PureOp {
-  fn run(&self) -> u64
+  fn run(self: Ref<Self>) -> u64
 }
 
 struct ClockImpl {
-  fn run(&self) uses Clock -> u64 {
+  fn run(self: Ref<Self>) uses Clock -> u64 {
     return Clock.now()
   }
 }

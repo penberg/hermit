@@ -13,12 +13,12 @@ struct MemoryLog {
   n: i32,
   last: i32,
 
-  fn write(&!self, code: i32) {
+  fn write(self: Mut<Self>, code: i32) {
     self.n = self.n + 1
     self.last = code
   }
 
-  fn count(&self) -> i32 {
+  fn count(self: Ref<Self>) -> i32 {
     return self.n
   }
 }

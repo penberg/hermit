@@ -6,7 +6,7 @@ struct Bad {
   x: i32,
 
   // Takes `other` by value instead of `&Self`, so does not satisfy `Eq`.
-  fn eq(&self, other: Self) -> bool {
+  fn eq(self: Ref<Self>, other: Self) -> bool {
     return self.x == other.x
   }
 }

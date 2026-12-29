@@ -9,7 +9,7 @@ effect Clock {
 struct Timer {
   start: u64,
 
-  fn read(&self) uses Clock -> u64 {
+  fn read(self: Ref<Self>) uses Clock -> u64 {
     return Clock.now() - self.start
   }
 }

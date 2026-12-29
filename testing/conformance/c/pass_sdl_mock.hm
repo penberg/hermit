@@ -22,7 +22,7 @@ struct Window : Linear {
     return Window { raw: raw }
   }
 
-  fn create_texture(&self, w: i32, h: i32) -> Texture {
+  fn create_texture(self: Ref<Self>, w: i32, h: i32) -> Texture {
     let raw = unsafe C.Mock_CreateTexture(self.raw, w as C.Int, h as C.Int)
     assert(!raw.is_null())
     return Texture { raw: raw }
@@ -38,17 +38,17 @@ struct Window : Linear {
 struct Texture : Linear {
   raw: Ptr<C.Mock_Texture>,
 
-  fn upload(&!self, pixels: ConstRawPtr, pitch: i32) {
+  fn upload(self: Mut<Self>, pixels: ConstRawPtr, pitch: i32) {
     let rc = unsafe C.Mock_UpdateTexture(self.raw, ConstPtr.null(), pixels, pitch as C.Int)
     assert(rc == 0)
   }
 
-  fn upload_rect(&!self, rect: &C.Mock_Rect, pixels: ConstRawPtr, pitch: i32) {
+  fn upload_rect(self: Mut<Self>, rect: Ref<C.Mock_Rect>, pixels: ConstRawPtr, pitch: i32) {
     let rc = unsafe C.Mock_UpdateTexture(self.raw, ConstPtr.of(rect), pixels, pitch as C.Int)
     assert(rc == 0)
   }
 
-  fn pixel(&self, idx: i32) -> u32 {
+  fn pixel(self: Ref<Self>, idx: i32) -> u32 {
     return unsafe C.Mock_ReadPixel(self.raw, idx as C.Int)
   }
 
@@ -83,14 +83,14 @@ fn main() {
 
   let r = C.Mock_Rect { x: 0, y: 0, w: 2, h: 2 }
   fb.set(0, 0xDEADBEEF)
-  tex.upload_rect(r, fb.as_const_ptr().to_raw(), 16)
+  tex.upload_rect(&r, fb.as_const_ptr().to_raw(), 16)
   assert(tex.pixel(0) == 0xDEADBEEF)
 
   // Poll events through a stack-allocated C union.
   var ev = C.Mock_Event.zeroed()
   var saw_escape = false
   var saw_quit = false
-  while unsafe C.Mock_PollEvent(Ptr.of(ev)) != 0 {
+  while unsafe C.Mock_PollEvent(Ptr.of(&!ev)) != 0 {
     if ev.type == C.MOCK_KEYDOWN {
       if ev.key.keysym.scancode == C.MOCK_SCANCODE_ESCAPE && ev.key.keysym.sym == 27 {
         saw_escape = true
@@ -108,7 +108,7 @@ fn main() {
   spec.format = 0x8010
   spec.channels = 2
   spec.callback = RawPtr.null()
-  assert(unsafe C.Mock_OpenAudio(ConstPtr.of(spec)) == 1)
+  assert(unsafe C.Mock_OpenAudio(ConstPtr.of(&spec)) == 1)
 
   Vec.free(fb)
   Texture.destroy(tex)

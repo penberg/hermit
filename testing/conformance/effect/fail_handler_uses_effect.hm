@@ -14,7 +14,7 @@ struct Chatty {
   t: u64,
 
   // A handler method may not have an effect clause.
-  fn now(&self) uses Log -> u64 {
+  fn now(self: Ref<Self>) uses Log -> u64 {
     Log.write(self.t)
     return self.t
   }

@@ -3,8 +3,8 @@
 // CHECK: exit=1
 
 interface Foo {
-  fn a(&self) -> i32
-  fn a(&self) -> i32
+  fn a(self: Ref<Self>) -> i32
+  fn a(self: Ref<Self>) -> i32
 }
 
 fn main() {

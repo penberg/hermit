@@ -15,14 +15,14 @@ struct Counter {
     return Counter { value: 0, max: max }
   }
 
-  fn inc(&!self)
+  fn inc(self: Mut<Self>)
     requires self.value < self.max
     ensures self.value == old(self.value) + 1
   {
     self.value = self.value + 1
   }
 
-  fn get(&self) -> v: i32
+  fn get(self: Ref<Self>) -> v: i32
     ensures v == self.value
   {
     return self.value

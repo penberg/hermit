@@ -3,12 +3,12 @@
 // CHECK: exit=1
 
 interface PairOps {
-  fn first(&self) -> i32
-  fn second(&self) -> i32
+  fn first(self: Ref<Self>) -> i32
+  fn second(self: Ref<Self>) -> i32
 }
 
 struct Half {
-  fn first(&self) -> i32 {
+  fn first(self: Ref<Self>) -> i32 {
     return 1
   }
 }

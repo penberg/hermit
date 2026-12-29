@@ -13,7 +13,7 @@ struct Handle : Linear {
 struct Maker {
   seed: i32,
 
-  fn forge(&self) -> Handle {
+  fn forge(self: Ref<Self>) -> Handle {
     return Handle { fd: self.seed }
   }
 }

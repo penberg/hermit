@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 interface Foo {
-  fn a<T>(&self, x: T) -> T
+  fn a<T>(self: Ref<Self>, x: T) -> T
 }
 
 fn main() {

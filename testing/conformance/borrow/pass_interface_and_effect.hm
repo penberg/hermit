@@ -12,54 +12,54 @@ fn unbox(b: Box) -> i32 {
 }
 
 interface Sink {
-  fn absorb(&!self, b: &!Box) -> i32
+  fn absorb(self: Mut<Self>, b: Mut<Box>) -> i32
 }
 
 struct ReaderSink {
   total: i32,
 
   // Immutable `&Box` satisfies `&!Box` in interface conformance.
-  fn absorb(&!self, b: &Box) -> i32 {
+  fn absorb(self: Mut<Self>, b: Ref<Box>) -> i32 {
     self.total = self.total + b.v
     return self.total
   }
 }
 
 struct MutSink {
-  fn absorb(&!self, b: &!Box) -> i32 {
+  fn absorb(self: Mut<Self>, b: Mut<Box>) -> i32 {
     b.v = b.v + 1
     return b.v
   }
 }
 
-fn feed<S: Free + Sink>(s: S, b: &!Box) -> i32 {
+fn feed<S: Free + Sink>(s: S, b: Mut<Box>) -> i32 {
   var sink = s
   return sink.absorb(b)
 }
 
 effect Inspector {
-  fn observe(b: &Box) -> i32
+  fn observe(b: Ref<Box>) -> i32
 }
 
 struct SimpleInspector {
-  fn observe(&self, b: &Box) -> i32 {
+  fn observe(self: Ref<Self>, b: Ref<Box>) -> i32 {
     return b.v * 2
   }
 }
 
-fn check_box(b: &Box) uses Inspector -> i32 {
+fn check_box(b: Ref<Box>) uses Inspector -> i32 {
   return Inspector.observe(b)
 }
 
 fn main() {
   var b = Box { v: 10 }
-  assert(feed(ReaderSink { total: 5 }, b) == 15)
-  assert(feed(MutSink {}, b) == 11)
+  assert(feed(ReaderSink { total: 5 }, &!b) == 15)
+  assert(feed(MutSink {}, &!b) == 11)
   assert(b.v == 11)
 
   let insp = SimpleInspector {}
   with insp: Inspector {
-    assert(check_box(b) == 22)
+    assert(check_box(&b) == 22)
   }
 
   assert(unbox(b) == 11)

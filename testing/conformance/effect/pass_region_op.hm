@@ -6,22 +6,22 @@ import std.vec
 
 effect ByteSink {
   fn write<R: Region>(data: Slice<u8, R>) -> usize
-  fn fill<R: Region>(buf: &!MutSlice<u8, R>, byte: u8) -> usize
+  fn fill<R: Region>(buf: Mut<MutSlice<u8, R>>, byte: u8) -> usize
   fn head(data: Slice<u8>) -> Slice<u8>
   // Intentionally never called, to verify handler vtable lowering still works.
-  fn unused<R1: Region, R2: Region>(a: Slice<u8, R1>, b: &!MutSlice<u8, R2>) -> usize
+  fn unused<R1: Region, R2: Region>(a: Slice<u8, R1>, b: Mut<MutSlice<u8, R2>>) -> usize
 }
 
 struct MockSink {
   total: usize,
 
   // Different region parameter name (`A` vs `R`) tests alpha-renaming.
-  fn write<A: Region>(&!self, data: Slice<u8, A>) -> usize {
+  fn write<A: Region>(self: Mut<Self>, data: Slice<u8, A>) -> usize {
     self.total = self.total + data.len()
     return data.len()
   }
 
-  fn fill<B: Region>(&self, buf: &!MutSlice<u8, B>, byte: u8) -> usize {
+  fn fill<B: Region>(self: Ref<Self>, buf: Mut<MutSlice<u8, B>>, byte: u8) -> usize {
     var i: usize = 0
     while i < buf.len() {
       buf.set(i, byte)
@@ -30,14 +30,14 @@ struct MockSink {
     return buf.len()
   }
 
-  fn head(&self, data: Slice<u8>) -> Slice<u8> {
+  fn head(self: Ref<Self>, data: Slice<u8>) -> Slice<u8> {
     if data.len() == 0 {
       return data
     }
     return data.slice(0, 1)
   }
 
-  fn unused<X: Region, Y: Region>(&self, a: Slice<u8, X>, b: &!MutSlice<u8, Y>) -> usize {
+  fn unused<X: Region, Y: Region>(self: Ref<Self>, a: Slice<u8, X>, b: Mut<MutSlice<u8, Y>>) -> usize {
     return a.len() + b.len()
   }
 }
@@ -64,7 +64,7 @@ fn main() {
     }
     with m = &!buf {
       var ms = m.as_mut_slice()
-      assert(ByteSink.fill(ms, 'z') == 3)
+      assert(ByteSink.fill(&!ms, 'z') == 3)
       MutSlice.release(ms)
     }
   }

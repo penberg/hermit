@@ -9,7 +9,7 @@ effect Clock {
 struct Noisy {
   t: u64,
 
-  fn eq(&self, other: &Self) uses Clock -> bool {
+  fn eq(self: Ref<Self>, other: Ref<Self>) uses Clock -> bool {
     let _ = Clock.now()
     return self.t == other.t
   }

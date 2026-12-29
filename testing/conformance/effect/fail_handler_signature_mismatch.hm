@@ -10,7 +10,7 @@ struct Narrow {
   t: u32,
 
   // The operation returns u64; this method returns u32.
-  fn now(&self) -> u32 {
+  fn now(self: Ref<Self>) -> u32 {
     return self.t
   }
 }

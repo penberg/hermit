@@ -90,7 +90,7 @@ A value of `Linear` type has one owner at a time and must be _consumed_ exactly 
 - `let x = e` — moves the value of `e` into `x`.
 - `var x = e` — moves the value of `e` into `x`.
 - `return e` — moves the value of `e` out of the function.
-- A function call `f(e₁, ..., eₙ)` — for each by-value parameter slot of `Linear` type, moves the corresponding argument into the slot. A borrowed parameter (`&T` or `&!T`) borrows its argument without consuming it.
+- A function call `f(e₁, ..., eₙ)` — for each by-value parameter slot of `Linear` type, moves the corresponding argument into the slot. A borrowed parameter (`Ref<T>` or `Mut<T>`) borrows its argument without consuming it.
 - A struct literal or enum constructor — moves each field initializer of `Linear` type into the new value.
 - `match e { ... }` — destructures `e`; each payload binding owns its field, and `e` itself is no longer accessible after the statement.
 
@@ -106,7 +106,7 @@ A value of `Linear` type has one owner at a time and must be _consumed_ exactly 
 - A `match` pattern that leaves a `Linear` field unbound, whether through `..` or otherwise.
 - A field access or method call whose receiver is a `Linear` value that no name holds, such as `make().fd`. The value must be bound first.
 
-These rules apply to every binding: `let` and `var` bindings, value parameters, and `match` payload bindings. Borrowed bindings (`&self`, `&!self`, and `&T` / `&!T` parameters) are exempt, since the caller still owns the value.
+These rules apply to every binding: `let` and `var` bindings, value parameters, and `match` payload bindings. Borrowed bindings (`self: Ref<Self>`, `self: Mut<Self>`, and `Ref<T>` / `Mut<T>` parameters) are exempt, since the caller still owns the value.
 
 The obligation to consume a `Linear` value is passed on by moving the value: into another binding, into a function, out through `return`, or into a struct literal or enum constructor, whose type is then itself `Linear`. The obligation is discharged only by destructuring the value with `match`, which consumes it and hands each field to a binding. A `Linear` value whose fields are all `Free` is thereby released; any `Linear` field becomes a binding with the same obligation.
 
@@ -141,11 +141,11 @@ A branch _terminates_ if its every execution path ends in `return`, `break`, or 
 - If `f` has `Free` type, `e.f` yields a copy of the field and `e` remains live.
 - If `f` has `Linear` type, `e.f` is a compile error. The field can only be obtained by destructuring `e` with `match`.
 
-**Borrowed parameters and receivers.** Receivers (`&self`, `&!self`) and borrowed parameters (`x: &T`, `x: &!T`) borrow rather than consume; passing a value of `Linear` type to a borrowed parameter or receiver does not consume it. A field chain rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)` or `w.h` in `inspect(w.h)`) may likewise be borrowed in place even when a field along the chain has `Linear` type. Passing an unbound `Linear` temporary to a borrowed receiver or parameter is a compile error; bind it to a name first. A consuming receiver is not yet specified.
+**Borrowed parameters and receivers.** Receivers (`self: Ref<Self>`, `self: Mut<Self>`) and borrowed parameters (`x: Ref<T>`, `x: Mut<T>`) borrow rather than consume; passing a value of `Linear` type to a borrowed parameter or receiver does not consume it. At a call site, borrowing a non-borrow expression uses the unary borrow operator `&e` (for `Ref<T>`) or `&!e` (for `Mut<T>`); a binding that is already a matching `Ref<T>` or `Mut<T>` borrow (including `self` and `with` borrows) may be passed directly, while downgrading a `Mut<T>` binding to `Ref<T>` uses `&b`. Method receivers (`x.method(...)`) and `==`/`!=` operands borrow implicitly. A field chain rooted at a live binding (such as `self.alloc` in `self.alloc.alloc(...)` or `&w.h` in `inspect(&w.h)`) may likewise be borrowed in place even when a field along the chain has `Linear` type. Passing an unbound `Linear` temporary to a borrowed receiver or parameter is a compile error; bind it to a name first. A consuming receiver is not yet specified.
 
-Within a single call, if any borrowed receiver or argument is mutable (`&!self` or `&!T`), no other borrowed receiver or argument in that call may overlap the same place (the same root binding with one field chain a prefix of the other). Multiple immutable borrows of the same place (such as `a == a` or `a.eq(a)`) and mutable borrows of disjoint struct fields (such as `swap(p.x, p.y)`) are permitted.
+Within a single call, if any borrowed receiver or argument is mutable (`self: Mut<Self>` or `Mut<T>`), no other borrowed receiver or argument in that call may overlap the same place (the same root binding with one field chain a prefix of the other). Multiple immutable borrows of the same place (such as `a == a` or `a.eq(&a)`) and mutable borrows of disjoint struct fields (such as `swap(&!p.x, &!p.y)`) are permitted.
 
-**Borrowed bindings may not be moved.** Inside the body of a function or method, a `&self`, `&!self`, `&T`, or `&!T` binding denotes a borrow. Any consuming operation on it — `let x = b`, `var x = b`, `return b`, passing `b` to a by-value parameter of `Linear` type, embedding `b` in a struct literal or enum constructor, or using `b` as the subject of `match` — is a compile error when its type is `Linear`. Bindings introduced inside the body follow the normal rules and may be moved.
+**Borrowed bindings may not be moved.** Inside the body of a function or method, a `self: Ref<Self>`, `self: Mut<Self>`, `Ref<T>`, or `Mut<T>` binding denotes a borrow. Any consuming operation on it — `let x = b`, `var x = b`, `return b`, passing `b` to a by-value parameter of `Linear` type, embedding `b` in a struct literal or enum constructor, or using `b` as the subject of `match` — is a compile error when its type is `Linear`. Bindings introduced inside the body follow the normal rules and may be moved.
 
 **Assignment to a binding of `Linear` type.** Assigning to a `var` whose type is `Linear` is a compile error, because the old value would be overwritten without being consumed. Such a `var` may be initialized but not reassigned.
 
@@ -202,7 +202,7 @@ c-abi-name ::= (one of)
 C ABI types are intended for interoperability boundaries. Regular Hermit code should prefer the primitive types (`i*`, `u*`, `bool`).
 
 - `C.Bool` is the C17 `_Bool` type; boolean literals `true` and `false` unify with `C.Bool` when `C.Bool` is expected. `C.Bool` implements `Eq`.
-- `C.Str` is an immutable NUL-terminated C string pointer (`const char *`); string literals unify with `C.Str` when `C.Str` is expected. `C.Str` implements `Eq` by pointer address and provides type methods `C.Str.null() -> C.Str` and `C.Str.from_ptr(p: ConstPtr<C.Char>) -> C.Str`, and instance methods `is_null(&self) -> bool`, `as_ptr(&self) -> ConstPtr<C.Char>`, and `to_raw(&self) -> ConstRawPtr`.
+- `C.Str` is an immutable NUL-terminated C string pointer (`const char *`); string literals unify with `C.Str` when `C.Str` is expected. `C.Str` implements `Eq` by pointer address and provides type methods `C.Str.null() -> C.Str` and `C.Str.from_ptr(p: ConstPtr<C.Char>) -> C.Str`, and instance methods `is_null(self: Ref<Self>) -> bool`, `as_ptr(self: Ref<Self>) -> ConstPtr<C.Char>`, and `to_raw(self: Ref<Self>) -> ConstRawPtr`.
 
 A module may import declarations from C headers with `import C "<header.h>"` (angle brackets for system/include-path headers) or `import C "header.h"` (relative to the importing module's directory or `-I` paths). Multiple `import C "..."` declarations may appear in one module. Imported C declarations are scoped strictly to the importing module's `C` namespace:
 
@@ -374,7 +374,7 @@ The initializer must be a compile-time constant expression whose type matches th
 
 Function calls, method calls (including `==` and `!=` on struct or enum types, which invoke `eq`), string literals, local bindings, and non-constant identifiers are not allowed in constant initializers. Division or modulo by zero, signed division or modulo overflow (`MIN / -1`), out-of-range untyped integer values, missing or duplicate struct/enum fields, and cyclic constant definitions are compile errors.
 
-A constant is immutable: assigning to a constant or any field reachable from it, calling a `&!self` method on it, or passing it to a `&!T` parameter is a compile error. A constant may be read, copied, borrowed immutably (`&T` and `&self`), compared with `==`/`!=`, or destructured with `match`. A constant cannot be named directly as a `with` handler; bind it to a local variable first.
+A constant is immutable: assigning to a constant or any field reachable from it, calling a `self: Mut<Self>` method on it, or passing it to a `Mut<T>` parameter is a compile error. A constant may be read, copied, borrowed immutably (`Ref<T>` and `self: Ref<Self>`), compared with `==`/`!=`, or destructured with `match`. A constant cannot be named directly as a `with` handler; bind it to a local variable first.
 
 For example:
 
@@ -416,15 +416,15 @@ parameter ::=
   identifier ':' param-type
 
 param-type ::=
-  '&' type-ref ('in' identifier)?
-  '&!' type-ref ('in' identifier)?
+  'Ref' '<' type-ref (',' identifier)? '>'
+  'Mut' '<' type-ref (',' identifier)? '>'
   type-ref
 
 return-type ::=
   '->' type-ref
 ```
 
-A function takes zero or more parameters. Each parameter carries a parameter type: `name: T` takes a value by move (or copy for `Free` types), `name: &T` borrows a value immutably, and `name: &!T` borrows a value mutably. A borrowed parameter may also name a lexical [region](#regions) (`name: &T in R` or `name: &!T in R`), requiring the caller to pass a regional borrow from a `with` block or enclosing regional parameter. Borrowed parameters are non-escaping parameter modes rather than first-class types: `&T` and `&!T` (with or without `in R`) may appear only in parameter lists (functions, methods, effects, and interfaces), not in fields, local annotations, return types, or type arguments. Passing an argument to a `&!T` parameter requires a mutable lvalue root (`var`, `&!self`, or `&!T`), under the same rules as [Assignment statement](#assignment-statement). The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
+A function takes zero or more parameters. Each parameter carries a parameter type: `name: T` takes a value by move (or copy for `Free` types), `name: Ref<T>` borrows a value immutably, and `name: Mut<T>` borrows a value mutably. A borrowed parameter may also name a lexical [region](#regions) (`name: Ref<T, R>` or `name: Mut<T, R>`), requiring the caller to pass a regional borrow from a `with` block or enclosing regional parameter. Borrowed parameters are non-escaping parameter modes rather than first-class value types: `Ref<T>` and `Mut<T>` (with or without a region argument `R`) may appear only in parameter lists (functions, methods, effects, and interfaces), not in fields, local annotations, return types, or type arguments. Passing an argument to a `Mut<T>` parameter requires a mutable lvalue root (`var`, `self: Mut<Self>`, or `Mut<T>`), under the same rules as [Assignment statement](#assignment-statement). The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
 
 Prefixing a function with `unsafe` marks it as having unchecked preconditions that callers must uphold. Calling an `unsafe` function requires `import unsafe` and an `unsafe` call expression (see [Call expression](#call-expression)), even inside the body of another `unsafe` function. The `main` function may not be declared `unsafe`.
 
@@ -476,7 +476,7 @@ The optional `conformance-clause` lists at most one universe (`Free` or `Linear`
 
 - A universe item declares the struct's universe (see [Types and values](#types-and-values)): `: Linear` forces the struct to be `Linear`; `: Free` is rejected if any field is `Linear`. Without a universe item, the universe is inferred from the fields.
 - Each interface or effect name is checked at the declaration site to ensure the struct satisfies that interface or is a [handler](#handlers) for that effect (for a generic struct, checked once against its type parameter bounds).
-- If `Eq` is listed and the struct does not define a manual `eq` method, the compiler synthesizes structural `fn eq(&self, other: &Self) -> bool`, comparing every field in declaration order by borrowing each field without moving or copying it; every field's type must implement `Eq`. If the struct defines a manual `eq` method, that method is verified against `Eq` instead.
+- If `Eq` is listed and the struct does not define a manual `eq` method, the compiler synthesizes structural `fn eq(self: Ref<Self>, other: Ref<Self>) -> bool`, comparing every field in declaration order by borrowing each field without moving or copying it; every field's type must implement `Eq`. If the struct defines a manual `eq` method, that method is verified against `Eq` instead.
 
 The optional `type-params` makes the struct generic; see [Generics](#generics).
 
@@ -504,7 +504,7 @@ variant-decl ::=
 
 An enum is a disjoint union of named _variants_. A variant is either a _unit variant_ (no payload) or a _record variant_ (a named payload field list with the same grammar as a struct's field list). Variant names must be unique within an enum. A trailing comma is permitted after the last variant.
 
-The optional `conformance-clause` follows the same rules as for structs: at most one universe (`Free` or `Linear`) and any number of distinct interface or effect names separated by `+`. `: Linear` forces the enum to be `Linear`; `: Free` is rejected if any variant payload field has a `Linear` type. Without a universe item, the universe is inferred from the variant payload fields. Every named interface or effect is verified at the declaration site; if `Eq` is listed and the enum does not define a manual `eq` method, the compiler synthesizes `fn eq(&self, other: &Self) -> bool` comparing the variant tag and matching payload fields by borrowing without moving or copying (every payload field across all variants must implement `Eq`, and no variant may be named `eq`).
+The optional `conformance-clause` follows the same rules as for structs: at most one universe (`Free` or `Linear`) and any number of distinct interface or effect names separated by `+`. `: Linear` forces the enum to be `Linear`; `: Free` is rejected if any variant payload field has a `Linear` type. Without a universe item, the universe is inferred from the variant payload fields. Every named interface or effect is verified at the declaration site; if `Eq` is listed and the enum does not define a manual `eq` method, the compiler synthesizes `fn eq(self: Ref<Self>, other: Ref<Self>) -> bool` comparing the variant tag and matching payload fields by borrowing without moving or copying (every payload field across all variants must implement `Eq`, and no variant may be named `eq`).
 
 The optional `type-params` makes the enum generic; see [Generics](#generics).
 
@@ -533,7 +533,7 @@ An enum value is constructed by qualifying the variant with the enum name; see [
 A method is a function declared inside a struct or enum body. Methods come in two kinds:
 
 - A _type method_ takes no implicit receiver and is called on the type itself.
-- An _instance method_ takes a _receiver_ — `&self` (immutable borrow) or `&!self` (mutable borrow) — as its first parameter and is called on a value of that type.
+- An _instance method_ takes a _receiver_ — `self: Ref<Self>` (immutable borrow) or `self: Mut<Self>` (mutable borrow) — as its first parameter and is called on a value of that type.
 
 ```
 method-decl ::=
@@ -547,13 +547,13 @@ instance-method-decl ::=
   'unsafe'? 'fn' identifier type-params? '(' receiver (',' parameter-list)? ')' effect-clause? return-type? contract-clause* block
 
 receiver ::=
-  '&self' ('in' identifier)?
-  '&!self' ('in' identifier)?
+  'self' ':' 'Ref' '<' 'Self' (',' identifier)? '>'
+  'self' ':' 'Mut' '<' 'Self' (',' identifier)? '>'
 ```
 
-The receiver form determines what the method may do with `self`. A `&self` receiver is an _immutable borrow_: the method may read `self` and its fields but may not assign to them. A `&!self` receiver is a _mutable borrow_: the method may also assign to fields reachable from `self`. See [Assignment statement](#assignment-statement).
+The receiver form determines what the method may do with `self`. A `self: Ref<Self>` receiver is an _immutable borrow_: the method may read `self` and its fields but may not assign to them. A `self: Mut<Self>` receiver is a _mutable borrow_: the method may also assign to fields reachable from `self`. See [Assignment statement](#assignment-statement).
 
-A method may declare region parameters (`<R: Region>`) of its own — but not type parameters — and an instance method may bind its receiver's lexical region with `&self in R` or `&!self in R` so it can return a region-tagged view (such as `Vec.as_slice<R: Region>(&self in R) -> Slice<T, R>`). Calling such a method requires a regional borrow receiver introduced by a [`with` statement](#with-statement) or enclosing regional borrow parameter.
+A method may declare region parameters (`<R: Region>`) of its own — but not type parameters — and an instance method may bind its receiver's lexical region with `self: Ref<Self, R>` or `self: Mut<Self, R>` so it can return a region-tagged view (such as `Vec.as_slice<R: Region>(self: Ref<Self, R>) -> Slice<T, R>`). Calling such a method requires a regional borrow receiver introduced by a [`with` statement](#with-statement) or enclosing regional borrow parameter.
 
 A method may be declared `unsafe` and may carry an effect clause under the same rules as a function; see [Function declarations](#function-declarations) and [Effect clauses](#effect-clauses).
 
@@ -570,7 +570,7 @@ struct Point {
     return Point { x: 0, y: 0 }
   }
 
-  fn squared_length(&self) -> i32 {
+  fn squared_length(self: Ref<Self>) -> i32 {
     return self.x * self.x + self.y * self.y
   }
 }
@@ -583,7 +583,7 @@ enum Shape {
     return Shape.Circle { radius: 1 }
   }
 
-  fn area(&self) -> i32 {
+  fn area(self: Ref<Self>) -> i32 {
     match self {
       Circle    { radius }        => { return 3 * radius * radius }
       Rectangle { width, height } => { return width * height }
@@ -657,7 +657,7 @@ A `bound-clause` is either `: Region` alone or one or more bounds separated by `
 The following are compile errors:
 
 - two type or region parameters of one declaration with the same name;
-- a parameter with the name of a primitive type, `Region`, `Static`, or of a constant, a struct, an enum, an effect, or an interface declared in the program;
+- a parameter with the name of a primitive type, `Region`, `Static`, `Ref`, `Mut`, or of a constant, a struct, an enum, an effect, or an interface declared in the program;
 - type arguments applied to a type parameter, as in `T<i32>`;
 - a type or region parameter of a function that appears neither in a parameter type, a parameter's region, nor the return type, since no call could determine it.
 
@@ -759,7 +759,7 @@ enum Maybe<T: Free> {
   Nothing,
   Just { value: T },
 
-  fn get_or(&self, fallback: T) -> T {
+  fn get_or(self: Ref<Self>, fallback: T) -> T {
     match self {
       Nothing        => { return fallback }
       Just { value } => { return value }
@@ -835,18 +835,18 @@ For example:
 
 ```hermit
 interface Counter {
-  fn get(&self) -> i32
-  fn bump(&!self, delta: i32) -> i32
+  fn get(self: Ref<Self>) -> i32
+  fn bump(self: Mut<Self>, delta: i32) -> i32
 }
 
 struct Simple {
   n: i32,
 
-  fn get(&self) -> i32 {
+  fn get(self: Ref<Self>) -> i32 {
     return self.n
   }
 
-  fn bump(&!self, delta: i32) -> i32 {
+  fn bump(self: Mut<Self>, delta: i32) -> i32 {
     self.n = self.n + delta
     return self.n
   }
@@ -873,7 +873,7 @@ interface-method-decl ::=
   'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
 ```
 
-An interface declares one or more method signatures without bodies. Each method may be an instance method (`&self` or `&!self`) or a type method (no receiver), may be declared `unsafe`, may take value or borrowed (`&T`, `&!T`) parameters, may refer to `Self` in parameter and return types (including nested inside generic type arguments), may carry a `uses` effect clause before the optional return type, and declares no type parameters of its own. Method names must be unique within an interface.
+An interface declares one or more method signatures without bodies. Each method may be an instance method (`self: Ref<Self>` or `self: Mut<Self>`) or a type method (no receiver), may be declared `unsafe`, may take value or borrowed (`Ref<T>`, `Mut<T>`) parameters, may refer to `Self` in parameter and return types (including nested inside generic type arguments), may carry a `uses` effect clause before the optional return type, and declares no type parameters of its own. Method names must be unique within an interface.
 
 An interface shares a namespace with structs, enums, and effects: a program may not declare an interface with the same name as a type or an effect. An interface is neither a type nor an effect: naming an interface as a type reference, in a struct literal, in `uses`, in `with`, or as the direct receiver of a call is a compile error.
 
@@ -882,8 +882,8 @@ An interface shares a namespace with structs, enums, and effects: a program may 
 Interface conformance is _structural_. A struct or enum type `T` (including an instantiation of a generic struct or enum, with its type arguments substituted into its method signatures) satisfies an interface `I` if, for every method `im` declared in `I` (with `Self` substituted by `T`), `T` has a method `m` with the same name such that:
 
 - `m` is an instance method if `im` is an instance method, and a type method if `im` is a type method;
-- if `im` takes `&self`, `m` takes `&self` (a `&!self` method cannot satisfy `&self`); if `im` takes `&!self`, `m` may take either `&self` or `&!self`;
-- `m`'s parameter types, in order, are identical to `im`'s parameter types, with matching borrow modes (for a borrowed parameter, `&U` satisfies both `&U` and `&!U`, while `&!U` cannot satisfy `&U`);
+- if `im` takes `self: Ref<Self>`, `m` takes `self: Ref<Self>` (a `self: Mut<Self>` method cannot satisfy `self: Ref<Self>`); if `im` takes `self: Mut<Self>`, `m` may take either `self: Ref<Self>` or `self: Mut<Self>`;
+- `m`'s parameter types, in order, are identical to `im`'s parameter types, with matching borrow modes (for a borrowed parameter, `Ref<U>` satisfies both `Ref<U>` and `Mut<U>`, while `Mut<U>` cannot satisfy `Ref<U>`);
 - `m`'s return type is identical to `im`'s return type, or neither has one;
 - if `im` is safe, `m` must be safe (an `unsafe fn` cannot satisfy a safe interface method); if `im` is `unsafe`, `m` may be either safe or `unsafe`;
 - every effect in `m`'s effect clause is also in `im`'s effect clause (`m` may use fewer effects, including none).
@@ -894,12 +894,12 @@ A struct or enum may also list interfaces explicitly in its `:` conformance clau
 
 Inside a generic declaration whose type parameter `T` is bounded by an interface `I`:
 
-- An instance method `im` of `I` is called on a value of type `T` (`x.im(...)`). If `im` declares `&!self`, the receiver must have a mutable root (`var` or `&!self`), just as for any `&!self` method call, even if a particular instantiation uses a `&self` implementation.
+- An instance method `im` of `I` is called on a value of type `T` (`x.im(...)`). If `im` declares `self: Mut<Self>`, the receiver must have a mutable root (`var` or `self: Mut<Self>`), just as for any `self: Mut<Self>` method call, even if a particular instantiation uses a `self: Ref<Self>` implementation.
 - A type method `im` of `I` is called on `T` itself (`T.im(...)`), unless a local binding named `T` shadows it.
 - Any effects declared in `im`'s `uses` clause must be available at the call site.
 - If `im` is declared `unsafe`, calling it requires `import unsafe` and an `unsafe` call expression.
 
-If two interface bounds on the same type parameter declare a method with the same name, their parameter types, return type, receiver kind, and effect clauses must agree (otherwise calling the method is a compile error); if one bound guarantees `&self` and another `&!self`, `&self` applies; if one bound declares a safe method and another declares it `unsafe`, the safe signature applies.
+If two interface bounds on the same type parameter declare a method with the same name, their parameter types, return type, receiver kind, and effect clauses must agree (otherwise calling the method is a compile error); if one bound guarantees `self: Ref<Self>` and another `self: Mut<Self>`, `self: Ref<Self>` applies; if one bound declares a safe method and another declares it `unsafe`, the safe signature applies.
 
 **Not yet specified.** Generic interfaces, default method implementations, superinterfaces, and dynamic dispatch via interface values are not yet specified.
 
@@ -926,7 +926,7 @@ struct FakeClock : Clock {
   t: u64,
   calls: u32,
 
-  fn now(&!self) -> u64 {
+  fn now(self: Mut<Self>) -> u64 {
     self.calls = self.calls + 1
     return self.t
   }
@@ -1023,12 +1023,12 @@ A function whose effect clause names `E` receives, at each call, the handler in 
 A _handler_ for an effect `E` is a value of a struct or enum type `T` that has, for each operation `op` of `E`, an instance method named `op` such that:
 
 - the method declares the same number of `Region` parameters as `op` (and no non-region type parameters),
-- up to renaming of those region parameters, the method's parameter types and borrow modes, in order, match the operation's parameter types (for a borrowed parameter, `&U` satisfies both `&U` and `&!U`),
+- up to renaming of those region parameters, the method's parameter types and borrow modes, in order, match the operation's parameter types (for a borrowed parameter, `Ref<U>` satisfies both `Ref<U>` and `Mut<U>`),
 - up to renaming of those region parameters, the method's return type is identical to the operation's return type, or neither has one,
 - if the operation is safe, the method must be safe (an `unsafe fn` cannot implement a safe operation); if the operation is `unsafe`, the method may be either safe or `unsafe`, and
 - the method has no effect clause.
 
-The method's receiver may be `&self` or `&!self`. The type `T` may have other methods, and may be a handler for more than one effect. Handler conformance is _structural_: whether a value is a handler for `E` is checked at each `with` statement that uses it. A struct or enum may also list effects explicitly in its `:` conformance clause (such as `struct FakeClock : Clock` or `struct Host : Fs + Net`) to verify conformance at the declaration site (for a generic type, checked once against its type parameter bounds).
+The method's receiver may be `self: Ref<Self>` or `self: Mut<Self>`. The type `T` may have other methods, and may be a handler for more than one effect. Handler conformance is _structural_: whether a value is a handler for `E` is checked at each `with` statement that uses it. A struct or enum may also list effects explicitly in its `:` conformance clause (such as `struct FakeClock : Clock` or `struct Host : Fs + Net`) to verify conformance at the declaration site (for a generic type, checked once against its type parameter bounds).
 
 **Not yet specified.** A handler method that itself uses effects and operations that do not return to their caller are not yet specified.
 
@@ -1056,7 +1056,7 @@ struct Counter {
     return Counter { value: 0, max: max }
   }
 
-  fn inc(&!self)
+  fn inc(self: Mut<Self>)
     requires self.value < self.max
     ensures self.value == old(self.value) + 1
   {
@@ -1071,7 +1071,7 @@ Every `requires`, `ensures`, and `invariant` clause takes a boolean expression r
 
 - **Boolean type:** the expression must have type `bool`.
 - **Pure and safe:** the expression may not require any effect (even if the enclosing function declares `uses` or sits inside `with`), may not contain `unsafe` calls, and may not call `print`, `assert`, or `drop`.
-- **Read-only:** all bindings in scope (including `self`, parameters, return bindings, and enclosing locals) are treated as immutable borrows. Moving a value or calling a `&!self` method or `&!T` function inside a contract is a compile error.
+- **Read-only:** all bindings in scope (including `self`, parameters, return bindings, and enclosing locals) are treated as immutable borrows. Moving a value or calling a `self: Mut<Self>` method or `Mut<T>` function inside a contract is a compile error.
 - **No bare struct literals:** as in `if` and `while` conditions, struct literals in contract expressions must be parenthesized.
 
 ### Preconditions and postconditions
@@ -1213,16 +1213,16 @@ lvalue ::=
 The left-hand side is an _lvalue_: an identifier, or a chain of field accesses rooted at an identifier. The assignment is permitted only when the root identifier names a _mutable_ binding. The mutable bindings are:
 
 - a `var` binding,
-- the `&!self` receiver of an instance method,
-- a mutable borrow parameter (`&!T`).
+- the `self: Mut<Self>` receiver of an instance method,
+- a mutable borrow parameter (`Mut<T>`).
 
-`let` bindings, module-level constants, value parameters, `&self` receivers, and immutable borrow parameters (`&T`) are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
+`let` bindings, module-level constants, value parameters, `self: Ref<Self>` receivers, and immutable borrow parameters (`Ref<T>`) are _not_ mutable. Assigning to them, or to any field chain rooted at them, is a compile error. To mutate a value passed as a parameter, introduce a `var` binding by hand: `var p = p`.
 
-The bare receiver name `self` is not itself assignable, even with a `&!self` receiver; only fields reachable from it.
+The bare receiver name `self` is not itself assignable, even with a `self: Mut<Self>` receiver; only fields reachable from it.
 
 Assigning to an lvalue whose type is `Linear` is a compile error; see [Move semantics](#move-semantics).
 
-Calling an instance method declared with a `&!self` receiver follows the same rule: the receiver expression of the call must have a mutable root. Calling a `&!self` method on a `let` binding, a value parameter, a `&self` receiver, or any other non-lvalue (a struct literal, a call result) is a compile error.
+Calling an instance method declared with a `self: Mut<Self>` receiver follows the same rule: the receiver expression of the call must have a mutable root. Calling a `self: Mut<Self>` method on a `let` binding, a value parameter, a `self: Ref<Self>` receiver, or any other non-lvalue (a struct literal, a call result) is a compile error.
 
 ### If statement
 
@@ -1412,9 +1412,9 @@ borrow-binding ::=
   identifier '=' '&' '!'? lvalue
 ```
 
-In each `handler-binding` of the form `b: E₁ + ... + Eₖ`, the first identifier names the _handler binding_ `b` — a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope — and each `Eᵢ` after `:` names a declared effect. Borrowed bindings (`self`, `&T`, `&!T`, and `with` borrows) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for every `Eᵢ` listed after `:`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+In each `handler-binding` of the form `b: E₁ + ... + Eₖ`, the first identifier names the _handler binding_ `b` — a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope — and each `Eᵢ` after `:` names a declared effect. Borrowed bindings (`self`, `Ref<T>`, `Mut<T>`, and `with` borrows) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for every `Eᵢ` listed after `:`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
 
-If any method that implements an operation of a handled effect `Eᵢ` has a `&!self` receiver, the handler binding must be a `var` binding, as for any call to a `&!self` method; see [Assignment statement](#assignment-statement).
+If any method that implements an operation of a handled effect `Eᵢ` has a `self: Mut<Self>` receiver, the handler binding must be a `var` binding, as for any call to a `self: Mut<Self>` method; see [Assignment statement](#assignment-statement).
 
 Naming the same effect twice in one `with` statement (within one `effect-sum` or across items of the `with-item-list`) is a compile error. One handler binding may handle several effects with `+`:
 
@@ -1424,13 +1424,13 @@ with host: Fs + Net {
 }
 ```
 
-In each `borrow-binding` of the form `r = &target` (shared borrow) or `m = &!target` (mutable borrow), `target` is an lvalue rooted at a live binding in scope. A mutable borrow `&!target` requires a mutable root (`var`, `&!self`, or `&!T`), and no two borrows in the same `with` statement may overlap if either is mutable. Within the block:
+In each `borrow-binding` of the form `r = &target` (shared borrow) or `m = &!target` (mutable borrow), `target` is an lvalue rooted at a live binding in scope. A mutable borrow `&!target` requires a mutable root (`var`, `self: Mut<Self>`, or `Mut<T>`), and no two borrows in the same `with` statement may overlap if either is mutable. Within the block:
 
 - A fresh lexical [region](#regions) named `r` (or `m`) is in scope and ceases to exist when the block exits. Nested `with` blocks that reuse a name introduce distinct regions.
 - A borrow binding `r` (or `m`) is in scope with `target`'s type and region `r` (or `m`).
 - For a shared borrow `r = &target`, the root binding may not be moved, mutated, or mutably borrowed inside the block.
 - For a mutable borrow `m = &!target`, the root binding is completely inaccessible inside the block.
-- Passing a mutable regional borrow `m` to a regional receiver (`&!self in R` / `&self in R`) or regional parameter (`&!T in R` / `&T in R`) consumes `m` so that aliasing mutable slices or post-slice mutations cannot be created from `m`. Ordinary non-regional `&self` and `&!self` methods on `m` do not consume it.
+- Passing a mutable regional borrow `m` to a regional receiver (`self: Mut<Self, R>` / `self: Ref<Self, R>`) or regional parameter (`Mut<T, R>` / `Ref<T, R>`) consumes `m` so that aliasing mutable slices or post-slice mutations cannot be created from `m`. Ordinary non-regional `self: Ref<Self>` and `self: Mut<Self>` methods on `m` do not consume it.
 
 ```hermit
 with m = &!buf {
@@ -1535,6 +1535,7 @@ cast-expr ::=
 
 unary-expr ::=
   unary-op unary-expr
+  '&' '!'? unary-expr
   'unsafe' postfix-expr
   postfix-expr
 
@@ -1756,55 +1757,55 @@ struct RawPtr = intrinsic("rawptr") {
   unsafe fn from_addr(addr: usize) -> RawPtr = intrinsic("rawptr_from_addr")
   unsafe fn copy(dst: RawPtr, src: RawPtr, len: usize) = intrinsic("rawptr_copy")
 
-  fn as_const(&self) -> ConstRawPtr = intrinsic("rawptr_as_const")
-  fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
-  fn eq(&self, other: &Self) -> bool = intrinsic("rawptr_eq")
-  fn addr(&self) -> usize = intrinsic("rawptr_addr")
-  unsafe fn add(&self, offset: usize) -> RawPtr = intrinsic("rawptr_add")
-  unsafe fn read_u8(&self, offset: usize) -> u8 = intrinsic("rawptr_read_u8")
-  unsafe fn write_u8(&self, offset: usize, value: u8) = intrinsic("rawptr_write_u8")
+  fn as_const(self: Ref<Self>) -> ConstRawPtr = intrinsic("rawptr_as_const")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("rawptr_is_null")
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("rawptr_eq")
+  fn addr(self: Ref<Self>) -> usize = intrinsic("rawptr_addr")
+  unsafe fn add(self: Ref<Self>, offset: usize) -> RawPtr = intrinsic("rawptr_add")
+  unsafe fn read_u8(self: Ref<Self>, offset: usize) -> u8 = intrinsic("rawptr_read_u8")
+  unsafe fn write_u8(self: Ref<Self>, offset: usize, value: u8) = intrinsic("rawptr_write_u8")
 }
 
 struct ConstRawPtr = intrinsic("constrawptr") {
   fn null() -> ConstRawPtr = intrinsic("constrawptr_null")
   fn from_raw(raw: RawPtr) -> ConstRawPtr = intrinsic("constrawptr_from_raw")
 
-  fn is_null(&self) -> bool = intrinsic("constrawptr_is_null")
-  fn eq(&self, other: &Self) -> bool = intrinsic("constrawptr_eq")
-  fn addr(&self) -> usize = intrinsic("constrawptr_addr")
-  unsafe fn add(&self, offset: usize) -> ConstRawPtr = intrinsic("constrawptr_add")
-  unsafe fn read_u8(&self, offset: usize) -> u8 = intrinsic("constrawptr_read_u8")
-  unsafe fn cast_mut(&self) -> RawPtr = intrinsic("constrawptr_cast_mut")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("constrawptr_is_null")
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("constrawptr_eq")
+  fn addr(self: Ref<Self>) -> usize = intrinsic("constrawptr_addr")
+  unsafe fn add(self: Ref<Self>, offset: usize) -> ConstRawPtr = intrinsic("constrawptr_add")
+  unsafe fn read_u8(self: Ref<Self>, offset: usize) -> u8 = intrinsic("constrawptr_read_u8")
+  unsafe fn cast_mut(self: Ref<Self>) -> RawPtr = intrinsic("constrawptr_cast_mut")
 }
 
 struct Ptr<T> = intrinsic("ptr") {
   fn null() -> Ptr<T> = intrinsic("ptr_null")
   fn from_raw(raw: RawPtr) -> Ptr<T> = intrinsic("ptr_from_raw")
-  fn of(value: &!T) -> Ptr<T> = intrinsic("ptr_of")
+  fn of(value: Mut<T>) -> Ptr<T> = intrinsic("ptr_of")
 
-  fn to_raw(&self) -> RawPtr = intrinsic("ptr_to_raw")
-  fn as_const(&self) -> ConstPtr<T> = intrinsic("ptr_as_const")
-  fn is_null(&self) -> bool = intrinsic("ptr_is_null")
-  fn eq(&self, other: &Self) -> bool = intrinsic("ptr_eq")
-  fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
-  fn elem_align(&self) -> usize = intrinsic("ptr_elem_align")
-  unsafe fn read(&self, index: usize) -> T = intrinsic("ptr_read")
-  unsafe fn write(&self, index: usize, value: T) = intrinsic("ptr_write")
+  fn to_raw(self: Ref<Self>) -> RawPtr = intrinsic("ptr_to_raw")
+  fn as_const(self: Ref<Self>) -> ConstPtr<T> = intrinsic("ptr_as_const")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("ptr_is_null")
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("ptr_eq")
+  fn elem_size(self: Ref<Self>) -> usize = intrinsic("ptr_elem_size")
+  fn elem_align(self: Ref<Self>) -> usize = intrinsic("ptr_elem_align")
+  unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("ptr_read")
+  unsafe fn write(self: Ref<Self>, index: usize, value: T) = intrinsic("ptr_write")
 }
 
 struct ConstPtr<T> = intrinsic("constptr") {
   fn null() -> ConstPtr<T> = intrinsic("constptr_null")
   fn from_raw(raw: ConstRawPtr) -> ConstPtr<T> = intrinsic("constptr_from_raw")
   fn from_ptr(ptr: Ptr<T>) -> ConstPtr<T> = intrinsic("constptr_from_ptr")
-  fn of(value: &T) -> ConstPtr<T> = intrinsic("constptr_of")
+  fn of(value: Ref<T>) -> ConstPtr<T> = intrinsic("constptr_of")
 
-  fn to_raw(&self) -> ConstRawPtr = intrinsic("constptr_to_raw")
-  fn is_null(&self) -> bool = intrinsic("constptr_is_null")
-  fn eq(&self, other: &Self) -> bool = intrinsic("constptr_eq")
-  fn elem_size(&self) -> usize = intrinsic("constptr_elem_size")
-  fn elem_align(&self) -> usize = intrinsic("constptr_elem_align")
-  unsafe fn read(&self, index: usize) -> T = intrinsic("constptr_read")
-  unsafe fn cast_mut(&self) -> Ptr<T> = intrinsic("constptr_cast_mut")
+  fn to_raw(self: Ref<Self>) -> ConstRawPtr = intrinsic("constptr_to_raw")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("constptr_is_null")
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("constptr_eq")
+  fn elem_size(self: Ref<Self>) -> usize = intrinsic("constptr_elem_size")
+  fn elem_align(self: Ref<Self>) -> usize = intrinsic("constptr_elem_align")
+  unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("constptr_read")
+  unsafe fn cast_mut(self: Ref<Self>) -> Ptr<T> = intrinsic("constptr_cast_mut")
 }
 ```
 
@@ -1813,7 +1814,7 @@ A function that propagates unchecked preconditions to its callers is declared `u
 - `unsafe bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
 - `unsafe forget(v)` consumes a `Linear` value without running cleanup.
 - `RawPtr` (`void *` in C) and `ConstRawPtr` (`const void *` in C) are opaque `Free` untyped memory addresses: they cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `from_raw`, `as_const`, `is_null`, `eq`, `addr`) requires no `unsafe` at the call site; `from_addr`, `copy`, `add`, `read_u8`, `write_u8`, and `cast_mut` are `unsafe fn`s.
-- `Ptr<T>` (`T *` in C) and `ConstPtr<T>` (`const T *` in C) are opaque `Free` typed pointers for any element type `T` (`Free`, `Linear`, or an opaque C type). `Ptr.of(x)` takes a mutable borrow `&!T` and `ConstPtr.of(x)` takes an immutable borrow `&T` to obtain a typed pointer to a local or field. Indexed `read`, `write`, and `cast_mut` are `unsafe fn`s. `write` moves a value of `Linear` type `T` into raw memory, and `read` produces an owned value of type `T`. Calling `read`, `write`, `elem_size`, or `elem_align` on a pointer to an opaque C type is a compile error.
+- `Ptr<T>` (`T *` in C) and `ConstPtr<T>` (`const T *` in C) are opaque `Free` typed pointers for any element type `T` (`Free`, `Linear`, or an opaque C type). `Ptr.of(&!x)` takes a mutable borrow `Mut<T>` and `ConstPtr.of(&x)` takes an immutable borrow `Ref<T>` to obtain a typed pointer to a local or field. Indexed `read`, `write`, and `cast_mut` are `unsafe fn`s. `write` moves a value of `Linear` type `T` into raw memory, and `read` produces an owned value of type `T`. Calling `read`, `write`, `elem_size`, or `elem_align` on a pointer to an opaque C type is a compile error.
 
 ### Equality interface (`prelude/eq.hm`)
 
@@ -1821,11 +1822,11 @@ The prelude brings the `Eq` interface into scope from `prelude/eq.hm`:
 
 ```hermit
 interface Eq {
-  fn eq(&self, other: &Self) -> bool
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool
 }
 ```
 
-Any struct or enum that defines `fn eq(&self, other: &Self) -> bool` — either manually (for semantic equality such as normalized fractions or container elements) or structurally by declaring `: Eq` without a manual `eq` method — satisfies `Eq` and supports `==` and `!=`. Because `eq` has no `uses` clause, equality is pure.
+Any struct or enum that defines `fn eq(self: Ref<Self>, other: Ref<Self>) -> bool` — either manually (for semantic equality such as normalized fractions or container elements) or structurally by declaring `: Eq` without a manual `eq` method — satisfies `Eq` and supports `==` and `!=`. Because `eq` has no `uses` clause, equality is pure.
 
 Primitive `bool`, primitive integer types (`i8`..`isize`, `u8`..`usize`), C ABI integer types, `C.Bool`, and `C.Str` conform to `Eq` automatically, and support both `==`/`!=` and `.eq(...)` (including through a `T: Eq` generic bound). `RawPtr`, `ConstRawPtr`, `Ptr<T>`, and `ConstPtr<T>` implement `Eq` by pointer address. IEEE floating-point types (`C.Float`, `C.Double`) do not implement `Eq` so that `Eq` remains a true equivalence relation.
 
@@ -1836,28 +1837,28 @@ The prelude also brings the safe fallible memory allocation interface and its li
 ```hermit
 struct Memory : Linear {
   fn nil() -> Memory
-  fn size(&self) -> usize
-  fn swap(&!self, other: &!Memory)
+  fn size(self: Ref<Self>) -> usize
+  fn swap(self: Mut<Self>, other: Mut<Memory>)
 
-  unsafe fn as_raw(&self) -> RawPtr
+  unsafe fn as_raw(self: Ref<Self>) -> RawPtr
   unsafe fn into_raw(m: Memory) -> RawPtr
-  unsafe fn replace_raw(&!self, ptr: RawPtr, size: usize)
+  unsafe fn replace_raw(self: Mut<Self>, ptr: RawPtr, size: usize)
 }
 
 interface Allocator {
-  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool
-  fn free(&!self, mem: Memory)
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool
+  fn free(self: Mut<Self>, mem: Memory)
 }
 ```
 
-`Memory` is an opaque `Linear` struct whose private fields hold `(ptr, size)`. Because `Memory` is `Linear` and cannot be constructed or destructured outside `prelude/allocator.hm`, safe code cannot leak, double-free, use after free, or forge the size of an allocation. Only raw allocator and container implementations with `import unsafe` cross between `Memory` and `RawPtr` using `as_raw`, `into_raw`, and `replace_raw`. `a.swap(b)` exchanges the allocations of two handles in safe code; each handle still owns exactly one allocation of the size it reports.
+`Memory` is an opaque `Linear` struct whose private fields hold `(ptr, size)`. Because `Memory` is `Linear` and cannot be constructed or destructured outside `prelude/allocator.hm`, safe code cannot leak, double-free, use after free, or forge the size of an allocation. Only raw allocator and container implementations with `import unsafe` cross between `Memory` and `RawPtr` using `as_raw`, `into_raw`, and `replace_raw`. `a.swap(&!b)` exchanges the allocations of two handles in safe code; each handle still owns exactly one allocation of the size it reports.
 
 An allocator may be written entirely in safe code. `Memory` guarantees that a handle owns a live allocation of `size()` bytes, and a container checks the size and alignment it gets back from `resize` itself. What nothing checks is that `resize` preserved the old contents: the `ensures` clauses of `Allocator.resize` cover size and alignment only. Preserving the first `min(old_size, new_size)` bytes is an obligation on every implementation, and containers rely on it: `Vec` grows by resizing its own handle in place, so that the only copy is the one the underlying allocator makes when it has to move the block. An implementation that loses the contents (for example by resizing to zero first) makes such a container read uninitialized memory, even when the implementation contains no `unsafe`. This is the one documented exception to the rule that safe code cannot violate memory safety.
 
-`Allocator` is a safe structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations. Because `&self` satisfies `&!self` in interface conformance, both stateless allocators (`SystemAllocator` with `&self` methods) and stateful allocators (with `&!self` methods) implement `Allocator`, and composable wrapper allocators (such as counting or quota allocators) require no `unsafe`.
+`Allocator` is a safe structural [interface](#interfaces) rather than an effect so that heap-owning data structures can parameterize over `A: Allocator` and own the exact allocator that created their allocations. Because `self: Ref<Self>` satisfies `self: Mut<Self>` in interface conformance, both stateless allocators (`SystemAllocator` with `self: Ref<Self>` methods) and stateful allocators (with `self: Mut<Self>` methods) implement `Allocator`, and composable wrapper allocators (such as counting or quota allocators) require no `unsafe`.
 
-- `resize(&!self, mem, new_size, align)` allocates (from `Memory.nil()`), grows, or shrinks `mem` in place to `new_size` bytes with `align`-byte alignment, preserving `min(old_size, new_size)` bytes. Returns `true` on success; on `false` (OOM or invalid alignment), `mem` remains valid and untouched.
-- `free(&!self, mem)` consumes and releases `mem` (no-op when `mem.size() == 0`) and is infallible.
+- `resize(self: Mut<Self>, mem, new_size, align)` allocates (from `Memory.nil()`), grows, or shrinks `mem` in place to `new_size` bytes with `align`-byte alignment, preserving `min(old_size, new_size)` bytes. Returns `true` on success; on `false` (OOM or invalid alignment), `mem` remains valid and untouched.
+- `free(self: Mut<Self>, mem)` consumes and releases `mem` (no-op when `mem.size() == 0`) and is infallible.
 
 ### Slices (`prelude/slice.hm`)
 
@@ -1873,24 +1874,24 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
 - `std.alloc` — provides `SystemAllocator`, a stateless implementation of `Allocator` backed by the host C allocator (`SystemAllocator.new()`).
 - `std.vec` — provides `struct Vec<T: Free, A: Allocator> : Linear`, a growable contiguous array owning its `A` allocator and `Memory` handle so every growth and free goes through `Allocator` and `Memory` (with `unsafe` confined to typed element reads and writes). Growth resizes the backing block in place and relies on the allocator preserving the contents. Operations:
   - `Vec.new(alloc: A) -> Vec<T, A>` — creates an empty vector owning `alloc` without allocating.
-  - `v.len(&self) -> usize`, `v.capacity(&self) -> usize`, `v.is_empty(&self) -> bool` — inspect length and capacity.
-  - `v.reserve(&!self, additional: usize) -> bool` — ensures space for at least `additional` more elements; returns `false` on allocation failure or capacity overflow without modifying `v`.
-  - `v.push(&!self, value: T) -> bool` — appends `value`, growing through the owned allocator if needed; returns `false` on allocation failure without modifying `v`.
-  - `v.pop(&!self) -> T` — removes and returns the last element; aborts if empty.
-  - `v.get(&self, index: usize) -> T` — returns a copy of the element at `index`; aborts if `index >= v.len()`.
-  - `v.set(&!self, index: usize, value: T)` — overwrites the element at `index`; aborts if `index >= v.len()`.
-  - `v.resize(&!self, new_len: usize, value: T) -> bool` — resizes the vector to `new_len`, filling newly appended slots with `value`; returns `false` on allocation failure without modifying `v`.
-  - `v.truncate(&!self, new_len: usize)` — shortens the vector to `new_len` if `new_len < v.len()`, keeping its allocated capacity.
-  - `v.clear(&!self)` — resets the length to zero while keeping the allocated buffer.
-  - `v.as_slice<R: Region>(&self in R) -> Slice<T, R>` — returns an immutable view over `v`'s elements in region `R`.
-  - `v.as_mut_slice<R: Region>(&!self in R) -> MutSlice<T, R>` — returns an exclusive mutable view over `v`'s elements in region `R`.
-  - `v.as_ptr(&!self) -> Ptr<T>` and `v.as_const_ptr(&self) -> ConstPtr<T>` — return raw typed pointers to the backing buffer (requiring `import unsafe` to use).
+  - `v.len(self: Ref<Self>) -> usize`, `v.capacity(self: Ref<Self>) -> usize`, `v.is_empty(self: Ref<Self>) -> bool` — inspect length and capacity.
+  - `v.reserve(self: Mut<Self>, additional: usize) -> bool` — ensures space for at least `additional` more elements; returns `false` on allocation failure or capacity overflow without modifying `v`.
+  - `v.push(self: Mut<Self>, value: T) -> bool` — appends `value`, growing through the owned allocator if needed; returns `false` on allocation failure without modifying `v`.
+  - `v.pop(self: Mut<Self>) -> T` — removes and returns the last element; aborts if empty.
+  - `v.get(self: Ref<Self>, index: usize) -> T` — returns a copy of the element at `index`; aborts if `index >= v.len()`.
+  - `v.set(self: Mut<Self>, index: usize, value: T)` — overwrites the element at `index`; aborts if `index >= v.len()`.
+  - `v.resize(self: Mut<Self>, new_len: usize, value: T) -> bool` — resizes the vector to `new_len`, filling newly appended slots with `value`; returns `false` on allocation failure without modifying `v`.
+  - `v.truncate(self: Mut<Self>, new_len: usize)` — shortens the vector to `new_len` if `new_len < v.len()`, keeping its allocated capacity.
+  - `v.clear(self: Mut<Self>)` — resets the length to zero while keeping the allocated buffer.
+  - `v.as_slice<R: Region>(self: Ref<Self, R>) -> Slice<T, R>` — returns an immutable view over `v`'s elements in region `R`.
+  - `v.as_mut_slice<R: Region>(self: Mut<Self, R>) -> MutSlice<T, R>` — returns an exclusive mutable view over `v`'s elements in region `R`.
+  - `v.as_ptr(self: Mut<Self>) -> Ptr<T>` and `v.as_const_ptr(self: Ref<Self>) -> ConstPtr<T>` — return raw typed pointers to the backing buffer (requiring `import unsafe` to use).
   - `Vec.free(v: Vec<T, A>) -> A` — consumes the `Linear` vector, releases its backing buffer through the owned allocator if allocated, and returns `A` to the caller.
 - `std.fs` — provides the handleable `Fs` effect, the opaque `Linear` file handle `File`, and the POSIX-backed handler `SystemFs`:
   - `enum OpenMode : Free + Eq` (`Read`, `Write`, `ReadWrite`), `enum SeekFrom : Free + Eq` (`Start`, `Current`, `End`), and `enum IoError : Free + Eq` (`NotFound`, `PermissionDenied`, `InvalidInput`, `Other`).
   - `struct File : Linear` — opaque handle whose private `fd` field ensures every opened file is explicitly closed on every execution path. Raw descriptor conversion (`unsafe File.from_raw_fd(fd)`, `unsafe f.as_raw_fd()`, `unsafe File.into_raw_fd(f)`) requires `import unsafe`; convenience methods `f.read(buf)`, `f.write(data)`, `f.seek(offset, from)`, and `File.close(f)` delegate to `Fs`.
   - Result enums: `enum OpenResult` (`Ok { file: File }`, `Err { err: IoError }`, virally `Linear`), `enum IoResult : Free + Eq` (`Ok { count: usize }`, `Err { err: IoError }`), and `enum SeekResult : Free + Eq` (`Ok { pos: u64 }`, `Err { err: IoError }`).
-  - `effect Fs` — operations `open<R: Region>(path: Slice<u8, R>, mode: OpenMode) -> OpenResult`, `read<R: Region>(file: &!File, buf: &!MutSlice<u8, R>) -> IoResult`, `write<R: Region>(file: &!File, data: Slice<u8, R>) -> IoResult`, `seek(file: &!File, offset: i64, from: SeekFrom) -> SeekResult`, `close(file: File) -> bool`, and `exists<R: Region>(path: Slice<u8, R>) -> bool`.
+  - `effect Fs` — operations `open<R: Region>(path: Slice<u8, R>, mode: OpenMode) -> OpenResult`, `read<R: Region>(file: Mut<File>, buf: Mut<MutSlice<u8, R>>) -> IoResult`, `write<R: Region>(file: Mut<File>, data: Slice<u8, R>) -> IoResult`, `seek(file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult`, `close(file: File) -> bool`, and `exists<R: Region>(path: Slice<u8, R>) -> bool`.
   - `struct SystemFs : Fs` (`SystemFs.new()`) — stateless host handler for `Fs` backed by POSIX file descriptors (`open`, `read`, `write`, `lseek`, `close`, `access`).
   - Convenience helpers built on `Fs` and `Vec<u8, A>`: `read_all`, `write_all`, `read_file`, and `write_file`.
 - `std.process` — provides the handleable `Process` effect, `enum EnvResult : Free` (`Found { value: Slice<u8, Static> }`, `NotSet`), and the POSIX-backed handler `SystemProcess : Process` (`SystemProcess.new()`):
@@ -1963,8 +1964,8 @@ parameter ::=
   identifier ':' param-type
 
 param-type ::=
-  '&' type-ref ('in' identifier)?
-  '&!' type-ref ('in' identifier)?
+  'Ref' '<' type-ref (',' identifier)? '>'
+  'Mut' '<' type-ref (',' identifier)? '>'
   type-ref
 
 return-type ::=
@@ -2043,8 +2044,8 @@ instance-method-decl ::=
   'unsafe'? 'fn' identifier type-params? '(' receiver (',' parameter-list)? ')' effect-clause? return-type? contract-clause* block
 
 receiver ::=
-  '&self' ('in' identifier)?
-  '&!self' ('in' identifier)?
+  'self' ':' 'Ref' '<' 'Self' (',' identifier)? '>'
+  'self' ':' 'Mut' '<' 'Self' (',' identifier)? '>'
 
 type-params ::=
   '<' type-param-list ','? '>'
@@ -2261,6 +2262,7 @@ cast-expr ::=
 
 unary-expr ::=
   unary-op unary-expr
+  '&' '!'? unary-expr
   'unsafe' postfix-expr
   postfix-expr
 

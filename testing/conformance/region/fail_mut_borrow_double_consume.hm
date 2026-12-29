@@ -9,7 +9,7 @@ struct MutView<T: Free, R: Region> : Linear {
 struct Cell {
   v: i32,
 
-  fn mut_view<R: Region>(&!self in R) -> MutView<i32, R> {
+  fn mut_view<R: Region>(self: Mut<Self, R>) -> MutView<i32, R> {
     return MutView { val: self.v }
   }
 }

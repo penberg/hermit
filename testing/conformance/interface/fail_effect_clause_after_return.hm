@@ -7,7 +7,7 @@ effect Clock {
 }
 
 interface Foo {
-  fn a(&self) -> i32 uses Clock
+  fn a(self: Ref<Self>) -> i32 uses Clock
 }
 
 fn main() {

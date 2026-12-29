@@ -4,7 +4,7 @@
 import std.alloc
 import std.vec
 
-fn fill<R: Region>(dst: &!MutSlice<u8, R>, byte: u8) {
+fn fill<R: Region>(dst: Mut<MutSlice<u8, R>>, byte: u8) {
   var i: usize = 0
   while i < dst.len() {
     dst.set(i, byte)
@@ -27,8 +27,8 @@ fn main() {
       SplitMut { left, right } => {
         var l = left
         var r = right
-        fill(l, 'A')
-        fill(r, 'B')
+        fill(&!l, 'A')
+        fill(&!r, 'B')
         MutSlice.release(l)
         MutSlice.release(r)
       }

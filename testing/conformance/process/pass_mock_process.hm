@@ -9,18 +9,18 @@ struct FakeProcess {
   exited_code: i32,
   runs: u32,
 
-  fn arg_count(&self) -> usize {
+  fn arg_count(self: Ref<Self>) -> usize {
     return 2
   }
 
-  fn arg(&self, index: usize) -> Slice<u8, Static> {
+  fn arg(self: Ref<Self>, index: usize) -> Slice<u8, Static> {
     if index == 0 {
       return "doom"
     }
     return "-iwad"
   }
 
-  fn env<R: Region>(&self, name: Slice<u8, R>) -> EnvResult {
+  fn env<R: Region>(self: Ref<Self>, name: Slice<u8, R>) -> EnvResult {
     if slice_eq(name, "DOOMWADDIR") {
       return EnvResult.Found { value: "/wads" }
     }
@@ -28,7 +28,7 @@ struct FakeProcess {
   }
 
   fn run<R1: Region, R2: Region, R3: Region>(
-    &!self,
+    self: Mut<Self>,
     argv: Slice<Slice<u8, R1>, R2>,
     input: Slice<u8, R3>
   ) -> i32 {
@@ -36,7 +36,7 @@ struct FakeProcess {
     return (argv.len() + input.len()) as i32
   }
 
-  fn exit(&!self, code: i32) {
+  fn exit(self: Mut<Self>, code: i32) {
     self.exited_code = code
   }
 }

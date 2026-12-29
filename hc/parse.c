@@ -635,6 +635,11 @@ static bool is_builtin_region_name(const char *name)
 	return strcmp(name, "Region") == 0 || strcmp(name, "Static") == 0;
 }
 
+static bool is_builtin_borrow_name(const char *name)
+{
+	return strcmp(name, "Ref") == 0 || strcmp(name, "Mut") == 0;
+}
+
 /*
  * `<T, U: Free, R: Region>` after the name of a struct, an enum, a function,
  * or a method (region parameters only). A type parameter without a bound
@@ -662,7 +667,7 @@ static int parse_type_params(struct parser *parser, struct type_param *out)
 			parse_error(parser, &name, "expected type parameter name");
 		}
 		if (token_to_primitive_type(&name, &prim) || strcmp(name.value, "C") == 0 ||
-		    is_builtin_region_name(name.value)) {
+		    is_builtin_region_name(name.value) || is_builtin_borrow_name(name.value)) {
 			parse_error(parser, &name, "a type parameter cannot have the name of a built-in type");
 		}
 		if (n >= MAX_TYPE_PARAMS) {
@@ -831,6 +836,10 @@ static struct type_ref parse_type(struct parser *parser, bool allow_args)
 			return out;
 		}
 		parse_error(parser, &token, "'Self' can only be used inside a struct, enum, or interface");
+	}
+	if (token.type == TOKEN_IDENT && is_builtin_borrow_name(token.value)) {
+		parse_error(parser, &token,
+		            "'Ref' and 'Mut' borrow types may only appear in parameter types");
 	}
 	if (token.type == TOKEN_IDENT && !is_reserved_ident(token.value)) {
 		struct token open;
@@ -1294,6 +1303,27 @@ static struct expression *parse_unary(struct parser *parser)
 		parse_error(parser, NULL, "expected expression");
 	}
 
+	if (token_is_op(&token, "&")) {
+		bool is_mut = false;
+		struct token maybe_bang;
+		if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
+			parser_next(parser, &maybe_bang);
+			is_mut = true;
+		}
+		struct expression *expr = expression__new();
+		expr->type = EXPR_BORROW;
+		expr->line = token.line;
+		expr->column = token.column;
+		expr->borrow_expression.is_mut = is_mut;
+		if (parser->expr_nesting >= MAX_NESTING) {
+			parse_error(parser, &token, "expression is nested too deeply");
+		}
+		parser->expr_nesting++;
+		expr->borrow_expression.operand = parse_unary(parser);
+		parser->expr_nesting--;
+		return expr;
+	}
+
 	if (token_is_op(&token, "!") || token_is_op(&token, "+") || token_is_op(&token, "-") ||
 	    token_is_op(&token, "~")) {
 		struct expression *expr = expression__new();
@@ -1665,6 +1695,9 @@ static bool expression_too_deep(struct expression *root)
 		switch (f.expr->type) {
 		case EXPR_UNARY:
 			kids[nr_kids++] = f.expr->unary_expression.operand;
+			break;
+		case EXPR_BORROW:
+			kids[nr_kids++] = f.expr->borrow_expression.operand;
 			break;
 		case EXPR_CAST:
 			kids[nr_kids++] = f.expr->cast_expression.operand;
@@ -2141,7 +2174,8 @@ static struct statement *parse_with_statement(struct parser *parser)
 				parse_error(parser, &amp,
 				            "expected '&' after '=' in 'with' statement; for an effect handler write 'with binding: Effect'");
 			}
-			if (is_builtin_region_name(lhs.value) || strcmp(lhs.value, "self") == 0) {
+			if (is_builtin_region_name(lhs.value) || is_builtin_borrow_name(lhs.value) ||
+			    strcmp(lhs.value, "self") == 0) {
 				parse_error(parser, &lhs, "invalid borrow name in 'with' statement");
 			}
 			bool is_mut = false;
@@ -2443,6 +2477,107 @@ static bool parse_optional_intrinsic(struct parser *parser, char *out, size_t si
 	return true;
 }
 
+/*
+ * Parses `<T>` or `<T, R>` after `Ref` or `Mut` in a parameter type.
+ */
+static struct type_ref parse_borrow_type_args(struct parser *parser,
+                                              char *out_region,
+                                              size_t region_size,
+                                              bool allow_region)
+{
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "<")) {
+		parse_error(parser, &open, "expected '<' after borrow type");
+	}
+	struct type_ref inner = parse_type_annotation(parser);
+	out_region[0] = '\0';
+
+	struct token sep;
+	if (!parser_next(parser, &sep)) {
+		parse_error(parser, NULL, "expected ',' or '>' in borrow type");
+	}
+	if (token_is_op(&sep, ",")) {
+		if (!allow_region) {
+			parse_error(parser, &sep, "regional borrows are not permitted here");
+		}
+		struct token reg;
+		if (!parser_next(parser, &reg) || reg.type != TOKEN_IDENT ||
+		    is_reserved_ident(reg.value) || is_builtin_borrow_name(reg.value)) {
+			parse_error(parser, &reg, "expected region name after ',' in borrow type");
+		}
+		copy_str(out_region, region_size, reg.value);
+		if (!parser_next(parser, &sep) || !token_is_op(&sep, ">")) {
+			parse_error(parser, &sep, "expected '>' after region name in borrow type");
+		}
+	} else if (!token_is_op(&sep, ">")) {
+		parse_error(parser, &sep, "expected ',' or '>' in borrow type");
+	}
+	return inner;
+}
+
+/*
+ * Parses an optional method receiver `self: Ref<Self>`, `self: Mut<Self>`,
+ * `self: Ref<Self, R>`, or `self: Mut<Self, R>`.
+ */
+static bool parse_optional_receiver(struct parser *parser, struct function_decl *func,
+                                    bool allow_region)
+{
+	struct token peek;
+	if (!parser_peek(parser, &peek) || !token_is_ident(&peek, "self")) {
+		return false;
+	}
+	parser_next(parser, &peek);
+
+	struct token colon;
+	if (!parser_next(parser, &colon) || !token_is_op(&colon, ":")) {
+		parse_error(parser, &colon, "expected ':' after 'self' receiver");
+	}
+
+	struct token kind;
+	if (!parser_next(parser, &kind) || kind.type != TOKEN_IDENT ||
+	    !is_builtin_borrow_name(kind.value)) {
+		parse_error(parser, &kind,
+		            "receiver 'self' must have type 'Ref<Self>' or 'Mut<Self>'");
+	}
+	func->self_mut = (strcmp(kind.value, "Mut") == 0);
+
+	struct token open;
+	if (!parser_next(parser, &open) || !token_is_op(&open, "<")) {
+		parse_error(parser, &open, "expected '<' after borrow type");
+	}
+
+	struct token self_ty;
+	if (!parser_next(parser, &self_ty) || !token_is_ident(&self_ty, "Self")) {
+		parse_error(parser, &self_ty,
+		            "expected 'Self' as inner type of 'self' receiver");
+	}
+
+	func->self_region[0] = '\0';
+	struct token sep;
+	if (!parser_next(parser, &sep)) {
+		parse_error(parser, NULL, "expected ',' or '>' in receiver type");
+	}
+	if (token_is_op(&sep, ",")) {
+		if (!allow_region) {
+			parse_error(parser, &sep, "regional receiver is not permitted here");
+		}
+		struct token reg;
+		if (!parser_next(parser, &reg) || reg.type != TOKEN_IDENT ||
+		    is_reserved_ident(reg.value) || is_builtin_borrow_name(reg.value)) {
+			parse_error(parser, &reg, "expected region name after ',' in receiver type");
+		}
+		copy_str(func->self_region, sizeof(func->self_region), reg.value);
+		if (!parser_next(parser, &sep) || !token_is_op(&sep, ">")) {
+			parse_error(parser, &sep, "expected '>' after region name in receiver type");
+		}
+	} else if (!token_is_op(&sep, ">")) {
+		parse_error(parser, &sep, "expected ',' or '>' in receiver type");
+	}
+
+	func->has_self = true;
+	return true;
+}
+
 static void parse_param_list(struct parser *parser, struct function_decl *func)
 {
 	while (1) {
@@ -2471,32 +2606,21 @@ static void parse_param_list(struct parser *parser, struct function_decl *func)
 		bool is_borrow = false;
 		bool is_mut = false;
 		struct token peek;
-		if (parser_peek(parser, &peek) && token_is_op(&peek, "&")) {
+		func->params[func->nr_params].region[0] = '\0';
+		if (parser_peek(parser, &peek) && peek.type == TOKEN_IDENT &&
+		    is_builtin_borrow_name(peek.value)) {
 			parser_next(parser, &peek);
 			is_borrow = true;
-			struct token maybe_bang;
-			if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
-				parser_next(parser, &maybe_bang);
-				is_mut = true;
-			}
+			is_mut = (strcmp(peek.value, "Mut") == 0);
+			func->params[func->nr_params].type = parse_borrow_type_args(
+			    parser, func->params[func->nr_params].region,
+			    sizeof(func->params[func->nr_params].region),
+			    !parser->in_interface);
+		} else {
+			func->params[func->nr_params].type = parse_type_annotation(parser);
 		}
 		func->params[func->nr_params].is_borrow = is_borrow;
 		func->params[func->nr_params].is_mut = is_mut;
-		func->params[func->nr_params].type = parse_type_annotation(parser);
-		func->params[func->nr_params].region[0] = '\0';
-		if (is_borrow) {
-			struct token maybe_in;
-			if (parser_peek(parser, &maybe_in) && token_is_ident(&maybe_in, "in")) {
-				parser_next(parser, &maybe_in);
-				struct token reg;
-				if (!parser_next(parser, &reg) || reg.type != TOKEN_IDENT ||
-				    is_reserved_ident(reg.value)) {
-					parse_error(parser, &reg, "expected region name after 'in'");
-				}
-				copy_str(func->params[func->nr_params].region,
-				         sizeof(func->params[func->nr_params].region), reg.value);
-			}
-		}
 		func->nr_params++;
 
 		struct token sep;
@@ -2610,7 +2734,7 @@ static struct function_decl *parse_function(struct parser *parser, bool is_unsaf
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
 		parse_error(parser, &name, "expected function name");
 	}
-	if (is_reserved_ident(name.value)) {
+	if (is_reserved_ident(name.value) || is_builtin_borrow_name(name.value)) {
 		parse_error(parser, &name, "invalid function name");
 	}
 	copy_str(func->name, sizeof(func->name), name.value);
@@ -2718,37 +2842,7 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 
 	bool params_consumed = false;
 
-	if (token_is_op(&peek, "&")) {
-		parser_next(parser, &peek);
-
-		/* `&!self` is a mutable borrow; `&self in R` and `&!self in R`
-		 * bind the receiver's lexical region `R`. */
-		struct token maybe_bang;
-		if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
-			parser_next(parser, &maybe_bang);
-			func->self_mut = true;
-		}
-
-		const char *expected_after = func->self_mut ? "expected 'self' after '&!'"
-		                                            : "expected 'self' after '&'";
-		struct token self_tok;
-		if (!parser_next(parser, &self_tok) || self_tok.type != TOKEN_IDENT ||
-		    strcmp(self_tok.value, "self") != 0) {
-			parse_error(parser, &self_tok, expected_after);
-		}
-		func->has_self = true;
-
-		struct token maybe_in;
-		if (parser_peek(parser, &maybe_in) && token_is_ident(&maybe_in, "in")) {
-			parser_next(parser, &maybe_in);
-			struct token reg;
-			if (!parser_next(parser, &reg) || reg.type != TOKEN_IDENT ||
-			    is_reserved_ident(reg.value)) {
-				parse_error(parser, &reg, "expected region name after 'in'");
-			}
-			copy_str(func->self_region, sizeof(func->self_region), reg.value);
-		}
-
+	if (parse_optional_receiver(parser, func, true)) {
 		struct token after;
 		if (!parser_next(parser, &after)) {
 			parse_error(parser, NULL, "expected ')' or ',' after receiver");
@@ -2800,7 +2894,8 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT ||
-	    is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
+	    is_reserved_ident(name.value) || is_builtin_region_name(name.value) ||
+	    is_builtin_borrow_name(name.value)) {
 		parse_error(parser, &name, "expected effect name");
 	}
 	copy_str(e->name, sizeof(e->name), name.value);
@@ -2912,7 +3007,8 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT ||
-	    is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
+	    is_reserved_ident(name.value) || is_builtin_region_name(name.value) ||
+	    is_builtin_borrow_name(name.value)) {
 		parse_error(parser, &name, "expected interface name");
 	}
 	copy_str(iface->name, sizeof(iface->name), name.value);
@@ -2978,22 +3074,7 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		}
 
 		bool params_consumed = false;
-		if (token_is_op(&peek, "&")) {
-			parser_next(parser, &peek);
-			struct token maybe_bang;
-			if (parser_peek(parser, &maybe_bang) && token_is_op(&maybe_bang, "!")) {
-				parser_next(parser, &maybe_bang);
-				m->self_mut = true;
-			}
-			const char *expected_after = m->self_mut ? "expected 'self' after '&!'"
-			                                         : "expected 'self' after '&'";
-			struct token self_tok;
-			if (!parser_next(parser, &self_tok) || self_tok.type != TOKEN_IDENT ||
-			    strcmp(self_tok.value, "self") != 0) {
-				parse_error(parser, &self_tok, expected_after);
-			}
-			m->has_self = true;
-
+		if (parse_optional_receiver(parser, m, false)) {
 			struct token after;
 			if (!parser_next(parser, &after)) {
 				parse_error(parser, NULL, "expected ')' or ',' after receiver");
@@ -3158,7 +3239,8 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
 		parse_error(parser, &name, "expected struct name");
 	}
-	if (is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
+	if (is_reserved_ident(name.value) || is_builtin_region_name(name.value) ||
+	    is_builtin_borrow_name(name.value)) {
 		parse_error(parser, &name, "invalid struct name");
 	}
 	copy_str(t->name, sizeof(t->name), name.value);
@@ -3309,7 +3391,8 @@ static struct type_decl *parse_enum_decl(struct parser *parser)
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT) {
 		parse_error(parser, &name, "expected enum name");
 	}
-	if (is_reserved_ident(name.value) || is_builtin_region_name(name.value)) {
+	if (is_reserved_ident(name.value) || is_builtin_region_name(name.value) ||
+	    is_builtin_borrow_name(name.value)) {
 		parse_error(parser, &name, "invalid enum name");
 	}
 	copy_str(t->name, sizeof(t->name), name.value);
@@ -3496,7 +3579,7 @@ static struct const_decl *parse_const_decl(struct parser *parser)
 
 	struct token name;
 	if (!parser_next(parser, &name) || name.type != TOKEN_IDENT ||
-	    is_reserved_ident(name.value)) {
+	    is_reserved_ident(name.value) || is_builtin_borrow_name(name.value)) {
 		parse_error(parser, &name, "expected constant name");
 	}
 	copy_str(cd->name, sizeof(cd->name), name.value);

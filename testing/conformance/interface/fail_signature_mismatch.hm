@@ -3,11 +3,11 @@
 // CHECK: exit=1
 
 interface Adder {
-  fn add(&self, n: i32) -> i32
+  fn add(self: Ref<Self>, n: i32) -> i32
 }
 
 struct Wrong {
-  fn add(&self, n: u64) -> u64 {
+  fn add(self: Ref<Self>, n: u64) -> u64 {
     return n
   }
 }

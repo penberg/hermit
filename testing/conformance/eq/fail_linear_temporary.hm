@@ -5,7 +5,7 @@
 struct Handle : Linear {
   fd: i32,
 
-  fn eq(&self, other: &Self) -> bool {
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
     return self.fd == other.fd
   }
 }

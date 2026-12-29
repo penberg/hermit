@@ -50,7 +50,7 @@ struct Cursor<R1: Region, R2: Region> : Free {
     }
   }
 
-  fn peek_at(&self, offset: usize) -> Token {
+  fn peek_at(self: Ref<Self>, offset: usize) -> Token {
     if offset == 0 && self.has_pending {
       let sp = self.cur_span()
       return Token { kind: TokenKind.Punct { p: self.pending_punct }, span: sp, int_val: 0 }
@@ -62,11 +62,11 @@ struct Cursor<R1: Region, R2: Region> : Free {
     return Token { kind: TokenKind.Eof, span: Span.empty(end_pos), int_val: 0 }
   }
 
-  fn peek(&self) -> Token {
+  fn peek(self: Ref<Self>) -> Token {
     return self.peek_at(0)
   }
 
-  fn cur_span(&self) -> Span {
+  fn cur_span(self: Ref<Self>) -> Span {
     if self.pos < self.tokens.len() {
       return self.tokens.get(self.pos).span
     }
@@ -74,7 +74,7 @@ struct Cursor<R1: Region, R2: Region> : Free {
     return Span.empty(end_pos)
   }
 
-  fn advance(&!self) -> Token {
+  fn advance(self: Mut<Self>) -> Token {
     if self.has_pending {
       self.has_pending = false
       let sp = self.cur_span()
@@ -91,24 +91,24 @@ struct Cursor<R1: Region, R2: Region> : Free {
 
   /// Skip to the end of input. Used when a nesting limit is exceeded: parsing
   /// on would hit the limit again at every following token.
-  fn stop(&!self) {
+  fn stop(self: Mut<Self>) {
     self.has_pending = false
     self.pos = self.tokens.len()
   }
 
-  fn at_eof(&self) -> bool {
+  fn at_eof(self: Ref<Self>) -> bool {
     return self.peek().kind == TokenKind.Eof
   }
 
-  fn is_kw(&self, kw: Keyword) -> bool {
+  fn is_kw(self: Ref<Self>, kw: Keyword) -> bool {
     return self.peek().kind == TokenKind.Kw { kw: kw }
   }
 
-  fn is_punct(&self, p: Punct) -> bool {
+  fn is_punct(self: Ref<Self>, p: Punct) -> bool {
     return self.peek().kind == TokenKind.Punct { p: p }
   }
 
-  fn eat_kw(&!self, kw: Keyword) -> bool {
+  fn eat_kw(self: Mut<Self>, kw: Keyword) -> bool {
     if self.is_kw(kw) {
       self.advance()
       return true
@@ -116,7 +116,7 @@ struct Cursor<R1: Region, R2: Region> : Free {
     return false
   }
 
-  fn eat_punct(&!self, p: Punct) -> bool {
+  fn eat_punct(self: Mut<Self>, p: Punct) -> bool {
     if self.is_punct(p) {
       self.advance()
       return true
@@ -125,7 +125,7 @@ struct Cursor<R1: Region, R2: Region> : Free {
   }
 
   /// Consume a `>` closing a type parameter or type argument list, splitting `>>` and `>=`.
-  fn eat_gt(&!self) -> bool {
+  fn eat_gt(self: Mut<Self>) -> bool {
     if self.has_pending && self.pending_punct == Punct.Gt {
       self.has_pending = false
       return true
@@ -150,7 +150,7 @@ struct Cursor<R1: Region, R2: Region> : Free {
     return false
   }
 
-  fn text_of(&self, span: Span) -> Slice<u8, R1> {
+  fn text_of(self: Ref<Self>, span: Span) -> Slice<u8, R1> {
     let s = span.start() as usize
     let e = span.end() as usize
     if s <= e && e <= self.src.len() {
@@ -164,8 +164,8 @@ struct Cursor<R1: Region, R2: Region> : Free {
 // input: parsing on would hit the limit again at every following token, and
 // every construct left open would report its missing closing token.
 fn nesting_limit_exceeded<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  diags: &!DiagBag,
+  c: Mut<Cursor<R1, R2>>,
+  diags: Mut<DiagBag>,
   span: Span,
   msg: Slice<u8, Static>
 ) {
@@ -175,8 +175,8 @@ fn nesting_limit_exceeded<R1: Region, R2: Region>(
 }
 
 fn expect_punct<R1: Region, R2: Region, R3: Region>(
-  c: &!Cursor<R1, R2>,
-  diags: &!DiagBag,
+  c: Mut<Cursor<R1, R2>>,
+  diags: Mut<DiagBag>,
   p: Punct,
   msg: Slice<u8, R3>
 ) -> bool {
@@ -188,9 +188,9 @@ fn expect_punct<R1: Region, R2: Region, R3: Region>(
 }
 
 fn expect_ident<R1: Region, R2: Region, R3: Region>(
-  c: &!Cursor<R1, R2>,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  c: Mut<Cursor<R1, R2>>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   msg: Slice<u8, R3>
 ) -> SymId {
   let tok = c.peek()
@@ -203,7 +203,7 @@ fn expect_ident<R1: Region, R2: Region, R3: Region>(
 }
 
 fn token_is_text<R1: Region, R2: Region, R3: Region>(
-  c: &Cursor<R1, R2>,
+  c: Ref<Cursor<R1, R2>>,
   tok: Token,
   expected: Slice<u8, R3>
 ) -> bool {
@@ -214,12 +214,12 @@ fn token_is_text<R1: Region, R2: Region, R3: Region>(
 }
 
 fn intern_string_tok<R1: Region, R2: Region>(
-  c: &Cursor<R1, R2>,
+  c: Ref<Cursor<R1, R2>>,
   tok: Token,
-  ast: &!Ast
+  ast: Mut<Ast>
 ) -> Range {
   var buf = ByteBuffer.new()
-  decode_string_literal(c.text_of(tok.span), buf)
+  decode_string_literal(c.text_of(tok.span), &!buf)
   var out = Range.empty()
   with r = &buf {
     out = ast.add_string(r.as_slice())
@@ -240,10 +240,10 @@ fn is_primitive_type_name<R: Region>(s: Slice<u8, R>) -> bool {
 // =========================================================================
 
 fn parse_type_ref<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> TypeRefId {
   let tok = c.peek()
   if c.is_kw(Keyword.SelfType) {
@@ -317,10 +317,10 @@ fn parse_type_ref<R1: Region, R2: Region>(
 }
 
 fn parse_type_params<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> Range {
   if !c.eat_punct(Punct.Lt) {
     return Range.empty()
@@ -431,10 +431,10 @@ fn punct_to_binop(p: Punct) -> BinaryOp {
 }
 
 fn parse_field_inits<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> Range {
   var inits: Vec<FieldInit, SystemAllocator> = Vec.new(SystemAllocator.new())
   let saved_no_struct = c.no_struct_lit
@@ -466,10 +466,10 @@ fn parse_field_inits<R1: Region, R2: Region>(
 }
 
 fn parse_primary<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> ExprId {
   let tok = c.peek()
   match tok.kind {
@@ -489,7 +489,7 @@ fn parse_primary<R1: Region, R2: Region>(
     }
     StrLit => {
       c.advance()
-      let bytes = intern_string_tok(c, tok, ast)
+      let bytes = intern_string_tok(&c, tok, ast)
       return ast.add_expr(Expr {
         kind: ExprKind.StrLit { bytes: bytes },
         span: tok.span,
@@ -565,10 +565,10 @@ fn parse_primary<R1: Region, R2: Region>(
 }
 
 fn parse_postfix<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   is_unsafe_call: bool
 ) -> ExprId {
   var expr = parse_primary(c, ast, interner, diags)
@@ -654,15 +654,34 @@ fn parse_postfix<R1: Region, R2: Region>(
 }
 
 fn parse_unary<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> ExprId {
   let tok = c.peek()
   if c.is_kw(Keyword.Unsafe) {
     c.advance()
     return parse_postfix(c, ast, interner, diags, true)
+  }
+  if c.is_punct(Punct.Amp) {
+    if c.expr_depth >= MAX_EXPR_DEPTH {
+      nesting_limit_exceeded(c, diags, tok.span, "expression nesting limit exceeded")
+      return ExprId.invalid()
+    }
+    c.advance()
+    let is_mut = c.eat_punct(Punct.Bang)
+    c.expr_depth = c.expr_depth + 1
+    let operand = parse_unary(c, ast, interner, diags)
+    c.expr_depth = c.expr_depth - 1
+    if !operand.is_valid() || (operand.index() as usize) >= ast.expr_count() {
+      return operand
+    }
+    let op_span = ast.expr(operand).span
+    return ast.add_expr(Expr {
+      kind: ExprKind.Borrow { is_mut: is_mut, operand: operand },
+      span: tok.span.merge(op_span),
+    })
   }
   var has_op = false
   var op = UnaryOp.Not
@@ -706,10 +725,10 @@ fn parse_unary<R1: Region, R2: Region>(
 }
 
 fn parse_cast<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> ExprId {
   var expr = parse_unary(c, ast, interner, diags)
   if !expr.is_valid() {
@@ -731,10 +750,10 @@ fn parse_cast<R1: Region, R2: Region>(
 }
 
 fn parse_expr_prec<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   min_prec: i32
 ) -> ExprId {
   if c.expr_depth >= MAX_EXPR_DEPTH {
@@ -771,19 +790,19 @@ fn parse_expr_prec<R1: Region, R2: Region>(
 }
 
 fn parse_expr<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> ExprId {
   return parse_expr_prec(c, ast, interner, diags, 1)
 }
 
 fn parse_cond_expr<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> ExprId {
   let saved = c.no_struct_lit
   c.no_struct_lit = true
@@ -797,10 +816,10 @@ fn parse_cond_expr<R1: Region, R2: Region>(
 // =========================================================================
 
 fn parse_block<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> Range {
   if !expect_punct(c, diags, Punct.LBrace, "expected '{'") {
     return Range.empty()
@@ -833,10 +852,10 @@ fn parse_block<R1: Region, R2: Region>(
 }
 
 fn parse_if_stmt<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> StmtId {
   let start_span = c.advance().span
   let cond = parse_cond_expr(c, ast, interner, diags)
@@ -872,10 +891,10 @@ fn parse_if_stmt<R1: Region, R2: Region>(
 }
 
 fn parse_while_stmt<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> StmtId {
   let start_span = c.advance().span
   let cond = parse_cond_expr(c, ast, interner, diags)
@@ -899,10 +918,10 @@ fn parse_while_stmt<R1: Region, R2: Region>(
 }
 
 fn parse_match_stmt<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> StmtId {
   let start_span = c.advance().span
   let subject = parse_cond_expr(c, ast, interner, diags)
@@ -917,7 +936,7 @@ fn parse_match_stmt<R1: Region, R2: Region>(
     var has_rest = false
     var bindings = Range.empty()
 
-    if token_is_text(c, c.peek(), "_") {
+    if token_is_text(&c, c.peek(), "_") {
       c.advance()
       is_wildcard = true
     } else {
@@ -981,10 +1000,10 @@ fn parse_match_stmt<R1: Region, R2: Region>(
 }
 
 fn parse_with_stmt<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> StmtId {
   let start_span = c.advance().span
   var handlers: Vec<HandlerBinding, SystemAllocator> = Vec.new(SystemAllocator.new())
@@ -1057,10 +1076,10 @@ fn parse_with_stmt<R1: Region, R2: Region>(
 }
 
 fn parse_stmt<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> StmtId {
   let tok = c.peek()
   if c.is_kw(Keyword.Let) || c.is_kw(Keyword.Var) {
@@ -1156,10 +1175,10 @@ fn parse_stmt<R1: Region, R2: Region>(
 // =========================================================================
 
 fn parse_fn_decl<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   allow_self: bool,
   require_body: bool
 ) -> u32 {
@@ -1178,26 +1197,30 @@ fn parse_fn_decl<R1: Region, R2: Region>(
   var self_region = SymId.invalid()
   var params: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new())
 
-  if allow_self && c.is_punct(Punct.Amp) {
-    let next1 = c.peek_at(1)
-    let next2 = c.peek_at(2)
-    let is_immut_self = token_is_text(c, next1, "self")
-    let is_mut_self = next1.kind == TokenKind.Punct { p: Punct.Bang } &&
-                      token_is_text(c, next2, "self")
-    if is_immut_self || is_mut_self {
+  if allow_self && token_is_text(&c, c.peek(), "self") {
+    c.advance()
+    expect_punct(c, diags, Punct.Colon, "expected ':' after 'self'")
+    let btok = c.peek()
+    if token_is_text(&c, btok, "Ref") {
       c.advance()
-      if is_mut_self {
-        c.advance()
-        self_mut = true
-      }
+    } else if token_is_text(&c, btok, "Mut") {
       c.advance()
-      has_self = true
-      if token_is_text(c, c.peek(), "in") {
-        c.advance()
-        self_region = expect_ident(c, interner, diags, "expected region name after 'in'")
-      }
-      c.eat_punct(Punct.Comma)
+      self_mut = true
+    } else {
+      diags.error(btok.span, "expected 'Ref<Self>' or 'Mut<Self>' for 'self' receiver")
     }
+    expect_punct(c, diags, Punct.Lt, "expected '<' after borrow type")
+    if !c.eat_kw(Keyword.SelfType) {
+      diags.error(c.peek().span, "expected 'Self' in receiver type")
+    }
+    if c.eat_punct(Punct.Comma) {
+      self_region = expect_ident(c, interner, diags, "expected region name in receiver type")
+    }
+    if !c.eat_gt() {
+      diags.error(c.peek().span, "expected '>' in receiver type")
+    }
+    has_self = true
+    c.eat_punct(Punct.Comma)
   }
 
   while !c.at_eof() && !c.is_punct(Punct.RParen) {
@@ -1210,14 +1233,22 @@ fn parse_fn_decl<R1: Region, R2: Region>(
     var is_borrow = false
     var is_mut = false
     var region = SymId.invalid()
-    if c.eat_punct(Punct.Amp) {
+    var pty = TypeRefId.invalid()
+    let btok = c.peek()
+    if token_is_text(&c, btok, "Ref") || token_is_text(&c, btok, "Mut") {
       is_borrow = true
-      is_mut = c.eat_punct(Punct.Bang)
-    }
-    let pty = parse_type_ref(c, ast, interner, diags)
-    if is_borrow && token_is_text(c, c.peek(), "in") {
+      is_mut = token_is_text(&c, btok, "Mut")
       c.advance()
-      region = expect_ident(c, interner, diags, "expected region name after 'in'")
+      expect_punct(c, diags, Punct.Lt, "expected '<' after borrow type")
+      pty = parse_type_ref(c, ast, interner, diags)
+      if c.eat_punct(Punct.Comma) {
+        region = expect_ident(c, interner, diags, "expected region name in borrow type")
+      }
+      if !c.eat_gt() {
+        diags.error(c.peek().span, "expected '>' in borrow type")
+      }
+    } else {
+      pty = parse_type_ref(c, ast, interner, diags)
     }
     params.push(Param {
       name: pname,
@@ -1300,13 +1331,13 @@ fn parse_fn_decl<R1: Region, R2: Region>(
 
   if c.eat_punct(Punct.Eq) {
     // Prelude intrinsic: `= intrinsic("name")`
-    if token_is_text(c, c.peek(), "intrinsic") {
+    if token_is_text(&c, c.peek(), "intrinsic") {
       c.advance()
       expect_punct(c, diags, Punct.LParen, "expected '(' after 'intrinsic'")
       let stok = c.peek()
       if stok.kind == TokenKind.StrLit {
         c.advance()
-        intrinsic = intern_string_tok(c, stok, ast)
+        intrinsic = intern_string_tok(&c, stok, ast)
       } else {
         diags.error(stok.span, "expected string literal in intrinsic(...)")
       }
@@ -1345,10 +1376,10 @@ fn parse_fn_decl<R1: Region, R2: Region>(
 }
 
 fn parse_conformances<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> Range {
   if !c.eat_punct(Punct.Colon) {
     return Range.empty()
@@ -1373,10 +1404,10 @@ fn parse_conformances<R1: Region, R2: Region>(
 }
 
 fn parse_struct_decl<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> DeclId {
   let start_span = c.advance().span
   let name = expect_ident(c, interner, diags, "expected struct name")
@@ -1385,13 +1416,13 @@ fn parse_struct_decl<R1: Region, R2: Region>(
 
   var intrinsic = Range.empty()
   if c.eat_punct(Punct.Eq) {
-    if token_is_text(c, c.peek(), "intrinsic") {
+    if token_is_text(&c, c.peek(), "intrinsic") {
       c.advance()
       expect_punct(c, diags, Punct.LParen, "expected '(' after 'intrinsic'")
       let stok = c.peek()
       if stok.kind == TokenKind.StrLit {
         c.advance()
-        intrinsic = intern_string_tok(c, stok, ast)
+        intrinsic = intern_string_tok(&c, stok, ast)
       }
       expect_punct(c, diags, Punct.RParen, "expected ')' after intrinsic name")
     }
@@ -1463,10 +1494,10 @@ fn parse_struct_decl<R1: Region, R2: Region>(
 }
 
 fn parse_enum_decl<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> DeclId {
   let start_span = c.advance().span
   let name = expect_ident(c, interner, diags, "expected enum name")
@@ -1551,10 +1582,10 @@ fn parse_enum_decl<R1: Region, R2: Region>(
 }
 
 fn parse_decl<R1: Region, R2: Region>(
-  c: &!Cursor<R1, R2>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> DeclId {
   let tok = c.peek()
   if c.is_kw(Keyword.Import) {
@@ -1570,12 +1601,12 @@ fn parse_decl<R1: Region, R2: Region>(
         span: tok.span.merge(c.cur_span()),
       })
     }
-    if token_is_text(c, c.peek(), "C") {
+    if token_is_text(&c, c.peek(), "C") {
       c.advance()
       var hdr = Range.empty()
       if c.peek().kind == TokenKind.StrLit {
         let htok = c.advance()
-        hdr = intern_string_tok(c, htok, ast)
+        hdr = intern_string_tok(&c, htok, ast)
       }
       return ast.add_decl(Decl {
         kind: DeclKind.Import {
@@ -1729,9 +1760,9 @@ fn parse_decl<R1: Region, R2: Region>(
 /// Lex and parse a complete Hermit source buffer into `ast`.
 fn parse_source<R: Region>(
   src: Slice<u8, R>,
-  ast: &!Ast,
-  interner: &!Interner,
-  diags: &!DiagBag
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
 ) -> bool {
   var tokens: Vec<Token, SystemAllocator> = Vec.new(SystemAllocator.new())
   var lexer = Lexer.new(src)
@@ -1751,7 +1782,7 @@ fn parse_source<R: Region>(
     var cursor = Cursor.new(src, tr.as_slice())
     while !cursor.at_eof() {
       let before = cursor.pos
-      parse_decl(cursor, ast, interner, diags)
+      parse_decl(&!cursor, ast, interner, diags)
       if cursor.pos == before {
         cursor.advance()
       }

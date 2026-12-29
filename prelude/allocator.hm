@@ -49,7 +49,7 @@ struct Memory : Linear {
   }
 
   /// Byte length of the allocation (`0` when nil).
-  fn size(&self) -> n: usize
+  fn size(self: Ref<Self>) -> n: usize
     ensures n == self.size
   {
     return self.size
@@ -60,7 +60,7 @@ struct Memory : Linear {
   /// Safe: each handle still owns exactly one allocation of the size it
   /// reports, so nothing is leaked, freed twice, or resized. A container
   /// can use it to adopt a new allocation and hand back the old one.
-  fn swap(&!self, other: &!Memory)
+  fn swap(self: Mut<Self>, other: Mut<Memory>)
     ensures self.ptr == old(other.ptr)
     ensures self.size == old(other.size)
     ensures other.ptr == old(self.ptr)
@@ -81,7 +81,7 @@ struct Memory : Linear {
   }
 
   /// Borrow the underlying `RawPtr` without consuming `self`.
-  unsafe fn as_raw(&self) -> p: RawPtr
+  unsafe fn as_raw(self: Ref<Self>) -> p: RawPtr
     ensures p == self.ptr
   {
     return self.ptr
@@ -103,7 +103,7 @@ struct Memory : Linear {
   ///
   /// Caller must guarantee `ptr` is null when `size == 0`, or non-null, live,
   /// exclusively owned, properly aligned, and valid for `size` bytes.
-  unsafe fn replace_raw(&!self, ptr: RawPtr, size: usize)
+  unsafe fn replace_raw(self: Mut<Self>, ptr: RawPtr, size: usize)
     requires size == 0 || !ptr.is_null()
     ensures self.ptr == ptr
     ensures self.size == size
@@ -139,12 +139,12 @@ interface Allocator {
   /// them read uninitialized memory, even if it is written entirely in safe
   /// code. This is the one documented exception to safe code being memory
   /// safe.
-  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> ok: bool
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> ok: bool
     ensures !ok || mem.size == new_size
     ensures !ok || (align > 0 && mem.ptr.addr() % align == 0)
     ensures ok || mem.size == old(mem.size)
     ensures ok || mem.ptr == old(mem.ptr)
 
   /// Release `mem` (no-op when `mem.size() == 0`). Always succeeds.
-  fn free(&!self, mem: Memory)
+  fn free(self: Mut<Self>, mem: Memory)
 }

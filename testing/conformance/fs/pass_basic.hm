@@ -17,7 +17,7 @@ fn main() {
     assert(Fs.exists(path))
 
     var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(read_file(path, buf))
+    assert(read_file(path, &!buf))
     with v = &buf {
       assert(slice_eq(v.as_slice(), payload))
     }
@@ -25,7 +25,7 @@ fn main() {
     // Writing replaces existing contents.
     assert(write_file(path, "x"))
     buf.clear()
-    assert(read_file(path, buf))
+    assert(read_file(path, &!buf))
     with v = &buf {
       assert(slice_eq(v.as_slice(), "x"))
     }
@@ -36,7 +36,7 @@ fn main() {
     assert(Fs.exists(sub))
     assert(write_file(sub, payload))
     buf.clear()
-    assert(read_file(sub, buf))
+    assert(read_file(sub, &!buf))
     with v = &buf {
       assert(slice_eq(v.as_slice(), payload))
     }

@@ -64,17 +64,17 @@ struct SystemProcess : Process {
     return SystemProcess {}
   }
 
-  fn arg_count(&self) -> usize {
+  fn arg_count(self: Ref<Self>) -> usize {
     return unsafe host_process_arg_count()
   }
 
-  fn arg(&self, index: usize) -> Slice<u8, Static> {
+  fn arg(self: Ref<Self>, index: usize) -> Slice<u8, Static> {
     let raw = unsafe host_process_arg_ptr(index)
     let len = unsafe host_process_arg_len(index)
     return unsafe Slice.from_raw_parts(Ptr.from_raw(raw), len)
   }
 
-  fn env<R: Region>(&self, name: Slice<u8, R>) -> EnvResult {
+  fn env<R: Region>(self: Ref<Self>, name: Slice<u8, R>) -> EnvResult {
     let p = unsafe name.as_ptr()
     let val = unsafe host_process_env_ptr(p.to_raw(), name.len())
     if val.is_null() {
@@ -87,7 +87,7 @@ struct SystemProcess : Process {
   }
 
   fn run<R1: Region, R2: Region, R3: Region>(
-    &self,
+    self: Ref<Self>,
     argv: Slice<Slice<u8, R1>, R2>,
     input: Slice<u8, R3>
   ) -> i32 {
@@ -96,7 +96,7 @@ struct SystemProcess : Process {
     return unsafe host_process_run(ap.to_raw(), argv.len(), ip.to_raw(), input.len())
   }
 
-  fn exit(&self, code: i32) {
+  fn exit(self: Ref<Self>, code: i32) {
     unsafe host_process_exit(code)
   }
 }

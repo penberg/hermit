@@ -5,7 +5,7 @@ struct Point {
   x: i32,
   y: i32,
 
-  fn eq(&self, other: &Self) -> bool {
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
     return self.x == other.x && self.y == other.y
   }
 }
@@ -14,7 +14,7 @@ struct Rational {
   num: i32,
   den: i32,
 
-  fn eq(&self, other: &Self) -> bool {
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
     return self.num * other.den == other.num * self.den
   }
 }
@@ -23,7 +23,7 @@ enum Option<T: Free + Eq> {
   None,
   Some { value: T },
 
-  fn eq(&self, other: &Self) -> bool {
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
     match self {
       None => {
         match other {
@@ -49,7 +49,7 @@ fn main() {
   assert(!(p1 != p2))
   assert(p1 != p3)
   assert(!(p1 == p3))
-  assert(p1.eq(p2))
+  assert(p1.eq(&p2))
 
   let same = p1 == p2
   let diff = p1 != p2

@@ -9,7 +9,7 @@
 struct Handle : Linear {
   fd: i32,
 
-  fn steal(&self) -> i32 {
+  fn steal(self: Ref<Self>) -> i32 {
     // ERROR: cannot move out of borrowed `self`.
     let stolen = self
     match stolen {

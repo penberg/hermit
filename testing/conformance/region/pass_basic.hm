@@ -4,7 +4,7 @@
 struct View<T: Free, R: Region> : Free {
   val: T,
 
-  fn get(&self) -> T {
+  fn get(self: Ref<Self>) -> T {
     return self.val
   }
 }
@@ -12,7 +12,7 @@ struct View<T: Free, R: Region> : Free {
 struct MutView<T: Free, R: Region> : Linear {
   val: T,
 
-  fn get(&self) -> T {
+  fn get(self: Ref<Self>) -> T {
     return self.val
   }
 
@@ -26,15 +26,15 @@ struct MutView<T: Free, R: Region> : Linear {
 struct Cell : Linear {
   v: i32,
 
-  fn view<R: Region>(&self in R) -> View<i32, R> {
+  fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
     return View { val: self.v }
   }
 
-  fn mut_view<R: Region>(&!self in R) -> MutView<i32, R> {
+  fn mut_view<R: Region>(self: Mut<Self, R>) -> MutView<i32, R> {
     return MutView { val: self.v }
   }
 
-  fn set(&!self, v: i32) {
+  fn set(self: Mut<Self>, v: i32) {
     self.v = v
   }
 
@@ -45,11 +45,11 @@ struct Cell : Linear {
   }
 }
 
-fn read_cell<R: Region>(c: &Cell in R) -> View<i32, R> {
+fn read_cell<R: Region>(c: Ref<Cell, R>) -> View<i32, R> {
   return c.view()
 }
 
-fn read_mut_cell<R: Region>(c: &!Cell in R) -> MutView<i32, R> {
+fn read_mut_cell<R: Region>(c: Mut<Cell, R>) -> MutView<i32, R> {
   return c.mut_view()
 }
 

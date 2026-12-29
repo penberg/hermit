@@ -61,13 +61,13 @@ struct RawPtr = intrinsic("rawptr") {
   unsafe fn from_addr(addr: usize) -> RawPtr = intrinsic("rawptr_from_addr")
   unsafe fn copy(dst: RawPtr, src: RawPtr, len: usize) = intrinsic("rawptr_copy")
 
-  fn as_const(&self) -> ConstRawPtr = intrinsic("rawptr_as_const")
-  fn is_null(&self) -> bool = intrinsic("rawptr_is_null")
-  fn eq(&self, other: &Self) -> bool = intrinsic("rawptr_eq")
-  fn addr(&self) -> usize = intrinsic("rawptr_addr")
-  unsafe fn add(&self, offset: usize) -> RawPtr = intrinsic("rawptr_add")
-  unsafe fn read_u8(&self, offset: usize) -> u8 = intrinsic("rawptr_read_u8")
-  unsafe fn write_u8(&self, offset: usize, value: u8) = intrinsic("rawptr_write_u8")
+  fn as_const(self: Ref<Self>) -> ConstRawPtr = intrinsic("rawptr_as_const")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("rawptr_is_null")
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("rawptr_eq")
+  fn addr(self: Ref<Self>) -> usize = intrinsic("rawptr_addr")
+  unsafe fn add(self: Ref<Self>, offset: usize) -> RawPtr = intrinsic("rawptr_add")
+  unsafe fn read_u8(self: Ref<Self>, offset: usize) -> u8 = intrinsic("rawptr_read_u8")
+  unsafe fn write_u8(self: Ref<Self>, offset: usize, value: u8) = intrinsic("rawptr_write_u8")
 }
 
 // Opaque Free read-only untyped memory address (`const void *` in C).
@@ -75,12 +75,12 @@ struct ConstRawPtr = intrinsic("constrawptr") {
   fn null() -> ConstRawPtr = intrinsic("constrawptr_null")
   fn from_raw(raw: RawPtr) -> ConstRawPtr = intrinsic("constrawptr_from_raw")
 
-  fn is_null(&self) -> bool = intrinsic("constrawptr_is_null")
-  fn eq(&self, other: &Self) -> bool = intrinsic("constrawptr_eq")
-  fn addr(&self) -> usize = intrinsic("constrawptr_addr")
-  unsafe fn add(&self, offset: usize) -> ConstRawPtr = intrinsic("constrawptr_add")
-  unsafe fn read_u8(&self, offset: usize) -> u8 = intrinsic("constrawptr_read_u8")
-  unsafe fn cast_mut(&self) -> RawPtr = intrinsic("constrawptr_cast_mut")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("constrawptr_is_null")
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("constrawptr_eq")
+  fn addr(self: Ref<Self>) -> usize = intrinsic("constrawptr_addr")
+  unsafe fn add(self: Ref<Self>, offset: usize) -> ConstRawPtr = intrinsic("constrawptr_add")
+  unsafe fn read_u8(self: Ref<Self>, offset: usize) -> u8 = intrinsic("constrawptr_read_u8")
+  unsafe fn cast_mut(self: Ref<Self>) -> RawPtr = intrinsic("constrawptr_cast_mut")
 }
 
 // Opaque Free typed pointer (`T *` in C).
@@ -90,16 +90,16 @@ struct ConstRawPtr = intrinsic("constrawptr") {
 struct Ptr<T> = intrinsic("ptr") {
   fn null() -> Ptr<T> = intrinsic("ptr_null")
   fn from_raw(raw: RawPtr) -> Ptr<T> = intrinsic("ptr_from_raw")
-  fn of(value: &!T) -> Ptr<T> = intrinsic("ptr_of")
+  fn of(value: Mut<T>) -> Ptr<T> = intrinsic("ptr_of")
 
-  fn to_raw(&self) -> RawPtr = intrinsic("ptr_to_raw")
-  fn as_const(&self) -> ConstPtr<T> = intrinsic("ptr_as_const")
-  fn is_null(&self) -> bool = intrinsic("ptr_is_null")
-  fn eq(&self, other: &Self) -> bool = intrinsic("ptr_eq")
-  fn elem_size(&self) -> usize = intrinsic("ptr_elem_size")
-  fn elem_align(&self) -> usize = intrinsic("ptr_elem_align")
-  unsafe fn read(&self, index: usize) -> T = intrinsic("ptr_read")
-  unsafe fn write(&self, index: usize, value: T) = intrinsic("ptr_write")
+  fn to_raw(self: Ref<Self>) -> RawPtr = intrinsic("ptr_to_raw")
+  fn as_const(self: Ref<Self>) -> ConstPtr<T> = intrinsic("ptr_as_const")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("ptr_is_null")
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("ptr_eq")
+  fn elem_size(self: Ref<Self>) -> usize = intrinsic("ptr_elem_size")
+  fn elem_align(self: Ref<Self>) -> usize = intrinsic("ptr_elem_align")
+  unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("ptr_read")
+  unsafe fn write(self: Ref<Self>, index: usize, value: T) = intrinsic("ptr_write")
 }
 
 // Opaque Free read-only typed pointer (`const T *` in C).
@@ -107,13 +107,13 @@ struct ConstPtr<T> = intrinsic("constptr") {
   fn null() -> ConstPtr<T> = intrinsic("constptr_null")
   fn from_raw(raw: ConstRawPtr) -> ConstPtr<T> = intrinsic("constptr_from_raw")
   fn from_ptr(ptr: Ptr<T>) -> ConstPtr<T> = intrinsic("constptr_from_ptr")
-  fn of(value: &T) -> ConstPtr<T> = intrinsic("constptr_of")
+  fn of(value: Ref<T>) -> ConstPtr<T> = intrinsic("constptr_of")
 
-  fn to_raw(&self) -> ConstRawPtr = intrinsic("constptr_to_raw")
-  fn is_null(&self) -> bool = intrinsic("constptr_is_null")
-  fn eq(&self, other: &Self) -> bool = intrinsic("constptr_eq")
-  fn elem_size(&self) -> usize = intrinsic("constptr_elem_size")
-  fn elem_align(&self) -> usize = intrinsic("constptr_elem_align")
-  unsafe fn read(&self, index: usize) -> T = intrinsic("constptr_read")
-  unsafe fn cast_mut(&self) -> Ptr<T> = intrinsic("constptr_cast_mut")
+  fn to_raw(self: Ref<Self>) -> ConstRawPtr = intrinsic("constptr_to_raw")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("constptr_is_null")
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("constptr_eq")
+  fn elem_size(self: Ref<Self>) -> usize = intrinsic("constptr_elem_size")
+  fn elem_align(self: Ref<Self>) -> usize = intrinsic("constptr_elem_align")
+  unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("constptr_read")
+  unsafe fn cast_mut(self: Ref<Self>) -> Ptr<T> = intrinsic("constptr_cast_mut")
 }

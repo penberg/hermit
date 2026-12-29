@@ -9,7 +9,7 @@ effect SafeEff {
 }
 
 struct BadHandler {
-  unsafe fn run(&self) -> i32 {
+  unsafe fn run(self: Ref<Self>) -> i32 {
     return 1
   }
 }

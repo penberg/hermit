@@ -4,12 +4,12 @@
 struct Counter {
   n: i32,
 
-  fn bump(&!self) -> i32 {
+  fn bump(self: Mut<Self>) -> i32 {
     self.n = self.n + 1
     return self.n
   }
 
-  fn drain(&!self) -> i32 {
+  fn drain(self: Mut<Self>) -> i32 {
     var steps = 0
     while self.n > 0 {
       self.n = self.n - 1

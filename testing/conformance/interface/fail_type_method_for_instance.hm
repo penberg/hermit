@@ -5,7 +5,7 @@
 // A type method does not satisfy an instance method requirement.
 
 interface Counter {
-  fn get(&self) -> i32
+  fn get(self: Ref<Self>) -> i32
 }
 
 struct TypeOnly {

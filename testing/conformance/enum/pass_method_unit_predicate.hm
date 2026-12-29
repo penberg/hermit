@@ -9,7 +9,7 @@ enum Light {
   Yellow,
   Green,
 
-  fn is_go(&self) -> bool {
+  fn is_go(self: Ref<Self>) -> bool {
     match self {
       Red    => { return false }
       Yellow => { return false }

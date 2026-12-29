@@ -20,7 +20,7 @@ struct BumpAllocator : Allocator {
     }
   }
 
-  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
     if align == 0 || (align & (align - 1)) != 0 {
       return false
     }
@@ -52,7 +52,7 @@ struct BumpAllocator : Allocator {
     return true
   }
 
-  fn free(&!self, mem: Memory) {
+  fn free(self: Mut<Self>, mem: Memory) {
     let _ = unsafe Memory.into_raw(mem)
   }
 }
@@ -70,7 +70,7 @@ fn print<R: Region>(s: Slice<u8, R>) uses Console {
 struct ByteCounter : Console {
   count: usize,
 
-  fn write<R: Region>(&!self, s: Slice<u8, R>) {
+  fn write<R: Region>(self: Mut<Self>, s: Slice<u8, R>) {
     self.count = self.count + s.len()
   }
 }

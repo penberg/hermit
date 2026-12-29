@@ -175,7 +175,7 @@ while i < 10 {
 }
 ```
 
-Structs hold data, methods hang off them. `&self` reads, `&!self` writes:
+Structs hold data, methods hang off them. `self: Ref<Self>` reads, `self: Mut<Self>` writes:
 
 ```
 struct Point {
@@ -186,7 +186,7 @@ struct Point {
         return Point { x: 0, y: 0 }
     }
 
-    fn shift(&!self, dx: i32) {
+    fn shift(self: Mut<Self>, dx: i32) {
         self.x = self.x + dx
     }
 }
@@ -216,7 +216,7 @@ A last arm `_ => { ... }` covers every variant not named above it, for an
 enum that is `Free`.
 
 Equality (`==` and `!=`) goes through the prelude `Eq` interface
-(`fn eq(&self, other: &Self) -> bool`). Structs and enums declare `: Eq` to
+(`fn eq(self: Ref<Self>, other: Ref<Self>) -> bool`). Structs and enums declare `: Eq` to
 synthesize structural equality (or write a manual `fn eq` and verify it with
 `: Eq`), combining freely with universe annotations like `: Linear + Eq`:
 
@@ -276,7 +276,7 @@ fn elapsed(since: u64) uses Clock -> u64 {
 struct FakeClock : Clock {
     t: u64,
 
-    fn now(&self) -> u64 {
+    fn now(self: Ref<Self>) -> u64 {
         return self.t
     }
 }
@@ -381,8 +381,8 @@ fn main() {
 ```
 
 Methods that return views into `self` bind the receiver to a region parameter
-with `&self in R` or `&!self in R` (for example,
-`fn as_slice<R: Region>(&self in R) -> Slice<T, R>`). Regions exist only at
+with `self: Ref<Self, R>` or `self: Mut<Self, R>` (for example,
+`fn as_slice<R: Region>(self: Ref<Self, R>) -> Slice<T, R>`). Regions exist only at
 compile time and are erased completely before C code generation.
 
 Functions, methods, structs, and `while` loops can carry contracts —
@@ -397,7 +397,7 @@ struct Counter {
     invariant self.value >= 0
     invariant self.value <= self.max
 
-    fn inc(&!self)
+    fn inc(self: Mut<Self>)
         requires self.value < self.max
         ensures self.value == old(self.value) + 1
     {
@@ -417,7 +417,7 @@ import std.process
 
 fn copy<R1: Region, R2: Region>(from: Slice<u8, R1>, to: Slice<u8, R2>) uses Fs -> bool {
     var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var ok = read_file(from, buf)
+    var ok = read_file(from, &!buf)
     if ok {
         with v = &buf {
             ok = write_file(to, v.as_slice())

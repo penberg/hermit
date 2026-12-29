@@ -7,7 +7,7 @@ struct Span {
   start: u32,
   len: u16,
 
-  fn end(&self) -> u64 {
+  fn end(self: Ref<Self>) -> u64 {
     return self.start as u64 + self.len as u64
   }
 }

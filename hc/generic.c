@@ -297,6 +297,9 @@ static struct expression *expression__clone(const struct expression *expr, const
 	case EXPR_UNARY:
 		c->unary_expression.operand = expression__clone(expr->unary_expression.operand, s);
 		break;
+	case EXPR_BORROW:
+		c->borrow_expression.operand = expression__clone(expr->borrow_expression.operand, s);
+		break;
 	case EXPR_CAST:
 		c->cast_expression.operand = expression__clone(expr->cast_expression.operand, s);
 		subst_type(&c->cast_expression.type, s);
@@ -674,6 +677,9 @@ static void rename_expression(struct lowering *l, struct expression *expr)
 		break;
 	case EXPR_UNARY:
 		rename_expression(l, expr->unary_expression.operand);
+		break;
+	case EXPR_BORROW:
+		rename_expression(l, expr->borrow_expression.operand);
 		break;
 	case EXPR_CAST:
 		rename_expression(l, expr->cast_expression.operand);

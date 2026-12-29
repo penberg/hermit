@@ -6,7 +6,7 @@ import measurable
 struct Span {
   n: i32,
 
-  fn len(&self) -> i32 {
+  fn len(self: Ref<Self>) -> i32 {
     return self.n
   }
 }

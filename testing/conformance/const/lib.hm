@@ -24,7 +24,7 @@ const PUB_ORIGIN: PubPoint = PubPoint { x: 5, y: 12 }
 struct Secret {
   inner: i32,
 
-  fn value(&self) -> i32 {
+  fn value(self: Ref<Self>) -> i32 {
     return self.inner
   }
 }

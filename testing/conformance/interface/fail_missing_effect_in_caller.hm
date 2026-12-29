@@ -9,7 +9,7 @@ effect Clock {
 }
 
 interface Source {
-  fn read(&self) uses Clock -> u64
+  fn read(self: Ref<Self>) uses Clock -> u64
 }
 
 fn bad<S: Free + Source>(s: S) -> u64 {

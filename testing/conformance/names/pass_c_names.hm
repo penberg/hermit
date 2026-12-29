@@ -16,7 +16,7 @@ effect Io {
 struct Handler {
   errno: i32,
 
-  fn switch(&self, register: i32) -> i32 {
+  fn switch(self: Ref<Self>, register: i32) -> i32 {
     return register + self.errno
   }
 }

@@ -20,7 +20,7 @@ struct FakeClock : Linear + Clock + Eq {
   t: u64,
   calls: u32,
 
-  fn now(&!self) -> u64 {
+  fn now(self: Mut<Self>) -> u64 {
     self.calls = self.calls + 1
     return self.t
   }
@@ -36,7 +36,7 @@ enum ClockMode : Clock {
   Zero,
   Fixed { t: u64 },
 
-  fn now(&self) -> u64 {
+  fn now(self: Ref<Self>) -> u64 {
     match self {
       Zero => { return 0 }
       Fixed { t } => { return t }
@@ -48,12 +48,12 @@ struct Host : Fs + Net {
   reads: u64,
   sent: u64,
 
-  fn read(&!self, block: u64) -> u64 {
+  fn read(self: Mut<Self>, block: u64) -> u64 {
     self.reads = self.reads + 1
     return block * 2
   }
 
-  fn send(&!self, value: u64) -> u64 {
+  fn send(self: Mut<Self>, value: u64) -> u64 {
     self.sent = self.sent + value
     return self.sent
   }
@@ -63,7 +63,7 @@ struct TaggedClock<T: Free> : Clock {
   tag: T,
   t: u64,
 
-  fn now(&self) -> u64 {
+  fn now(self: Ref<Self>) -> u64 {
     return self.t
   }
 }

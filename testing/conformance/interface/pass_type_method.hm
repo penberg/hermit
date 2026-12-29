@@ -21,7 +21,7 @@ struct Pair<A, B> {
 }
 
 struct Holder<T: Coded> {
-  fn get_code(&self) -> i32 {
+  fn get_code(self: Ref<Self>) -> i32 {
     return T.code()
   }
 }
@@ -29,7 +29,7 @@ struct Holder<T: Coded> {
 struct Shadow {
   v: i32,
 
-  fn code(&self) -> i32 {
+  fn code(self: Ref<Self>) -> i32 {
     return self.v
   }
 }

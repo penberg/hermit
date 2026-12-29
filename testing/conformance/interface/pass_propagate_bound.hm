@@ -2,13 +2,13 @@
 // CHECK: interface propagate bound pass
 
 interface Score {
-  fn score(&self) -> i32
+  fn score(self: Ref<Self>) -> i32
 }
 
 struct Entry {
   pts: i32,
 
-  fn score(&self) -> i32 {
+  fn score(self: Ref<Self>) -> i32 {
     return self.pts
   }
 }
@@ -16,7 +16,7 @@ struct Entry {
 struct Wrapper<T: Score> {
   item: T,
 
-  fn get(&self) -> i32 {
+  fn get(self: Ref<Self>) -> i32 {
     return self.item.score()
   }
 }

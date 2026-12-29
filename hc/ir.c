@@ -110,6 +110,11 @@ static void dump_expr(const struct expression *e, FILE *out)
 		fputs(",\"operand\":", out);
 		dump_expr(e->unary_expression.operand, out);
 		break;
+	case EXPR_BORROW:
+		fprintf(out, "\"kind\":\"borrow\",\"is_mut\":%s,\"operand\":",
+		        e->borrow_expression.is_mut ? "true" : "false");
+		dump_expr(e->borrow_expression.operand, out);
+		break;
 	case EXPR_CAST:
 		fputs("\"kind\":\"cast\",\"type\":", out);
 		json_string(out, ir_type_name(&e->cast_expression.type));

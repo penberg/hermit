@@ -30,29 +30,29 @@ struct ByteBuffer : Linear {
     }
   }
 
-  fn len(&self) -> n: usize
+  fn len(self: Ref<Self>) -> n: usize
     ensures n == self.bytes.len()
   {
     return self.bytes.len()
   }
 
-  fn is_empty(&self) -> e: bool
+  fn is_empty(self: Ref<Self>) -> e: bool
     ensures e == (self.bytes.len() == 0)
   {
     return self.bytes.is_empty()
   }
 
-  fn clear(&!self)
+  fn clear(self: Mut<Self>)
     ensures self.bytes.len() == 0
   {
     self.bytes.clear()
   }
 
-  fn push(&!self, byte: u8) -> bool {
+  fn push(self: Mut<Self>, byte: u8) -> bool {
     return self.bytes.push(byte)
   }
 
-  fn push_slice<R: Region>(&!self, s: Slice<u8, R>) -> bool
+  fn push_slice<R: Region>(self: Mut<Self>, s: Slice<u8, R>) -> bool
     ensures self.bytes.len() >= old(self.bytes.len())
   {
     let start_len = self.bytes.len()
@@ -76,7 +76,7 @@ struct ByteBuffer : Linear {
     return true
   }
 
-  fn push_u64(&!self, value: u64) -> bool {
+  fn push_u64(self: Mut<Self>, value: u64) -> bool {
     if value == 0 {
       return self.bytes.push('0')
     }
@@ -107,7 +107,7 @@ struct ByteBuffer : Linear {
     return ok
   }
 
-  fn push_i64(&!self, value: i64) -> bool {
+  fn push_i64(self: Mut<Self>, value: i64) -> bool {
     if value < 0 {
       if !self.bytes.push('-') {
         return false
@@ -119,7 +119,7 @@ struct ByteBuffer : Linear {
     return self.push_u64(value as u64)
   }
 
-  fn push_hex_u8(&!self, byte: u8) -> bool {
+  fn push_hex_u8(self: Mut<Self>, byte: u8) -> bool {
     let hi: u8 = (byte >> 4) & 15
     let lo: u8 = byte & 15
     let hi_ch: u8 = ByteBuffer.hex_digit(hi)
@@ -139,7 +139,7 @@ struct ByteBuffer : Linear {
     return 'A' + (nibble - 10)
   }
 
-  fn as_slice<R: Region>(&self in R) -> s: Slice<u8, R>
+  fn as_slice<R: Region>(self: Ref<Self, R>) -> s: Slice<u8, R>
     ensures s.len() == self.bytes.len()
   {
     return self.bytes.as_slice()

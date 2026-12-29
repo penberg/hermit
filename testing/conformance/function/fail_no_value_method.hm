@@ -5,7 +5,7 @@
 struct Counter {
   n: i32,
 
-  fn reset(&!self) {
+  fn reset(self: Mut<Self>) {
     self.n = 0
   }
 }

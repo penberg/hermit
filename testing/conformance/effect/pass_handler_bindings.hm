@@ -12,7 +12,7 @@ effect Clock {
 struct FixedClock {
   t: u64,
 
-  fn now(&self) -> u64 {
+  fn now(self: Ref<Self>) -> u64 {
     return self.t
   }
 }

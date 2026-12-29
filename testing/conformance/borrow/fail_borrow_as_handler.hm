@@ -9,12 +9,12 @@ effect Clock {
 struct FakeClock {
   t: u64,
 
-  fn now(&self) -> u64 {
+  fn now(self: Ref<Self>) -> u64 {
     return self.t
   }
 }
 
-fn run(c: &FakeClock) -> u64 {
+fn run(c: Ref<FakeClock>) -> u64 {
   with c: Clock {
     return Clock.now()
   }

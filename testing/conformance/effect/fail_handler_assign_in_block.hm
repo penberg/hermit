@@ -10,7 +10,7 @@ struct FakeClock {
   t: u64,
   calls: u32,
 
-  fn now(&!self) -> u64 {
+  fn now(self: Mut<Self>) -> u64 {
     self.calls = self.calls + 1
     return self.t
   }

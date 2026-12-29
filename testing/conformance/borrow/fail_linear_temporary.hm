@@ -10,10 +10,10 @@ fn make() -> Handle {
   return Handle { fd: 1 }
 }
 
-fn inspect(h: &Handle) -> i32 {
+fn inspect(h: Ref<Handle>) -> i32 {
   return h.fd
 }
 
 fn main() {
-  assert(inspect(make()) == 1)
+  assert(inspect(&make()) == 1)
 }

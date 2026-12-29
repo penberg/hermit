@@ -27,7 +27,7 @@ fn main() {
       Ok { file } => {
         var f = file
         with v = &raw {
-          assert(write_all(f, v.as_slice()))
+          assert(write_all(&!f, v.as_slice()))
         }
         assert(File.close(f))
       }
@@ -55,7 +55,7 @@ fn main() {
         assert(lump.resize(4, 0))
         with m = &!lump {
           var s = m.as_mut_slice()
-          match f.read(s) {
+          match f.read(&!s) {
             Ok { count } => { assert(count == 4) }
             Err { .. } => { assert(false) }
           }
@@ -74,7 +74,7 @@ fn main() {
         lump.truncate(2)
         with m = &!lump {
           var s = m.as_mut_slice()
-          match f.read(s) {
+          match f.read(&!s) {
             Ok { count } => { assert(count == 2) }
             Err { .. } => { assert(false) }
           }

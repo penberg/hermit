@@ -10,7 +10,7 @@ struct Wrong {
   sum: u64,
 
   // The operation takes a u64; this method takes an i32.
-  fn bump(&self, by: i32) -> u64 {
+  fn bump(self: Ref<Self>, by: i32) -> u64 {
     return self.sum
   }
 }
