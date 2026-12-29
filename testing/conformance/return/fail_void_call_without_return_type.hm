@@ -1,0 +1,18 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected '}' after 'return': a function without a return type returns no value
+// CHECK: exit=1
+
+fn g() {
+  print("called\n")
+}
+
+fn f() {
+  // ERROR: f has no return type, so 'return' cannot take an expression,
+  // even a call to another function without a return type.
+  return g()
+}
+
+fn main() {
+  f()
+  print("end\n")
+}

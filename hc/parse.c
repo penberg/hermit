@@ -1814,7 +1814,8 @@ static struct statement *parse_return_statement(struct parser *parser)
 		return stmt;
 	}
 
-	if (parser_peek(parser, &token) && token_is_op(&token, "}")) {
+	if (parser_peek(parser, &token) &&
+	    (token_is_op(&token, "}") || token_is_op(&token, ";"))) {
 		parse_error(parser, &token,
 		            "'return' needs a value: the function declares a return type");
 	}
