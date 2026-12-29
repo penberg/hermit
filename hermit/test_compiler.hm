@@ -62,17 +62,17 @@ fn test_lexer() {
   var diags = DiagBag.new()
   var lex = Lexer.new(src)
 
-  let t0 = lex.next(diags)
+  let t0 = lex.next(&!diags)
   assert(t0.kind == TokenKind.Kw { kw: Keyword.Fn })
-  let t1 = lex.next(diags)
+  let t1 = lex.next(&!diags)
   assert(t1.kind == TokenKind.Ident)
-  let t2 = lex.next(diags)
+  let t2 = lex.next(&!diags)
   assert(t2.kind == TokenKind.Punct { p: Punct.LParen })
 
   var seen_hex = false
   var seen_byte = false
   while true {
-    let tok = lex.next(diags)
+    let tok = lex.next(&!diags)
     if tok.kind == TokenKind.Eof {
       break
     }
@@ -96,10 +96,10 @@ fn test_parse_and_llvm() {
   var diags = DiagBag.new()
   var ir = ByteBuffer.new()
 
-  assert(parse_source(src, ast, it, diags))
+  assert(parse_source(src, &!ast, &!it, &!diags))
   assert(ast.decl_count() == 3)
   assert(ast.fn_count() == 2)
-  assert(emit_llvm_module(ast, it, diags, ir))
+  assert(emit_llvm_module(&ast, &!it, &!diags, &!ir))
   assert(!ir.is_empty())
   assert(!diags.has_errors())
 
@@ -113,7 +113,7 @@ fn check_parse_ok<R: Region>(src: Slice<u8, R>, expect_ok: bool) {
   var ast = Ast.new()
   var it = Interner.new()
   var diags = DiagBag.new()
-  let ok = parse_source(src, ast, it, diags)
+  let ok = parse_source(src, &!ast, &!it, &!diags)
   assert(ok == expect_ok)
   assert(diags.has_errors() == !expect_ok)
   DiagBag.free(diags)

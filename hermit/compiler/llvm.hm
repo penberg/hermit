@@ -2,7 +2,7 @@
 //!
 //! Emits LLVM 22 textual IR using opaque `ptr` pointers and entry-block
 //! `alloca` slots (promoted to SSA by LLVM's `mem2reg` pass). Supports
-//! primitives, structs, tag-only and payload enums, methods, `&T`/`&!T`
+//! primitives, structs, tag-only and payload enums, methods, `Ref<T>`/`Mut<T>`
 //! borrows, `with` effect handlers and regional borrows, demand-driven
 //! monomorphization with region erasure, `: Eq` synthesis, `match`,
 //! `import C` allocators, and prelude/host intrinsics.
@@ -250,7 +250,7 @@ fn fold_untyped_binary(op: BinaryOp, a: u64, b: u64) -> FoldResult {
   return FoldResult { ok: false, value: 0 }
 }
 
-fn sym_eq_str(interner: &Interner, sym: SymId, s: Slice<u8, Static>) -> bool {
+fn sym_eq_str(interner: Ref<Interner>, sym: SymId, s: Slice<u8, Static>) -> bool {
   if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
     return false
   }
@@ -261,7 +261,7 @@ fn sym_eq_str(interner: &Interner, sym: SymId, s: Slice<u8, Static>) -> bool {
   return eq
 }
 
-fn push_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
+fn push_sym(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
   if sym.is_valid() && (sym.index() as usize) < interner.len() {
     with it = &interner {
       out.push_slice(it.get(sym))
@@ -272,8 +272,8 @@ fn push_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
 // Report `<prefix>'<sym>'` as an error. The backend has no expression spans,
 // so the message names the declaration it is about.
 fn error_named(
-  diags: &!DiagBag,
-  interner: &Interner,
+  diags: Mut<DiagBag>,
+  interner: Ref<Interner>,
   span: Span,
   prefix: Slice<u8, Static>,
   sym: SymId
@@ -281,7 +281,7 @@ fn error_named(
   var msg = ByteBuffer.new()
   msg.push_slice(prefix)
   msg.push('\'')
-  push_sym(msg, interner, sym)
+  push_sym(&!msg, interner, sym)
   msg.push('\'')
   with m = &msg {
     diags.error(span, m.as_slice())
@@ -289,7 +289,7 @@ fn error_named(
   ByteBuffer.free(msg)
 }
 
-fn push_sanitized_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
+fn push_sanitized_sym(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
   if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
     out.push_slice("_anon")
     return
@@ -313,7 +313,7 @@ fn push_sanitized_sym(out: &!ByteBuffer, interner: &Interner, sym: SymId) {
   }
 }
 
-fn push_val_with_types(types: &Vec<TyInfo, SystemAllocator>, out: &!ByteBuffer, v: Val) {
+fn push_val_with_types(types: Ref<Vec<TyInfo, SystemAllocator>>, out: Mut<ByteBuffer>, v: Val) {
   if v.is_undef {
     out.push_slice("zeroinitializer")
   } else if v.is_const {
@@ -401,25 +401,25 @@ struct Emitter : Linear {
     }
   }
 
-  fn fresh_reg(&!self) -> u32 {
+  fn fresh_reg(self: Mut<Self>) -> u32 {
     let r = self.next_reg
     self.next_reg = self.next_reg + 1
     return r
   }
 
-  fn fresh_bb(&!self) -> u32 {
+  fn fresh_bb(self: Mut<Self>) -> u32 {
     let b = self.next_bb
     self.next_bb = self.next_bb + 1
     return b
   }
 
-  fn fresh_slot(&!self) -> u32 {
+  fn fresh_slot(self: Mut<Self>) -> u32 {
     let s = self.next_slot
     self.next_slot = self.next_slot + 1
     return s
   }
 
-  fn ty_info(&self, ty: u32) -> TyInfo {
+  fn ty_info(self: Ref<Self>, ty: u32) -> TyInfo {
     if (ty as usize) < self.types.len() {
       return self.types.get(ty as usize)
     }
@@ -444,7 +444,7 @@ struct Emitter : Linear {
     }
   }
 
-  fn add_string_global<R: Region>(&!self, bytes: Slice<u8, R>) -> u32 {
+  fn add_string_global<R: Region>(self: Mut<Self>, bytes: Slice<u8, R>) -> u32 {
     let id = self.next_str
     self.next_str = self.next_str + 1
     self.globals.push_slice("@.str.")
@@ -533,7 +533,7 @@ fn make_prim_ty(kind: TyKind, name: SymId, bits: u32, is_unsigned: bool, is_cons
   }
 }
 
-fn init_builtin_types(e: &!Emitter, interner: &!Interner) {
+fn init_builtin_types(e: Mut<Emitter>, interner: Mut<Interner>) {
   e.types.push(make_prim_ty(TyKind.Void, interner.intern("void"), 0, false, false, 0, 1))
   e.types.push(make_prim_ty(TyKind.Bool, interner.intern("bool"), 1, true, false, 1, 1))
   e.types.push(make_prim_ty(TyKind.Int, interner.intern("i8"), 8, false, false, 1, 1))
@@ -550,7 +550,7 @@ fn init_builtin_types(e: &!Emitter, interner: &!Interner) {
   e.types.push(make_prim_ty(TyKind.RawPtr, interner.intern("ConstRawPtr"), 64, true, true, 8, 8))
 }
 
-fn push_llvm_ty(types: &Vec<TyInfo, SystemAllocator>, out: &!ByteBuffer, ty: u32) {
+fn push_llvm_ty(types: Ref<Vec<TyInfo, SystemAllocator>>, out: Mut<ByteBuffer>, ty: u32) {
   if (ty as usize) >= types.len() {
     out.push_slice("void")
     return
@@ -579,19 +579,19 @@ fn push_llvm_ty(types: &Vec<TyInfo, SystemAllocator>, out: &!ByteBuffer, ty: u32
   }
 }
 
-fn emit_ty_body(e: &!Emitter, ty: u32) {
-  push_llvm_ty(e.types, e.body, ty)
+fn emit_ty_body(e: Mut<Emitter>, ty: u32) {
+  push_llvm_ty(&e.types, &!e.body, ty)
 }
 
-fn emit_ty_alloca(e: &!Emitter, ty: u32) {
-  push_llvm_ty(e.types, e.allocas, ty)
+fn emit_ty_alloca(e: Mut<Emitter>, ty: u32) {
+  push_llvm_ty(&e.types, &!e.allocas, ty)
 }
 
-fn emit_val_body(e: &!Emitter, v: Val) {
-  push_val_with_types(e.types, e.body, v)
+fn emit_val_body(e: Mut<Emitter>, v: Val) {
+  push_val_with_types(&e.types, &!e.body, v)
 }
 
-fn emit_alloca_slot(e: &!Emitter, ty: u32) -> u32 {
+fn emit_alloca_slot(e: Mut<Emitter>, ty: u32) -> u32 {
   let slot = e.fresh_slot()
   e.allocas.push_slice("  %slot.")
   e.allocas.push_u64(slot as u64)
@@ -601,7 +601,7 @@ fn emit_alloca_slot(e: &!Emitter, ty: u32) -> u32 {
   return slot
 }
 
-fn emit_ptr_alloca_slot(e: &!Emitter) -> u32 {
+fn emit_ptr_alloca_slot(e: Mut<Emitter>) -> u32 {
   let slot = e.fresh_slot()
   e.allocas.push_slice("  %slot.")
   e.allocas.push_u64(slot as u64)
@@ -609,7 +609,7 @@ fn emit_ptr_alloca_slot(e: &!Emitter) -> u32 {
   return slot
 }
 
-fn emit_store_slot(e: &!Emitter, slot: u32, v: Val) {
+fn emit_store_slot(e: Mut<Emitter>, slot: u32, v: Val) {
   let info = e.ty_info(v.ty)
   if info.kind == TyKind.Void {
     return
@@ -623,7 +623,7 @@ fn emit_store_slot(e: &!Emitter, slot: u32, v: Val) {
   e.body.push('\n')
 }
 
-fn emit_load_ptr(e: &!Emitter, ptr_reg: u32, ty: u32) -> Val {
+fn emit_load_ptr(e: Mut<Emitter>, ptr_reg: u32, ty: u32) -> Val {
   let info = e.ty_info(ty)
   if info.kind == TyKind.Void {
     return val_undef(TY_VOID)
@@ -639,7 +639,7 @@ fn emit_load_ptr(e: &!Emitter, ptr_reg: u32, ty: u32) -> Val {
   return val_reg(ty, r)
 }
 
-fn emit_store_ptr(e: &!Emitter, ptr_reg: u32, v: Val) {
+fn emit_store_ptr(e: Mut<Emitter>, ptr_reg: u32, v: Val) {
   let info = e.ty_info(v.ty)
   if info.kind == TyKind.Void {
     return
@@ -653,7 +653,7 @@ fn emit_store_ptr(e: &!Emitter, ptr_reg: u32, v: Val) {
   e.body.push('\n')
 }
 
-fn emit_spill_to_ptr(e: &!Emitter, v: Val) -> u32 {
+fn emit_spill_to_ptr(e: Mut<Emitter>, v: Val) -> u32 {
   let slot = emit_alloca_slot(e, v.ty)
   emit_store_slot(e, slot, v)
   let r = e.fresh_reg()
@@ -665,14 +665,14 @@ fn emit_spill_to_ptr(e: &!Emitter, v: Val) -> u32 {
   return r
 }
 
-fn emit_label(e: &!Emitter, bb: u32) {
+fn emit_label(e: Mut<Emitter>, bb: u32) {
   e.body.push_slice("bb")
   e.body.push_u64(bb as u64)
   e.body.push_slice(":\n")
   e.terminated = false
 }
 
-fn emit_br(e: &!Emitter, bb: u32) {
+fn emit_br(e: Mut<Emitter>, bb: u32) {
   if e.terminated {
     return
   }
@@ -682,7 +682,7 @@ fn emit_br(e: &!Emitter, bb: u32) {
   e.terminated = true
 }
 
-fn emit_cond_br(e: &!Emitter, cond: Val, t_bb: u32, f_bb: u32) {
+fn emit_cond_br(e: Mut<Emitter>, cond: Val, t_bb: u32, f_bb: u32) {
   if e.terminated {
     return
   }
@@ -698,7 +698,7 @@ fn emit_cond_br(e: &!Emitter, cond: Val, t_bb: u32, f_bb: u32) {
 
 // ---- Lookups ----
 
-fn lookup_local(e: &Emitter, name: SymId) -> idx: i32
+fn lookup_local(e: Ref<Emitter>, name: SymId) -> idx: i32
   ensures idx < 0 || (idx as usize) < e.locals.len()
 {
   var i = e.locals.len()
@@ -716,7 +716,7 @@ fn lookup_local(e: &Emitter, name: SymId) -> idx: i32
   return -1
 }
 
-fn lookup_const(e: &Emitter, name: SymId) -> idx: i32
+fn lookup_const(e: Ref<Emitter>, name: SymId) -> idx: i32
   ensures idx < 0 || (idx as usize) < e.consts.len()
 {
   var i: usize = 0
@@ -734,7 +734,7 @@ fn lookup_const(e: &Emitter, name: SymId) -> idx: i32
   return -1
 }
 
-fn lookup_type_decl(e: &Emitter, name: SymId) -> idx: i32
+fn lookup_type_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
   ensures idx < 0 || (idx as usize) < e.type_decls.len()
 {
   var i: usize = 0
@@ -752,7 +752,7 @@ fn lookup_type_decl(e: &Emitter, name: SymId) -> idx: i32
   return -1
 }
 
-fn lookup_effect_decl(e: &Emitter, name: SymId) -> idx: i32
+fn lookup_effect_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
   ensures idx < 0 || (idx as usize) < e.effect_decls.len()
 {
   var i: usize = 0
@@ -770,7 +770,7 @@ fn lookup_effect_decl(e: &Emitter, name: SymId) -> idx: i32
   return -1
 }
 
-fn lookup_fn_decl(e: &Emitter, name: SymId) -> idx: i32
+fn lookup_fn_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
   ensures idx < 0 || (idx as usize) < e.fn_decls.len()
 {
   var i: usize = 0
@@ -788,7 +788,7 @@ fn lookup_fn_decl(e: &Emitter, name: SymId) -> idx: i32
   return -1
 }
 
-fn lookup_ty_by_name(e: &Emitter, name: SymId) -> u32 {
+fn lookup_ty_by_name(e: Ref<Emitter>, name: SymId) -> u32 {
   var i: usize = 0
   while i < e.types.len()
     invariant i <= e.types.len()
@@ -801,7 +801,7 @@ fn lookup_ty_by_name(e: &Emitter, name: SymId) -> u32 {
   return TY_INVALID
 }
 
-fn lookup_subst(e: &Emitter, start: u32, len: u32, name: SymId) -> u32 {
+fn lookup_subst(e: Ref<Emitter>, start: u32, len: u32, name: SymId) -> u32 {
   var i: u32 = 0
   while i < len
     invariant i <= len
@@ -818,7 +818,7 @@ fn lookup_subst(e: &Emitter, start: u32, len: u32, name: SymId) -> u32 {
   return TY_INVALID
 }
 
-fn lookup_struct_field(e: &Emitter, ty: u32, field_name: SymId) -> i32 {
+fn lookup_struct_field(e: Ref<Emitter>, ty: u32, field_name: SymId) -> i32 {
   let info = e.ty_info(ty)
   if info.kind != TyKind.Struct {
     return -1
@@ -836,7 +836,7 @@ fn lookup_struct_field(e: &Emitter, ty: u32, field_name: SymId) -> i32 {
   return -1
 }
 
-fn lookup_enum_variant(e: &Emitter, ty: u32, vname: SymId) -> i32 {
+fn lookup_enum_variant(e: Ref<Emitter>, ty: u32, vname: SymId) -> i32 {
   let info = e.ty_info(ty)
   if info.kind != TyKind.EnumTag && info.kind != TyKind.EnumUnion {
     return -1
@@ -854,7 +854,7 @@ fn lookup_enum_variant(e: &Emitter, ty: u32, vname: SymId) -> i32 {
   return -1
 }
 
-fn lookup_active_effect(e: &Emitter, eff_name: SymId) -> idx: i32
+fn lookup_active_effect(e: Ref<Emitter>, eff_name: SymId) -> idx: i32
   ensures idx < 0 || (idx as usize) < e.active_effects.len()
 {
   var i = e.active_effects.len()
@@ -872,7 +872,7 @@ fn lookup_active_effect(e: &Emitter, eff_name: SymId) -> idx: i32
   return -1
 }
 
-fn tp_is_region(ast: &Ast, interner: &Interner, tp: TypeParam) -> bool {
+fn tp_is_region(ast: Ref<Ast>, interner: Ref<Interner>, tp: TypeParam) -> bool {
   var i: u32 = 0
   while i < tp.bounds.len()
     invariant i <= tp.bounds.len()
@@ -888,7 +888,7 @@ fn tp_is_region(ast: &Ast, interner: &Interner, tp: TypeParam) -> bool {
   return false
 }
 
-fn decl_has_eq_conformance(ast: &Ast, interner: &Interner, conformances: Range) -> bool {
+fn decl_has_eq_conformance(ast: Ref<Ast>, interner: Ref<Interner>, conformances: Range) -> bool {
   var i: u32 = 0
   while i < conformances.len()
     invariant i <= conformances.len()
@@ -903,7 +903,7 @@ fn decl_has_eq_conformance(ast: &Ast, interner: &Interner, conformances: Range) 
   return false
 }
 
-fn find_method_on_decl(ast: &Ast, decl_idx: u32, method_name: SymId) -> u32 {
+fn find_method_on_decl(ast: Ref<Ast>, decl_idx: u32, method_name: SymId) -> u32 {
   if (decl_idx as usize) >= ast.decl_count() {
     return TY_INVALID
   }
@@ -931,16 +931,16 @@ fn find_method_on_decl(ast: &Ast, decl_idx: u32, method_name: SymId) -> u32 {
 // ---- Concrete Type Instantiation ----
 
 fn mangle_type_name(
-  e: &Emitter,
-  interner: &!Interner,
+  e: Ref<Emitter>,
+  interner: Mut<Interner>,
   base: SymId,
-  args: &Vec<u32, SystemAllocator>
+  args: Ref<Vec<u32, SystemAllocator>>
 ) -> SymId {
   if args.is_empty() {
     return base
   }
   var buf = ByteBuffer.new()
-  push_sym(buf, interner, base)
+  push_sym(&!buf, &interner, base)
   buf.push('<')
   var i: usize = 0
   while i < args.len()
@@ -950,7 +950,7 @@ fn mangle_type_name(
       buf.push(',')
     }
     let aty = args.get(i)
-    push_sym(buf, interner, e.ty_info(aty).name)
+    push_sym(&!buf, &interner, e.ty_info(aty).name)
     i = i + 1
   }
   buf.push('>')
@@ -963,8 +963,8 @@ fn mangle_type_name(
 }
 
 fn instantiate_ptr_type(
-  e: &!Emitter,
-  interner: &!Interner,
+  e: Mut<Emitter>,
+  interner: Mut<Interner>,
   base_name: SymId,
   decl_idx: u32,
   elem_ty: u32,
@@ -972,9 +972,9 @@ fn instantiate_ptr_type(
 ) -> u32 {
   var args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
   args.push(elem_ty)
-  let mangled = mangle_type_name(e, interner, base_name, args)
+  let mangled = mangle_type_name(&e, interner, base_name, &args)
   Vec.free(args)
-  let existing = lookup_ty_by_name(e, mangled)
+  let existing = lookup_ty_by_name(&e, mangled)
   if existing != TY_INVALID {
     return existing
   }
@@ -1005,31 +1005,31 @@ fn instantiate_ptr_type(
 }
 
 fn instantiate_named_type(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
   base_name: SymId,
-  concrete_args: &Vec<u32, SystemAllocator>,
+  concrete_args: Ref<Vec<u32, SystemAllocator>>,
   depth: u32
 ) -> u32 {
   if depth > 32 {
     return TY_I32
   }
-  if sym_eq_str(interner, base_name, "bool") { return TY_BOOL }
-  if sym_eq_str(interner, base_name, "i8") { return TY_I8 }
-  if sym_eq_str(interner, base_name, "i16") { return TY_I16 }
-  if sym_eq_str(interner, base_name, "i32") { return TY_I32 }
-  if sym_eq_str(interner, base_name, "i64") { return TY_I64 }
-  if sym_eq_str(interner, base_name, "isize") { return TY_ISIZE }
-  if sym_eq_str(interner, base_name, "u8") { return TY_U8 }
-  if sym_eq_str(interner, base_name, "u16") { return TY_U16 }
-  if sym_eq_str(interner, base_name, "u32") { return TY_U32 }
-  if sym_eq_str(interner, base_name, "u64") { return TY_U64 }
-  if sym_eq_str(interner, base_name, "usize") { return TY_USIZE }
-  if sym_eq_str(interner, base_name, "RawPtr") { return TY_RAWPTR }
-  if sym_eq_str(interner, base_name, "ConstRawPtr") { return TY_CONSTRAWPTR }
+  if sym_eq_str(&interner, base_name, "bool") { return TY_BOOL }
+  if sym_eq_str(&interner, base_name, "i8") { return TY_I8 }
+  if sym_eq_str(&interner, base_name, "i16") { return TY_I16 }
+  if sym_eq_str(&interner, base_name, "i32") { return TY_I32 }
+  if sym_eq_str(&interner, base_name, "i64") { return TY_I64 }
+  if sym_eq_str(&interner, base_name, "isize") { return TY_ISIZE }
+  if sym_eq_str(&interner, base_name, "u8") { return TY_U8 }
+  if sym_eq_str(&interner, base_name, "u16") { return TY_U16 }
+  if sym_eq_str(&interner, base_name, "u32") { return TY_U32 }
+  if sym_eq_str(&interner, base_name, "u64") { return TY_U64 }
+  if sym_eq_str(&interner, base_name, "usize") { return TY_USIZE }
+  if sym_eq_str(&interner, base_name, "RawPtr") { return TY_RAWPTR }
+  if sym_eq_str(&interner, base_name, "ConstRawPtr") { return TY_CONSTRAWPTR }
 
-  let td_idx = lookup_type_decl(e, base_name)
+  let td_idx = lookup_type_decl(&e, base_name)
   if td_idx < 0 {
     return TY_I32
   }
@@ -1039,14 +1039,14 @@ fn instantiate_named_type(
   }
   let decl = ast.decl_at(tde.decl_idx as usize)
 
-  if sym_eq_str(interner, base_name, "Ptr") {
+  if sym_eq_str(&interner, base_name, "Ptr") {
     var elem = TY_U8
     if concrete_args.len() > 0 {
       elem = concrete_args.get(0)
     }
     return instantiate_ptr_type(e, interner, base_name, tde.decl_idx, elem, false)
   }
-  if sym_eq_str(interner, base_name, "ConstPtr") {
+  if sym_eq_str(&interner, base_name, "ConstPtr") {
     var elem = TY_U8
     if concrete_args.len() > 0 {
       elem = concrete_args.get(0)
@@ -1054,8 +1054,8 @@ fn instantiate_named_type(
     return instantiate_ptr_type(e, interner, base_name, tde.decl_idx, elem, true)
   }
 
-  let mangled = mangle_type_name(e, interner, base_name, concrete_args)
-  let existing = lookup_ty_by_name(e, mangled)
+  let mangled = mangle_type_name(&e, interner, base_name, concrete_args)
+  let existing = lookup_ty_by_name(&e, mangled)
   if existing != TY_INVALID {
     return existing
   }
@@ -1088,7 +1088,7 @@ fn instantiate_named_type(
   {
     if (tparams.start() as usize) + (tp_i as usize) < ast_type_param_count(ast) {
       let tp = ast_type_param(ast, tparams, tp_i)
-      if !tp_is_region(ast, interner, tp) {
+      if !tp_is_region(ast, &interner, tp) {
         if arg_pos < concrete_args.len() {
           e.substs.push(SubstPair { param: tp.name, ty: concrete_args.get(arg_pos) })
           targs_len = targs_len + 1
@@ -1099,7 +1099,7 @@ fn instantiate_named_type(
     tp_i = tp_i + 1
   }
 
-  let derives_eq = decl_has_eq_conformance(ast, interner, conf_list)
+  let derives_eq = decl_has_eq_conformance(ast, &interner, conf_list)
   let ty_id = e.types.len() as u32
   var initial_kind = TyKind.Struct
   if is_enum {
@@ -1256,9 +1256,9 @@ fn instantiate_named_type(
 }
 
 fn resolve_type_ref_with(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
   id: TypeRefId,
   self_ty: u32,
   subst_start: u32,
@@ -1278,20 +1278,20 @@ fn resolve_type_ref_with(
       return TY_I32
     }
     CAbi { name } => {
-      if sym_eq_str(interner, name, "Char") || sym_eq_str(interner, name, "SChar") { return TY_I8 }
-      if sym_eq_str(interner, name, "UChar") { return TY_U8 }
-      if sym_eq_str(interner, name, "Short") { return TY_I16 }
-      if sym_eq_str(interner, name, "UShort") { return TY_U16 }
-      if sym_eq_str(interner, name, "Int") { return TY_I32 }
-      if sym_eq_str(interner, name, "UInt") { return TY_U32 }
-      if sym_eq_str(interner, name, "SizeT") || sym_eq_str(interner, name, "ULong") || sym_eq_str(interner, name, "ULongLong") {
+      if sym_eq_str(&interner, name, "Char") || sym_eq_str(&interner, name, "SChar") { return TY_I8 }
+      if sym_eq_str(&interner, name, "UChar") { return TY_U8 }
+      if sym_eq_str(&interner, name, "Short") { return TY_I16 }
+      if sym_eq_str(&interner, name, "UShort") { return TY_U16 }
+      if sym_eq_str(&interner, name, "Int") { return TY_I32 }
+      if sym_eq_str(&interner, name, "UInt") { return TY_U32 }
+      if sym_eq_str(&interner, name, "SizeT") || sym_eq_str(&interner, name, "ULong") || sym_eq_str(&interner, name, "ULongLong") {
         return TY_USIZE
       }
-      if sym_eq_str(interner, name, "Long") || sym_eq_str(interner, name, "LongLong") || sym_eq_str(interner, name, "PtrDiffT") {
+      if sym_eq_str(&interner, name, "Long") || sym_eq_str(&interner, name, "LongLong") || sym_eq_str(&interner, name, "PtrDiffT") {
         return TY_I64
       }
       // `C.Float` and `C.Double` are approximated by an integer for now.
-      if sym_eq_str(interner, name, "Float") || sym_eq_str(interner, name, "Double") {
+      if sym_eq_str(&interner, name, "Float") || sym_eq_str(&interner, name, "Double") {
         return TY_I64
       }
       // `C.Bool`, `C.Str`, and types from C headers have no lowering yet.
@@ -1302,13 +1302,13 @@ fn resolve_type_ref_with(
       return TY_I64
     }
     Named { name, args } => {
-      let sub = lookup_subst(e, subst_start, subst_len, name)
+      let sub = lookup_subst(&e, subst_start, subst_len, name)
       if sub != TY_INVALID {
         return sub
       }
       // Look up template to skip region arguments.
       var tparams = Range.empty()
-      let td_idx = lookup_type_decl(e, name)
+      let td_idx = lookup_type_decl(&e, name)
       if td_idx >= 0 {
         let didx = e.type_decls.get(td_idx as usize).decl_idx
         if (didx as usize) < ast.decl_count() {
@@ -1326,7 +1326,7 @@ fn resolve_type_ref_with(
       {
         var skip = false
         if ai < tparams.len() && (tparams.start() as usize) + (ai as usize) < ast_type_param_count(ast) {
-          skip = tp_is_region(ast, interner, ast_type_param(ast, tparams, ai))
+          skip = tp_is_region(ast, &interner, ast_type_param(ast, tparams, ai))
         }
         if !skip && (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
           let arg_tid = ast_type_id(ast, args, ai)
@@ -1335,7 +1335,7 @@ fn resolve_type_ref_with(
         }
         ai = ai + 1
       }
-      let res = instantiate_named_type(e, ast, interner, name, concrete, depth + 1)
+      let res = instantiate_named_type(e, ast, interner, name, &concrete, depth + 1)
       Vec.free(concrete)
       return res
     }
@@ -1343,20 +1343,20 @@ fn resolve_type_ref_with(
   return TY_VOID
 }
 
-fn resolve_type_ref(e: &!Emitter, ast: &Ast, interner: &!Interner, id: TypeRefId) -> u32 {
+fn resolve_type_ref(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>, id: TypeRefId) -> u32 {
   return resolve_type_ref_with(e, ast, interner, id, e.cur_owner_ty, e.cur_subst_start, e.cur_subst_len, 0)
 }
 
 // ---- Generic Inference & Worklist ----
 
 fn unify_type_ref(
-  e: &Emitter,
-  ast: &Ast,
-  interner: &Interner,
+  e: Ref<Emitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
   pat_id: TypeRefId,
   actual_ty: u32,
-  param_names: &Vec<SymId, SystemAllocator>,
-  param_tys: &!Vec<u32, SystemAllocator>,
+  param_names: Ref<Vec<SymId, SystemAllocator>>,
+  param_tys: Mut<Vec<u32, SystemAllocator>>,
   depth: u32
 ) {
   if depth > 16 || actual_ty == TY_INVALID || !pat_id.is_valid() || (pat_id.index() as usize) >= ast.type_ref_count() {
@@ -1414,7 +1414,7 @@ fn unify_type_ref(
   }
 }
 
-fn lookup_inst_fn(e: &Emitter, llvm_name: SymId) -> i32 {
+fn lookup_inst_fn(e: Ref<Emitter>, llvm_name: SymId) -> i32 {
   var i: usize = 0
   while i < e.inst_fns.len()
     invariant i <= e.inst_fns.len()
@@ -1428,23 +1428,23 @@ fn lookup_inst_fn(e: &Emitter, llvm_name: SymId) -> i32 {
 }
 
 fn mangle_fn_name(
-  e: &Emitter,
-  interner: &!Interner,
+  e: Ref<Emitter>,
+  interner: Mut<Interner>,
   owner_ty: u32,
   fn_name: SymId,
   subst_start: u32,
   subst_len: u32
 ) -> SymId {
-  if owner_ty == TY_INVALID && subst_len == 0 && sym_eq_str(interner, fn_name, "main") {
+  if owner_ty == TY_INVALID && subst_len == 0 && sym_eq_str(&interner, fn_name, "main") {
     return interner.intern("hm_main")
   }
   var buf = ByteBuffer.new()
   buf.push_slice("hm_")
   if owner_ty != TY_INVALID {
-    push_sanitized_sym(buf, interner, e.ty_info(owner_ty).name)
+    push_sanitized_sym(&!buf, &interner, e.ty_info(owner_ty).name)
     buf.push_slice("__")
   }
-  push_sanitized_sym(buf, interner, fn_name)
+  push_sanitized_sym(&!buf, &interner, fn_name)
   if owner_ty == TY_INVALID && subst_len > 0 {
     var i: u32 = 0
     while i < subst_len
@@ -1453,7 +1453,7 @@ fn mangle_fn_name(
       let idx = (subst_start as usize) + (i as usize)
       if idx < e.substs.len() {
         buf.push_slice("__")
-        push_sanitized_sym(buf, interner, e.ty_info(e.substs.get(idx).ty).name)
+        push_sanitized_sym(&!buf, &interner, e.ty_info(e.substs.get(idx).ty).name)
       }
       i = i + 1
     }
@@ -1467,9 +1467,9 @@ fn mangle_fn_name(
 }
 
 fn enqueue_inst_fn(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
   fn_idx: u32,
   owner_ty: u32,
   subst_start: u32,
@@ -1479,8 +1479,8 @@ fn enqueue_inst_fn(
     return TY_INVALID
   }
   let f = ast.fn_decl(fn_idx)
-  let llvm_name = mangle_fn_name(e, interner, owner_ty, f.name, subst_start, subst_len)
-  let existing = lookup_inst_fn(e, llvm_name)
+  let llvm_name = mangle_fn_name(&e, interner, owner_ty, f.name, subst_start, subst_len)
+  let existing = lookup_inst_fn(&e, llvm_name)
   if existing >= 0 {
     return existing as u32
   }
@@ -1498,10 +1498,10 @@ fn enqueue_inst_fn(
   return id
 }
 
-fn enqueue_synth_eq(e: &!Emitter, interner: &!Interner, owner_ty: u32) -> u32 {
+fn enqueue_synth_eq(e: Mut<Emitter>, interner: Mut<Interner>, owner_ty: u32) -> u32 {
   let eq_sym = interner.intern("eq")
-  let llvm_name = mangle_fn_name(e, interner, owner_ty, eq_sym, 0, 0)
-  let existing = lookup_inst_fn(e, llvm_name)
+  let llvm_name = mangle_fn_name(&e, interner, owner_ty, eq_sym, 0, 0)
+  let existing = lookup_inst_fn(&e, llvm_name)
   if existing >= 0 {
     return existing as u32
   }
@@ -1522,7 +1522,7 @@ fn enqueue_synth_eq(e: &!Emitter, interner: &!Interner, owner_ty: u32) -> u32 {
 
 // Wrap a constant to the width of `ty`: the value modulo 2^N, sign-extended
 // to 64 bits when `ty` is signed.
-fn norm_const(e: &Emitter, ty: u32, c: u64) -> u64 {
+fn norm_const(e: Ref<Emitter>, ty: u32, c: u64) -> u64 {
   let info = e.ty_info(ty)
   if info.kind == TyKind.Bool {
     return c & 1
@@ -1551,7 +1551,7 @@ fn norm_const(e: &Emitter, ty: u32, c: u64) -> u64 {
   return low
 }
 
-fn emit_coerce(e: &!Emitter, v: Val, target_ty: u32) -> Val {
+fn emit_coerce(e: Mut<Emitter>, v: Val, target_ty: u32) -> Val {
   if target_ty == TY_INVALID || v.is_undef {
     return v
   }
@@ -1559,7 +1559,7 @@ fn emit_coerce(e: &!Emitter, v: Val, target_ty: u32) -> Val {
   let dst_info = e.ty_info(target_ty)
   if v.is_const && src_info.kind == TyKind.Int && dst_info.kind == TyKind.Int {
     // A constant takes the target type here, wrapped to its width.
-    return val_const(target_ty, norm_const(e, target_ty, v.const_val))
+    return val_const(target_ty, norm_const(&e, target_ty, v.const_val))
   }
   if v.ty == target_ty {
     return v
@@ -1594,10 +1594,10 @@ fn emit_coerce(e: &!Emitter, v: Val, target_ty: u32) -> Val {
 }
 
 fn emit_lvalue_ptr(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   id: ExprId
 ) -> AddrResult {
   if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
@@ -1605,8 +1605,11 @@ fn emit_lvalue_ptr(
   }
   let expr = ast.expr(id)
   match expr.kind {
+    Borrow { operand, .. } => {
+      return emit_lvalue_ptr(e, ast, interner, diags, operand)
+    }
     Ident { name } => {
-      let lidx = lookup_local(e, name)
+      let lidx = lookup_local(&e, name)
       if lidx < 0 {
         return AddrResult { ok: false, reg: 0, ty: TY_VOID }
       }
@@ -1637,7 +1640,7 @@ fn emit_lvalue_ptr(
         let sp = emit_spill_to_ptr(e, ov)
         obj_addr = AddrResult { ok: true, reg: sp, ty: ov.ty }
       }
-      let fidx = lookup_struct_field(e, obj_addr.ty, field)
+      let fidx = lookup_struct_field(&e, obj_addr.ty, field)
       if fidx < 0 {
         return AddrResult { ok: false, reg: 0, ty: TY_VOID }
       }
@@ -1667,10 +1670,10 @@ fn emit_lvalue_ptr(
 }
 
 fn emit_addr_of_expr(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   id: ExprId,
   expected_ty: u32
 ) -> AddrResult {
@@ -1689,9 +1692,9 @@ fn emit_addr_of_expr(
 // ---- Structural Equality ----
 
 fn emit_eq_values(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
   a: Val,
   b: Val,
   negate: bool
@@ -1737,7 +1740,7 @@ fn emit_eq_values(
   e.body.push_slice("  %v")
   e.body.push_u64(r as u64)
   e.body.push_slice(" = call i1 @")
-  push_sym(e.body, interner, inst.llvm_name)
+  push_sym(&!e.body, &interner, inst.llvm_name)
   e.body.push_slice("(ptr %v")
   e.body.push_u64(pa as u64)
   e.body.push_slice(", ptr %v")
@@ -1760,10 +1763,10 @@ fn emit_eq_values(
 // Evaluate `id` where a truth value is required. An integer operand is true
 // exactly when it is nonzero.
 fn emit_cond_expr(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   id: ExprId
 ) -> Val {
   let v = emit_expr(e, ast, interner, diags, id, TY_BOOL)
@@ -1786,10 +1789,10 @@ fn emit_cond_expr(
 }
 
 fn emit_short_circuit(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   is_and: bool,
   left: ExprId,
   right: ExprId
@@ -1818,7 +1821,7 @@ fn emit_short_circuit(
   return val_reg(TY_BOOL, r)
 }
 
-fn emit_shift(e: &!Emitter, op: BinaryOp, lv: Val, rv_in: Val) -> Val {
+fn emit_shift(e: Mut<Emitter>, op: BinaryOp, lv: Val, rv_in: Val) -> Val {
   let info = e.ty_info(lv.ty)
   let rv = emit_coerce(e, rv_in, lv.ty)
   let bits = info.bits as u64
@@ -1908,7 +1911,7 @@ fn emit_shift(e: &!Emitter, op: BinaryOp, lv: Val, rv_in: Val) -> Val {
 // for `MIN / -1`, so a divisor of -1 is replaced by 1 and the result is
 // selected instead: `x / -1` is `0 - x`, which wraps to `MIN` for `MIN`, and
 // `x % -1` is 0.
-fn emit_signed_div(e: &!Emitter, is_div: bool, lval: Val, rval: Val) -> Val {
+fn emit_signed_div(e: Mut<Emitter>, is_div: bool, lval: Val, rval: Val) -> Val {
   let ty = lval.ty
   let is_m1 = e.fresh_reg()
   e.body.push_slice("  %v")
@@ -1978,10 +1981,10 @@ fn emit_signed_div(e: &!Emitter, is_div: bool, lval: Val, rval: Val) -> Val {
 }
 
 fn emit_binary(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   op: BinaryOp,
   left: ExprId,
   right: ExprId,
@@ -2144,14 +2147,14 @@ fn emit_binary(
 }
 
 fn emit_c_call(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   member: SymId,
   args: Range
 ) -> Val {
-  if sym_eq_str(interner, member, "malloc") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+  if sym_eq_str(&interner, member, "malloc") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
     let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_USIZE)
     let c0 = emit_coerce(e, a0, TY_USIZE)
     let r = e.fresh_reg()
@@ -2162,7 +2165,7 @@ fn emit_c_call(
     e.body.push_slice(")\n")
     return val_reg(TY_RAWPTR, r)
   }
-  if sym_eq_str(interner, member, "aligned_alloc") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+  if sym_eq_str(&interner, member, "aligned_alloc") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
     let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_USIZE)
     let a1 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), TY_USIZE)
     let c0 = emit_coerce(e, a0, TY_USIZE)
@@ -2177,7 +2180,7 @@ fn emit_c_call(
     e.body.push_slice(")\n")
     return val_reg(TY_RAWPTR, r)
   }
-  if sym_eq_str(interner, member, "realloc") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+  if sym_eq_str(&interner, member, "realloc") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
     let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_RAWPTR)
     let a1 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), TY_USIZE)
     let c1 = emit_coerce(e, a1, TY_USIZE)
@@ -2191,7 +2194,7 @@ fn emit_c_call(
     e.body.push_slice(")\n")
     return val_reg(TY_RAWPTR, r)
   }
-  if sym_eq_str(interner, member, "free") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+  if sym_eq_str(&interner, member, "free") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
     let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_RAWPTR)
     e.body.push_slice("  call void @free(ptr ")
     emit_val_body(e, a0)
@@ -2200,12 +2203,12 @@ fn emit_c_call(
   }
   // Declarations from `import C "<header>"` are not read, so the signature
   // of any other C function is unknown.
-  error_named(diags, interner, Span.new(0, 0), "unsupported C function ", member)
+  error_named(diags, &interner, Span.new(0, 0), "unsupported C function ", member)
   return val_undef(TY_VOID)
 }
 
-fn emit_effect_arg_body(e: &!Emitter, eff_name: SymId) {
-  let idx = lookup_active_effect(e, eff_name)
+fn emit_effect_arg_body(e: Mut<Emitter>, eff_name: SymId) {
+  let idx = lookup_active_effect(&e, eff_name)
   if idx >= 0 {
     let ae = e.active_effects.get(idx as usize)
     if ae.is_param {
@@ -2221,10 +2224,10 @@ fn emit_effect_arg_body(e: &!Emitter, eff_name: SymId) {
 }
 
 fn emit_effect_call(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   eff_idx: usize,
   op_name: SymId,
   args: Range
@@ -2282,7 +2285,7 @@ fn emit_effect_call(
   }
 
   // Load handler self pointer and op function pointer from active effect vtable.
-  let vt_idx = lookup_active_effect(e, eff.name)
+  let vt_idx = lookup_active_effect(&e, eff.name)
   let self_ptr_reg = e.fresh_reg()
   let fn_ptr_reg = e.fresh_reg()
   let fn_gep_reg = e.fresh_reg()
@@ -2295,7 +2298,7 @@ fn emit_effect_call(
   e.body.push_slice("  %v")
   e.body.push_u64(fn_gep_reg as u64)
   e.body.push_slice(" = getelementptr %Eff.")
-  push_sanitized_sym(e.body, interner, eff.name)
+  push_sanitized_sym(&!e.body, &interner, eff.name)
   e.body.push_slice(", ")
   emit_effect_arg_body(e, eff.name)
   e.body.push_slice(", i32 0, i32 ")
@@ -2347,10 +2350,10 @@ fn emit_effect_call(
 }
 
 fn emit_direct_call(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   inst_id: u32,
   has_recv: bool,
   recv_ptr_reg: u32,
@@ -2401,7 +2404,7 @@ fn emit_direct_call(
     e.body.push_slice("  call void")
   }
   e.body.push_slice(" @")
-  push_sym(e.body, interner, inst.llvm_name)
+  push_sym(&!e.body, &interner, inst.llvm_name)
   e.body.push('(')
 
   var first = true
@@ -2445,11 +2448,11 @@ fn emit_direct_call(
 }
 
 fn type_ref_is_bound(
-  ast: &Ast,
-  interner: &Interner,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
   tid: TypeRefId,
-  pnames: &Vec<SymId, SystemAllocator>,
-  ptys: &Vec<u32, SystemAllocator>,
+  pnames: Ref<Vec<SymId, SystemAllocator>>,
+  ptys: Ref<Vec<u32, SystemAllocator>>,
   depth: u32
 ) -> bool {
   if depth > 16 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
@@ -2488,14 +2491,14 @@ fn type_ref_is_bound(
 }
 
 fn resolve_partial_param_ty(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
   tid: TypeRefId,
-  pnames: &Vec<SymId, SystemAllocator>,
-  ptys: &Vec<u32, SystemAllocator>
+  pnames: Ref<Vec<SymId, SystemAllocator>>,
+  ptys: Ref<Vec<u32, SystemAllocator>>
 ) -> u32 {
-  if !type_ref_is_bound(ast, interner, tid, pnames, ptys, 0) {
+  if !type_ref_is_bound(ast, &interner, tid, pnames, ptys, 0) {
     return TY_INVALID
   }
   let s_start = e.substs.len() as u32
@@ -2514,18 +2517,18 @@ fn resolve_partial_param_ty(
 }
 
 fn infer_and_call_type_method(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   base_name: SymId,
   member: SymId,
   args: Range,
   expected_ty: u32
 ) -> Val {
   // Resolve type param (e.g., `A.new()`) or `Self`.
-  var owner_ty = lookup_subst(e, e.cur_subst_start, e.cur_subst_len, base_name)
-  if owner_ty == TY_INVALID && sym_eq_str(interner, base_name, "Self") {
+  var owner_ty = lookup_subst(&e, e.cur_subst_start, e.cur_subst_len, base_name)
+  if owner_ty == TY_INVALID && sym_eq_str(&interner, base_name, "Self") {
     owner_ty = e.cur_owner_ty
   }
   if owner_ty != TY_INVALID {
@@ -2538,7 +2541,7 @@ fn infer_and_call_type_method(
     return val_undef(TY_VOID)
   }
 
-  let td_idx = lookup_type_decl(e, base_name)
+  let td_idx = lookup_type_decl(&e, base_name)
   if td_idx < 0 {
     return val_undef(TY_VOID)
   }
@@ -2563,7 +2566,7 @@ fn infer_and_call_type_method(
   {
     if (tparams.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
       let tp = ast_type_param(ast, tparams, ti)
-      if !tp_is_region(ast, interner, tp) {
+      if !tp_is_region(ast, &interner, tp) {
         pnames.push(tp.name)
         ptys.push(TY_INVALID)
       }
@@ -2573,7 +2576,7 @@ fn infer_and_call_type_method(
 
   if pnames.is_empty() {
     let concrete_empty: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
-    let oty = instantiate_named_type(e, ast, interner, base_name, concrete_empty, 0)
+    let oty = instantiate_named_type(e, ast, interner, base_name, &concrete_empty, 0)
     Vec.free(concrete_empty)
     Vec.free(pnames)
     Vec.free(ptys)
@@ -2583,7 +2586,7 @@ fn infer_and_call_type_method(
 
   let mfn = ast.fn_decl(mid)
   if expected_ty != TY_INVALID {
-    unify_type_ref(e, ast, interner, mfn.ret_type, expected_ty, pnames, ptys, 0)
+    unify_type_ref(&e, ast, &interner, mfn.ret_type, expected_ty, &pnames, &!ptys, 0)
   }
 
   // Evaluate arguments once to infer any remaining type params and pass them directly!
@@ -2597,16 +2600,16 @@ fn infer_and_call_type_method(
        (mfn.params.start() as usize) + (ai as usize) < ast.param_count() {
       let arg_eid = ast_expr_id(ast, args, ai)
       let p = ast_param(ast, mfn.params, ai)
-      let arg_exp = resolve_partial_param_ty(e, ast, interner, p.ty, pnames, ptys)
+      let arg_exp = resolve_partial_param_ty(e, ast, interner, p.ty, &pnames, &ptys)
       if p.is_borrow {
         let addr = emit_addr_of_expr(e, ast, interner, diags, arg_eid, arg_exp)
-        unify_type_ref(e, ast, interner, p.ty, addr.ty, pnames, ptys, 0)
+        unify_type_ref(&e, ast, &interner, p.ty, addr.ty, &pnames, &!ptys, 0)
         pre_vals.push(val_reg(TY_RAWPTR, addr.reg))
         pre_ptrs.push(true)
       } else {
         let av = emit_expr(e, ast, interner, diags, arg_eid, arg_exp)
         if !expr_is_untyped(ast, arg_eid, 0) {
-          unify_type_ref(e, ast, interner, p.ty, av.ty, pnames, ptys, 0)
+          unify_type_ref(&e, ast, &interner, p.ty, av.ty, &pnames, &!ptys, 0)
         }
         pre_vals.push(av)
         pre_ptrs.push(false)
@@ -2626,7 +2629,7 @@ fn infer_and_call_type_method(
     pi = pi + 1
   }
 
-  let oty = instantiate_named_type(e, ast, interner, base_name, ptys, 0)
+  let oty = instantiate_named_type(e, ast, interner, base_name, &ptys, 0)
   let oinfo = e.ty_info(oty)
   let iid = enqueue_inst_fn(e, ast, interner, mid, oty, oinfo.targs_start, oinfo.targs_len)
   Vec.free(pnames)
@@ -2663,7 +2666,7 @@ fn infer_and_call_type_method(
     e.body.push_slice("  call void")
   }
   e.body.push_slice(" @")
-  push_sym(e.body, interner, inst.llvm_name)
+  push_sym(&!e.body, &interner, inst.llvm_name)
   e.body.push('(')
   var first = true
   var ei: u32 = 0
@@ -2699,10 +2702,10 @@ fn infer_and_call_type_method(
 }
 
 fn emit_free_fn_call(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   fn_idx: u32,
   args: Range,
   expected_ty: u32
@@ -2720,7 +2723,7 @@ fn emit_free_fn_call(
   {
     if (f.type_params.start() as usize) + (ti as usize) < ast_type_param_count(ast) {
       let tp = ast_type_param(ast, f.type_params, ti)
-      if !tp_is_region(ast, interner, tp) {
+      if !tp_is_region(ast, &interner, tp) {
         pnames.push(tp.name)
         ptys.push(TY_INVALID)
       }
@@ -2736,7 +2739,7 @@ fn emit_free_fn_call(
   }
 
   if expected_ty != TY_INVALID {
-    unify_type_ref(e, ast, interner, f.ret_type, expected_ty, pnames, ptys, 0)
+    unify_type_ref(&e, ast, &interner, f.ret_type, expected_ty, &pnames, &!ptys, 0)
   }
 
   var pre_vals: Vec<Val, SystemAllocator> = Vec.new(SystemAllocator.new())
@@ -2749,16 +2752,16 @@ fn emit_free_fn_call(
        (f.params.start() as usize) + (ai as usize) < ast.param_count() {
       let arg_eid = ast_expr_id(ast, args, ai)
       let p = ast_param(ast, f.params, ai)
-      let arg_exp = resolve_partial_param_ty(e, ast, interner, p.ty, pnames, ptys)
+      let arg_exp = resolve_partial_param_ty(e, ast, interner, p.ty, &pnames, &ptys)
       if p.is_borrow {
         let addr = emit_addr_of_expr(e, ast, interner, diags, arg_eid, arg_exp)
-        unify_type_ref(e, ast, interner, p.ty, addr.ty, pnames, ptys, 0)
+        unify_type_ref(&e, ast, &interner, p.ty, addr.ty, &pnames, &!ptys, 0)
         pre_vals.push(val_reg(TY_RAWPTR, addr.reg))
         pre_ptrs.push(true)
       } else {
         let av = emit_expr(e, ast, interner, diags, arg_eid, arg_exp)
         if !expr_is_untyped(ast, arg_eid, 0) {
-          unify_type_ref(e, ast, interner, p.ty, av.ty, pnames, ptys, 0)
+          unify_type_ref(&e, ast, &interner, p.ty, av.ty, &pnames, &!ptys, 0)
         }
         pre_vals.push(av)
         pre_ptrs.push(false)
@@ -2812,7 +2815,7 @@ fn emit_free_fn_call(
     e.body.push_slice("  call void")
   }
   e.body.push_slice(" @")
-  push_sym(e.body, interner, inst.llvm_name)
+  push_sym(&!e.body, &interner, inst.llvm_name)
   e.body.push('(')
   var first = true
   var ei: u32 = 0
@@ -2848,10 +2851,10 @@ fn emit_free_fn_call(
 }
 
 fn emit_call(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   callee: ExprId,
   args: Range,
   expected_ty: u32
@@ -2862,7 +2865,7 @@ fn emit_call(
   let ce = ast.expr(callee)
   match ce.kind {
     Ident { name } => {
-      if sym_eq_str(interner, name, "print") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+      if sym_eq_str(&interner, name, "print") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
         let av = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), e.slice_u8_ty)
         let sp = emit_spill_to_ptr(e, av)
         let p_gep = e.fresh_reg()
@@ -2896,7 +2899,7 @@ fn emit_call(
         e.body.push_slice(")\n")
         return val_undef(TY_VOID)
       }
-      if sym_eq_str(interner, name, "assert") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+      if sym_eq_str(&interner, name, "assert") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
         let av = emit_cond_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0))
         let z = e.fresh_reg()
         e.body.push_slice("  %v")
@@ -2908,11 +2911,11 @@ fn emit_call(
         e.body.push_slice(")\n")
         return val_undef(TY_VOID)
       }
-      if sym_eq_str(interner, name, "forget") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+      if sym_eq_str(&interner, name, "forget") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
         emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_INVALID)
         return val_undef(TY_VOID)
       }
-      if sym_eq_str(interner, name, "bitcast") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+      if sym_eq_str(&interner, name, "bitcast") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
         let av = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_INVALID)
         let dst = expected_ty
         if dst == TY_INVALID || dst == av.ty {
@@ -2921,7 +2924,7 @@ fn emit_call(
         let sp = emit_spill_to_ptr(e, av)
         return emit_load_ptr(e, sp, dst)
       }
-      let fidx = lookup_fn_decl(e, name)
+      let fidx = lookup_fn_decl(&e, name)
       if fidx >= 0 {
         return emit_free_fn_call(e, ast, interner, diags, e.fn_decls.get(fidx as usize).fn_idx, args, expected_ty)
       }
@@ -2932,17 +2935,17 @@ fn emit_call(
         let oe = ast.expr(object)
         match oe.kind {
           Ident { name } => {
-            if lookup_local(e, name) < 0 {
-              if sym_eq_str(interner, name, "C") {
+            if lookup_local(&e, name) < 0 {
+              if sym_eq_str(&interner, name, "C") {
                 return emit_c_call(e, ast, interner, diags, field, args)
               }
-              let eff_idx = lookup_effect_decl(e, name)
+              let eff_idx = lookup_effect_decl(&e, name)
               if eff_idx >= 0 {
                 return emit_effect_call(e, ast, interner, diags, eff_idx as usize, field, args)
               }
-              if lookup_type_decl(e, name) >= 0 ||
-                 lookup_subst(e, e.cur_subst_start, e.cur_subst_len, name) != TY_INVALID ||
-                 sym_eq_str(interner, name, "Self") {
+              if lookup_type_decl(&e, name) >= 0 ||
+                 lookup_subst(&e, e.cur_subst_start, e.cur_subst_len, name) != TY_INVALID ||
+                 sym_eq_str(&interner, name, "Self") {
                 return infer_and_call_type_method(e, ast, interner, diags, name, field, args, expected_ty)
               }
             }
@@ -2956,7 +2959,7 @@ fn emit_call(
         return val_undef(TY_VOID)
       }
       let rinfo = e.ty_info(raddr.ty)
-      if sym_eq_str(interner, field, "eq") &&
+      if sym_eq_str(&interner, field, "eq") &&
          (rinfo.kind == TyKind.Bool || rinfo.kind == TyKind.Int || rinfo.kind == TyKind.EnumTag) &&
          args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
         let lv = emit_load_ptr(e, raddr.reg, raddr.ty)
@@ -2968,7 +2971,7 @@ fn emit_call(
         let iid = enqueue_inst_fn(e, ast, interner, mid, raddr.ty, rinfo.targs_start, rinfo.targs_len)
         return emit_direct_call(e, ast, interner, diags, iid, true, raddr.reg, args)
       }
-      if sym_eq_str(interner, field, "eq") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+      if sym_eq_str(&interner, field, "eq") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
         let lv = emit_load_ptr(e, raddr.reg, raddr.ty)
         let rv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), raddr.ty)
         return emit_eq_values(e, ast, interner, lv, rv, false)
@@ -2984,7 +2987,7 @@ fn emit_call(
 
 // True when `id` is built only from integer and byte literals and operators,
 // so it has no type of its own and takes its type from context.
-fn expr_is_untyped(ast: &Ast, id: ExprId, depth: u32) -> bool {
+fn expr_is_untyped(ast: Ref<Ast>, id: ExprId, depth: u32) -> bool {
   if depth > 64 || !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
     return false
   }
@@ -2996,6 +2999,9 @@ fn expr_is_untyped(ast: &Ast, id: ExprId, depth: u32) -> bool {
       if op == UnaryOp.Not {
         return false
       }
+      return expr_is_untyped(ast, operand, depth + 1)
+    }
+    Borrow { operand, .. } => {
       return expr_is_untyped(ast, operand, depth + 1)
     }
     Binary { op, left, right } => {
@@ -3019,11 +3025,11 @@ fn expr_is_untyped(ast: &Ast, id: ExprId, depth: u32) -> bool {
 
 // Collect the non-region type parameters of a struct or enum declaration.
 fn collect_type_params(
-  ast: &Ast,
-  interner: &Interner,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
   tparams: Range,
-  pnames: &!Vec<SymId, SystemAllocator>,
-  ptys: &!Vec<u32, SystemAllocator>
+  pnames: Mut<Vec<SymId, SystemAllocator>>,
+  ptys: Mut<Vec<u32, SystemAllocator>>
 ) {
   var ti: u32 = 0
   while ti < tparams.len()
@@ -3040,7 +3046,7 @@ fn collect_type_params(
   }
 }
 
-fn lookup_field_decl_ty(ast: &Ast, decl_fields: Range, name: SymId) -> TypeRefId {
+fn lookup_field_decl_ty(ast: Ref<Ast>, decl_fields: Range, name: SymId) -> TypeRefId {
   var i: u32 = 0
   while i < decl_fields.len()
     invariant i <= decl_fields.len()
@@ -3062,16 +3068,16 @@ fn lookup_field_decl_ty(ast: &Ast, decl_fields: Range, name: SymId) -> TypeRefId
 // initializer, in source order). A type parameter that nothing
 // determines is `i32`. Returns the instantiated type.
 fn infer_literal_type(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   base_name: SymId,
-  pnames: &Vec<SymId, SystemAllocator>,
-  ptys: &!Vec<u32, SystemAllocator>,
+  pnames: Ref<Vec<SymId, SystemAllocator>>,
+  ptys: Mut<Vec<u32, SystemAllocator>>,
   decl_fields: Range,
   inits: Range,
-  vals: &!Vec<Val, SystemAllocator>
+  vals: Mut<Vec<Val, SystemAllocator>>
 ) -> u32 {
   // Initializers that are untyped literal expressions determine nothing and
   // take the type the others determine, so they are evaluated in a second
@@ -3091,16 +3097,16 @@ fn infer_literal_type(
           var v = val_undef(TY_VOID)
           if !is_untyped {
             let ftid = lookup_field_decl_ty(ast, decl_fields, fi.name)
-            let exp = resolve_partial_param_ty(e, ast, interner, ftid, pnames, ptys)
+            let exp = resolve_partial_param_ty(e, ast, interner, ftid, pnames, &ptys)
             v = emit_expr(e, ast, interner, diags, fi.value, exp)
             if !v.is_undef {
-              unify_type_ref(e, ast, interner, ftid, v.ty, pnames, ptys, 0)
+              unify_type_ref(&e, ast, &interner, ftid, v.ty, pnames, ptys, 0)
             }
           }
           vals.push(v)
         } else if is_untyped && (i as usize) < vals.len() {
           let ftid = lookup_field_decl_ty(ast, decl_fields, fi.name)
-          let exp = resolve_partial_param_ty(e, ast, interner, ftid, pnames, ptys)
+          let exp = resolve_partial_param_ty(e, ast, interner, ftid, pnames, &ptys)
           vals.set(i as usize, emit_expr(e, ast, interner, diags, fi.value, exp))
         }
       } else if pass == 0 {
@@ -3119,14 +3125,14 @@ fn infer_literal_type(
     }
     pi = pi + 1
   }
-  return instantiate_named_type(e, ast, interner, base_name, ptys, 0)
+  return instantiate_named_type(e, ast, interner, base_name, &ptys, 0)
 }
 
 fn emit_struct_lit(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   type_name: SymId,
   fields: Range,
   expected_ty: u32
@@ -3165,14 +3171,14 @@ fn emit_struct_lit(
     var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
     var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
     var decl_fields = Range.empty()
-    let td_idx = lookup_type_decl(e, type_name)
+    let td_idx = lookup_type_decl(&e, type_name)
     if td_idx >= 0 {
       let didx = e.type_decls.get(td_idx as usize).decl_idx
       if (didx as usize) < ast.decl_count() {
         let d = ast.decl_at(didx as usize)
         match d.kind {
           Struct { type_params, fields, .. } => {
-            collect_type_params(ast, interner, type_params, pnames, ptys)
+            collect_type_params(ast, &interner, type_params, &!pnames, &!ptys)
             decl_fields = fields
           }
           _ => {}
@@ -3180,9 +3186,9 @@ fn emit_struct_lit(
       }
     }
     if pnames.is_empty() {
-      sty = instantiate_named_type(e, ast, interner, type_name, ptys, 0)
+      sty = instantiate_named_type(e, ast, interner, type_name, &ptys, 0)
     } else {
-      sty = infer_literal_type(e, ast, interner, diags, type_name, pnames, ptys, decl_fields, fields, vals)
+      sty = infer_literal_type(e, ast, interner, diags, type_name, &pnames, &!ptys, decl_fields, fields, &!vals)
     }
     Vec.free(pnames)
     Vec.free(ptys)
@@ -3196,7 +3202,7 @@ fn emit_struct_lit(
       var v = val_undef(TY_VOID)
       if (fields.start() as usize) + (vi as usize) < ast_field_init_count(ast) {
         let fi = ast_field_init(ast, fields, vi)
-        let fidx = lookup_struct_field(e, sty, fi.name)
+        let fidx = lookup_struct_field(&e, sty, fi.name)
         let pool_idx = (info.fields_start as usize) + (fidx as usize)
         if fidx >= 0 && pool_idx < e.ty_fields.len() {
           v = emit_expr(e, ast, interner, diags, fi.value, e.ty_fields.get(pool_idx).ty)
@@ -3221,7 +3227,7 @@ fn emit_struct_lit(
   {
     if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
       let fi = ast_field_init(ast, fields, i)
-      let fidx = lookup_struct_field(e, sty, fi.name)
+      let fidx = lookup_struct_field(&e, sty, fi.name)
       if fidx >= 0 {
         let pool_idx = (info.fields_start as usize) + (fidx as usize)
         if pool_idx < e.ty_fields.len() {
@@ -3261,10 +3267,10 @@ fn emit_struct_lit(
 }
 
 fn emit_enum_ctor(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   enum_name: SymId,
   variant: SymId,
   fields: Range,
@@ -3290,14 +3296,14 @@ fn emit_enum_ctor(
     var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
     var ptys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
     var decl_fields = Range.empty()
-    let td_idx = lookup_type_decl(e, enum_name)
+    let td_idx = lookup_type_decl(&e, enum_name)
     if td_idx >= 0 {
       let didx = e.type_decls.get(td_idx as usize).decl_idx
       if (didx as usize) < ast.decl_count() {
         let d = ast.decl_at(didx as usize)
         match d.kind {
           Enum { type_params, variants, .. } => {
-            collect_type_params(ast, interner, type_params, pnames, ptys)
+            collect_type_params(ast, &interner, type_params, &!pnames, &!ptys)
             var dvi: u32 = 0
             while dvi < variants.len()
             {
@@ -3315,16 +3321,16 @@ fn emit_enum_ctor(
       }
     }
     if pnames.is_empty() {
-      ety = instantiate_named_type(e, ast, interner, enum_name, ptys, 0)
+      ety = instantiate_named_type(e, ast, interner, enum_name, &ptys, 0)
     } else {
-      ety = infer_literal_type(e, ast, interner, diags, enum_name, pnames, ptys, decl_fields, fields, vals)
+      ety = infer_literal_type(e, ast, interner, diags, enum_name, &pnames, &!ptys, decl_fields, fields, &!vals)
     }
     Vec.free(pnames)
     Vec.free(ptys)
   }
   let pre_evaluated = !vals.is_empty()
 
-  let vidx = lookup_enum_variant(e, ety, variant)
+  let vidx = lookup_enum_variant(&e, ety, variant)
   if vidx < 0 {
     Vec.free(vals)
     return val_undef(ety)
@@ -3422,10 +3428,10 @@ fn emit_enum_ctor(
 // and short-circuit rules of a run-time expression, lets a constant refer to
 // one declared later, and covers struct and enum constants.
 fn emit_const_ref(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   cidx: usize
 ) -> Val {
   if cidx >= e.consts.len() {
@@ -3433,7 +3439,7 @@ fn emit_const_ref(
   }
   let c = e.consts.get(cidx)
   if c.busy {
-    error_named(diags, interner, c.span, "cyclic definition of constant ", c.name)
+    error_named(diags, &interner, c.span, "cyclic definition of constant ", c.name)
     return val_undef(c.ty)
   }
   e.consts.set(cidx, ConstEntry { name: c.name, ty: c.ty, init: c.init, span: c.span, busy: true })
@@ -3462,10 +3468,10 @@ fn emit_const_ref(
 }
 
 fn emit_expr(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   id: ExprId,
   expected_ty: u32
 ) -> Val {
@@ -3527,16 +3533,19 @@ fn emit_expr(
       return val_reg(sty, r2)
     }
     Ident { name } => {
-      let lidx = lookup_local(e, name)
+      let lidx = lookup_local(&e, name)
       if lidx >= 0 {
         let lv = emit_lvalue_ptr(e, ast, interner, diags, id)
         return emit_load_ptr(e, lv.reg, lv.ty)
       }
-      let cidx = lookup_const(e, name)
+      let cidx = lookup_const(&e, name)
       if cidx >= 0 {
         return emit_const_ref(e, ast, interner, diags, cidx as usize)
       }
       return val_undef(TY_I32)
+    }
+    Borrow { operand, .. } => {
+      return emit_expr(e, ast, interner, diags, operand, expected_ty)
     }
     Unary { op, operand } => {
       var sub_exp = expected_ty
@@ -3610,13 +3619,13 @@ fn emit_expr(
         let oe = ast.expr(object)
         match oe.kind {
           Ident { name } => {
-            if lookup_local(e, name) < 0 && sym_eq_str(interner, name, "C") {
+            if lookup_local(&e, name) < 0 && sym_eq_str(&interner, name, "C") {
               // A constant or variable from a C header, which is not read.
-              error_named(diags, interner, Span.new(0, 0), "unsupported C name ", field)
+              error_named(diags, &interner, Span.new(0, 0), "unsupported C name ", field)
               return val_undef(TY_I32)
             }
-            if lookup_local(e, name) < 0 && lookup_const(e, name) < 0 {
-              let td_idx = lookup_type_decl(e, name)
+            if lookup_local(&e, name) < 0 && lookup_const(&e, name) < 0 {
+              let td_idx = lookup_type_decl(&e, name)
               if td_idx >= 0 && e.type_decls.get(td_idx as usize).is_enum {
                 return emit_enum_ctor(e, ast, interner, diags, name, field, Range.empty(), expected_ty)
               }
@@ -3648,10 +3657,10 @@ fn emit_expr(
 // ---- Statements & Control Flow ----
 
 fn emit_match_struct(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   subj_val: Val,
   arms: Range
 ) {
@@ -3669,7 +3678,7 @@ fn emit_match_struct(
   {
     if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
       let fb = ast_field_binding(ast, arm.bindings, bi)
-      let fidx = lookup_struct_field(e, sty, fb.field)
+      let fidx = lookup_struct_field(&e, sty, fb.field)
       if fidx >= 0 {
         let pool_idx = (info.fields_start as usize) + (fidx as usize)
         if pool_idx < e.ty_fields.len() {
@@ -3698,10 +3707,10 @@ fn emit_match_struct(
 }
 
 fn emit_match_enum(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   subj_val: Val,
   arms: Range
 ) {
@@ -3751,7 +3760,7 @@ fn emit_match_enum(
       if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
         let arm = ast_match_arm(ast, arms, ai)
         if !arm.is_wildcard {
-          let vidx = lookup_enum_variant(e, ety, arm.variant)
+          let vidx = lookup_enum_variant(&e, ety, arm.variant)
           if vidx >= 0 {
             e.body.push_slice("    i32 ")
             e.body.push_u64(vidx as u64)
@@ -3776,7 +3785,7 @@ fn emit_match_enum(
       emit_label(e, arm_bbs.get(ai as usize))
       let saved_locals = e.locals.len()
       if !arm.is_wildcard && info.kind == TyKind.EnumUnion && arm.bindings.len() > 0 {
-        let vidx = lookup_enum_variant(e, ety, arm.variant)
+        let vidx = lookup_enum_variant(&e, ety, arm.variant)
         if vidx >= 0 {
           let v_pool = (info.variants_start as usize) + (vidx as usize)
           if v_pool < e.ty_variants.len() {
@@ -3841,14 +3850,14 @@ fn emit_match_enum(
 }
 
 fn emit_with_handler_vtable(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
   hptr_reg: u32,
   hty: u32,
   eff_name: SymId
 ) {
-  let eff_idx = lookup_effect_decl(e, eff_name)
+  let eff_idx = lookup_effect_decl(&e, eff_name)
   if eff_idx < 0 {
     return
   }
@@ -3859,7 +3868,7 @@ fn emit_with_handler_vtable(
   e.allocas.push_slice("  %slot.")
   e.allocas.push_u64(vtslot as u64)
   e.allocas.push_slice(" = alloca %Eff.")
-  push_sanitized_sym(e.allocas, interner, eff.name)
+  push_sanitized_sym(&!e.allocas, &interner, eff.name)
   e.allocas.push('\n')
 
   e.body.push_slice("  store ptr %v")
@@ -3885,13 +3894,13 @@ fn emit_with_handler_vtable(
             e.body.push_slice("  %v")
             e.body.push_u64(gep as u64)
             e.body.push_slice(" = getelementptr %Eff.")
-            push_sanitized_sym(e.body, interner, eff.name)
+            push_sanitized_sym(&!e.body, &interner, eff.name)
             e.body.push_slice(", ptr %slot.")
             e.body.push_u64(vtslot as u64)
             e.body.push_slice(", i32 0, i32 ")
             e.body.push_u64((oi + 1) as u64)
             e.body.push_slice("\n  store ptr @")
-            push_sym(e.body, interner, inst.llvm_name)
+            push_sym(&!e.body, &interner, inst.llvm_name)
             e.body.push_slice(", ptr %v")
             e.body.push_u64(gep as u64)
             e.body.push('\n')
@@ -3911,10 +3920,10 @@ fn emit_with_handler_vtable(
 }
 
 fn emit_with_stmt(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   handlers: Range,
   borrows: Range,
   body: Range
@@ -3946,7 +3955,7 @@ fn emit_with_stmt(
   {
     if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
       let hb = ast_handler(ast, handlers, hi)
-      let lidx = lookup_local(e, hb.binding)
+      let lidx = lookup_local(&e, hb.binding)
       if lidx >= 0 {
         let lslot = e.locals.get(lidx as usize)
         let hptr = e.fresh_reg()
@@ -3983,10 +3992,10 @@ fn emit_with_stmt(
 }
 
 fn emit_stmt(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   id: StmtId
 ) {
   if e.terminated || !id.is_valid() || (id.index() as usize) >= ast.stmt_count() {
@@ -4120,10 +4129,10 @@ fn emit_stmt(
 }
 
 fn emit_block(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   stmts: Range
 ) {
   var i: u32 = 0
@@ -4142,7 +4151,7 @@ fn emit_block(
 
 // ---- Intrinsics & Synthesized Eq ----
 
-fn emit_intrinsic_ptr_body<R: Region>(e: &!Emitter, iname: Slice<u8, R>, owner_ty: u32) -> bool {
+fn emit_intrinsic_ptr_body<R: Region>(e: Mut<Emitter>, iname: Slice<u8, R>, owner_ty: u32) -> bool {
   if slice_eq(iname, "rawptr_null") || slice_eq(iname, "constrawptr_null") ||
      slice_eq(iname, "ptr_null") || slice_eq(iname, "constptr_null") {
     e.body.push_slice("  ret ptr null\n")
@@ -4244,7 +4253,7 @@ fn emit_intrinsic_ptr_body<R: Region>(e: &!Emitter, iname: Slice<u8, R>, owner_t
   return false
 }
 
-fn emit_intrinsic_host_body<R: Region>(e: &!Emitter, iname: Slice<u8, R>) -> bool {
+fn emit_intrinsic_host_body<R: Region>(e: Mut<Emitter>, iname: Slice<u8, R>) -> bool {
   if slice_eq(iname, "host_fs_open") {
     e.body.push_slice("  %r = call i64 @hermit_fs_open(ptr %p0, i64 %p1, i32 %p2)\n  ret i64 %r\n")
     e.terminated = true
@@ -4313,7 +4322,7 @@ fn emit_intrinsic_host_body<R: Region>(e: &!Emitter, iname: Slice<u8, R>) -> boo
   return false
 }
 
-fn emit_synth_eq_body(e: &!Emitter, ast: &Ast, interner: &!Interner, ty: u32) {
+fn emit_synth_eq_body(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>, ty: u32) {
   let info = e.ty_info(ty)
   if info.kind == TyKind.Struct {
     var i: u32 = 0
@@ -4486,17 +4495,17 @@ fn emit_synth_eq_body(e: &!Emitter, ast: &Ast, interner: &!Interner, ty: u32) {
   e.terminated = true
 }
 
-fn append_buf(dst: &!ByteBuffer, src: &ByteBuffer) {
+fn append_buf(dst: Mut<ByteBuffer>, src: Ref<ByteBuffer>) {
   with s = &src {
     dst.push_slice(s.as_slice())
   }
 }
 
 fn emit_inst_fn(
-  e: &!Emitter,
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
   inst_idx: usize
 ) {
   if inst_idx >= e.inst_fns.len() {
@@ -4520,9 +4529,9 @@ fn emit_inst_fn(
 
   var hdr = ByteBuffer.new()
   hdr.push_slice("define ")
-  push_llvm_ty(e.types, hdr, inst.ret_ty)
+  push_llvm_ty(&e.types, &!hdr, inst.ret_ty)
   hdr.push_slice(" @")
-  push_sym(hdr, interner, inst.llvm_name)
+  push_sym(&!hdr, &interner, inst.llvm_name)
   hdr.push('(')
 
   if inst.is_synth_eq {
@@ -4587,7 +4596,7 @@ fn emit_inst_fn(
             e.locals.push(LocalSlot { name: p.name, ty: pty, slot_id: pslot, is_ptr: true })
           }
         } else {
-          push_llvm_ty(e.types, hdr, pty)
+          push_llvm_ty(&e.types, &!hdr, pty)
           hdr.push_slice(" %p")
           hdr.push_u64(pi as u64)
           if f.has_body {
@@ -4631,21 +4640,21 @@ fn emit_inst_fn(
     }
   }
 
-  append_buf(e.funcs_ir, hdr)
-  append_buf(e.funcs_ir, e.allocas)
-  append_buf(e.funcs_ir, e.body)
+  append_buf(&!e.funcs_ir, &hdr)
+  append_buf(&!e.funcs_ir, &e.allocas)
+  append_buf(&!e.funcs_ir, &e.body)
   e.funcs_ir.push_slice("}\n\n")
   ByteBuffer.free(hdr)
 }
 
 // ---- Declaration Indexing ----
 
-fn init_slice_u8_ty(e: &!Emitter, ast: &Ast, interner: &!Interner) {
+fn init_slice_u8_ty(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>) {
   let slice_sym = interner.intern("Slice")
-  if lookup_type_decl(e, slice_sym) >= 0 {
+  if lookup_type_decl(&e, slice_sym) >= 0 {
     var args: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
     args.push(TY_U8)
-    e.slice_u8_ty = instantiate_named_type(e, ast, interner, slice_sym, args, 0)
+    e.slice_u8_ty = instantiate_named_type(e, ast, interner, slice_sym, &args, 0)
     Vec.free(args)
     return
   }
@@ -4676,7 +4685,7 @@ fn init_slice_u8_ty(e: &!Emitter, ast: &Ast, interner: &!Interner) {
   e.slice_u8_ty = ty_id
 }
 
-fn index_decls(e: &!Emitter, ast: &Ast, interner: &!Interner) {
+fn index_decls(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>) {
   var d: usize = 0
   while d < ast.decl_count()
     invariant d <= ast.decl_count()
@@ -4685,11 +4694,11 @@ fn index_decls(e: &!Emitter, ast: &Ast, interner: &!Interner) {
     match decl.kind {
       Struct { name, .. } => {
         e.type_decls.push(TypeDeclEntry { name: name, decl_idx: d as u32, is_enum: false })
-        if sym_eq_str(interner, name, "RawPtr") && (TY_RAWPTR as usize) < e.types.len() {
+        if sym_eq_str(&interner, name, "RawPtr") && (TY_RAWPTR as usize) < e.types.len() {
           var upd = e.types.get(TY_RAWPTR as usize)
           upd.decl_idx = d as u32
           e.types.set(TY_RAWPTR as usize, upd)
-        } else if sym_eq_str(interner, name, "ConstRawPtr") && (TY_CONSTRAWPTR as usize) < e.types.len() {
+        } else if sym_eq_str(&interner, name, "ConstRawPtr") && (TY_CONSTRAWPTR as usize) < e.types.len() {
           var upd = e.types.get(TY_CONSTRAWPTR as usize)
           upd.decl_idx = d as u32
           e.types.set(TY_CONSTRAWPTR as usize, upd)
@@ -4737,7 +4746,7 @@ fn index_decls(e: &!Emitter, ast: &Ast, interner: &!Interner) {
 
 // ---- Module Output Assembly ----
 
-fn emit_runtime_decls(out: &!ByteBuffer) {
+fn emit_runtime_decls(out: Mut<ByteBuffer>) {
   out.push_slice("; ModuleID = 'hermit'\n\n")
   out.push_slice("declare void @hermit_print(ptr, i64)\n")
   out.push_slice("declare void @hermit_assert(i32)\n")
@@ -4762,7 +4771,7 @@ fn emit_runtime_decls(out: &!ByteBuffer) {
   out.push_slice("declare void @hermit_process_exit(i32)\n\n")
 }
 
-fn emit_type_defs(e: &Emitter, interner: &Interner, out: &!ByteBuffer) {
+fn emit_type_defs(e: Ref<Emitter>, interner: Ref<Interner>, out: Mut<ByteBuffer>) {
   var ei: usize = 0
   while ei < e.effect_decls.len()
     invariant ei <= e.effect_decls.len()
@@ -4801,7 +4810,7 @@ fn emit_type_defs(e: &Emitter, interner: &Interner, out: &!ByteBuffer) {
           if fi > 0 { out.push_slice(", ") }
           let fp = (info.fields_start as usize) + (fi as usize)
           if fp < e.ty_fields.len() {
-            push_llvm_ty(e.types, out, e.ty_fields.get(fp).ty)
+            push_llvm_ty(&e.types, out, e.ty_fields.get(fp).ty)
           } else {
             out.push_slice("i8")
           }
@@ -4835,7 +4844,7 @@ fn emit_type_defs(e: &Emitter, interner: &Interner, out: &!ByteBuffer) {
               if fk > 0 { out.push_slice(", ") }
               let fp = (tv.fields_start as usize) + (fk as usize)
               if fp < e.ty_fields.len() {
-                push_llvm_ty(e.types, out, e.ty_fields.get(fp).ty)
+                push_llvm_ty(&e.types, out, e.ty_fields.get(fp).ty)
               } else {
                 out.push_slice("i8")
               }
@@ -4854,37 +4863,37 @@ fn emit_type_defs(e: &Emitter, interner: &Interner, out: &!ByteBuffer) {
 
 /// Emit textual LLVM IR for all reachable functions starting from `main`.
 fn emit_llvm_module(
-  ast: &Ast,
-  interner: &!Interner,
-  diags: &!DiagBag,
-  out: &!ByteBuffer
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  out: Mut<ByteBuffer>
 ) -> bool {
   var e = Emitter.new()
-  init_builtin_types(e, interner)
-  index_decls(e, ast, interner)
+  init_builtin_types(&!e, interner)
+  index_decls(&!e, ast, interner)
 
   let main_sym = interner.intern("main")
-  let main_idx = lookup_fn_decl(e, main_sym)
+  let main_idx = lookup_fn_decl(&e, main_sym)
   if main_idx < 0 {
     diags.error(Span.new(0, 0), "missing `main` function")
     Emitter.free(e)
     return false
   }
   let main_fn_idx = e.fn_decls.get(main_idx as usize).fn_idx
-  enqueue_inst_fn(e, ast, interner, main_fn_idx, TY_INVALID, 0, 0)
+  enqueue_inst_fn(&!e, ast, interner, main_fn_idx, TY_INVALID, 0, 0)
 
   var wi: usize = 0
   while wi < e.inst_fns.len()
   {
-    emit_inst_fn(e, ast, interner, diags, wi)
+    emit_inst_fn(&!e, ast, interner, diags, wi)
     wi = wi + 1
   }
   if e.unsupported_c_ty.is_valid() {
-    error_named(diags, interner, Span.new(0, 0), "unsupported C type ", e.unsupported_c_ty)
+    error_named(diags, &interner, Span.new(0, 0), "unsupported C type ", e.unsupported_c_ty)
   }
 
   emit_runtime_decls(out)
-  emit_type_defs(e, interner, out)
+  emit_type_defs(&e, &interner, out)
   with g = &e.globals {
     if !g.is_empty() {
       out.push_slice(g.as_slice())

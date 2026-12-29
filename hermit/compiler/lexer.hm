@@ -66,19 +66,19 @@ struct Lexer<R: Region> : Free {
     }
   }
 
-  fn pos(&self) -> p: usize
+  fn pos(self: Ref<Self>) -> p: usize
     ensures p == self.pos
   {
     return self.pos
   }
 
-  fn at_end(&self) -> b: bool
+  fn at_end(self: Ref<Self>) -> b: bool
     ensures b == (self.pos >= self.src.len())
   {
     return self.pos >= self.src.len()
   }
 
-  fn peek(&self) -> b: u8
+  fn peek(self: Ref<Self>) -> b: u8
     ensures self.pos < self.src.len() || b == 0
   {
     if self.pos < self.src.len() {
@@ -87,14 +87,14 @@ struct Lexer<R: Region> : Free {
     return 0
   }
 
-  fn peek_next(&self) -> u8 {
+  fn peek_next(self: Ref<Self>) -> u8 {
     if self.pos + 1 < self.src.len() {
       return self.src.get(self.pos + 1)
     }
     return 0
   }
 
-  fn skip_whitespace_and_comments(&!self)
+  fn skip_whitespace_and_comments(self: Mut<Self>)
     ensures self.pos >= old(self.pos)
   {
     let start_pos = self.pos
@@ -125,7 +125,7 @@ struct Lexer<R: Region> : Free {
     }
   }
 
-  fn make_span(&self, start: usize, end: usize) -> Span {
+  fn make_span(self: Ref<Self>, start: usize, end: usize) -> Span {
     let s = start as u32
     var e = end as u32
     if e < s {
@@ -134,7 +134,7 @@ struct Lexer<R: Region> : Free {
     return Span.new(s, e)
   }
 
-  fn lex_ident(&!self, diags: &!DiagBag) -> Token
+  fn lex_ident(self: Mut<Self>, diags: Mut<DiagBag>) -> Token
     ensures self.pos >= old(self.pos)
   {
     let start = self.pos
@@ -176,7 +176,7 @@ struct Lexer<R: Region> : Free {
     return Token { kind: TokenKind.Invalid, span: span, int_val: 0 }
   }
 
-  fn lex_number(&!self, diags: &!DiagBag) -> Token
+  fn lex_number(self: Mut<Self>, diags: Mut<DiagBag>) -> Token
     ensures self.pos >= old(self.pos)
   {
     let start = self.pos
@@ -244,7 +244,7 @@ struct Lexer<R: Region> : Free {
     return Token { kind: TokenKind.IntLit, span: span, int_val: value }
   }
 
-  fn lex_string(&!self, diags: &!DiagBag) -> Token
+  fn lex_string(self: Mut<Self>, diags: Mut<DiagBag>) -> Token
     ensures self.pos >= old(self.pos)
   {
     let start = self.pos
@@ -283,7 +283,7 @@ struct Lexer<R: Region> : Free {
     return Token { kind: TokenKind.StrLit, span: span, int_val: 0 }
   }
 
-  fn lex_byte(&!self, diags: &!DiagBag) -> Token
+  fn lex_byte(self: Mut<Self>, diags: Mut<DiagBag>) -> Token
     ensures self.pos >= old(self.pos)
   {
     let start = self.pos
@@ -342,7 +342,7 @@ struct Lexer<R: Region> : Free {
     return Token { kind: TokenKind.ByteLit, span: span, int_val: val }
   }
 
-  fn lex_punct(&!self, b: u8, start: usize, diags: &!DiagBag) -> Token
+  fn lex_punct(self: Mut<Self>, b: u8, start: usize, diags: Mut<DiagBag>) -> Token
     ensures self.pos >= old(self.pos)
   {
     let next = self.peek_next()
@@ -453,7 +453,7 @@ struct Lexer<R: Region> : Free {
   }
 
   /// Advance and return the next token, or `TokenKind.Eof` at end of input.
-  fn next(&!self, diags: &!DiagBag) -> Token
+  fn next(self: Mut<Self>, diags: Mut<DiagBag>) -> Token
     ensures self.pos >= old(self.pos)
   {
     self.skip_whitespace_and_comments()
@@ -480,7 +480,7 @@ struct Lexer<R: Region> : Free {
 }
 
 /// Unescape a quoted string literal slice (`"..."`) into `out`.
-fn decode_string_literal<R: Region>(raw: Slice<u8, R>, out: &!ByteBuffer) -> bool {
+fn decode_string_literal<R: Region>(raw: Slice<u8, R>, out: Mut<ByteBuffer>) -> bool {
   if raw.len() < 2 {
     return false
   }
