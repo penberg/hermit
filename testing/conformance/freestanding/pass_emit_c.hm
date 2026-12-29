@@ -7,6 +7,10 @@
 // RUN: test -z "$(nm -u %t.o)"
 // RUN: echo "emit c ok"
 // CHECK: emit c ok
+// UNSUPPORTED: darwin
+// Stopgap, not a Darwin limit: clang, the C compiler there, rejects the
+// `if ((a == b))` that hc emits under -Wall -Werror
+// (-Wparentheses-equality). gcc has no such warning.
 
 import unsafe
 

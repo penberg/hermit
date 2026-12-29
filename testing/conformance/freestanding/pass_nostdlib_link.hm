@@ -4,6 +4,9 @@
 // RUN: ! nm -u %t | grep -q .
 // RUN: echo "nostdlib link ok"
 // CHECK: nostdlib link ok
+// UNSUPPORTED: darwin
+// The Darwin linker refuses an executable that does not link libSystem,
+// and Mach-O names the entry symbol `_kstart`, not `kstart`.
 
 fn kmain(seed: u64) -> u64 {
   return seed + 1

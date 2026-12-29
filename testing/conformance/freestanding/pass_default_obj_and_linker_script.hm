@@ -6,6 +6,8 @@
 // RUN: ! nm -u %t | grep -q .
 // RUN: echo "linker script and clang ok"
 // CHECK: linker script and clang ok
+// UNSUPPORTED: darwin
+// The Darwin linker has no linker scripts (`-T`).
 
 fn kmain(seed: u64) -> u64 {
   return seed * 2 + 1
