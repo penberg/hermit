@@ -1,0 +1,11 @@
+// RUN: %hc %s -o %t && test "$(%t)" = "$(uname -s)"
+
+import std.process
+
+fn main() {
+  match target_os() {
+    Linux  => { print("Linux\n") }
+    Darwin => { print("Darwin\n") }
+    Other  => { print("Other\n") }
+  }
+}

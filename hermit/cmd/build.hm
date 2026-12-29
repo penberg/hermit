@@ -57,6 +57,16 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   var arg_bytes = ByteBuffer.new()
   var ranges: Vec<ArgRange, SystemAllocator> = Vec.new(SystemAllocator.new())
 
+  // clang builds for the system it runs on, which is the one this compiler
+  // was built for. The Darwin linker takes none of the GNU linker options,
+  // and Mach-O has no PLT, ELF segments, .eh_frame_hdr, or build ID to tune.
+  var darwin = false
+  match target_os() {
+    Darwin => { darwin = true }
+    Linux  => {}
+    Other  => {}
+  }
+
   push_arg(&!arg_bytes, &!ranges, "clang")
   push_arg(&!arg_bytes, &!ranges, "-x")
   push_arg(&!arg_bytes, &!ranges, "ir")
@@ -66,15 +76,19 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   push_arg(&!arg_bytes, &!ranges, runtime_path)
   push_arg(&!arg_bytes, &!ranges, "-Wno-override-module")
   push_arg(&!arg_bytes, &!ranges, "-fno-ident")
-  push_arg(&!arg_bytes, &!ranges, "-fno-plt")
   push_arg(&!arg_bytes, &!ranges, "-fno-unwind-tables")
   push_arg(&!arg_bytes, &!ranges, "-fno-asynchronous-unwind-tables")
   push_arg(&!arg_bytes, &!ranges, "-ffunction-sections")
   push_arg(&!arg_bytes, &!ranges, "-fdata-sections")
-  push_arg(&!arg_bytes, &!ranges, "-Wl,--gc-sections")
-  push_arg(&!arg_bytes, &!ranges, "-Wl,-z,noseparate-code")
-  push_arg(&!arg_bytes, &!ranges, "-Wl,--no-eh-frame-hdr")
-  push_arg(&!arg_bytes, &!ranges, "-Wl,--build-id=none")
+  if darwin {
+    push_arg(&!arg_bytes, &!ranges, "-Wl,-dead_strip")
+  } else {
+    push_arg(&!arg_bytes, &!ranges, "-fno-plt")
+    push_arg(&!arg_bytes, &!ranges, "-Wl,--gc-sections")
+    push_arg(&!arg_bytes, &!ranges, "-Wl,-z,noseparate-code")
+    push_arg(&!arg_bytes, &!ranges, "-Wl,--no-eh-frame-hdr")
+    push_arg(&!arg_bytes, &!ranges, "-Wl,--build-id=none")
+  }
   if !opt_flag.is_empty() {
     push_arg(&!arg_bytes, &!ranges, opt_flag)
   }
@@ -87,7 +101,13 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
     push_arg(&!arg_bytes, &!ranges, "-enable-machine-outliner=always")
   }
   if strip_syms {
-    push_arg(&!arg_bytes, &!ranges, "-Wl,-s")
+    if darwin {
+      // The Darwin linker warns that -s is obsolete. Stripping local
+      // symbols with -x gives a binary of the same size.
+      push_arg(&!arg_bytes, &!ranges, "-Wl,-x")
+    } else {
+      push_arg(&!arg_bytes, &!ranges, "-Wl,-s")
+    }
   }
   push_arg(&!arg_bytes, &!ranges, "-o")
   push_arg(&!arg_bytes, &!ranges, output_path)

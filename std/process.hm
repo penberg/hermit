@@ -1,5 +1,6 @@
 //! Handleable process effect for command-line arguments, environment
-//! variables, running child processes, and exiting.
+//! variables, running child processes, and exiting, plus the operating
+//! system the program is compiled for.
 //!
 //! `Process` is a normal handleable effect: programs wire
 //! `SystemProcess.new()` at their entry point with `with proc: Process { ... }`,
@@ -9,6 +10,8 @@ import unsafe
 
 export {
   EnvResult,
+  Os,
+  target_os,
   Process,
   SystemProcess,
   SystemProcess.new,
@@ -26,6 +29,27 @@ unsafe fn host_process_env_ptr(name: RawPtr, name_len: usize) -> RawPtr = intrin
 unsafe fn host_process_env_len(val: RawPtr) -> usize = intrinsic("host_process_env_len")
 unsafe fn host_process_run(argv_ptr: RawPtr, argv_len: usize, input_ptr: RawPtr, input_len: usize) -> i32 = intrinsic("host_process_run")
 unsafe fn host_process_exit(code: i32) = intrinsic("host_process_exit")
+unsafe fn host_process_os() -> u32 = intrinsic("host_process_os")
+
+/// Operating system a program is compiled for.
+enum Os : Free {
+  Linux,
+  Darwin,
+  Other,
+}
+
+/// Operating system this program is compiled for. It is fixed when the
+/// program is built, so it is a plain function and not a `Process` operation.
+fn target_os() -> Os {
+  let code = unsafe host_process_os()
+  if code == 1 {
+    return Os.Linux
+  }
+  if code == 2 {
+    return Os.Darwin
+  }
+  return Os.Other
+}
 
 /// Outcome of `Process.env`. Distinguishes unset variables from empty values.
 enum EnvResult : Free {

@@ -254,6 +254,18 @@ _Noreturn void hermit_process_exit(int32_t code) {
   exit(code);
 }
 
+/* Operating system the program is compiled for. Keep the codes in sync with
+ * std/process.hm. */
+uint32_t hermit_process_os(void) {
+#if defined(__linux__)
+  return 1;
+#elif defined(__APPLE__)
+  return 2;
+#else
+  return 0;
+#endif
+}
+
 int main(int argc, char **argv) {
   hermit_argc = argc;
   hermit_argv = argv;

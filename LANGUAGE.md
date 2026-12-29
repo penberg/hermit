@@ -1894,12 +1894,13 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
   - `effect Fs` — operations `open<R: Region>(path: Slice<u8, R>, mode: OpenMode) -> OpenResult`, `read<R: Region>(file: Mut<File>, buf: Mut<MutSlice<u8, R>>) -> IoResult`, `write<R: Region>(file: Mut<File>, data: Slice<u8, R>) -> IoResult`, `seek(file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult`, `close(file: File) -> bool`, and `exists<R: Region>(path: Slice<u8, R>) -> bool`.
   - `struct SystemFs : Fs` (`SystemFs.new()`) — stateless host handler for `Fs` backed by POSIX file descriptors (`open`, `read`, `write`, `lseek`, `close`, `access`).
   - Convenience helpers built on `Fs` and `Vec<u8, A>`: `read_all`, `write_all`, `read_file`, and `write_file`.
-- `std.process` — provides the handleable `Process` effect, `enum EnvResult : Free` (`Found { value: Slice<u8, Static> }`, `NotSet`), and the POSIX-backed handler `SystemProcess : Process` (`SystemProcess.new()`):
+- `std.process` — provides the handleable `Process` effect, `enum EnvResult : Free` (`Found { value: Slice<u8, Static> }`, `NotSet`), the POSIX-backed handler `SystemProcess : Process` (`SystemProcess.new()`), and `enum Os : Free` (`Linux`, `Darwin`, `Other`):
   - `Process.arg_count() -> usize` — number of command-line arguments.
   - `Process.arg(index: usize) -> Slice<u8, Static>` — returns the `index`-th command-line argument without allocating; aborts if out of bounds.
   - `Process.env<R: Region>(name: Slice<u8, R>) -> EnvResult` — looks up environment variable `name`, distinguishing unset variables from empty values.
   - `Process.run<R1: Region, R2: Region, R3: Region>(argv: Slice<Slice<u8, R1>, R2>, input: Slice<u8, R3>) -> i32` — spawns `argv[0]` via `PATH`, writes `input` to its standard input, waits for completion, and returns its exit status (`127` if it could not be started, `-1` if terminated by a signal; aborts on empty `argv`).
   - `Process.exit(code: i32)` — flushes standard streams and exits with status `code`.
+  - `target_os() -> Os` — the operating system the program is compiled for. It is fixed when the program is built, so it is a plain function that needs no `Process` handler.
 
 ### Freestanding mode
 
