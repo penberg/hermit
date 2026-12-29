@@ -5,6 +5,8 @@
 # Supported directives in test files:
 #   // RUN:   command to execute
 #   // CHECK: expected output line (matched in-order)
+#   // UNSUPPORTED: systems to skip the test on, as lowercase `uname -s`
+#                   names separated by spaces (for example: darwin)
 #
 # Placeholders:
 #   %s   test source file path
@@ -34,6 +36,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$(dirname "$SCRIPT_DIR")")"
 HC="${HC:-$PROJECT_ROOT/hc/hc}"
+HOST_SYSTEM="$(uname -s | tr '[:upper:]' '[:lower:]')"
 
 PASSED=0
 FAILED=0
@@ -81,6 +84,17 @@ run_test() {
 		SKIPPED=$((SKIPPED + 1))
 		return
 	fi
+
+	local unsupported
+	unsupported="$(extract_directives "$test_file" "UNSUPPORTED")"
+	local system
+	for system in $unsupported; do
+		if [ "$system" = "$HOST_SYSTEM" ]; then
+			printf "%bSKIP%b %s (unsupported on %s)\n" "$YELLOW" "$RESET" "$display_path" "$HOST_SYSTEM"
+			SKIPPED=$((SKIPPED + 1))
+			return
+		fi
+	done
 
 	local temp_dir
 	temp_dir="$(mktemp -d)"
