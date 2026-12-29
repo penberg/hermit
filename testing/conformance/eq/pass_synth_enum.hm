@@ -38,7 +38,7 @@ fn close_resource(r: Resource) -> i32 {
 struct Pixel : Eq {
   color: Color,
 
-  fn is(&self, c: Color) -> bool {
+  fn is(self: Ref<Self>, c: Color) -> bool {
     return self.color == c
   }
 }

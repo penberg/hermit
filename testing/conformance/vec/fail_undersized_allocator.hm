@@ -15,11 +15,11 @@ struct UndersizedAllocator : Allocator {
     return UndersizedAllocator { inner: SystemAllocator.new() }
   }
 
-  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
     return self.inner.resize(mem, 1, align)
   }
 
-  fn free(&!self, mem: Memory) {
+  fn free(self: Mut<Self>, mem: Memory) {
     self.inner.free(mem)
   }
 }

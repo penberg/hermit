@@ -5,7 +5,7 @@
 struct Cell {
   v: i32,
 
-  fn set(&!self, v: i32) {
+  fn set(self: Mut<Self>, v: i32) {
     self.v = v
   }
 }

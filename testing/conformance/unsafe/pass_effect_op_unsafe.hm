@@ -8,13 +8,13 @@ effect Reinterpret {
 }
 
 struct BitcastHandler {
-  unsafe fn to_u32(&self, x: i32) -> u32 {
+  unsafe fn to_u32(self: Ref<Self>, x: i32) -> u32 {
     return unsafe bitcast(x)
   }
 }
 
 struct SafeMockHandler {
-  fn to_u32(&self, x: i32) -> u32 {
+  fn to_u32(self: Ref<Self>, x: i32) -> u32 {
     return x as u32
   }
 }

@@ -4,11 +4,11 @@
 struct Statement {
   kind: i32,
 
-  fn is_return(&self) -> bool {
+  fn is_return(self: Ref<Self>) -> bool {
     return self.kind == 3
   }
 
-  fn tag(&self) -> i32 {
+  fn tag(self: Ref<Self>) -> i32 {
     return self.kind
   }
 }

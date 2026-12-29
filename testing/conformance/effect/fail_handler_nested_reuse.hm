@@ -13,11 +13,11 @@ effect Net {
 struct FakeHost {
   n: u64,
 
-  fn read(&self, block: u64) -> u64 {
+  fn read(self: Ref<Self>, block: u64) -> u64 {
     return block
   }
 
-  fn send(&self, value: u64) -> u64 {
+  fn send(self: Ref<Self>, value: u64) -> u64 {
     return value
   }
 }

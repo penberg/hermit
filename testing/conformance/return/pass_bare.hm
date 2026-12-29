@@ -13,7 +13,7 @@ enum Step {
 struct Log {
   n: i32,
 
-  fn note(&!self, limit: i32) {
+  fn note(self: Mut<Self>, limit: i32) {
     var i = 0
     while true {
       i = i + 1
@@ -24,7 +24,7 @@ struct Log {
     }
   }
 
-  fn step(&!self, s: Step) {
+  fn step(self: Mut<Self>, s: Step) {
     match s {
       Go => { self.n = self.n + 100 }
       Halt => { return }

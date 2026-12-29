@@ -5,11 +5,11 @@
 struct Cell<T: Free> {
   value: T,
 
-  fn set(&!self, value: T) {
+  fn set(self: Mut<Self>, value: T) {
     self.value = value
   }
 
-  fn reset(&!self) {
+  fn reset(self: Mut<Self>) {
     // ERROR: 'set' takes a T.
     self.set(0)
   }

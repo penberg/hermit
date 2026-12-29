@@ -7,7 +7,7 @@ import std.alloc
 fn main() {
   let a = SystemAllocator.new()
   var mem = Memory.nil()
-  assert(a.resize(mem, 16, 8))
+  assert(a.resize(&!mem, 16, 8))
   a.free(mem)
   a.free(mem)
 }

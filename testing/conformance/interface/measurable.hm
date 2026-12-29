@@ -3,5 +3,5 @@ export {
 }
 
 interface Measurable {
-  fn len(&self) -> i32
+  fn len(self: Ref<Self>) -> i32
 }

@@ -21,7 +21,7 @@ struct CountingAllocator : Allocator {
     }
   }
 
-  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
     let old_size = mem.size()
     if new_size > 0 && self.total_allocs >= self.limit {
       return false
@@ -41,7 +41,7 @@ struct CountingAllocator : Allocator {
     return true
   }
 
-  fn free(&!self, mem: Memory) {
+  fn free(self: Mut<Self>, mem: Memory) {
     let sz = mem.size()
     if sz > 0 {
       self.live_allocs = self.live_allocs - 1

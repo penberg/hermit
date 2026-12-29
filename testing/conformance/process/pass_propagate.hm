@@ -11,7 +11,7 @@ fn copy_from_args() uses Fs, Process -> bool {
     return false
   }
   var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  let ok_read = read_file(Process.arg(1), buf)
+  let ok_read = read_file(Process.arg(1), &!buf)
   var ok_write = false
   if ok_read {
     with v = &buf {

@@ -137,6 +137,7 @@ enum expression_type {
 	EXPR_INTEGER,
 	EXPR_BOOL,
 	EXPR_UNARY,
+	EXPR_BORROW,
 	EXPR_CAST,
 	EXPR_BINARY,
 	EXPR_CALL,
@@ -166,6 +167,11 @@ struct integer_expression {
 
 struct bool_expression {
 	bool value;
+};
+
+struct borrow_expression {
+	bool is_mut;
+	struct expression *operand;
 };
 
 struct unary_expression {
@@ -247,6 +253,7 @@ struct expression {
 		struct integer_expression integer_expression;
 		struct bool_expression bool_expression;
 		struct unary_expression unary_expression;
+		struct borrow_expression borrow_expression;
 		struct cast_expression cast_expression;
 		struct binary_expression binary_expression;
 		struct call_expression call_expression;
@@ -365,7 +372,7 @@ struct function_param {
 	struct type_ref type;
 	bool is_borrow;
 	bool is_mut;
-	/* Non-empty for `&T in R` / `&!T in R`. */
+	/* Non-empty for `Ref<T, R>` / `Mut<T, R>`. */
 	char region[MAX_IDENT_LEN];
 	int line;
 	int column;
@@ -828,7 +835,7 @@ struct function_decl *type_decl__handler_method(struct type_decl *t, struct func
 bool type_decl__handles(struct type_decl *t, struct effect_decl *e);
 /*
  * Returns the method of `t` that satisfies interface method `im`: same
- * name, compatible receiver (`&self` satisfies both `&self` and `&!self`),
+ * name, compatible receiver (`Ref<Self>` satisfies both `Ref<Self>` and `Mut<Self>`),
  * identical parameter and return types, and effects a subset of `im`'s.
  * NULL if there is none.
  */

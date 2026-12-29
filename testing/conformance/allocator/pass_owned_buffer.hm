@@ -20,7 +20,7 @@ struct TrackingAllocator : Linear + Allocator {
     }
   }
 
-  fn resize(&!self, mem: &!Memory, new_size: usize, align: usize) -> bool {
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
     let old_size = mem.size()
     if !self.inner.resize(mem, new_size, align) {
       return false
@@ -34,7 +34,7 @@ struct TrackingAllocator : Linear + Allocator {
     return true
   }
 
-  fn free(&!self, mem: Memory) {
+  fn free(self: Mut<Self>, mem: Memory) {
     let sz = mem.size()
     if sz > 0 {
       self.live_allocs = self.live_allocs - 1
@@ -60,24 +60,24 @@ struct HeapBuf<A: Allocator> : Linear {
   fn new(alloc: A, len: usize) -> HeapBuf<A> {
     var a = alloc
     var m = Memory.nil()
-    assert(a.resize(m, len, 8))
+    assert(a.resize(&!m, len, 8))
     return HeapBuf { alloc: a, mem: m }
   }
 
-  fn write(&!self, idx: usize, val: u8) {
+  fn write(self: Mut<Self>, idx: usize, val: u8) {
     assert(idx < self.mem.size())
     let p = unsafe self.mem.as_raw()
     unsafe p.write_u8(idx, val)
   }
 
-  fn read(&self, idx: usize) -> u8 {
+  fn read(self: Ref<Self>, idx: usize) -> u8 {
     assert(idx < self.mem.size())
     let p = unsafe self.mem.as_raw()
     return unsafe p.read_u8(idx)
   }
 
-  fn grow(&!self, new_len: usize) -> bool {
-    return self.alloc.resize(self.mem, new_len, 8)
+  fn grow(self: Mut<Self>, new_len: usize) -> bool {
+    return self.alloc.resize(&!self.mem, new_len, 8)
   }
 
   fn release(buf: HeapBuf<A>) -> A {

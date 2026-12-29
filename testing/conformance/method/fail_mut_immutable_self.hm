@@ -1,11 +1,11 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: cannot assign through immutable '&self' receiver
+// CHECK: cannot assign through immutable 'Ref<Self>' receiver
 // CHECK: exit=1
 
 struct Counter {
   count: i32,
 
-  fn bad(&self) -> i32 {
+  fn bad(self: Ref<Self>) -> i32 {
     self.count = self.count + 1
     return self.count
   }

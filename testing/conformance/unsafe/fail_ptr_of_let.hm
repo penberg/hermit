@@ -6,6 +6,6 @@ import unsafe
 
 fn main() {
   let x: i32 = 1
-  let p = Ptr.of(x)
+  let p = Ptr.of(&!x)
   assert(!p.is_null())
 }

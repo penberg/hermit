@@ -37,32 +37,32 @@ struct Slice<T: Free, R: Region> : Free {
     return Slice { ptr: ptr, len: len }
   }
 
-  unsafe fn as_ptr(&self) -> p: Ptr<T>
+  unsafe fn as_ptr(self: Ref<Self>) -> p: Ptr<T>
     ensures p == self.ptr
   {
     return self.ptr
   }
 
-  fn len(&self) -> n: usize
+  fn len(self: Ref<Self>) -> n: usize
     ensures n == self.len
   {
     return self.len
   }
 
-  fn is_empty(&self) -> b: bool
+  fn is_empty(self: Ref<Self>) -> b: bool
     ensures b == (self.len == 0)
   {
     return self.len == 0
   }
 
-  fn get(&self, index: usize) -> T
+  fn get(self: Ref<Self>, index: usize) -> T
     requires index < self.len
   {
     assert(index < self.len)
     return unsafe self.ptr.read(index)
   }
 
-  fn slice(&self, start: usize, end: usize) -> s: Slice<T, R>
+  fn slice(self: Ref<Self>, start: usize, end: usize) -> s: Slice<T, R>
     requires start <= end && end <= self.len
     ensures s.len == end - start
   {
@@ -91,32 +91,32 @@ struct MutSlice<T: Free, R: Region> : Linear {
     return MutSlice { ptr: ptr, len: len }
   }
 
-  unsafe fn as_ptr(&self) -> p: Ptr<T>
+  unsafe fn as_ptr(self: Ref<Self>) -> p: Ptr<T>
     ensures p == self.ptr
   {
     return self.ptr
   }
 
-  fn len(&self) -> n: usize
+  fn len(self: Ref<Self>) -> n: usize
     ensures n == self.len
   {
     return self.len
   }
 
-  fn is_empty(&self) -> b: bool
+  fn is_empty(self: Ref<Self>) -> b: bool
     ensures b == (self.len == 0)
   {
     return self.len == 0
   }
 
-  fn get(&self, index: usize) -> T
+  fn get(self: Ref<Self>, index: usize) -> T
     requires index < self.len
   {
     assert(index < self.len)
     return unsafe self.ptr.read(index)
   }
 
-  fn set(&!self, index: usize, value: T)
+  fn set(self: Mut<Self>, index: usize, value: T)
     requires index < self.len
     ensures self.len == old(self.len)
   {

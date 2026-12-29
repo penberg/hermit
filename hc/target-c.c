@@ -419,7 +419,7 @@ static void emit_function_signature(struct function_decl *func, struct module *m
 	if (function_is_method(func)) {
 		fprintf(out, "%s hm__%s__%s(", type_ref_c_name(&func->return_type), func->self_type, func->name);
 		if (func->has_self) {
-			/* `&self` lowers to `const T *self` so any future Hermit-side
+			/* `Ref<Self>` lowers to `const T *self` so any future Hermit-side
 			 * mutation hole is caught a second time by the C compiler. */
 			fprintf(out, "%shm__%s *self", func->self_mut ? "" : "const ", func->self_type);
 			first = false;
@@ -643,6 +643,8 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		}
 		return infer_type(expr->binary_expression.left, ctx);
 	}
+	case EXPR_BORROW:
+		return infer_type(expr->borrow_expression.operand, ctx);
 	case EXPR_UNARY:
 		if (strcmp(expr->unary_expression.op, "!") == 0) {
 			out.primitive = TYPE_BOOL;
@@ -753,6 +755,9 @@ static void collect_helpers_expr(struct expression *expr, struct bitcast_list *b
 		return;
 	}
 	switch (expr->type) {
+	case EXPR_BORROW:
+		collect_helpers_expr(expr->borrow_expression.operand, bitcasts, shifts);
+		break;
 	case EXPR_UNARY:
 		collect_helpers_expr(expr->unary_expression.operand, bitcasts, shifts);
 		break;
@@ -891,6 +896,9 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 static void emit_borrow_arg(struct expression *expr, const struct type_ref *param_type,
                             struct emit_ctx *ctx, FILE *out)
 {
+	if (expr->type == EXPR_BORROW) {
+		expr = expr->borrow_expression.operand;
+	}
 	if (ident_is_pointer(expr, ctx)) {
 		struct symbol *sym = ctx__lookup(ctx, expr->ident_expression.name);
 		fprintf(out, "%s", sym->c_name);
@@ -943,6 +951,8 @@ static bool expression_has_call(struct expression *expr)
 	switch (expr->type) {
 	case EXPR_CALL:
 		return true;
+	case EXPR_BORROW:
+		return expression_has_call(expr->borrow_expression.operand);
 	case EXPR_UNARY:
 		return expression_has_call(expr->unary_expression.operand);
 	case EXPR_CAST:
@@ -1180,7 +1190,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 
 	if (m->self_mut) {
 		/* Same mutability rule as assignment: the receiver's root must be a
-		 * mutable binding. A `&!self` method on a let/param/&self receiver
+		 * mutable binding. A `Mut<Self>` method on a let/param/Ref<Self> receiver
 		 * would silently mutate storage the spec forbids us from mutating. */
 		struct symbol *root = lvalue_root_symbol(recv, ctx);
 		if (!root) {
@@ -1198,7 +1208,7 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 			error("cannot call mutating method '%s.%s' through immutable borrow '%s'",
 			      t->name, method_name, root->name);
 		case BINDING_SELF_IMMUT:
-			error("cannot call mutating method '%s.%s' through immutable '&self' receiver",
+			error("cannot call mutating method '%s.%s' through immutable 'Ref<Self>' receiver",
 			      t->name, method_name);
 		case BINDING_VAR:
 		case BINDING_BORROW_MUT:
@@ -1300,6 +1310,9 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		break;
 	case EXPR_BOOL:
 		fprintf(out, "%d", expr->bool_expression.value ? 1 : 0);
+		break;
+	case EXPR_BORROW:
+		emit_expression(expr->borrow_expression.operand, ctx, out);
 		break;
 	case EXPR_UNARY:
 		if (strcmp(expr->unary_expression.op, "~") == 0 &&
@@ -1763,13 +1776,13 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			error("%s:%d: error: cannot assign through immutable borrow '%s'",
 			      ctx->mod->path, line, sym->name);
 		case BINDING_SELF_IMMUT:
-			error("%s:%d: error: cannot assign through immutable '&self' receiver",
+			error("%s:%d: error: cannot assign through immutable 'Ref<Self>' receiver",
 			      ctx->mod->path, line);
 		case BINDING_SELF_MUT:
 			if (root_is_bare) {
 				/* `self = e` would only reassign our local pointer copy
 				 * — not the caller's value — so it is meaningless. The
-				 * spec lets `&!self` mutate _fields reachable from_
+				 * spec lets `Mut<Self>` mutate _fields reachable from_
 				 * self, not the receiver name itself. */
 				error("%s:%d: error: cannot assign to receiver 'self'; assign to a field instead",
 				      ctx->mod->path, line);

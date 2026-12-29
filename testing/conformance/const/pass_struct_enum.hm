@@ -10,7 +10,7 @@ struct Point : Eq {
   x: i32,
   y: i32,
 
-  fn squared_length(&self) -> i32 {
+  fn squared_length(self: Ref<Self>) -> i32 {
     return self.x * self.x + self.y * self.y
   }
 }
@@ -51,7 +51,7 @@ const PAIR: Pair<u8, bool> = Pair { first: 7, second: true }
 const NONE_I32: Option<i32> = Option.None
 const SOME_PT: Option<Point> = Option.Some { value: ORIGIN }
 
-fn sum_borrowed(p: &Point) -> i32 {
+fn sum_borrowed(p: Ref<Point>) -> i32 {
   return p.x + p.y
 }
 
@@ -66,7 +66,7 @@ fn main() {
   assert(ORIGIN_X == 3)
   assert(INLINE_Y == 20)
   assert(ORIGIN.squared_length() == 25)
-  assert(sum_borrowed(ORIGIN) == 7)
+  assert(sum_borrowed(&ORIGIN) == 7)
   assert(ORIGIN == Point { x: 3, y: 4 })
   assert(ORIGIN != Point { x: 0, y: 0 })
 

@@ -8,7 +8,7 @@ enum Option<T: Free> {
   None,
   Some { value: T },
 
-  fn get_or(&self, fallback: T) -> T {
+  fn get_or(self: Ref<Self>, fallback: T) -> T {
     match self {
       None           => { return fallback }
       Some { value } => { return value }
@@ -28,16 +28,16 @@ struct Stack<T: Free> {
     return Stack { top: Option.Some { value: x }, size: 1 }
   }
 
-  fn count(&self) -> u32 {
+  fn count(self: Ref<Self>) -> u32 {
     return self.size
   }
 
-  fn push(&!self, x: T) {
+  fn push(self: Mut<Self>, x: T) {
     self.top = Option.Some { value: x }
     self.size = self.size + 1
   }
 
-  fn peek_or(&self, fallback: T) -> T {
+  fn peek_or(self: Ref<Self>, fallback: T) -> T {
     return self.top.get_or(fallback)
   }
 }
@@ -46,7 +46,7 @@ enum Maybe<T: Free> {
   Nothing,
   Just { value: T },
 
-  fn get_or(&self, fallback: T) -> T {
+  fn get_or(self: Ref<Self>, fallback: T) -> T {
     match self {
       Nothing        => { return fallback }
       Just { value } => { return value }

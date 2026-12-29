@@ -6,7 +6,7 @@
 struct Probe {
   calls: i32,
 
-  fn is(&!self, want: bool) -> bool {
+  fn is(self: Mut<Self>, want: bool) -> bool {
     self.calls = self.calls + 1
     return want
   }

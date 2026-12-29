@@ -41,7 +41,7 @@ struct binding {
 	bool is_param;
 	bool is_consumed;
 	bool is_borrow;
-	/* Canonical region name if this binding is a regional borrow (`with r = &x` or `&T in R`). */
+	/* Canonical region name if this binding is a regional borrow (`with r = &x` or `Ref<T, R>`). */
 	char region[MAX_C_NAME_LEN];
 	/* Number of enclosing `with` statements using this binding as a handler. */
 	int handling;
@@ -1132,7 +1132,7 @@ static struct binding *add_binding(struct checker *c, const char *name,
 /*
  * Whether a binding's consumption state is tracked across statements, branches,
  * and loops: Linear values and mutable regional borrows
- * (`with m = &!x` / `&!T in R`), which may be consumed at most once by
+ * (`with m = &!x` / `Mut<T, R>`), which may be consumed at most once by
  * regional calls.
  */
 static bool binding_is_tracked(struct checker *c, const struct binding *b)
@@ -1432,7 +1432,7 @@ static void consume_if_ident(struct checker *c, struct expression *expr)
 }
 
 /*
- * Consumes a mutable regional borrow when it is passed to a `&!T in R` or `&T in R`
+ * Consumes a mutable regional borrow when it is passed to a `Mut<T, R>` or `Ref<T, R>`
  * receiver or parameter, preventing two aliasing mutable slices or mutating a
  * container after taking a slice in the same region.
  */
@@ -1732,6 +1732,9 @@ static void resolve_int_literal_expr(struct expression *expr, struct type_ref ty
 		return;
 	}
 	switch (expr->type) {
+	case EXPR_BORROW:
+		resolve_int_literal_expr(expr->borrow_expression.operand, ty);
+		break;
 	case EXPR_UNARY: {
 		const char *op = expr->unary_expression.op;
 		if (strcmp(op, "~") == 0) {
@@ -1860,6 +1863,8 @@ static bool expr_wants_expected(struct checker *c, struct expression *e)
 {
 	struct type_decl *t = NULL;
 	switch (e->type) {
+	case EXPR_BORROW:
+		return expr_wants_expected(c, e->borrow_expression.operand);
 	case EXPR_STRUCT_LITERAL:
 		t = lookup_type(c, e->struct_literal_expression.type_name);
 		break;
@@ -2173,15 +2178,46 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 			}
 			operand_begin(c, &ops, i);
 			struct type_ref arg_type;
+			struct expression *check_arg = arg;
 			if (param_is_borrow) {
+				if (arg->type == EXPR_BORROW) {
+					if (param->is_mut && !arg->borrow_expression.is_mut) {
+						check_error(c, arg->line, arg->column,
+						            "expected mutable borrow '&!...' for parameter '%s' of '%s', got immutable borrow '&...'",
+						            param->name, fn->name);
+					}
+					if (!param->is_mut && arg->borrow_expression.is_mut && !c->in_instance) {
+						check_error(c, arg->line, arg->column,
+						            "expected immutable borrow '&...' for parameter '%s' of '%s', got mutable borrow '&!...'",
+						            param->name, fn->name);
+					}
+					check_arg = arg->borrow_expression.operand;
+				} else {
+					struct binding *existing = arg->type == EXPR_IDENT
+						? lookup_binding(c, arg->ident_expression.name) : NULL;
+					bool matches_existing = existing && existing->is_borrow &&
+						(existing->is_var == param->is_mut ||
+						 (c->in_instance && existing->is_var && !param->is_mut));
+					if (!matches_existing) {
+						if (param->is_mut) {
+							check_error(c, arg->line, arg->column,
+							            "expected 'Mut' borrow argument for parameter '%s' of '%s' (write '&!...' to mutably borrow)",
+							            param->name, fn->name);
+						} else {
+							check_error(c, arg->line, arg->column,
+							            "expected 'Ref' borrow argument for parameter '%s' of '%s' (write '&...' to borrow)",
+							            param->name, fn->name);
+						}
+					}
+				}
 				arg_type = check_borrow_expr_expecting(
-					c, arg, has_expected ? &expected : NULL);
+					c, check_arg, has_expected ? &expected : NULL);
 				if (param->is_mut) {
-					check_mut_borrow_arg(c, arg, fn->name, param->name,
+					check_mut_borrow_arg(c, check_arg, fn->name, param->name,
 					                     arg->line, arg->column);
 				}
 				if (param->region[0]) {
-					const char *arg_reg = extract_expr_region(c, arg);
+					const char *arg_reg = extract_expr_region(c, check_arg);
 					if (!arg_reg) {
 						check_error(c, arg->line, arg->column,
 						            "argument for regional borrow parameter '%s' of '%s' must be borrowed in a 'with' block",
@@ -2190,7 +2226,7 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 					if (inf) {
 						struct type_ref p_reg = struct_type_ref(param->region);
 						struct type_ref a_reg = struct_type_ref(arg_reg);
-						if (!infer_unify(c, inf, &p_reg, &a_reg, arg)) {
+						if (!infer_unify(c, inf, &p_reg, &a_reg, check_arg)) {
 							char pbuf[MAX_TYPE_NAME];
 							char abuf[MAX_TYPE_NAME];
 							check_error(c, arg->line, arg->column,
@@ -2213,7 +2249,7 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 							            display_type_name(abuf, sizeof(abuf), arg_reg));
 						}
 					}
-					consume_mut_regional_borrow(c, arg);
+					consume_mut_regional_borrow(c, check_arg);
 				}
 			} else {
 				arg_type = check_expr_expecting(
@@ -2224,11 +2260,11 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 			}
 			operand_end(c, &ops, i);
 			if (inf) {
-				infer_operand(c, inf, pattern, &arg_type, arg);
+				infer_operand(c, inf, pattern, &arg_type, check_arg);
 			} else if (pattern) {
-				check_param_slot(c, pattern, &arg_type, arg);
+				check_param_slot(c, pattern, &arg_type, check_arg);
 				if (strict_types) {
-					check_interface_arg(c, pattern, &arg_type, arg);
+					check_interface_arg(c, pattern, &arg_type, check_arg);
 				}
 			}
 		}
@@ -2391,7 +2427,7 @@ static struct type_ref check_c_call(struct checker *c, struct expression *expr, 
 
 /*
  * Checks a borrowed expression (the receiver of an instance method call, or an
- * argument passed to a `&T`/`&!T` parameter). A field access chain rooted at a
+ * argument passed to a `Ref<T>`/`Mut<T>` parameter). A field access chain rooted at a
  * live binding (such as `self.alloc` in `self.alloc.alloc(...)`) is borrowed in
  * place without moving or copying any field along the chain, so intermediate
  * and target fields of moving type are permitted here.
@@ -2486,7 +2522,7 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
 		if (root->is_borrow) {
 			if (strcmp(root->name, "self") == 0) {
 				check_error(c, line, column,
-				            "cannot call mutating method '%s.%s' through immutable '&self' receiver",
+				            "cannot call mutating method '%s.%s' through immutable 'Ref<Self>' receiver",
 				            type_name, method_name);
 			}
 			check_error(c, line, column,
@@ -2545,7 +2581,7 @@ static void check_mut_borrow_arg(struct checker *c, struct expression *arg,
 		if (root->is_borrow) {
 			if (strcmp(root->name, "self") == 0) {
 				check_error(c, line, column,
-				            "cannot pass immutable '&self' as mutable borrow parameter '%s' of '%s'",
+				            "cannot pass immutable 'Ref<Self>' as mutable borrow parameter '%s' of '%s'",
 				            param_name, callee_name);
 			}
 			check_error(c, line, column,
@@ -2578,6 +2614,9 @@ static bool extract_borrow_place(struct checker *c, struct expression *expr,
 	const char *rev[MAX_FIELDS];
 	int n = 0;
 	struct expression *cur = expr;
+	if (cur->type == EXPR_BORROW) {
+		cur = cur->borrow_expression.operand;
+	}
 	while (cur->type == EXPR_FIELD_ACCESS) {
 		if (n >= MAX_FIELDS) {
 			return false;
@@ -2664,7 +2703,7 @@ static void check_type_ref(struct checker *c, const struct type_ref *ty, int lin
 /*
  * Looks up a method on a type parameter `param` across all of its interface
  * bounds. Multiple bounds declaring the same method name must agree on
- * parameter types, return type, and effects; if one bound guarantees `&self`,
+ * parameter types, return type, and effects; if one bound guarantees `Ref<Self>`,
  * that signature is selected so immutable callers are accepted. Any `Self`
  * occurrences in the matched signature are substituted with `param->name` and
  * written into `out`.
@@ -3535,6 +3574,10 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			return primitive_type_ref(TYPE_C_BOOL);
 		}
 		return primitive_type_ref(TYPE_BOOL);
+	case EXPR_BORROW:
+		check_error(c, expr->line, expr->column,
+		            "'&' and '&!' borrow expressions may only be used for borrow parameters or in 'with' statements");
+		return primitive_type_ref(TYPE_UNKNOWN);
 	case EXPR_UNARY: {
 		const char *op = expr->unary_expression.op;
 		const struct type_ref *op_expected = NULL;
@@ -4428,7 +4471,7 @@ static void check_with(struct checker *c, struct with_statement *w)
 		}
 		if (mut_op && !b->is_var) {
 			check_error(c, h->line, h->column,
-			            "handler '%s' must be a 'var' binding: operation '%s.%s' is implemented by a '&!self' method",
+			            "handler '%s' must be a 'var' binding: operation '%s.%s' is implemented by a 'Mut<Self>' method",
 			            h->binding, effect->name, mut_op);
 		}
 		if (mut_op && b->borrow_shared > 0) {
@@ -4478,7 +4521,7 @@ static void check_with(struct checker *c, struct with_statement *w)
 				if (root->is_borrow) {
 					if (strcmp(root->name, "self") == 0) {
 						check_error(c, bb->target->line, bb->target->column,
-						            "cannot mutably borrow immutable '&self' in 'with'");
+						            "cannot mutably borrow immutable 'Ref<Self>' in 'with'");
 					}
 					check_error(c, bb->target->line, bb->target->column,
 					            "cannot mutably borrow immutable borrow '%s' in 'with'",

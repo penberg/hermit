@@ -10,7 +10,7 @@ effect Clock {
 struct Bad<T: Free> : Clock {
   at: T,
 
-  fn now(&self) -> T {
+  fn now(self: Ref<Self>) -> T {
     return self.at
   }
 }

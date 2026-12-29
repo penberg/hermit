@@ -5,7 +5,7 @@
 struct Box<T> {
   value: T,
 
-  fn replace<U>(&self) -> i32 {
+  fn replace<U>(self: Ref<Self>) -> i32 {
     return 0
   }
 }

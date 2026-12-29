@@ -6,7 +6,7 @@ struct Point {
   x: i32,
   y: i32,
 
-  fn shift(&!self, dx: i32) {
+  fn shift(self: Mut<Self>, dx: i32) {
     self.x = self.x + dx
   }
 }

@@ -2,10 +2,10 @@
 // CHECK: cannot pass non-lvalue as mutable borrow parameter 'n' of 'inc'
 // CHECK: exit=1
 
-fn inc(n: &!i32) {
+fn inc(n: Mut<i32>) {
   n = n + 1
 }
 
 fn main() {
-  inc(1)
+  inc(&!1)
 }

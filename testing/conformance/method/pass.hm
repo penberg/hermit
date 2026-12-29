@@ -9,11 +9,11 @@ struct Point {
     return Point { x: 0, y: 0 }
   }
 
-  fn squared_length(&self) -> i32 {
+  fn squared_length(self: Ref<Self>) -> i32 {
     return self.x * self.x + self.y * self.y
   }
 
-  fn translated(&self, dx: i32, dy: i32) -> Point {
+  fn translated(self: Ref<Self>, dx: i32, dy: i32) -> Point {
     return Point { x: self.x + dx, y: self.y + dy }
   }
 }

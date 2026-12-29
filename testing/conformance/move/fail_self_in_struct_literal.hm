@@ -8,7 +8,7 @@
 struct Handle : Linear {
   fd: i32,
 
-  fn wrap(&self) -> Box {
+  fn wrap(self: Ref<Self>) -> Box {
     // ERROR: cannot move borrowed self into a Linear field.
     return Box { inner: self }
   }

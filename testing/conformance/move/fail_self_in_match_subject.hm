@@ -9,7 +9,7 @@ enum Resource : Linear {
   Local  { fd: i32 },
   Remote { id: i32 },
 
-  fn fd(&self) -> i32 {
+  fn fd(self: Ref<Self>) -> i32 {
     // ERROR: cannot match-consume borrowed self.
     match self {
       Local  { fd } => { return fd }

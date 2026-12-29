@@ -5,7 +5,7 @@
 import lib
 
 struct Bad : SecretEffect {
-  fn ping(&self) -> i32 {
+  fn ping(self: Ref<Self>) -> i32 {
     return 1
   }
 }

@@ -9,11 +9,11 @@
 struct Counter {
   n: i32,
 
-  fn reset(&!self) {
+  fn reset(self: Mut<Self>) {
     self.n = 0
   }
 
-  fn add(&!self, by: i32) {
+  fn add(self: Mut<Self>, by: i32) {
     if by == 0 {
       return
     }

@@ -2,14 +2,14 @@
 // CHECK: interface enum pass
 
 interface Area {
-  fn area(&self) -> i32
+  fn area(self: Ref<Self>) -> i32
 }
 
 enum Shape {
   Square { side: i32 },
   Rect { w: i32, h: i32 },
 
-  fn area(&self) -> i32 {
+  fn area(self: Ref<Self>) -> i32 {
     match self {
       Square { side } => { return side * side }
       Rect { w, h } => { return w * h }

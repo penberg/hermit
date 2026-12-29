@@ -112,6 +112,9 @@ def format_expr(e: dict[str, Any] | None) -> str:
         return json.dumps(e["value"])
     if k == "unary":
         return f"{e['op']}{format_expr(e['operand'])}"
+    if k == "borrow":
+        prefix = "&!" if e.get("is_mut") else "&"
+        return f"{prefix}{format_expr(e['operand'])}"
     if k == "cast":
         return f"({format_expr(e['operand'])} as {e['type']})"
     if k == "binary":
@@ -893,6 +896,8 @@ class FunctionVerifier:
     def _extract_lvalue_chain(self, expr: dict[str, Any]) -> tuple[str, list[str]] | None:
         chain: list[str] = []
         cur = expr
+        if cur["kind"] == "borrow":
+            cur = cur["operand"]
         while cur["kind"] == "field_access":
             chain.append(cur["field"])
             cur = cur["object"]
@@ -953,6 +958,10 @@ class FunctionVerifier:
                 e["operand"], self.old_env, pc, check_obligations=False, expected_ty=expected_ty
             )
             return s, ty, pc
+        if k == "borrow":
+            return self.encode_expr(
+                e["operand"], env, pc, check_obligations, expected_ty, mutate_env=mutate_env
+            )
         if k == "unary":
             op = e["op"]
             sub_s, sub_ty, pc = self.encode_expr(
@@ -1475,7 +1484,7 @@ class FunctionVerifier:
             self.inline_guard = outer_inline_guard
             return val_s, ret_ty, pc
 
-        # 3. Havoc mutated `&!self` and `&!T` arguments when in statement context.
+        # 3. Havoc mutated `Mut<Self>` and `Mut<T>` arguments when in statement context.
         post_env = dict(pre_env)
         written: list[tuple[str, list[str]]] = []
         if mutate_env:
@@ -1626,7 +1635,7 @@ class FunctionVerifier:
         elif k == "binary":
             self._collect_mutated_in_expr(e["left"], env, out)
             self._collect_mutated_in_expr(e["right"], env, out)
-        elif k in ("unary", "cast", "old"):
+        elif k in ("unary", "borrow", "cast", "old"):
             self._collect_mutated_in_expr(e["operand"], env, out)
         elif k == "field_access":
             self._collect_mutated_in_expr(e["object"], env, out)
@@ -1734,7 +1743,7 @@ class FunctionVerifier:
     ) -> str:
         if pc == "false":
             return pc
-        # 1. Struct invariant on `&!self` method exit.
+        # 1. Struct invariant on `Mut<Self>` method exit.
         if self.func.get("self_mut") and self.owner_type and self.owner_type.get("invariants"):
             for inv in self.owner_type["invariants"]:
                 inv_smt, _, pc = self.encode_expr(inv, env, pc, check_obligations=False)
@@ -1926,7 +1935,7 @@ class FunctionVerifier:
             inv_smt, _, loop_pc = self.encode_expr(inv, loop_env, loop_pc, check_obligations=False)
             loop_pc = self.and_bool(loop_pc, inv_smt)
 
-        # The condition may itself mutate state through `&!` calls: the body
+        # The condition may itself mutate state through `Mut` calls: the body
         # and the exit both start from the state after evaluating it.
         cond_env = dict(loop_env)
         cond_s, _, loop_pc = self.encode_expr(

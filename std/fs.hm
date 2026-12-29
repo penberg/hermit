@@ -99,7 +99,7 @@ struct File : Linear {
     return File { fd: fd }
   }
 
-  unsafe fn as_raw_fd(&self) -> i32 {
+  unsafe fn as_raw_fd(self: Ref<Self>) -> i32 {
     return self.fd
   }
 
@@ -111,15 +111,15 @@ struct File : Linear {
     }
   }
 
-  fn read<R: Region>(&!self, buf: &!MutSlice<u8, R>) uses Fs -> IoResult {
+  fn read<R: Region>(self: Mut<Self>, buf: Mut<MutSlice<u8, R>>) uses Fs -> IoResult {
     return Fs.read(self, buf)
   }
 
-  fn write<R: Region>(&!self, data: Slice<u8, R>) uses Fs -> IoResult {
+  fn write<R: Region>(self: Mut<Self>, data: Slice<u8, R>) uses Fs -> IoResult {
     return Fs.write(self, data)
   }
 
-  fn seek(&!self, offset: i64, from: SeekFrom) uses Fs -> SeekResult {
+  fn seek(self: Mut<Self>, offset: i64, from: SeekFrom) uses Fs -> SeekResult {
     return Fs.seek(self, offset, from)
   }
 
@@ -149,9 +149,9 @@ enum SeekResult : Free + Eq {
 /// File system effect.
 effect Fs {
   fn open<R: Region>(path: Slice<u8, R>, mode: OpenMode) -> OpenResult
-  fn read<R: Region>(file: &!File, buf: &!MutSlice<u8, R>) -> IoResult
-  fn write<R: Region>(file: &!File, data: Slice<u8, R>) -> IoResult
-  fn seek(file: &!File, offset: i64, from: SeekFrom) -> SeekResult
+  fn read<R: Region>(file: Mut<File>, buf: Mut<MutSlice<u8, R>>) -> IoResult
+  fn write<R: Region>(file: Mut<File>, data: Slice<u8, R>) -> IoResult
+  fn seek(file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult
   fn close(file: File) -> bool
   fn exists<R: Region>(path: Slice<u8, R>) -> bool
 }
@@ -162,7 +162,7 @@ struct SystemFs : Fs {
     return SystemFs {}
   }
 
-  fn open<R: Region>(&self, path: Slice<u8, R>, mode: OpenMode) -> OpenResult {
+  fn open<R: Region>(self: Ref<Self>, path: Slice<u8, R>, mode: OpenMode) -> OpenResult {
     var m: i32 = 0
     match mode {
       Read      => { m = 0 }
@@ -177,7 +177,7 @@ struct SystemFs : Fs {
     return OpenResult.Ok { file: unsafe File.from_raw_fd(res as i32) }
   }
 
-  fn read<R: Region>(&self, file: &!File, buf: &!MutSlice<u8, R>) -> IoResult {
+  fn read<R: Region>(self: Ref<Self>, file: Mut<File>, buf: Mut<MutSlice<u8, R>>) -> IoResult {
     let fd = unsafe file.as_raw_fd()
     let p = unsafe buf.as_ptr()
     let res = unsafe host_fs_read(fd, p.to_raw(), buf.len())
@@ -187,7 +187,7 @@ struct SystemFs : Fs {
     return IoResult.Ok { count: res as usize }
   }
 
-  fn write<R: Region>(&self, file: &!File, data: Slice<u8, R>) -> IoResult {
+  fn write<R: Region>(self: Ref<Self>, file: Mut<File>, data: Slice<u8, R>) -> IoResult {
     let fd = unsafe file.as_raw_fd()
     let p = unsafe data.as_ptr()
     let res = unsafe host_fs_write(fd, p.to_raw(), data.len())
@@ -197,7 +197,7 @@ struct SystemFs : Fs {
     return IoResult.Ok { count: res as usize }
   }
 
-  fn seek(&self, file: &!File, offset: i64, from: SeekFrom) -> SeekResult {
+  fn seek(self: Ref<Self>, file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult {
     let fd = unsafe file.as_raw_fd()
     var whence: i32 = 0
     match from {
@@ -212,12 +212,12 @@ struct SystemFs : Fs {
     return SeekResult.Ok { pos: res as u64 }
   }
 
-  fn close(&self, file: File) -> bool {
+  fn close(self: Ref<Self>, file: File) -> bool {
     let fd = unsafe File.into_raw_fd(file)
     return unsafe host_fs_close(fd)
   }
 
-  fn exists<R: Region>(&self, path: Slice<u8, R>) -> bool {
+  fn exists<R: Region>(self: Ref<Self>, path: Slice<u8, R>) -> bool {
     let p = unsafe path.as_ptr()
     return unsafe host_fs_exists(p.to_raw(), path.len())
   }
@@ -226,7 +226,7 @@ struct SystemFs : Fs {
 /// Append all remaining bytes from `file` into `out`.
 /// On I/O or allocation failure, restores `out` to its original length and
 /// returns `false`.
-fn read_all<A: Allocator>(file: &!File, out: &!Vec<u8, A>) uses Fs -> bool {
+fn read_all<A: Allocator>(file: Mut<File>, out: Mut<Vec<u8, A>>) uses Fs -> bool {
   let start_len = out.len()
   let max_usize: usize = -1 as usize
   while true {
@@ -247,7 +247,7 @@ fn read_all<A: Allocator>(file: &!File, out: &!Vec<u8, A>) uses Fs -> bool {
       let full_len = full.len()
       if cur_len <= full_len {
         var tail = MutSlice.slice(full, cur_len, full_len)
-        match Fs.read(file, tail) {
+        match Fs.read(file, &!tail) {
           Ok { count } => { n = count }
           Err { .. } => { ok = false }
         }
@@ -270,7 +270,7 @@ fn read_all<A: Allocator>(file: &!File, out: &!Vec<u8, A>) uses Fs -> bool {
 }
 
 /// Write every byte of `data` to `file`, retrying short writes.
-fn write_all<R: Region>(file: &!File, data: Slice<u8, R>) uses Fs -> bool {
+fn write_all<R: Region>(file: Mut<File>, data: Slice<u8, R>) uses Fs -> bool {
   var offset: usize = 0
   while offset < data.len() {
     let rest = data.slice(offset, data.len())
@@ -290,11 +290,11 @@ fn write_all<R: Region>(file: &!File, data: Slice<u8, R>) uses Fs -> bool {
 }
 
 /// Read the entire contents of `path`, appending to `out`.
-fn read_file<A: Allocator, R: Region>(path: Slice<u8, R>, out: &!Vec<u8, A>) uses Fs -> bool {
+fn read_file<A: Allocator, R: Region>(path: Slice<u8, R>, out: Mut<Vec<u8, A>>) uses Fs -> bool {
   match Fs.open(path, OpenMode.Read) {
     Ok { file } => {
       var f = file
-      let ok = read_all(f, out)
+      let ok = read_all(&!f, out)
       let closed = Fs.close(f)
       return ok && closed
     }
@@ -309,7 +309,7 @@ fn write_file<R1: Region, R2: Region>(path: Slice<u8, R1>, data: Slice<u8, R2>) 
   match Fs.open(path, OpenMode.Write) {
     Ok { file } => {
       var f = file
-      let ok = write_all(f, data)
+      let ok = write_all(&!f, data)
       let closed = Fs.close(f)
       return ok && closed
     }

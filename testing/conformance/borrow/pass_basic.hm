@@ -5,69 +5,69 @@ struct Point {
   x: i32,
   y: i32,
 
-  fn sum(&self) -> i32 {
+  fn sum(self: Ref<Self>) -> i32 {
     return self.x + self.y
   }
 
-  fn shift(&!self, dx: i32) {
+  fn shift(self: Mut<Self>, dx: i32) {
     self.x = self.x + dx
   }
 
-  fn add_from(&!self, other: &Point) {
+  fn add_from(self: Mut<Self>, other: Ref<Point>) {
     self.x = self.x + other.x
     self.y = self.y + other.y
   }
 }
 
-fn read_int(x: &i32) -> i32 {
+fn read_int(x: Ref<i32>) -> i32 {
   let copy = x
   return copy + x
 }
 
-fn inc(x: &!i32) {
+fn inc(x: Mut<i32>) {
   x = x + 1
 }
 
-fn swap(a: &!i32, b: &!i32) {
+fn swap(a: Mut<i32>, b: Mut<i32>) {
   let tmp = a
   a = b
   b = tmp
 }
 
-fn forward_to_immut(x: &!i32) -> i32 {
+fn forward_to_immut(x: Mut<i32>) -> i32 {
   inc(x)
-  return read_int(x)
+  return read_int(&x)
 }
 
-fn read_u8(x: &u8) -> u8 {
+fn read_u8(x: Ref<u8>) -> u8 {
   return x
 }
 
 fn main() {
   let a = 10
-  assert(read_int(a) == 20)
-  assert(read_int(5) == 10)
-  assert(read_u8(7) == 7)
+  assert(read_int(&a) == 20)
+  assert(read_int(&5) == 10)
+  assert(read_u8(&7) == 7)
 
   var n = 3
-  inc(n)
+  inc(&!n)
   assert(n == 4)
-  assert(forward_to_immut(n) == 10)
+  assert(forward_to_immut(&!n) == 10)
   assert(n == 5)
 
   var p = Point { x: 1, y: 2 }
   let q = Point { x: 10, y: 20 }
-  p.add_from(q)
+  p.add_from(&q)
   assert(p.x == 11)
   assert(p.y == 22)
 
   // Disjoint fields of the same struct may both be borrowed mutably.
-  swap(p.x, p.y)
+  swap(&!p.x, &!p.y)
   assert(p.x == 22)
   assert(p.y == 11)
 
   // Multiple immutable borrows of the same value are permitted.
-  let same_sum = read_int(p.x) + read_int(p.x)
+  let same_sum = read_int(&p.x) + read_int(&p.x)
   assert(same_sum == 88)
 
   print("borrow basic pass\n")

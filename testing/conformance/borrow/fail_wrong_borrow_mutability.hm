@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected mutable borrow '&!...' for parameter 'x' of 'inc', got immutable borrow '&...'
+// CHECK: exit=1
+
+fn inc(x: Mut<i32>) {
+  x = x + 1
+}
+
+fn main() {
+  var n = 0
+  inc(&n)
+}

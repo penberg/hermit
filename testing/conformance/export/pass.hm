@@ -6,7 +6,7 @@ import lib
 struct LocalClock {
   t: u64,
 
-  fn now(&self) -> u64 {
+  fn now(self: Ref<Self>) -> u64 {
     return self.t
   }
 }
@@ -14,7 +14,7 @@ struct LocalClock {
 struct LocalSpan {
   n: i32,
 
-  fn len(&self) -> i32 {
+  fn len(self: Ref<Self>) -> i32 {
     return self.n
   }
 }

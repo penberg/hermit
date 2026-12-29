@@ -19,7 +19,7 @@ struct Rational : Eq {
   num: i32,
   den: i32,
 
-  fn eq(&self, other: &Self) -> bool {
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
     return self.num * other.den == other.num * self.den
   }
 }

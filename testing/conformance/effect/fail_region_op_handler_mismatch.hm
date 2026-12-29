@@ -6,7 +6,7 @@ effect Reader {
 
 // Only accepts Static, not any region R.
 struct StaticOnly {
-  fn measure(&self, data: Slice<u8, Static>) -> usize {
+  fn measure(self: Ref<Self>, data: Slice<u8, Static>) -> usize {
     return data.len()
   }
 }

@@ -23,19 +23,19 @@ effect Canvas {
 struct Recorder {
   plots: i32,
 
-  fn plot(&!self, p: Point, weight: i32) -> Point {
+  fn plot(self: Mut<Self>, p: Point, weight: i32) -> Point {
     self.plots = self.plots + 1
     return Point { x: p.x * weight, y: p.y * weight }
   }
 
-  fn area(&self, s: Shape) -> i32 {
+  fn area(self: Ref<Self>, s: Shape) -> i32 {
     match s {
       Circle { radius } => { return 3 * radius * radius }
       Square { side } => { return side * side }
     }
   }
 
-  fn origin(&self) -> Point {
+  fn origin(self: Ref<Self>) -> Point {
     return Point { x: 0, y: 0 }
   }
 }

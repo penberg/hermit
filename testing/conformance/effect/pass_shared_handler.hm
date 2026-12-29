@@ -15,12 +15,12 @@ struct FakeHost {
   reads: u64,
   sent: u64,
 
-  fn read(&!self, block: u64) -> u64 {
+  fn read(self: Mut<Self>, block: u64) -> u64 {
     self.reads = self.reads + 1
     return block * 2
   }
 
-  fn send(&!self, value: u64) -> u64 {
+  fn send(self: Mut<Self>, value: u64) -> u64 {
     self.sent = self.sent + value
     return self.sent
   }

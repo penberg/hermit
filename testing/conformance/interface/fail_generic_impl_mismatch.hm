@@ -6,13 +6,13 @@
 // substituted method signatures match.
 
 interface IntGetter {
-  fn get(&self) -> i32
+  fn get(self: Ref<Self>) -> i32
 }
 
 struct Box<T: Free> {
   v: T,
 
-  fn get(&self) -> T {
+  fn get(self: Ref<Self>) -> T {
     return self.v
   }
 }

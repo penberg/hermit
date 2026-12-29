@@ -50,25 +50,25 @@ struct Vec<T: Free, A: Allocator> : Linear {
     }
   }
 
-  fn len(&self) -> n: usize
+  fn len(self: Ref<Self>) -> n: usize
     ensures n == self.len
   {
     return self.len
   }
 
-  fn capacity(&self) -> n: usize
+  fn capacity(self: Ref<Self>) -> n: usize
     ensures n == self.cap
   {
     return self.cap
   }
 
-  fn is_empty(&self) -> b: bool
+  fn is_empty(self: Ref<Self>) -> b: bool
     ensures b == (self.len == 0)
   {
     return self.len == 0
   }
 
-  fn reserve(&!self, additional: usize) -> ok: bool
+  fn reserve(self: Mut<Self>, additional: usize) -> ok: bool
     ensures self.len == old(self.len)
     ensures !ok || self.cap - self.len >= additional
     ensures additional > old(self.cap) - old(self.len) || (ok && self.cap == old(self.cap))
@@ -107,7 +107,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     // to keep the first `min(old_size, new_size)` bytes, as its contract
     // requires: an allocator that loses them breaks the vector. The size and
     // alignment of the block are still checked here.
-    if !self.alloc.resize(self.mem, new_bytes, elem_align) {
+    if !self.alloc.resize(&!self.mem, new_bytes, elem_align) {
       return false
     }
     assert(self.mem.size() >= new_bytes)
@@ -117,7 +117,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     return true
   }
 
-  fn push(&!self, value: T) -> ok: bool
+  fn push(self: Mut<Self>, value: T) -> ok: bool
     ensures !ok || self.len == old(self.len) + 1
     ensures ok || self.len == old(self.len)
   {
@@ -132,7 +132,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     return true
   }
 
-  fn pop(&!self) -> T
+  fn pop(self: Mut<Self>) -> T
     requires self.len > 0
     ensures self.len == old(self.len) - 1
     ensures self.cap == old(self.cap)
@@ -143,7 +143,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     return unsafe p.read(self.len)
   }
 
-  fn get(&self, index: usize) -> T
+  fn get(self: Ref<Self>, index: usize) -> T
     requires index < self.len
   {
     assert(index < self.len)
@@ -151,7 +151,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     return unsafe p.read(index)
   }
 
-  fn set(&!self, index: usize, value: T)
+  fn set(self: Mut<Self>, index: usize, value: T)
     requires index < self.len
     ensures self.len == old(self.len)
     ensures self.cap == old(self.cap)
@@ -161,7 +161,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     unsafe p.write(index, value)
   }
 
-  fn resize(&!self, new_len: usize, value: T) -> ok: bool
+  fn resize(self: Mut<Self>, new_len: usize, value: T) -> ok: bool
     ensures !ok || self.len == new_len
     ensures ok || self.len == old(self.len)
   {
@@ -184,7 +184,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     return true
   }
 
-  fn truncate(&!self, new_len: usize)
+  fn truncate(self: Mut<Self>, new_len: usize)
     ensures self.len <= old(self.len)
     ensures new_len >= old(self.len) || self.len == new_len
     ensures new_len < old(self.len) || self.len == old(self.len)
@@ -195,32 +195,32 @@ struct Vec<T: Free, A: Allocator> : Linear {
     }
   }
 
-  fn clear(&!self)
+  fn clear(self: Mut<Self>)
     ensures self.len == 0
     ensures self.cap == old(self.cap)
   {
     self.len = 0
   }
 
-  fn as_slice<R: Region>(&self in R) -> s: Slice<T, R>
+  fn as_slice<R: Region>(self: Ref<Self, R>) -> s: Slice<T, R>
     ensures s.len() == self.len
   {
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     return unsafe Slice.from_raw_parts(p, self.len)
   }
 
-  fn as_mut_slice<R: Region>(&!self in R) -> s: MutSlice<T, R>
+  fn as_mut_slice<R: Region>(self: Mut<Self, R>) -> s: MutSlice<T, R>
     ensures s.len() == self.len
   {
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     return unsafe MutSlice.from_raw_parts(p, self.len)
   }
 
-  fn as_ptr(&!self) -> Ptr<T> {
+  fn as_ptr(self: Mut<Self>) -> Ptr<T> {
     return Ptr.from_raw(unsafe self.mem.as_raw())
   }
 
-  fn as_const_ptr(&self) -> ConstPtr<T> {
+  fn as_const_ptr(self: Ref<Self>) -> ConstPtr<T> {
     let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
     return p.as_const()
   }

@@ -3,21 +3,21 @@
 // CHECK: exit=1
 
 interface Reader {
-  fn read(&self, x: &i32) -> i32
+  fn read(self: Ref<Self>, x: Ref<i32>) -> i32
 }
 
 struct MutReader {
-  fn read(&self, x: &!i32) -> i32 {
+  fn read(self: Ref<Self>, x: Mut<i32>) -> i32 {
     x = x + 1
     return x
   }
 }
 
-fn run<R: Free + Reader>(r: R, v: &i32) -> i32 {
+fn run<R: Free + Reader>(r: R, v: Ref<i32>) -> i32 {
   return r.read(v)
 }
 
 fn main() {
   let a = 1
-  assert(run(MutReader {}, a) == 2)
+  assert(run(MutReader {}, &a) == 2)
 }

@@ -4,10 +4,10 @@
 
 const X: i32 = 1
 
-fn bump(v: &!i32) {
+fn bump(v: Mut<i32>) {
   v = v + 1
 }
 
 fn main() {
-  bump(X)
+  bump(&!X)
 }

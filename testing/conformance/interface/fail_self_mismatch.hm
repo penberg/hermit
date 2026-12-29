@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 interface Same {
-  fn same(&self, other: &Self) -> bool
+  fn same(self: Ref<Self>, other: Ref<Self>) -> bool
 }
 
 struct Beta {
@@ -13,16 +13,16 @@ struct Beta {
 struct Alpha {
   x: i32,
 
-  fn same(&self, other: &Beta) -> bool {
+  fn same(self: Ref<Self>, other: Ref<Beta>) -> bool {
     return self.x == other.x
   }
 }
 
-fn check_same<T: Same>(a: &T, b: &T) -> bool {
+fn check_same<T: Same>(a: Ref<T>, b: Ref<T>) -> bool {
   return a.same(b)
 }
 
 fn main() {
   let a = Alpha { x: 1 }
-  assert(check_same(a, a))
+  assert(check_same(&a, &a))
 }

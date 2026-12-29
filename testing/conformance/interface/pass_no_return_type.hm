@@ -2,18 +2,18 @@
 // CHECK: interface void method pass
 
 interface Sink {
-  fn push(&!self, x: i32)
-  fn total(&self) -> i32
+  fn push(self: Mut<Self>, x: i32)
+  fn total(self: Ref<Self>) -> i32
 }
 
 struct Sum {
   acc: i32,
 
-  fn push(&!self, x: i32) {
+  fn push(self: Mut<Self>, x: i32) {
     self.acc = self.acc + x
   }
 
-  fn total(&self) -> i32 {
+  fn total(self: Ref<Self>) -> i32 {
     return self.acc
   }
 }

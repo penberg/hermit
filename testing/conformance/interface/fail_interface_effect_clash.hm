@@ -7,7 +7,7 @@ effect Clock {
 }
 
 interface Clock {
-  fn now(&self) -> u64
+  fn now(self: Ref<Self>) -> u64
 }
 
 fn main() {

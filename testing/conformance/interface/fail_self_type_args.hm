@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 interface Bad {
-  fn make(&self) -> Self<i32>
+  fn make(self: Ref<Self>) -> Self<i32>
 }
 
 fn main() {

@@ -24,7 +24,7 @@ struct MemFs : Linear {
     }
   }
 
-  fn open<R: Region>(&!self, path: Slice<u8, R>, mode: OpenMode) -> OpenResult {
+  fn open<R: Region>(self: Mut<Self>, path: Slice<u8, R>, mode: OpenMode) -> OpenResult {
     if !slice_eq(path, "virtual.hm") {
       return OpenResult.Err { err: IoError.NotFound }
     }
@@ -47,7 +47,7 @@ struct MemFs : Linear {
     return OpenResult.Ok { file: unsafe File.from_raw_fd(1) }
   }
 
-  fn read<R: Region>(&!self, file: &!File, buf: &!MutSlice<u8, R>) -> IoResult {
+  fn read<R: Region>(self: Mut<Self>, file: Mut<File>, buf: Mut<MutSlice<u8, R>>) -> IoResult {
     let _fd = unsafe file.as_raw_fd()
     var count: usize = 0
     while count < buf.len() && self.pos < self.data.len() {
@@ -58,7 +58,7 @@ struct MemFs : Linear {
     return IoResult.Ok { count: count }
   }
 
-  fn write<R: Region>(&!self, file: &!File, data: Slice<u8, R>) -> IoResult {
+  fn write<R: Region>(self: Mut<Self>, file: Mut<File>, data: Slice<u8, R>) -> IoResult {
     let _fd = unsafe file.as_raw_fd()
     var i: usize = 0
     while i < data.len() {
@@ -71,7 +71,7 @@ struct MemFs : Linear {
     return IoResult.Ok { count: data.len() }
   }
 
-  fn seek(&!self, file: &!File, offset: i64, from: SeekFrom) -> SeekResult {
+  fn seek(self: Mut<Self>, file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult {
     let _fd = unsafe file.as_raw_fd()
     var base: i64 = 0
     match from {
@@ -87,13 +87,13 @@ struct MemFs : Linear {
     return SeekResult.Ok { pos: next as u64 }
   }
 
-  fn close(&!self, file: File) -> bool {
+  fn close(self: Mut<Self>, file: File) -> bool {
     let _fd = unsafe File.into_raw_fd(file)
     self.closes = self.closes + 1
     return true
   }
 
-  fn exists<R: Region>(&self, path: Slice<u8, R>) -> bool {
+  fn exists<R: Region>(self: Ref<Self>, path: Slice<u8, R>) -> bool {
     return self.has_file && slice_eq(path, "virtual.hm")
   }
 
@@ -112,7 +112,7 @@ fn compile_step() uses Fs -> bool {
   assert(Fs.exists("virtual.hm"))
 
   var src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(read_file("virtual.hm", src))
+  assert(read_file("virtual.hm", &!src))
   var ok = false
   with v = &src {
     ok = slice_eq(v.as_slice(), "fn main() {}\n")

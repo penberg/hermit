@@ -17,7 +17,7 @@ struct Same<T> {
   second: T,
 }
 
-fn take_u8_ref(x: &u8) -> u8 {
+fn take_u8_ref(x: Ref<u8>) -> u8 {
   return x
 }
 
@@ -68,12 +68,12 @@ fn main() {
   let r_not = ~a
   let r_shl = a << 4
   let r_shr = b >> 2
-  assert(take_u8_ref(r_and) == 0x03)
-  assert(take_u8_ref(r_or) == 0x3f)
-  assert(take_u8_ref(r_xor) == 0x3c)
-  assert(take_u8_ref(r_not) == 0xf0)
-  assert(take_u8_ref(r_shl) == 0xf0)
-  assert(take_u8_ref(r_shr) == 0x0c)
+  assert(take_u8_ref(&r_and) == 0x03)
+  assert(take_u8_ref(&r_or) == 0x3f)
+  assert(take_u8_ref(&r_xor) == 0x3c)
+  assert(take_u8_ref(&r_not) == 0xf0)
+  assert(take_u8_ref(&r_shl) == 0xf0)
+  assert(take_u8_ref(&r_shr) == 0x0c)
 
   let bits: i8 = unsafe bitcast(r_not)
   assert(bits == -16)

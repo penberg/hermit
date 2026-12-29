@@ -9,11 +9,11 @@ effect Clock {
 struct Owner {
   t: u64,
 
-  fn now(&self) -> u64 {
+  fn now(self: Ref<Self>) -> u64 {
     return self.t
   }
 
-  fn run(&self) -> u64 {
+  fn run(self: Ref<Self>) -> u64 {
     with self: Clock {
       return Clock.now()
     }

@@ -9,11 +9,11 @@ struct View<T: Free, R: Region> : Free {
 struct Cell {
   v: i32,
 
-  fn view<R: Region>(&self in R) -> View<i32, R> {
+  fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
     return View { val: self.v }
   }
 
-  fn set(&!self, v: i32) {
+  fn set(self: Mut<Self>, v: i32) {
     self.v = v
   }
 }

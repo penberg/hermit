@@ -9,7 +9,7 @@ enum Source {
   Fixed { t: u64 },
   Zero,
 
-  fn now(&self) -> u64 {
+  fn now(self: Ref<Self>) -> u64 {
     match self {
       Fixed { t } => { return t }
       Zero => { return 0 }

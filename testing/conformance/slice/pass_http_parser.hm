@@ -25,7 +25,7 @@ enum ParseResult<R: Region> {
   Err { err: ParseError },
 }
 
-fn lowercase_ascii<R: Region>(buf: &!MutSlice<u8, R>) {
+fn lowercase_ascii<R: Region>(buf: Mut<MutSlice<u8, R>>) {
   var i: usize = 0
   while i < buf.len() {
     let b = buf.get(i)
@@ -75,7 +75,7 @@ fn strip_prefix<H: Region, N: Region>(
   return Option.Some { value: hay.slice(pre.len(), hay.len()) }
 }
 
-fn push_bytes<A: Allocator, R: Region>(dst: &!Vec<u8, A>, src: Slice<u8, R>) -> bool {
+fn push_bytes<A: Allocator, R: Region>(dst: Mut<Vec<u8, A>>, src: Slice<u8, R>) -> bool {
   var i: usize = 0
   while i < src.len() {
     if !dst.push(src.get(i)) {
@@ -88,12 +88,12 @@ fn push_bytes<A: Allocator, R: Region>(dst: &!Vec<u8, A>, src: Slice<u8, R>) -> 
 
 fn main() {
   var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(push_bytes(raw, "Host: example.com"))
+  assert(push_bytes(&!raw, "Host: example.com"))
 
   // 1. Normalize in place via MutSlice.
   with m = &!raw {
     var ms = m.as_mut_slice()
-    lowercase_ascii(ms)
+    lowercase_ascii(&!ms)
     MutSlice.release(ms)
   }
 
@@ -116,7 +116,7 @@ fn main() {
 
     // Nested region: strip a dynamic prefix, free prefix immediately, keep tail in `r`.
     var pre: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(push_bytes(pre, "example."))
+    assert(push_bytes(&!pre, "example."))
     var tld: Option<Slice<u8, r>> = Option.None
     with p = &pre {
       tld = strip_prefix(h.value, p.as_slice())

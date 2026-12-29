@@ -10,7 +10,7 @@ struct Counting {
   n: i32,
 
   // The operation returns no value; this method returns one.
-  fn write(&!self, code: i32) -> i32 {
+  fn write(self: Mut<Self>, code: i32) -> i32 {
     self.n = self.n + 1
     return self.n
   }

@@ -10,7 +10,7 @@ struct Pair {
 
 fn main() {
   var x: i32 = 41
-  let mp = Ptr.of(x)
+  let mp = Ptr.of(&!x)
   assert(!mp.is_null())
   assert(unsafe mp.read(0) == 41)
   unsafe mp.write(0, 42)
@@ -18,10 +18,10 @@ fn main() {
 
   let cp = mp.as_const()
   assert(unsafe cp.read(0) == 42)
-  assert(cp == ConstPtr.of(x))
+  assert(cp == ConstPtr.of(&x))
 
   let p = Pair { a: 10, b: 32 }
-  let pp = ConstPtr.of(p)
+  let pp = ConstPtr.of(&p)
   let copy = unsafe pp.read(0)
   assert(copy.a + copy.b == 42)
 

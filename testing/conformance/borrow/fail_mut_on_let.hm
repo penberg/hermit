@@ -2,11 +2,11 @@
 // CHECK: cannot pass let binding 'x' as mutable borrow parameter 'n' of 'inc'
 // CHECK: exit=1
 
-fn inc(n: &!i32) {
+fn inc(n: Mut<i32>) {
   n = n + 1
 }
 
 fn main() {
   let x = 1
-  inc(x)
+  inc(&!x)
 }

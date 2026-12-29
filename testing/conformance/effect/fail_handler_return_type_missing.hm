@@ -10,7 +10,7 @@ struct Silent {
   n: i32,
 
   // The operation returns a u64; this method returns no value.
-  fn now(&self) {
+  fn now(self: Ref<Self>) {
   }
 }
 

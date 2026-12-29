@@ -8,7 +8,7 @@
 struct Handle : Linear {
   fd: i32,
 
-  fn escape(&self) -> Handle {
+  fn escape(self: Ref<Self>) -> Handle {
     // ERROR: cannot return a borrowed self.
     return self
   }

@@ -6,7 +6,7 @@ import std.vec
 
 // A generic function using a `with` borrow inside its body must assign the
 // same per-function region IDs when checked abstractly and when instantiated.
-fn zero_tail<A: Allocator>(buf: &!Vec<u8, A>, from: usize) {
+fn zero_tail<A: Allocator>(buf: Mut<Vec<u8, A>>, from: usize) {
   let n = buf.len()
   with m = &!buf {
     var tail = MutSlice.slice(m.as_mut_slice(), from, n)
@@ -22,7 +22,7 @@ fn zero_tail<A: Allocator>(buf: &!Vec<u8, A>, from: usize) {
 fn main() {
   var v: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
   assert(v.resize(4, 9))
-  zero_tail(v, 2)
+  zero_tail(&!v, 2)
   assert(v.get(0) == 9 && v.get(1) == 9 && v.get(2) == 0 && v.get(3) == 0)
   Vec.free(v)
   print("ok\n")

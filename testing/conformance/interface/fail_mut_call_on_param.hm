@@ -6,13 +6,13 @@
 // when checking the generic declaration, even if instantiated with a `&self` type.
 
 interface Generator {
-  fn next(&!self) -> i32
+  fn next(self: Mut<Self>) -> i32
 }
 
 struct Constant {
   v: i32,
 
-  fn next(&self) -> i32 {
+  fn next(self: Ref<Self>) -> i32 {
     return self.v
   }
 }

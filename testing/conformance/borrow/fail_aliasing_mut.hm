@@ -2,7 +2,7 @@
 // CHECK: cannot borrow 'x' mutably while it is also borrowed in the same call
 // CHECK: exit=1
 
-fn swap(a: &!i32, b: &!i32) {
+fn swap(a: Mut<i32>, b: Mut<i32>) {
   let tmp = a
   a = b
   b = tmp
@@ -10,5 +10,5 @@ fn swap(a: &!i32, b: &!i32) {
 
 fn main() {
   var x = 1
-  swap(x, x)
+  swap(&!x, &!x)
 }

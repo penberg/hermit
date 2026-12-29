@@ -2,7 +2,7 @@
 // CHECK: cannot assign through immutable borrow 'x'
 // CHECK: exit=1
 
-fn bad(x: &i32) {
+fn bad(x: Ref<i32>) {
   x = 5
 }
 

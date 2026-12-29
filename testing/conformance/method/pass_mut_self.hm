@@ -8,7 +8,7 @@ struct Counter {
     return Counter { count: 0 }
   }
 
-  fn increment(&!self) -> i32 {
+  fn increment(self: Mut<Self>) -> i32 {
     self.count = self.count + 1
     return self.count
   }

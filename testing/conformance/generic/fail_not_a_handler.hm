@@ -9,7 +9,7 @@ effect Clock {
 struct Fixed<T: Free> {
   at: T,
 
-  fn now(&self) -> T {
+  fn now(self: Ref<Self>) -> T {
     return self.at
   }
 }

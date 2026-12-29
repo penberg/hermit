@@ -25,7 +25,7 @@ effect Sink {
 struct Fixed<T: Free> {
   at: T,
 
-  fn now(&self) -> T {
+  fn now(self: Ref<Self>) -> T {
     return self.at
   }
 }
@@ -33,7 +33,7 @@ struct Fixed<T: Free> {
 struct Count {
   n: u64,
 
-  fn put(&!self, o: Option<u64>) {
+  fn put(self: Mut<Self>, o: Option<u64>) {
     self.n = self.n + 1
   }
 }

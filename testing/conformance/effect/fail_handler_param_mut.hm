@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: handler 'fake' must be a 'var' binding: operation 'Clock.now' is implemented by a '&!self' method
+// CHECK: handler 'fake' must be a 'var' binding: operation 'Clock.now' is implemented by a 'Mut<Self>' method
 // CHECK: exit=1
 
 effect Clock {
@@ -10,7 +10,7 @@ struct FakeClock {
   t: u64,
   calls: u32,
 
-  fn now(&!self) -> u64 {
+  fn now(self: Mut<Self>) -> u64 {
     self.calls = self.calls + 1
     return self.t
   }

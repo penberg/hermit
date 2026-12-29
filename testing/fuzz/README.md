@@ -15,7 +15,7 @@ It generates random Hermit modules using only the supported subset:
 - arithmetic expressions (`+`, `-`, `*`, `/`, `%`, unary `+`/`-`)
 - logical expressions (`!`, `&&`, `||`)
 - call expressions
-- structs with fields and methods (type methods, `&self`, and `&!self` mutating methods)
+- structs with fields and methods (type methods, `self: Ref<Self>`, and `self: Mut<Self>` mutating methods)
 - struct literal and field-access expressions
 - method-call expressions
 

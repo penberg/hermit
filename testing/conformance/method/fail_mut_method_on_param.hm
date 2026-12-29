@@ -5,7 +5,7 @@
 struct Counter {
   count: i32,
 
-  fn bump(&!self) -> i32 {
+  fn bump(self: Mut<Self>) -> i32 {
     self.count = self.count + 1
     return self.count
   }

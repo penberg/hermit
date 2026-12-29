@@ -10,7 +10,7 @@ export {
 struct Foo {
   x: i32,
 
-  fn bar(&self) -> i32 { return self.x }
+  fn bar(self: Ref<Self>) -> i32 { return self.x }
 }
 
 fn main() {

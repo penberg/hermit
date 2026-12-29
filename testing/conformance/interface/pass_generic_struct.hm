@@ -6,17 +6,17 @@
 // A generic struct instantiation can also satisfy an interface.
 
 interface Stepper {
-  fn step(&!self) -> i32
+  fn step(self: Mut<Self>) -> i32
 }
 
 interface IntGetter {
-  fn get(&self) -> i32
+  fn get(self: Ref<Self>) -> i32
 }
 
 struct LinearStepper : Linear {
   n: i32,
 
-  fn step(&!self) -> i32 {
+  fn step(self: Mut<Self>) -> i32 {
     self.n = self.n + 1
     return self.n
   }
@@ -26,7 +26,7 @@ struct Runner<S: Stepper> {
   stepper: S,
   total: i32,
 
-  fn advance(&!self) {
+  fn advance(self: Mut<Self>) {
     self.total = self.total + self.stepper.step()
   }
 
@@ -40,7 +40,7 @@ struct Runner<S: Stepper> {
 struct Box<T: Free> {
   v: T,
 
-  fn get(&self) -> T {
+  fn get(self: Ref<Self>) -> T {
     return self.v
   }
 }
