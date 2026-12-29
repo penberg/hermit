@@ -2395,6 +2395,15 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 	} else if (strcmp(intr, "host_process_exit") == 0) {
 		fprintf(out, "\tfflush(NULL);\n");
 		fprintf(out, "\texit((int)code);\n");
+	} else if (strcmp(intr, "host_process_os") == 0) {
+		/* Keep the codes in sync with std/process.hm and hermit_rt.c. */
+		fprintf(out, "#if defined(__linux__)\n");
+		fprintf(out, "\treturn 1;\n");
+		fprintf(out, "#elif defined(__APPLE__)\n");
+		fprintf(out, "\treturn 2;\n");
+		fprintf(out, "#else\n");
+		fprintf(out, "\treturn 0;\n");
+		fprintf(out, "#endif\n");
 	} else {
 		error("unknown compiler intrinsic '%s'", intr);
 	}
