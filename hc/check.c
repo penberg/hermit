@@ -65,6 +65,7 @@ struct active_region {
 	char name[MAX_IDENT_LEN];
 	char canon[MAX_C_NAME_LEN];
 	bool is_param;
+	int depth;
 };
 
 struct snap;
@@ -112,6 +113,7 @@ struct checker {
 	struct active_region regions[MAX_REGIONS];
 	int nr_regions;
 	int next_region_id;
+	int with_depth;
 	/* The generic declaration being checked, if any. Its type parameters,
 	 * and the types that mention them, are visible only meanwhile. */
 	const void *tscope;
@@ -284,8 +286,9 @@ static bool is_canonical_region_name(const char *name)
 	return true;
 }
 
-static bool lookup_region(struct checker *c, const char *name,
-                          char *out_canon, size_t out_size, bool *out_is_param)
+static bool lookup_region_info(struct checker *c, const char *name,
+                               char *out_canon, size_t out_size,
+                               bool *out_is_param, int *out_depth)
 {
 	if (strcmp(name, "Static") == 0) {
 		if (out_canon) {
@@ -293,6 +296,9 @@ static bool lookup_region(struct checker *c, const char *name,
 		}
 		if (out_is_param) {
 			*out_is_param = false;
+		}
+		if (out_depth) {
+			*out_depth = -2;
 		}
 		return true;
 	}
@@ -305,6 +311,9 @@ static bool lookup_region(struct checker *c, const char *name,
 			if (out_is_param) {
 				*out_is_param = c->regions[i].is_param;
 			}
+			if (out_depth) {
+				*out_depth = c->regions[i].depth;
+			}
 			return true;
 		}
 	}
@@ -315,9 +324,18 @@ static bool lookup_region(struct checker *c, const char *name,
 		if (out_is_param) {
 			*out_is_param = false;
 		}
+		if (out_depth) {
+			*out_depth = -1;
+		}
 		return true;
 	}
 	return false;
+}
+
+static bool lookup_region(struct checker *c, const char *name,
+                          char *out_canon, size_t out_size, bool *out_is_param)
+{
+	return lookup_region_info(c, name, out_canon, out_size, out_is_param, NULL);
 }
 
 static void push_region(struct checker *c, const char *name, const char *canon, bool is_param)
@@ -329,6 +347,159 @@ static void push_region(struct checker *c, const char *name, const char *canon, 
 	snprintf(r->name, sizeof(r->name), "%s", name);
 	snprintf(r->canon, sizeof(r->canon), "%s", canon);
 	r->is_param = is_param;
+	r->depth = is_param ? -1 : c->with_depth;
+}
+
+/*
+ * Returns true when region `a` is guaranteed to outlive region `b` (`a >= b`):
+ *   - `a == b` (reflexive)
+ *   - `a == Static` (Static outlives every region)
+ *   - `a` is a generic/caller region parameter and `b` is a local `with` region
+ *   - `a` and `b` are local `with` regions and `a.depth <= b.depth` (outer or
+ *     same `with` block outlives inner `with` block)
+ */
+static bool region_outlives(struct checker *c, const char *a, const char *b)
+{
+	char ca[MAX_C_NAME_LEN];
+	char cb[MAX_C_NAME_LEN];
+	bool a_param = false;
+	bool b_param = false;
+	int a_depth = -1;
+	int b_depth = -1;
+
+	if (!lookup_region_info(c, a, ca, sizeof(ca), &a_param, &a_depth) ||
+	    !lookup_region_info(c, b, cb, sizeof(cb), &b_param, &b_depth)) {
+		return false;
+	}
+	if (strcmp(ca, cb) == 0) {
+		return true;
+	}
+	if (strcmp(ca, "Static") == 0) {
+		return true;
+	}
+	if (strcmp(cb, "Static") == 0) {
+		return false;
+	}
+	if (a_depth == -1 && b_depth >= 1) {
+		return true;
+	}
+	if (a_depth >= 1 && b_depth >= 1) {
+		return a_depth <= b_depth;
+	}
+	return false;
+}
+
+static struct type_decl *lookup_generic_type_template(struct checker *c, const char *base);
+
+static bool type_name_uses_param_invariantly(struct checker *c, const char *type_name,
+                                             const char *param_name, bool invariant, int depth);
+
+/*
+ * Returns true when non-region type parameter `param_idx` of generic type `g`
+ * appears in a mutable-handle position (`MutSlice<T, R>`, `Ptr<T>`, or a field
+ * containing one), making `g` invariant in that parameter.
+ */
+static bool type_param_is_invariant(struct checker *c, struct type_decl *g, int param_idx, int depth)
+{
+	if (!g || param_idx < 0 || param_idx >= g->nr_type_params ||
+	    g->type_params[param_idx].is_region) {
+		return false;
+	}
+	if (strcmp(g->name, "MutSlice") == 0 || strcmp(g->name, "Ptr") == 0) {
+		return param_idx == 0;
+	}
+	if (strcmp(g->name, "Slice") == 0 || strcmp(g->name, "ConstPtr") == 0) {
+		return false;
+	}
+	if (depth > 8) {
+		return true;
+	}
+	const char *pname = g->type_params[param_idx].name;
+	for (int v = 0; v < g->nr_variants; v++) {
+		for (int f = 0; f < g->variants[v].nr_fields; f++) {
+			const struct type_ref *ft = &g->variants[v].fields[f].type;
+			if (ft->primitive == TYPE_STRUCT &&
+			    type_name_uses_param_invariantly(c, ft->struct_name, pname, false, depth + 1)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool type_name_uses_param_invariantly(struct checker *c, const char *type_name,
+                                             const char *param_name, bool invariant, int depth)
+{
+	if (strcmp(type_name, param_name) == 0) {
+		return invariant;
+	}
+	char base[MAX_TYPE_NAME];
+	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int n = 0;
+	if (!type_name__split(type_name, base, args, &n)) {
+		return false;
+	}
+	struct type_decl *g = lookup_generic_type_template(c, base);
+	if (!g || g->nr_type_params != n) {
+		return false;
+	}
+	for (int i = 0; i < n; i++) {
+		bool child_inv = invariant || type_param_is_invariant(c, g, i, depth + 1);
+		if (type_name_uses_param_invariantly(c, args[i], param_name, child_inv, depth + 1)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Returns true when a value of type `actual` is compatible with a slot of type
+ * `expected`. When `invariant` is true (e.g., behind a `Mut<T>` borrow or as
+ * the element type of `MutSlice`/`Ptr`), exact equality is required; otherwise,
+ * covariant region arguments may be shortened when `actual_region >= expected_region`.
+ */
+static bool type_compatible(struct checker *c, const struct type_ref *expected,
+                            const struct type_ref *actual, bool invariant)
+{
+	if (type_ref__equal(expected, actual)) {
+		return true;
+	}
+	if (invariant) {
+		return false;
+	}
+	if (expected->primitive != TYPE_STRUCT || actual->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	char ebase[MAX_TYPE_NAME];
+	char abase[MAX_TYPE_NAME];
+	char eargs[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	char aargs[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int en = 0;
+	int an = 0;
+	if (!type_name__split(expected->struct_name, ebase, eargs, &en) ||
+	    !type_name__split(actual->struct_name, abase, aargs, &an) ||
+	    strcmp(ebase, abase) != 0 || en != an) {
+		return false;
+	}
+	struct type_decl *g = lookup_generic_type_template(c, ebase);
+	if (!g || g->nr_type_params != en) {
+		return false;
+	}
+	for (int i = 0; i < en; i++) {
+		if (g->type_params[i].is_region) {
+			if (!region_outlives(c, aargs[i], eargs[i])) {
+				return false;
+			}
+		} else {
+			struct type_ref ea = type_ref__from_name(eargs[i]);
+			struct type_ref aa = type_ref__from_name(aargs[i]);
+			bool arg_inv = type_param_is_invariant(c, g, i, 0);
+			if (!type_compatible(c, &ea, &aa, arg_inv)) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 static struct type_decl *lookup_generic_type_template(struct checker *c, const char *base)
@@ -1530,6 +1701,8 @@ struct inference {
 	int n;
 	struct type_ref args[MAX_TYPE_PARAMS];
 	bool bound[MAX_TYPE_PARAMS];
+	/* Whether this parameter has been constrained by an invariant slot (`Mut<...>`, etc.). */
+	bool locked_invariant[MAX_TYPE_PARAMS];
 	/* Whether an integer literal operand has this parameter's type. */
 	bool has_literal[MAX_TYPE_PARAMS];
 	/* Every such operand, and the type parameter whose type it takes. */
@@ -1578,8 +1751,10 @@ static int infer_param_index(const struct inference *inf, const char *name)
  * is the operand, or NULL when `actual` is only the expected type, which
  * may differ without that being the fault of this expression.
  */
-static bool infer_unify(struct checker *c, struct inference *inf, const struct type_ref *pattern,
-                        const struct type_ref *actual, struct expression *at)
+static bool infer_unify_mode(struct checker *c, struct inference *inf,
+                             const struct type_ref *pattern,
+                             const struct type_ref *actual,
+                             struct expression *at, bool invariant)
 {
 	if (pattern->primitive != TYPE_STRUCT) {
 		return true;
@@ -1609,16 +1784,64 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 		if (!inf->bound[idx]) {
 			inf->args[idx] = *actual;
 			inf->bound[idx] = true;
+			if (invariant) {
+				inf->locked_invariant[idx] = true;
+			}
 			return true;
 		}
 		if (type_ref__equal(&inf->args[idx], actual)) {
+			if (invariant) {
+				inf->locked_invariant[idx] = true;
+			}
 			return true;
 		}
+		if (inf->params[idx].is_region &&
+		    inf->args[idx].primitive == TYPE_STRUCT &&
+		    actual->primitive == TYPE_STRUCT) {
+			const char *cur = inf->args[idx].struct_name;
+			const char *act = actual->struct_name;
+			if (invariant) {
+				if (!inf->locked_invariant[idx] && region_outlives(c, cur, act)) {
+					inf->args[idx] = *actual;
+					inf->locked_invariant[idx] = true;
+					return true;
+				}
+			} else {
+				if (region_outlives(c, act, cur)) {
+					return true;
+				}
+				if (!inf->locked_invariant[idx] && region_outlives(c, cur, act)) {
+					inf->args[idx] = *actual;
+					return true;
+				}
+			}
+		} else if (!inf->params[idx].is_region) {
+			if (invariant) {
+				if (!inf->locked_invariant[idx] &&
+				    type_compatible(c, actual, &inf->args[idx], false)) {
+					inf->args[idx] = *actual;
+					inf->locked_invariant[idx] = true;
+					return true;
+				}
+			} else {
+				if (type_compatible(c, &inf->args[idx], actual, false)) {
+					return true;
+				}
+				if (!inf->locked_invariant[idx] &&
+				    type_compatible(c, actual, &inf->args[idx], false)) {
+					inf->args[idx] = *actual;
+					return true;
+				}
+			}
+		}
 		if (at) {
+			char abuf[MAX_TYPE_NAME];
+			char ebuf[MAX_TYPE_NAME];
 			check_error(c, at->line, at->column,
 			            "type parameter '%s' of '%s' is '%s' here, but '%s' elsewhere in the same expression",
-			            inf->params[idx].name, inf->what, type_ref_name(actual),
-			            type_ref_name(&inf->args[idx]));
+			            inf->params[idx].name, inf->what,
+			            display_type_name(abuf, sizeof(abuf), type_ref_name(actual)),
+			            display_type_name(ebuf, sizeof(ebuf), type_ref_name(&inf->args[idx])));
 		}
 		return false;
 	}
@@ -1630,6 +1853,18 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 	int pn = 0;
 	int an = 0;
 	if (!type_name__split(pattern->struct_name, pbase, pargs, &pn)) {
+		if (actual->primitive == TYPE_STRUCT &&
+		    lookup_region(c, pattern->struct_name, NULL, 0, NULL) &&
+		    lookup_region(c, actual->struct_name, NULL, 0, NULL)) {
+			if (invariant) {
+				char cp[MAX_C_NAME_LEN];
+				char ca[MAX_C_NAME_LEN];
+				lookup_region(c, pattern->struct_name, cp, sizeof(cp), NULL);
+				lookup_region(c, actual->struct_name, ca, sizeof(ca), NULL);
+				return strcmp(cp, ca) == 0;
+			}
+			return region_outlives(c, actual->struct_name, pattern->struct_name);
+		}
 		return true;
 	}
 	if (actual->primitive != TYPE_STRUCT ||
@@ -1637,26 +1872,44 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 	    strcmp(pbase, abase) != 0 || pn != an) {
 		return false;
 	}
+	struct type_decl *g = lookup_generic_type_template(c, pbase);
 	for (int i = 0; i < pn; i++) {
 		struct type_ref p = type_ref__from_name(pargs[i]);
 		struct type_ref a = type_ref__from_name(aargs[i]);
-		if (!infer_unify(c, inf, &p, &a, at)) {
+		bool arg_inv = invariant || (g && i < g->nr_type_params &&
+		                             !g->type_params[i].is_region &&
+		                             type_param_is_invariant(c, g, i, 0));
+		if (!infer_unify_mode(c, inf, &p, &a, at, arg_inv)) {
 			return false;
 		}
 	}
 	return true;
 }
 
+static bool infer_unify(struct checker *c, struct inference *inf, const struct type_ref *pattern,
+                        const struct type_ref *actual, struct expression *at)
+{
+	return infer_unify_mode(c, inf, pattern, actual, at, false);
+}
+
+static void check_param_slot_mode(struct checker *c, const struct type_ref *slot,
+                                  const struct type_ref *actual, struct expression *at,
+                                  bool invariant);
 static void check_param_slot(struct checker *c, const struct type_ref *slot,
                              const struct type_ref *actual, struct expression *at);
 
 /* An operand has to have the declared type of its field or parameter. */
-static void infer_operand(struct checker *c, struct inference *inf, const struct type_ref *pattern,
-                          const struct type_ref *actual, struct expression *at)
+static void infer_operand_mode(struct checker *c, struct inference *inf,
+                               const struct type_ref *pattern,
+                               const struct type_ref *actual,
+                               struct expression *at, bool invariant)
 {
-	if (!infer_unify(c, inf, pattern, actual, at)) {
+	if (!infer_unify_mode(c, inf, pattern, actual, at, invariant)) {
+		char pbuf[MAX_TYPE_NAME];
+		char abuf[MAX_TYPE_NAME];
 		check_error(c, at->line, at->column, "expected a value of type '%s', found '%s'",
-		            type_ref_name(pattern), type_ref_name(actual));
+		            display_type_name(pbuf, sizeof(pbuf), type_ref_name(pattern)),
+		            display_type_name(abuf, sizeof(abuf), type_ref_name(actual)));
 	}
 	/* A slot whose type mentions no type parameter of the declaration
 	 * determines nothing, but a value of parameter type still has to have
@@ -1667,8 +1920,14 @@ static void infer_operand(struct checker *c, struct inference *inf, const struct
 		               type_name__mentions(pattern->struct_name, inf->params[i].name);
 	}
 	if (!generic_slot) {
-		check_param_slot(c, pattern, actual, at);
+		check_param_slot_mode(c, pattern, actual, at, invariant);
 	}
+}
+
+static void infer_operand(struct checker *c, struct inference *inf, const struct type_ref *pattern,
+                          const struct type_ref *actual, struct expression *at)
+{
+	infer_operand_mode(c, inf, pattern, actual, at, false);
 }
 
 /*
@@ -1905,12 +2164,13 @@ static bool expr_wants_expected(struct checker *c, struct expression *e)
  * type. A generic body that is never instantiated never reaches the C
  * compiler, so this is checked here.
  */
-static void check_param_slot(struct checker *c, const struct type_ref *slot,
-                             const struct type_ref *actual, struct expression *at)
+static void check_param_slot_mode(struct checker *c, const struct type_ref *slot,
+                                  const struct type_ref *actual, struct expression *at,
+                                  bool invariant)
 {
 	if (slot->primitive == TYPE_UNKNOWN || slot->primitive == TYPE_VOID ||
 	    actual->primitive == TYPE_UNKNOWN || actual->primitive == TYPE_VOID ||
-	    type_ref__equal(slot, actual)) {
+	    type_compatible(c, slot, actual, invariant)) {
 		return;
 	}
 	if (type_is_param(c, slot)) {
@@ -1933,6 +2193,12 @@ static void check_param_slot(struct checker *c, const struct type_ref *slot,
 		            display_type_name(sbuf, sizeof(sbuf), type_ref_name(slot)),
 		            display_type_name(abuf, sizeof(abuf), type_ref_name(actual)));
 	}
+}
+
+static void check_param_slot(struct checker *c, const struct type_ref *slot,
+                             const struct type_ref *actual, struct expression *at)
+{
+	check_param_slot_mode(c, slot, actual, at, false);
 }
 
 /*
@@ -2092,8 +2358,9 @@ static void check_field_inits(struct checker *c, struct inference *inf, struct v
 }
 
 /* Checks that an argument to an interface method matches its parameter type. */
-static void check_interface_arg(struct checker *c, const struct type_ref *slot,
-                                const struct type_ref *actual, struct expression *arg)
+static void check_interface_arg_mode(struct checker *c, const struct type_ref *slot,
+                                     const struct type_ref *actual, struct expression *arg,
+                                     bool invariant)
 {
 	if (actual->primitive == TYPE_UNKNOWN || actual->primitive == TYPE_VOID) {
 		return;
@@ -2139,11 +2406,20 @@ static void check_interface_arg(struct checker *c, const struct type_ref *slot,
 		            "expected a value of type '%s', found a string literal",
 		            type_ref_name(slot));
 	}
-	if (!type_ref__equal(slot, actual)) {
+	if (!type_compatible(c, slot, actual, invariant)) {
+		char sbuf[MAX_TYPE_NAME];
+		char abuf[MAX_TYPE_NAME];
 		check_error(c, arg->line, arg->column,
 		            "expected a value of type '%s', found '%s'",
-		            type_ref_name(slot), type_ref_name(actual));
+		            display_type_name(sbuf, sizeof(sbuf), type_ref_name(slot)),
+		            display_type_name(abuf, sizeof(abuf), type_ref_name(actual)));
 	}
+}
+
+static void check_interface_arg(struct checker *c, const struct type_ref *slot,
+                                const struct type_ref *actual, struct expression *arg)
+{
+	check_interface_arg_mode(c, slot, actual, arg, false);
 }
 
 static struct type_ref check_borrow_expr_expecting(struct checker *c, struct expression *recv,
@@ -2240,7 +2516,7 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 						                   sizeof(expected_reg), NULL)) {
 							snprintf(expected_reg, sizeof(expected_reg), "%s", param->region);
 						}
-						if (strcmp(arg_reg, expected_reg) != 0) {
+						if (!region_outlives(c, arg_reg, expected_reg)) {
 							char pbuf[MAX_TYPE_NAME];
 							char abuf[MAX_TYPE_NAME];
 							check_error(c, arg->line, arg->column,
@@ -2259,12 +2535,13 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 				}
 			}
 			operand_end(c, &ops, i);
+			bool slot_invariant = param_is_borrow && param->is_mut;
 			if (inf) {
-				infer_operand(c, inf, pattern, &arg_type, check_arg);
+				infer_operand_mode(c, inf, pattern, &arg_type, check_arg, slot_invariant);
 			} else if (pattern) {
-				check_param_slot(c, pattern, &arg_type, check_arg);
+				check_param_slot_mode(c, pattern, &arg_type, check_arg, slot_invariant);
 				if (strict_types) {
-					check_interface_arg(c, pattern, &arg_type, check_arg);
+					check_interface_arg_mode(c, pattern, &arg_type, check_arg, slot_invariant);
 				}
 			}
 		}
@@ -3182,7 +3459,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			                   sizeof(expected_reg), NULL)) {
 				snprintf(expected_reg, sizeof(expected_reg), "%s", fn->self_region);
 			}
-			if (strcmp(recv_reg, expected_reg) != 0) {
+			if (!region_outlives(c, recv_reg, expected_reg)) {
 				char pbuf[MAX_TYPE_NAME];
 				char abuf[MAX_TYPE_NAME];
 				check_error(c, expr->line, expr->column,
@@ -3415,7 +3692,8 @@ static struct type_ref check_eq_expr(struct checker *c, struct expression *expr)
 		check_error(c, expr->line, expr->column,
 		            "cannot compare '%s' with an integer", type_ref_name(other));
 	}
-	if (!type_ref__equal(&left, &right)) {
+	if (!type_compatible(c, &left, &right, false) &&
+	    !type_compatible(c, &right, &left, false)) {
 		check_error(c, expr->line, expr->column,
 		            "cannot compare values of different types '%s' and '%s'",
 		            type_ref_name(&left), type_ref_name(&right));
@@ -4577,6 +4855,10 @@ static void check_with(struct checker *c, struct with_statement *w)
 	}
 
 	int saved_regions = c->nr_regions;
+	int saved_with_depth = c->with_depth;
+	if (w->nr_borrows > 0) {
+		c->with_depth++;
+	}
 	push_scope(c);
 	for (int i = 0; i < w->nr_borrows; i++) {
 		struct borrow_binding *bb = &w->borrows[i];
@@ -4594,6 +4876,7 @@ static void check_with(struct checker *c, struct with_statement *w)
 	}
 	pop_scope(c);
 	c->nr_regions = saved_regions;
+	c->with_depth = saved_with_depth;
 
 	for (int i = 0; i < w->nr_borrows; i++) {
 		if (w->borrows[i].is_mut) {
@@ -4677,7 +4960,7 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 		            keyword, name, type_ref_name(ann));
 	}
 
-	if (!type_ref__equal(ann, init_type)) {
+	if (!type_compatible(c, ann, init_type, false)) {
 		char abuf[MAX_TYPE_NAME];
 		char ibuf[MAX_TYPE_NAME];
 		check_error(c, init->line, init->column,

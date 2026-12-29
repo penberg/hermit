@@ -1,0 +1,71 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: outlives nested pass
+
+import std.alloc
+import std.vec
+
+fn pick<R: Region>(a: Slice<u8, R>, b: Slice<u8, R>, take_a: bool) -> Slice<u8, R> {
+  if take_a {
+    return a
+  }
+  return b
+}
+
+// Region parameter `R` from caller outlives local `with` regions inside the function.
+fn mix_with_local<R: Region>(caller: Slice<u8, R>) -> usize {
+  var local_buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(local_buf.push('L'))
+  var total: usize = 0
+  with loc = &local_buf {
+    var items: Vec<Slice<u8, loc>, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(items.push("S"))
+    assert(items.push(caller))
+    assert(items.push(loc.as_slice()))
+    total = items.get(0).len() + items.get(1).len() + items.get(2).len()
+    let _ = Vec.free(items)
+  }
+  let _ = Vec.free(local_buf)
+  return total
+}
+
+fn main() {
+  var a: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var b: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(a.push('A'))
+  assert(a.push('A'))
+  assert(b.push('B'))
+
+  // Outer `with` region outlives inner `with` region.
+  with outer = &a {
+    let os = outer.as_slice()
+    with inner = &b {
+      let is = inner.as_slice()
+      var items: Vec<Slice<u8, inner>, SystemAllocator> = Vec.new(SystemAllocator.new())
+      assert(items.push("lit"))
+      assert(items.push(os))
+      assert(items.push(is))
+      assert(slice_eq(items.get(0), "lit"))
+      assert(slice_eq(items.get(1), "AA"))
+      assert(slice_eq(items.get(2), "B"))
+      let _ = Vec.free(items)
+
+      assert(slice_eq(pick(os, is, true), "AA"))
+      assert(slice_eq(pick(is, os, true), "B"))
+    }
+    assert(mix_with_local(os) == 4)
+  }
+
+  // Sibling regions in the same `with` block share the exact same lifetime.
+  with ra = &a, rb = &b {
+    var items: Vec<Slice<u8, ra>, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(items.push(ra.as_slice()))
+    assert(items.push(rb.as_slice()))
+    assert(slice_eq(items.get(0), "AA"))
+    assert(slice_eq(items.get(1), "B"))
+    let _ = Vec.free(items)
+  }
+
+  let _ = Vec.free(a)
+  let _ = Vec.free(b)
+  print("outlives nested pass\n")
+}

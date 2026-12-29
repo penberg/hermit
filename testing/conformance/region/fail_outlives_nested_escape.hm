@@ -1,0 +1,24 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: exit=1
+
+import std.alloc
+import std.vec
+
+// Inner `with` region cannot be stored into an outer `with` region Vec.
+fn main() {
+  var a: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var b: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(a.push('A'))
+  assert(b.push('B'))
+
+  with outer = &a {
+    var items: Vec<Slice<u8, outer>, SystemAllocator> = Vec.new(SystemAllocator.new())
+    with inner = &b {
+      assert(items.push(inner.as_slice()))
+    }
+    let _ = Vec.free(items)
+  }
+
+  let _ = Vec.free(a)
+  let _ = Vec.free(b)
+}

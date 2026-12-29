@@ -1,0 +1,29 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: exit=1
+
+import std.alloc
+import std.vec
+
+// `MutSlice<T, R>` must be invariant in its element type `T`, so a
+// `MutSlice<Slice<u8, Static>, m>` cannot be shortened to
+// `MutSlice<Slice<u8, inner>, m>` to store a short-lived slice into a
+// Static-slice buffer.
+fn main() {
+  var static_slices: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(static_slices.push("ok"))
+
+  var local_buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(local_buf.push('x'))
+
+  with m = &!static_slices {
+    with inner = &local_buf {
+      var ms: MutSlice<Slice<u8, inner>, m> = m.as_mut_slice()
+      ms.set(0, inner.as_slice())
+      MutSlice.release(ms)
+    }
+  }
+
+  let _ = Vec.free(local_buf)
+  print(static_slices.get(0))
+  let _ = Vec.free(static_slices)
+}

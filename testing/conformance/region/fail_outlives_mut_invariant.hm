@@ -1,0 +1,22 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: exit=1
+
+import std.alloc
+import std.vec
+
+// `Mut<Slice<u8, R>>` must be invariant in `R`: writing a short-lived slice
+// into a Static `var` must be rejected!
+fn overwrite<R: Region>(dst: Mut<Slice<u8, R>>, src: Slice<u8, R>) {
+  dst = src
+}
+
+fn main() {
+  var escaped: Slice<u8, Static> = "safe"
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(buf.push('x'))
+  with r = &buf {
+    overwrite(&!escaped, r.as_slice())
+  }
+  let _ = Vec.free(buf)
+  print(escaped)
+}
