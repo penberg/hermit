@@ -109,11 +109,34 @@ fn test_parse_and_llvm() {
   Ast.free(ast)
 }
 
+fn check_parse_ok<R: Region>(src: Slice<u8, R>, expect_ok: bool) {
+  var ast = Ast.new()
+  var it = Interner.new()
+  var diags = DiagBag.new()
+  let ok = parse_source(src, ast, it, diags)
+  assert(ok == expect_ok)
+  assert(diags.has_errors() == !expect_ok)
+  DiagBag.free(diags)
+  Interner.free(it)
+  Ast.free(ast)
+}
+
+fn test_semicolons() {
+  check_parse_ok("const A: i32 = 1;\nfn main() { print(\"ok\\n\") }\n", true)
+  check_parse_ok("import unsafe;\nimport C;\nimport compiler.span;\nconst A: i32 = 1;\nfn main() {\n  let x = A;\n  var y = x;\n  y = y + 1;\n  while y > 0 { break; }\n  return;\n}\n", true)
+  check_parse_ok("const A: i32 = 1;;\nfn main() {}\n", false)
+  check_parse_ok("fn helper() {};\nfn main() {}\n", false)
+  check_parse_ok("struct S { x: i32 };\nfn main() {}\n", false)
+  check_parse_ok("fn main() {\n  if true {};\n}\n", false)
+  check_parse_ok("fn main() {\n  while false {};\n}\n", false)
+}
+
 fn main() {
   test_span()
   test_buffer()
   test_interner()
   test_lexer()
   test_parse_and_llvm()
+  test_semicolons()
   print("hermit compiler tests passed\n")
 }

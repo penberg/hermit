@@ -817,7 +817,6 @@ fn parse_block<R1: Region, R2: Region>(
     if st.is_valid() {
       stmts.push(st)
     }
-    c.eat_punct(Punct.Semi)
     if c.pos == before {
       c.advance()
     }
@@ -1073,6 +1072,7 @@ fn parse_stmt<R1: Region, R2: Region>(
     }
     expect_punct(c, diags, Punct.Eq, "expected '=' in binding")
     let init = parse_expr(c, ast, interner, diags)
+    c.eat_punct(Punct.Semi)
     let span = tok.span.merge(c.cur_span())
     if is_var {
       return ast.add_stmt(Stmt {
@@ -1093,10 +1093,12 @@ fn parse_stmt<R1: Region, R2: Region>(
   }
   if c.is_kw(Keyword.Break) {
     c.advance()
+    c.eat_punct(Punct.Semi)
     return ast.add_stmt(Stmt { kind: StmtKind.Break, span: tok.span })
   }
   if c.is_kw(Keyword.Continue) {
     c.advance()
+    c.eat_punct(Punct.Semi)
     return ast.add_stmt(Stmt { kind: StmtKind.Continue, span: tok.span })
   }
   if c.is_kw(Keyword.Match) {
@@ -1111,6 +1113,7 @@ fn parse_stmt<R1: Region, R2: Region>(
     if c.fn_returns_value {
       val = parse_expr(c, ast, interner, diags)
     }
+    c.eat_punct(Punct.Semi)
     return ast.add_stmt(Stmt {
       kind: StmtKind.Return { value: val },
       span: tok.span.merge(c.cur_span()),
@@ -1123,11 +1126,13 @@ fn parse_stmt<R1: Region, R2: Region>(
   }
   if c.eat_punct(Punct.Eq) {
     let rhs = parse_expr(c, ast, interner, diags)
+    c.eat_punct(Punct.Semi)
     return ast.add_stmt(Stmt {
       kind: StmtKind.Assign { lhs: expr, rhs: rhs },
       span: tok.span.merge(c.cur_span()),
     })
   }
+  c.eat_punct(Punct.Semi)
   if (expr.index() as usize) >= ast.expr_count() {
     return StmtId.invalid()
   }
@@ -1546,6 +1551,7 @@ fn parse_decl<R1: Region, R2: Region>(
   if c.is_kw(Keyword.Import) {
     c.advance()
     if c.eat_kw(Keyword.Unsafe) {
+      c.eat_punct(Punct.Semi)
       return ast.add_decl(Decl {
         kind: DeclKind.Import {
           path: Range.empty(),
@@ -1563,6 +1569,7 @@ fn parse_decl<R1: Region, R2: Region>(
         let htok = c.advance()
         hdr = intern_string_tok(c, htok, ast)
       }
+      c.eat_punct(Punct.Semi)
       return ast.add_decl(Decl {
         kind: DeclKind.Import {
           path: Range.empty(),
@@ -1585,6 +1592,7 @@ fn parse_decl<R1: Region, R2: Region>(
         parts.push(part)
       }
     }
+    c.eat_punct(Punct.Semi)
     var p_range = Range.empty()
     with pr = &parts { p_range = ast_push_sym_ids(ast, pr.as_slice()) }
     Vec.free(parts)
@@ -1635,6 +1643,7 @@ fn parse_decl<R1: Region, R2: Region>(
     let ty = parse_type_ref(c, ast, interner, diags)
     expect_punct(c, diags, Punct.Eq, "expected '=' in constant declaration")
     let init = parse_expr(c, ast, interner, diags)
+    c.eat_punct(Punct.Semi)
     return ast.add_decl(Decl {
       kind: DeclKind.Const { name: name, ty: ty, init: init },
       span: tok.span.merge(c.cur_span()),
