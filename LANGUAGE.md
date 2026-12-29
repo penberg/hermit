@@ -254,9 +254,9 @@ An import declaration brings another module into the current module's scope. It 
 
 ```
 import-decl ::=
-  'import' 'unsafe'
-  'import' 'C' string-literal?
-  'import' module-path
+  'import' 'unsafe' ';'?
+  'import' 'C' string-literal? ';'?
+  'import' module-path ';'?
 
 module-path ::=
   identifier
@@ -357,7 +357,7 @@ A constant declaration introduces a named, immutable compile-time constant at mo
 
 ```
 const-decl ::=
-  'const' identifier ':' type-ref '=' expression
+  'const' identifier ':' type-ref '=' expression ';'?
 ```
 
 Constant declarations are permitted only at module scope; writing `const` inside a block is a compile error. The type annotation is required, and the declared type must belong to the `Free` universe (a primitive type, a C ABI type, or a `Free` struct or enum, including concrete generic instantiations). Declaring a constant of a `Linear` type is a compile error.
@@ -1108,7 +1108,7 @@ Whether contracts are verified statically (for example via an offline SMT verifi
 
 ## Block items
 
-A function body is a block. A block is delimited by `{` and `}` and contains zero or more _block items_; semicolons are not required between them. Each block item is either a local declaration or a statement:
+A function body is a block. A block is delimited by `{` and `}` and contains zero or more _block items_; semicolons are not required between them. Declarations and block items that do not end in a brace block (`import`, `const`, `let`, `var`, assignments, `break`, `continue`, `return`, and expression statements) accept an optional trailing `;`; brace-delimited declarations (`fn`, `struct`, `enum`, `effect`, `interface`, `export`) and statements (`if`, `while`, `match`, `with`) do not take a trailing `;`. Each block item is either a local declaration or a statement:
 
 ```
 block ::=
@@ -1148,8 +1148,8 @@ print(message)
 A `let` or `var` declaration binds a name to the value of an expression in the enclosing block:
 
 ```
-let-decl ::= 'let' identifier type-annotation? '=' expression
-var-decl ::= 'var' identifier type-annotation? '=' expression
+let-decl ::= 'let' identifier type-annotation? '=' expression ';'?
+var-decl ::= 'var' identifier type-annotation? '=' expression ';'?
 
 type-annotation ::= ':' type-ref
 ```
@@ -1203,7 +1203,7 @@ A `let` or `var` may reuse a name already in scope; the new declaration _shadows
 An assignment statement updates the storage named by its left-hand side:
 
 ```
-assign-stmt ::= lvalue '=' expression
+assign-stmt ::= lvalue '=' expression ';'?
 
 lvalue ::=
   identifier
@@ -1288,10 +1288,10 @@ A `break` statement ends the innermost enclosing `while` statement. A `continue`
 
 ```
 break-stmt ::=
-  'break'
+  'break' ';'?
 
 continue-stmt ::=
-  'continue'
+  'continue' ';'?
 ```
 
 A `break` or `continue` that is not inside the block of a `while` statement is a compile error. Both apply to the innermost enclosing loop only; there is no way to name an outer loop.
@@ -1462,7 +1462,7 @@ A return statement ends the enclosing function, yielding a value if the function
 
 ```
 return-stmt ::=
-  'return' expression?
+  'return' expression? ';'?
 ```
 
 Whether the expression is present is determined by the enclosing function:
@@ -1480,7 +1480,7 @@ An expression statement evaluates an expression and discards its value:
 
 ```
 expression-stmt ::=
-  expression
+  expression ';'?
 ```
 
 A result of `Linear` type is a compile error: it must be bound or otherwise consumed. See [Move semantics](#move-semantics).
@@ -1929,9 +1929,9 @@ module-decl ::=
   interface-decl
 
 import-decl ::=
-  'import' 'unsafe'
-  'import' 'C' string-literal?
-  'import' module-path
+  'import' 'unsafe' ';'?
+  'import' 'C' string-literal? ';'?
+  'import' module-path ';'?
 
 module-path ::=
   identifier
@@ -1950,7 +1950,7 @@ export-item ::=
   identifier '.' identifier
 
 const-decl ::=
-  'const' identifier ':' type-ref '=' expression
+  'const' identifier ':' type-ref '=' expression ';'?
 
 function-decl ::=
   'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? contract-clause* block
@@ -2113,10 +2113,10 @@ local-decl ::=
   var-decl
 
 let-decl ::=
-  'let' identifier type-annotation? '=' expression
+  'let' identifier type-annotation? '=' expression ';'?
 
 var-decl ::=
-  'var' identifier type-annotation? '=' expression
+  'var' identifier type-annotation? '=' expression ';'?
 
 type-annotation ::=
   ':' type-ref
@@ -2133,7 +2133,7 @@ statement ::=
   expression-stmt
 
 assign-stmt ::=
-  lvalue '=' expression
+  lvalue '=' expression ';'?
 
 lvalue ::=
   identifier
@@ -2148,10 +2148,10 @@ while-stmt ::=
   'while' expression invariant-decl* block
 
 break-stmt ::=
-  'break'
+  'break' ';'?
 
 continue-stmt ::=
-  'continue'
+  'continue' ';'?
 
 match-stmt ::=
   'match' expression '{' match-arm+ '}'
@@ -2199,10 +2199,10 @@ borrow-binding ::=
   identifier '=' '&' '!'? lvalue
 
 return-stmt ::=
-  'return' expression?
+  'return' expression? ';'?
 
 expression-stmt ::=
-  expression
+  expression ';'?
 
 expression ::=
   logical-or-expr
