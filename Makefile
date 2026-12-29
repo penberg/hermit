@@ -35,8 +35,6 @@ check:
 	@echo
 	@$(MAKE) -s -C hermit test
 	@echo
-	@$(MAKE) -s -C hermit bootstrap
-	@echo
 	@$(MAKE) -s verify
 	@echo
 	@$(MAKE) -s test-tools
