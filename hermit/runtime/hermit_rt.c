@@ -182,34 +182,24 @@ int32_t hermit_process_run(const void *argv_ptr, size_t argv_len,
   if (!cargv) {
     return 127;
   }
-  for (size_t i = 0; i < argv_len; i++) {
-    cargv[i] = hermit_cstr(items[i].ptr, items[i].len);
-    if (!cargv[i]) {
-      for (size_t j = 0; j < i; j++) {
-        free(cargv[j]);
-      }
-      free(cargv);
-      return 127;
+  int r = 127;
+  size_t built = 0;
+  for (; built < argv_len; built++) {
+    cargv[built] = hermit_cstr(items[built].ptr, items[built].len);
+    if (!cargv[built]) {
+      goto cleanup;
     }
   }
   int fds[2];
   if (pipe(fds) < 0) {
-    for (size_t i = 0; i < argv_len; i++) {
-      free(cargv[i]);
-    }
-    free(cargv);
-    return 127;
+    goto cleanup;
   }
   fflush(NULL);
   pid_t pid = fork();
   if (pid < 0) {
     close(fds[0]);
     close(fds[1]);
-    for (size_t i = 0; i < argv_len; i++) {
-      free(cargv[i]);
-    }
-    free(cargv);
-    return 127;
+    goto cleanup;
   }
   if (pid == 0) {
     close(fds[1]);
@@ -241,7 +231,7 @@ int32_t hermit_process_run(const void *argv_ptr, size_t argv_len,
   close(fds[1]);
   signal(SIGPIPE, old_pipe);
   int status = 0;
-  int r = -1;
+  r = -1;
   pid_t waited;
   do {
     waited = waitpid(pid, &status, 0);
@@ -250,7 +240,8 @@ int32_t hermit_process_run(const void *argv_ptr, size_t argv_len,
   if (waited == pid && WIFEXITED(status)) {
     r = WEXITSTATUS(status);
   }
-  for (size_t i = 0; i < argv_len; i++) {
+cleanup:
+  for (size_t i = 0; i < built; i++) {
     free(cargv[i]);
   }
   free(cargv);

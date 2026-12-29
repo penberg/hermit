@@ -8,7 +8,7 @@ fn print_usage() {
   print("usage: hermit <command> [args]\n")
   print("\n")
   print("commands:\n")
-  print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [-O0|-O2]\n")
+  print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]\n")
   print("  help\n")
 }
 

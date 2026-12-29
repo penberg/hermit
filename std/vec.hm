@@ -21,6 +21,69 @@ export {
   Vec.free,
 }
 
+struct GrowResult : Free {
+  ok: bool,
+  cap: usize,
+}
+
+// Type-erased growth helper shared across all element types `T` for a given
+// allocator `A`, avoiding per-`T` monomorphization of the reserve slow path.
+fn vec_grow<A: Allocator>(
+  alloc: Mut<A>,
+  mem: Mut<Memory>,
+  len: usize,
+  cap: usize,
+  additional: usize,
+  elem_size: usize,
+  elem_align: usize
+) -> res: GrowResult
+  requires len <= cap
+  ensures !res.ok || (res.cap >= len && res.cap - len >= additional)
+  ensures additional > cap - len || (res.ok && res.cap == cap)
+{
+  let max_usize: usize = -1 as usize
+  if additional > max_usize - len {
+    return GrowResult { ok: false, cap: cap }
+  }
+  let needed = len + additional
+  if needed <= cap {
+    return GrowResult { ok: true, cap: cap }
+  }
+
+  var new_cap: usize = 4
+  if cap > 0 {
+    if cap > max_usize / 2 {
+      new_cap = needed
+    } else {
+      new_cap = cap * 2
+    }
+  }
+  if new_cap < needed {
+    new_cap = needed
+  }
+
+  if elem_size > 0 && new_cap > max_usize / elem_size {
+    return GrowResult { ok: false, cap: cap }
+  }
+  let new_bytes = new_cap * elem_size
+
+  // Resize in place, so that the allocator moves the block only when it
+  // must and copies it itself (`realloc`). This trusts `Allocator.resize`
+  // to keep the first `min(old_size, new_size)` bytes, as its contract
+  // requires: an allocator that loses them breaks the vector. The size and
+  // alignment of the block are still checked here.
+  if elem_align == 0 {
+    return GrowResult { ok: false, cap: cap }
+  }
+  if !alloc.resize(mem, new_bytes, elem_align) {
+    return GrowResult { ok: false, cap: cap }
+  }
+  assert(mem.size() >= new_bytes)
+  let ptr = unsafe mem.as_raw()
+  assert(ptr.addr() % elem_align == 0)
+  return GrowResult { ok: true, cap: new_cap }
+}
+
 // Growable contiguous array owning its `A: Allocator` and `Memory`.
 //
 // `Vec<T, A>` is `Linear`, so every vector must be released explicitly with
@@ -73,47 +136,20 @@ struct Vec<T: Free, A: Allocator> : Linear {
     ensures !ok || self.cap - self.len >= additional
     ensures additional > old(self.cap) - old(self.len) || (ok && self.cap == old(self.cap))
   {
-    let max_usize: usize = -1 as usize
-    if additional > max_usize - self.len {
-      return false
-    }
-    let needed = self.len + additional
-    if needed <= self.cap {
-      return true
-    }
-
-    var new_cap: usize = 4
-    if self.cap > 0 {
-      if self.cap > max_usize / 2 {
-        new_cap = needed
-      } else {
-        new_cap = self.cap * 2
-      }
-    }
-    if new_cap < needed {
-      new_cap = needed
-    }
-
     let null_ptr: Ptr<T> = Ptr.null()
-    let elem_size = null_ptr.elem_size()
-    let elem_align = null_ptr.elem_align()
-    if elem_size > 0 && new_cap > max_usize / elem_size {
+    let res = vec_grow(
+      &!self.alloc,
+      &!self.mem,
+      self.len,
+      self.cap,
+      additional,
+      null_ptr.elem_size(),
+      null_ptr.elem_align()
+    )
+    if !res.ok {
       return false
     }
-    let new_bytes = new_cap * elem_size
-
-    // Resize in place, so that the allocator moves the block only when it
-    // must and copies it itself (`realloc`). This trusts `Allocator.resize`
-    // to keep the first `min(old_size, new_size)` bytes, as its contract
-    // requires: an allocator that loses them breaks the vector. The size and
-    // alignment of the block are still checked here.
-    if !self.alloc.resize(&!self.mem, new_bytes, elem_align) {
-      return false
-    }
-    assert(self.mem.size() >= new_bytes)
-    let ptr = unsafe self.mem.as_raw()
-    assert(ptr.addr() % elem_align == 0)
-    self.cap = new_cap
+    self.cap = res.cap
     return true
   }
 
