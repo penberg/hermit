@@ -454,7 +454,8 @@ class ProgramGenerator:
             lines.append("}")
             lines.append("")
         for c in self.consts:
-            lines.append(f"const {c.name}: {c.ty} = {c.expr}")
+            semi = ";" if self.rng.random() < 0.5 else ""
+            lines.append(f"const {c.name}: {c.ty} = {c.expr}{semi}")
         if self.consts:
             lines.append("")
         for fn in funcs:
