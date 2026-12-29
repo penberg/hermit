@@ -1107,10 +1107,24 @@ fn parse_stmt<R1: Region, R2: Region>(
   }
   if c.is_kw(Keyword.Return) {
     c.advance()
-    var val = ExprId.invalid()
-    if c.fn_returns_value {
-      val = parse_expr(c, ast, interner, diags)
+    if !c.fn_returns_value {
+      c.eat_punct(Punct.Semi)
+      if !c.is_punct(Punct.RBrace) {
+        diags.error(c.peek().span, "expected '}' after 'return': a function without a return type returns no value, and 'return' must end its block")
+      }
+      return ast.add_stmt(Stmt {
+        kind: StmtKind.Return { value: ExprId.invalid() },
+        span: tok.span.merge(c.cur_span()),
+      })
     }
+    if c.is_punct(Punct.RBrace) || c.is_punct(Punct.Semi) {
+      diags.error(c.peek().span, "'return' needs a value: the function declares a return type")
+      return ast.add_stmt(Stmt {
+        kind: StmtKind.Return { value: ExprId.invalid() },
+        span: tok.span.merge(c.cur_span()),
+      })
+    }
+    let val = parse_expr(c, ast, interner, diags)
     return ast.add_stmt(Stmt {
       kind: StmtKind.Return { value: val },
       span: tok.span.merge(c.cur_span()),

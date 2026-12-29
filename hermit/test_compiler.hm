@@ -109,11 +109,34 @@ fn test_parse_and_llvm() {
   Ast.free(ast)
 }
 
+fn check_parse_ok<R: Region>(src: Slice<u8, R>, expect_ok: bool) {
+  var ast = Ast.new()
+  var it = Interner.new()
+  var diags = DiagBag.new()
+  let ok = parse_source(src, ast, it, diags)
+  assert(ok == expect_ok)
+  assert(diags.has_errors() == !expect_ok)
+  DiagBag.free(diags)
+  Interner.free(it)
+  Ast.free(ast)
+}
+
+fn test_return_statements() {
+  check_parse_ok("fn g() { print(\"called\\n\") }\nfn f() {\n  return g()\n}\nfn main() { f() }\n", false)
+  check_parse_ok("fn f() {\n  return 1\n}\nfn main() { f() }\n", false)
+  check_parse_ok("fn f() {\n  return\n  print(\"dead\\n\")\n}\nfn main() { f() }\n", false)
+  check_parse_ok("fn f() -> i32 {\n  return\n}\nfn main() {}\n", false)
+  check_parse_ok("fn f() -> i32 {\n  return;\n}\nfn main() {}\n", false)
+  check_parse_ok("fn f() {\n  if true {\n    return\n  }\n}\nfn main() { f() }\n", true)
+  check_parse_ok("fn f() {\n  if true {\n    return;\n  }\n}\nfn main() { f() }\n", true)
+}
+
 fn main() {
   test_span()
   test_buffer()
   test_interner()
   test_lexer()
   test_parse_and_llvm()
+  test_return_statements()
   print("hermit compiler tests passed\n")
 }
