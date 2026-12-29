@@ -351,6 +351,8 @@ class ProgramGenerator:
         scope = FuncScope.empty()
         body = [self._gen_statement(scope, available_callables, available_idents)
                 for _ in range(stmt_count)]
+        if name == "main" and self.rng.random() < 0.35:
+            body.append("if false { return }")
         return FunctionSpec(name=name, body=body)
 
     def _gen_const_int_expr(self, earlier: list[str], depth: int = 0) -> str:
