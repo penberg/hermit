@@ -1,0 +1,71 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: outlives static pass
+
+import std.alloc
+import std.vec
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+fn fallback<R: Region>(s: Slice<u8, R>) -> Slice<u8, R> {
+  if s.is_empty() {
+    return "empty"
+  }
+  return s
+}
+
+fn pick<R: Region>(a: Slice<u8, R>, b: Slice<u8, R>, take_a: bool) -> Slice<u8, R> {
+  if take_a {
+    return a
+  }
+  return b
+}
+
+fn overwrite<R: Region>(dst: Mut<Slice<u8, R>>, src: Slice<u8, R>) {
+  dst = src
+}
+
+fn main() {
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(buf.push('h'))
+  assert(buf.push('i'))
+
+  with r = &buf {
+    // Initialize `var Slice<u8, r>` from a Static literal, then reassign `r`.
+    var s: Slice<u8, r> = "default"
+    assert(slice_eq(s, "default"))
+    s = r.as_slice()
+    assert(slice_eq(s, "hi"))
+    overwrite(&!s, "reset")
+    assert(slice_eq(s, "reset"))
+
+    // Mix Static literals and `r` slices in the same `Vec<Slice<u8, r>, A>`.
+    var items: Vec<Slice<u8, r>, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(items.push("prefix"))
+    assert(items.push(r.as_slice()))
+    assert(items.push("suffix"))
+    assert(slice_eq(items.get(0), "prefix"))
+    assert(slice_eq(items.get(1), "hi"))
+    assert(slice_eq(items.get(2), "suffix"))
+    let _ = Vec.free(items)
+
+    // Option<Slice<u8, r>> accepting Static literal.
+    let o: Option<Slice<u8, r>> = Option.Some { value: "opt" }
+    match o {
+      Some { value } => { assert(slice_eq(value, "opt")) }
+      None => { assert(false) }
+    }
+
+    // Returning Static as `R` and inferring `R = r` in either argument order.
+    assert(slice_eq(fallback(r.as_slice()), "hi"))
+    assert(slice_eq(fallback(r.as_slice().slice(0, 0)), "empty"))
+    assert(slice_eq(pick("default", r.as_slice(), true), "default"))
+    assert(slice_eq(pick("default", r.as_slice(), false), "hi"))
+    assert(slice_eq(pick(r.as_slice(), "default", false), "default"))
+  }
+
+  let _ = Vec.free(buf)
+  print("outlives static pass\n")
+}

@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: exit=1
+
+// Two distinct region parameters `R1` and `R2` are unrelated: neither outlives the other.
+fn bad<R1: Region, R2: Region>(a: Slice<u8, R1>, b: Slice<u8, R2>) -> Slice<u8, R2> {
+  var s: Slice<u8, R2> = b
+  s = a
+  return s
+}
+
+fn main() {
+  let _ = bad("a", "b")
+}

@@ -683,6 +683,15 @@ There are three kinds of regions:
 
 Two instantiations with different regions (such as `Slice<u8, Static>` and `Slice<u8, r>`) are distinct types at compile time. Because a `with` region `r` is not in scope outside its block, no value whose type mentions `r` (directly or inside a struct, enum, or `Vec`) can escape the block via `return` or assignment to an outer `var`. All region arguments are erased after checking, so distinct regions share one C representation and one C function with zero runtime overhead.
 
+**Region outlives and shortening.** Lexical regions are ordered by containment (`A >= B`, read "`A` outlives `B`"):
+
+- Every region outlives itself (`R >= R`).
+- `Static` outlives every region (`Static >= R`).
+- Every region parameter of the enclosing function or method outlives every lexical `with` region introduced inside its body. Two distinct region parameters are unrelated.
+- An outer `with` region outlives every region introduced by a nested `with` statement inside its block, and regions introduced by the same `with` statement outlive each other.
+
+Where a slot expects a region `B` and receives a value in region `A` with `A >= B`, the region may be shortened from `A` to `B` at zero runtime cost (for example, storing a `Slice<u8, Static>` string literal in a `var s: Slice<u8, r>` or pushing both `"clang"` and `rt.as_slice()` into a `Vec<Slice<u8, rt>, A>`). Region shortening never lengthens a region and is strictly **invariant** behind mutable borrows (`Mut<T>`) and in the element type `T` of `MutSlice<T, R>`, `Ptr<T>`, or any struct or enum containing one, preventing a short-lived view from being written into longer-lived storage.
+
 **Region elision in function signatures.** In a top-level function signature, if a parameter type omits trailing `Region` arguments of a generic type (for example `Slice<u8>` for `Slice<T: Free, R: Region>`), the compiler synthesizes a fresh region parameter for each omitted region. If the return type omits trailing `Region` arguments and the function has exactly one input region parameter, that region is reused; otherwise omitting a region in the return type is a compile error.
 
 ```hermit

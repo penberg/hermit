@@ -1,0 +1,22 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: exit=1
+
+import std.alloc
+import std.vec
+
+// Reversed parameter order: covariant `src` comes before invariant `dst`.
+// Still must be rejected!
+fn overwrite_rev<R: Region>(src: Slice<u8, R>, dst: Mut<Slice<u8, R>>) {
+  dst = src
+}
+
+fn main() {
+  var escaped: Slice<u8, Static> = "safe"
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  assert(buf.push('x'))
+  with r = &buf {
+    overwrite_rev(r.as_slice(), &!escaped)
+  }
+  let _ = Vec.free(buf)
+  print(escaped)
+}
