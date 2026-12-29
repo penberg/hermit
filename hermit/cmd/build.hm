@@ -29,90 +29,54 @@ fn print_diagnostics<R1: Region, R2: Region>(
   ByteBuffer.free(buf)
 }
 
-struct ArgRange : Free {
-  start: usize,
-  end: usize,
-}
-
-fn push_arg<R: Region>(
-  buf: Mut<ByteBuffer>,
-  ranges: Mut<Vec<ArgRange, SystemAllocator>>,
-  s: Slice<u8, R>
-) {
-  let start = buf.len()
-  buf.push_slice(s)
-  let end = buf.len()
-  ranges.push(ArgRange { start: start, end: end })
-}
-
-fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
-  ir: Slice<u8, R1>,
-  runtime_path: Slice<u8, R2>,
-  output_path: Slice<u8, R3>,
-  opt_flag: Slice<u8, R4>,
+fn invoke_clang<R_ir: Region, R_arg: Region>(
+  ir: Slice<u8, R_ir>,
+  runtime_path: Slice<u8, R_arg>,
+  output_path: Slice<u8, R_arg>,
+  opt_flag: Slice<u8, R_arg>,
   strip_syms: bool
 ) uses Process -> i32 {
-  // All arguments here have static or caller-scoped regions; copy into one
-  // contiguous ByteBuffer so every arg slice shares one uniform region.
-  var arg_bytes = ByteBuffer.new()
-  var ranges: Vec<ArgRange, SystemAllocator> = Vec.new(SystemAllocator.new())
-
-  push_arg(&!arg_bytes, &!ranges, "clang")
-  push_arg(&!arg_bytes, &!ranges, "-x")
-  push_arg(&!arg_bytes, &!ranges, "ir")
-  push_arg(&!arg_bytes, &!ranges, "-")
-  push_arg(&!arg_bytes, &!ranges, "-x")
-  push_arg(&!arg_bytes, &!ranges, "c")
-  push_arg(&!arg_bytes, &!ranges, runtime_path)
-  push_arg(&!arg_bytes, &!ranges, "-Wno-override-module")
-  push_arg(&!arg_bytes, &!ranges, "-fno-ident")
-  push_arg(&!arg_bytes, &!ranges, "-fno-plt")
-  push_arg(&!arg_bytes, &!ranges, "-fno-unwind-tables")
-  push_arg(&!arg_bytes, &!ranges, "-fno-asynchronous-unwind-tables")
-  push_arg(&!arg_bytes, &!ranges, "-ffunction-sections")
-  push_arg(&!arg_bytes, &!ranges, "-fdata-sections")
-  push_arg(&!arg_bytes, &!ranges, "-Wl,--gc-sections")
-  push_arg(&!arg_bytes, &!ranges, "-Wl,-z,noseparate-code")
-  push_arg(&!arg_bytes, &!ranges, "-Wl,--no-eh-frame-hdr")
-  push_arg(&!arg_bytes, &!ranges, "-Wl,--build-id=none")
+  var argv: Vec<Slice<u8, R_arg>, SystemAllocator> = Vec.new(SystemAllocator.new())
+  argv.push("clang")
+  argv.push("-x")
+  argv.push("ir")
+  argv.push("-")
+  argv.push("-x")
+  argv.push("c")
+  argv.push(runtime_path)
+  argv.push("-Wno-override-module")
+  argv.push("-fno-ident")
+  argv.push("-fno-plt")
+  argv.push("-fno-unwind-tables")
+  argv.push("-fno-asynchronous-unwind-tables")
+  argv.push("-ffunction-sections")
+  argv.push("-fdata-sections")
+  argv.push("-Wl,--gc-sections")
+  argv.push("-Wl,-z,noseparate-code")
+  argv.push("-Wl,--no-eh-frame-hdr")
+  argv.push("-Wl,--build-id=none")
   if !opt_flag.is_empty() {
-    push_arg(&!arg_bytes, &!ranges, opt_flag)
+    argv.push(opt_flag)
   }
   if !slice_eq(opt_flag, "-O0") {
-    push_arg(&!arg_bytes, &!ranges, "-Xclang")
-    push_arg(&!arg_bytes, &!ranges, "-fmerge-functions")
+    argv.push("-Xclang")
+    argv.push("-fmerge-functions")
   }
   if slice_eq(opt_flag, "-Os") || slice_eq(opt_flag, "-Oz") {
-    push_arg(&!arg_bytes, &!ranges, "-mllvm")
-    push_arg(&!arg_bytes, &!ranges, "-enable-machine-outliner=always")
+    argv.push("-mllvm")
+    argv.push("-enable-machine-outliner=always")
   }
   if strip_syms {
-    push_arg(&!arg_bytes, &!ranges, "-Wl,-s")
+    argv.push("-Wl,-s")
   }
-  push_arg(&!arg_bytes, &!ranges, "-o")
-  push_arg(&!arg_bytes, &!ranges, output_path)
+  argv.push("-o")
+  argv.push(output_path)
 
   var status: i32 = 1
-  with ab = &arg_bytes {
-    let raw = ab.as_slice()
-    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var i: usize = 0
-    while i < ranges.len()
-      invariant i <= ranges.len()
-    {
-      let r = ranges.get(i)
-      if r.start <= r.end && r.end <= raw.len() {
-        argv.push(raw.slice(r.start, r.end))
-      }
-      i = i + 1
-    }
-    with av = &argv {
-      status = Process.run(av.as_slice(), ir)
-    }
-    Vec.free(argv)
+  with av = &argv {
+    status = Process.run(av.as_slice(), ir)
   }
-  Vec.free(ranges)
-  ByteBuffer.free(arg_bytes)
+  Vec.free(argv)
   return status
 }
 
