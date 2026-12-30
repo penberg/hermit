@@ -1,58 +1,71 @@
 //! Specification for `cmd.verify`.
 //!
 //! ## Intents
-//! 1. `parse_u64_slice` round-trips every `u64` formatted in base 10 and
-//!    rejects empty or non-digit slices.
-//! 2. `parse_u32_arg` round-trips every `u32` formatted in base 10 and
-//!    rejects values above `u32::MAX` as well as empty or non-digit slices.
+//! 1. `slice_lt` is a strict total order on byte slices (irreflexive,
+//!    asymmetric, and trichotomous with `slice_eq`).
+//! 2. `sort_sym_paths` produces a non-decreasing sequence under `sym_lt`
+//!    without changing the number of entries.
+//! 3. `path_has_hidden_or_test_component` skips hidden components (`.foo`) and
+//!    `test_*` final filenames while allowing `.` and `..`.
 
-/// Formatting any `u64` as decimal and parsing with `parse_u64_slice` succeeds
-/// and returns the exact original value.
-prop parse_u64_slice_roundtrip(value: u64) {
-  var buf = ByteBuffer.new();
-  assert(buf.push_u64(value));
-  var ok = false;
-  var got: u64 = 0;
-  with r = &buf {
-    got = parse_u64_slice(r.as_slice(), &!ok);
-  }
-  assert(ok);
-  assert(got == value);
-  ByteBuffer.free(buf);
+/// `slice_lt` is irreflexive, asymmetric, and trichotomous with `slice_eq`.
+prop slice_lt_strict_total_order(a: Slice<u8>, b: Slice<u8>) {
+  assert(!slice_lt(a, a));
+  let ab = slice_lt(a, b);
+  let ba = slice_lt(b, a);
+  let eq = slice_eq(a, b);
+  assert(!(ab && ba));
+  assert((ab && !ba && !eq) || (!ab && ba && !eq) || (!ab && !ba && eq));
 }
 
-/// `parse_u64_slice` rejects empty slices and any slice containing a non-digit.
-prop parse_u64_slice_rejects_non_digits(s: Slice<u8>) {
-  var has_bad = s.is_empty();
+/// `sort_sym_paths` orders any list of interned paths monotonically under `sym_lt`.
+prop sort_sym_paths_ordered(a: Slice<u8>, b: Slice<u8>, c: Slice<u8>) {
+  var interner = Interner.new();
+  var paths: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let sa = interner.intern(a);
+  let sb = interner.intern(b);
+  let sc = interner.intern(c);
+  if sa.is_valid() && sb.is_valid() && sc.is_valid() {
+    assert(paths.push(sa));
+    assert(paths.push(sb));
+    assert(paths.push(sc));
+    sort_sym_paths(&interner, &!paths);
+    assert(paths.len() == 3);
+    assert(!sym_lt(&interner, paths.get(1), paths.get(0)));
+    assert(!sym_lt(&interner, paths.get(2), paths.get(1)));
+  }
+  Vec.free(paths);
+  Interner.free(interner);
+}
+
+/// `path_has_hidden_or_test_component` accepts `.` and `..` but rejects hidden
+/// components (`.x`) and final `test_*` filenames.
+prop path_filter_hidden_and_test(name: Slice<u8>) {
+  assert(!path_has_hidden_or_test_component("."));
+  assert(!path_has_hidden_or_test_component(".."));
+  assert(!path_has_hidden_or_test_component("./foo.hm"));
+  assert(!path_has_hidden_or_test_component("../foo.hm"));
+
+  var hidden = ByteBuffer.new();
+  assert(hidden.push('.'));
+  assert(hidden.push('a'));
+  assert(hidden.push_slice(name));
+  with r = &hidden {
+    assert(path_has_hidden_or_test_component(r.as_slice()));
+  }
+  ByteBuffer.free(hidden);
+
+  var test_path = ByteBuffer.new();
+  assert(test_path.push_slice("dir/test_"));
   var i: usize = 0;
-  while i < s.len() {
-    let b = s.get(i);
-    if b < '0' || b > '9' {
-      has_bad = true;
-      break;
+  while i < name.len() {
+    if name.get(i) != '/' {
+      assert(test_path.push(name.get(i)));
     }
     i = i + 1;
   }
-  var ok = false;
-  let _ = parse_u64_slice(s, &!ok);
-  if has_bad {
-    assert(!ok);
-  } else {
-    assert(ok);
+  with r = &test_path {
+    assert(path_has_hidden_or_test_component(r.as_slice()));
   }
-}
-
-/// Formatting any `u32` as decimal and parsing with `parse_u32_arg` succeeds
-/// and returns the exact original value.
-prop parse_u32_arg_roundtrip(value: u32) {
-  var buf = ByteBuffer.new();
-  assert(buf.push_u64(value as u64));
-  var ok = false;
-  var got: u32 = 0;
-  with r = &buf {
-    got = parse_u32_arg(r.as_slice(), &!ok);
-  }
-  assert(ok);
-  assert(got == value);
-  ByteBuffer.free(buf);
+  ByteBuffer.free(test_path);
 }

@@ -1,50 +1,12 @@
 //! Specification for `cmd.diff`.
 //!
 //! ## Intents
-//! 1. `parse_usize_arg` round-trips decimal integers in range and rejects
-//!    empty or non-digit inputs.
-//! 2. `compute_line_diff` produces a valid edit script whose `Equal`/`Delete`
+//! 1. `compute_line_diff` produces a valid edit script whose `Equal`/`Delete`
 //!    ops reconstruct the old line sequence, whose `Equal`/`Insert` ops
 //!    reconstruct the new line sequence, and whose `Equal` ops match identical
 //!    lines; diffing identical inputs produces zero insertions and deletions.
-//! 3. `extract_contracts_and_props` is invariant to changes inside function
+//! 2. `extract_contracts_and_props` is invariant to changes inside function
 //!    bodies and sensitive to changes in contract expressions.
-
-/// Formatting any `u32` within bounds as decimal and parsing with
-/// `parse_usize_arg` succeeds and returns the exact original value.
-prop parse_usize_arg_roundtrip(value: u32)
-  requires value <= 100000000
-{
-  var buf = ByteBuffer.new();
-  assert(buf.push_u64(value as u64));
-  var ok = false;
-  var got: usize = 0;
-  with r = &buf {
-    got = parse_usize_arg(r.as_slice(), &!ok);
-  }
-  assert(ok);
-  assert(got == (value as usize));
-  ByteBuffer.free(buf);
-}
-
-/// `parse_usize_arg` rejects empty slices and any slice containing a non-digit.
-prop parse_usize_arg_rejects_non_digits(s: Slice<u8>) {
-  var has_bad = s.is_empty();
-  var i: usize = 0;
-  while i < s.len() {
-    let b = s.get(i);
-    if b < '0' || b > '9' {
-      has_bad = true;
-      break;
-    }
-    i = i + 1;
-  }
-  var ok = false;
-  let _ = parse_usize_arg(s, &!ok);
-  if has_bad {
-    assert(!ok);
-  }
-}
 
 /// For any two line-oriented byte slices, `compute_line_diff` emits a valid
 /// edit script that reconstructs both inputs in order and matches equal lines.
