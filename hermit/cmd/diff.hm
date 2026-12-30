@@ -1,0 +1,2287 @@
+//! `hermit diff` command implementation.
+//!
+//! Works like `git diff`, but projects each changed `.hm` file down to its
+//! contracts (`requires`, `ensures`, struct `invariant`) and properties
+//! (`spec`, `prop`) before diffing, so pure implementation changes are omitted.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.ast;
+import compiler.parser;
+import compiler.cimport;
+
+export {
+  cmd_diff,
+}
+
+// =========================================================================
+// Usage & CLI helpers
+// =========================================================================
+
+fn print_diff_usage() {
+  print("usage: hermit diff [options] [<commit> [<commit>]] [--] [<path>...]\n");
+  print("       hermit diff --no-index [options] <file1> <file2>\n");
+  print("\n");
+  print("Show changes to contracts (requires, ensures, struct invariant) and\n");
+  print("properties (spec, prop) across .hm files, ignoring implementation bodies.\n");
+  print("\n");
+  print("options:\n");
+  print("  --staged, --cached  Show staged changes against HEAD\n");
+  print("  --stat              Show a diffstat summary of contract/property changes\n");
+  print("  --name-only         Show only names of files with contract/property changes\n");
+  print("  --name-status       Show status and names of files with contract/property changes\n");
+  print("  --exit-code         Exit with 1 if there were differences, 0 otherwise\n");
+  print("  -q, --quiet         Disable all output and imply --exit-code\n");
+  print("  -U<n>, --unified=<n> Generate diffs with <n> lines of context (default: 3)\n");
+  print("  --color[=<when>]    Colorize diff output (always, never, auto)\n");
+  print("  --no-color          Turn off colored diff output\n");
+  print("  --no-index          Compare two .hm files directly without git\n");
+  print("  -h, --help          Show this help message\n");
+  print("\n");
+  print("Other git diff options and revision ranges (e.g. HEAD, main...HEAD,\n");
+  print("commit1..commit2, -M, -R, -- <paths>) are forwarded to git.\n");
+}
+
+fn diff_starts_with<R: Region>(s: Slice<u8, R>, prefix: Slice<u8, Static>) -> b: bool
+  ensures !b || s.len() >= prefix.len()
+{
+  if s.len() < prefix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(0, prefix.len()), prefix);
+}
+
+fn diff_ends_with<R: Region>(s: Slice<u8, R>, suffix: Slice<u8, Static>) -> b: bool
+  ensures !b || s.len() >= suffix.len()
+{
+  if s.len() < suffix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(s.len() - suffix.len(), s.len()), suffix);
+}
+
+fn parse_usize_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> usize {
+  if s.is_empty() {
+    ok_out = false;
+    return 0;
+  }
+  var val: u64 = 0;
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      ok_out = false;
+      return 0;
+    }
+    if val > 100000000 {
+      ok_out = false;
+      return 0;
+    }
+    val = val * 10 + ((b - '0') as u64);
+    i = i + 1;
+  }
+  ok_out = true;
+  return val as usize;
+}
+
+// =========================================================================
+// AST contract & property projector
+// =========================================================================
+
+fn diff_push_sym(interner: Ref<Interner>, id: SymId, out: Mut<ByteBuffer>) {
+  if !id.is_valid() || (id.index() as usize) >= interner.len() {
+    return;
+  }
+  with it = &interner {
+    let _ = out.push_slice(it.get(id));
+  }
+}
+
+fn render_type_ref(ast: Ref<Ast>, interner: Ref<Interner>, id: TypeRefId, out: Mut<ByteBuffer>) {
+  if !id.is_valid() || (id.index() as usize) >= ast.type_ref_count() {
+    return;
+  }
+  let tr = ast.type_ref(id);
+  match tr.kind {
+    SelfType => {
+      let _ = out.push_slice("Self");
+    }
+    Void => {
+      let _ = out.push_slice("()");
+    }
+    CAbi { name } => {
+      let _ = out.push_slice("C.");
+      diff_push_sym(interner, name, out);
+    }
+    Named { name, args } => {
+      diff_push_sym(interner, name, out);
+      if !args.is_empty() {
+        let _ = out.push('<');
+        var i: u32 = 0;
+        while i < args.len() {
+          if i > 0 {
+            let _ = out.push_slice(", ");
+          }
+          if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+            let arg_id = ast_type_id(ast, args, i);
+            render_type_ref(ast, interner, arg_id, out);
+          }
+          i = i + 1;
+        }
+        let _ = out.push('>');
+      }
+    }
+  }
+}
+
+fn render_type_params(ast: Ref<Ast>, interner: Ref<Interner>, range: Range, out: Mut<ByteBuffer>) {
+  if range.is_empty() {
+    return;
+  }
+  let _ = out.push('<');
+  var i: u32 = 0;
+  while i < range.len() {
+    if i > 0 {
+      let _ = out.push_slice(", ");
+    }
+    if (range.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, range, i);
+      diff_push_sym(interner, tp.name, out);
+      if !tp.bounds.is_empty() {
+        let _ = out.push_slice(": ");
+        var bi: u32 = 0;
+        while bi < tp.bounds.len() {
+          if bi > 0 {
+            let _ = out.push_slice(" + ");
+          }
+          if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+            diff_push_sym(interner, ast_sym_id(ast, tp.bounds, bi), out);
+          }
+          bi = bi + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  let _ = out.push('>');
+}
+
+fn render_conformances(ast: Ref<Ast>, interner: Ref<Interner>, range: Range, out: Mut<ByteBuffer>) {
+  if range.is_empty() {
+    return;
+  }
+  let _ = out.push_slice(" : ");
+  var i: u32 = 0;
+  while i < range.len() {
+    if i > 0 {
+      let _ = out.push_slice(" + ");
+    }
+    if (range.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      diff_push_sym(interner, ast_sym_id(ast, range, i), out);
+    }
+    i = i + 1;
+  }
+}
+
+fn binop_prec(op: BinaryOp) -> i32 {
+  match op {
+    Or     => { return 1; }
+    And    => { return 2; }
+    Eq     => { return 3; }
+    Ne     => { return 3; }
+    Lt     => { return 3; }
+    Le     => { return 3; }
+    Gt     => { return 3; }
+    Ge     => { return 3; }
+    BitOr  => { return 4; }
+    BitXor => { return 5; }
+    BitAnd => { return 6; }
+    Shl    => { return 7; }
+    Shr    => { return 7; }
+    Add    => { return 8; }
+    Sub    => { return 8; }
+    Mul    => { return 9; }
+    Div    => { return 9; }
+    Mod    => { return 9; }
+  }
+}
+
+fn expr_prec(ast: Ref<Ast>, id: ExprId) -> i32 {
+  if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return 12;
+  }
+  match ast.expr(id).kind {
+    Binary { op, .. } => { return binop_prec(op); }
+    Cast { .. }       => { return 10; }
+    Unary { .. }      => { return 11; }
+    Borrow { .. }     => { return 11; }
+    _                 => { return 12; }
+  }
+}
+
+fn render_binop(op: BinaryOp, out: Mut<ByteBuffer>) {
+  match op {
+    Or     => { let _ = out.push_slice(" || "); }
+    And    => { let _ = out.push_slice(" && "); }
+    Eq     => { let _ = out.push_slice(" == "); }
+    Ne     => { let _ = out.push_slice(" != "); }
+    Lt     => { let _ = out.push_slice(" < "); }
+    Le     => { let _ = out.push_slice(" <= "); }
+    Gt     => { let _ = out.push_slice(" > "); }
+    Ge     => { let _ = out.push_slice(" >= "); }
+    BitOr  => { let _ = out.push_slice(" | "); }
+    BitXor => { let _ = out.push_slice(" ^ "); }
+    BitAnd => { let _ = out.push_slice(" & "); }
+    Shl    => { let _ = out.push_slice(" << "); }
+    Shr    => { let _ = out.push_slice(" >> "); }
+    Add    => { let _ = out.push_slice(" + "); }
+    Sub    => { let _ = out.push_slice(" - "); }
+    Mul    => { let _ = out.push_slice(" * "); }
+    Div    => { let _ = out.push_slice(" / "); }
+    Mod    => { let _ = out.push_slice(" % "); }
+  }
+}
+
+fn render_escaped_byte(b: u8, in_str: bool, out: Mut<ByteBuffer>) {
+  if b == '\n' {
+    let _ = out.push_slice("\\n");
+  } else if b == '\r' {
+    let _ = out.push_slice("\\r");
+  } else if b == '\t' {
+    let _ = out.push_slice("\\t");
+  } else if b == '\\' {
+    let _ = out.push_slice("\\\\");
+  } else if b == 0 {
+    let _ = out.push_slice("\\0");
+  } else if in_str && b == '"' {
+    let _ = out.push_slice("\\\"");
+  } else if !in_str && b == '\'' {
+    let _ = out.push_slice("\\'");
+  } else if b >= 32 && b < 127 {
+    let _ = out.push(b);
+  } else {
+    let _ = out.push_slice("\\x");
+    let _ = out.push_hex_u8(b);
+  }
+}
+
+fn render_field_inits(ast: Ref<Ast>, interner: Ref<Interner>, fields: Range, out: Mut<ByteBuffer>) {
+  let _ = out.push_slice(" {");
+  if !fields.is_empty() {
+    let _ = out.push(' ');
+    var i: u32 = 0;
+    while i < fields.len() {
+      if i > 0 {
+        let _ = out.push_slice(", ");
+      }
+      if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+        let fi = ast_field_init(ast, fields, i);
+        diff_push_sym(interner, fi.name, out);
+        let _ = out.push_slice(": ");
+        render_expr(ast, interner, fi.value, out);
+      }
+      i = i + 1;
+    }
+    let _ = out.push(' ');
+  }
+  let _ = out.push('}');
+}
+
+fn render_expr(ast: Ref<Ast>, interner: Ref<Interner>, id: ExprId, out: Mut<ByteBuffer>) {
+  if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return;
+  }
+  match ast.expr(id).kind {
+    Ident { name } => {
+      diff_push_sym(interner, name, out);
+    }
+    IntLit { value } => {
+      let _ = out.push_u64(value);
+    }
+    ByteLit { value } => {
+      let _ = out.push('\'');
+      render_escaped_byte(value as u8, false, out);
+      let _ = out.push('\'');
+    }
+    StrLit { bytes } => {
+      let _ = out.push('"');
+      with a = &ast {
+        let s = a.string_slice(bytes);
+        var i: usize = 0;
+        while i < s.len()
+          invariant i <= s.len()
+        {
+          render_escaped_byte(s.get(i), true, out);
+          i = i + 1;
+        }
+      }
+      let _ = out.push('"');
+    }
+    BoolLit { value } => {
+      if value {
+        let _ = out.push_slice("true");
+      } else {
+        let _ = out.push_slice("false");
+      }
+    }
+    Unary { op, operand } => {
+      match op {
+        Not    => { let _ = out.push('!'); }
+        Plus   => { let _ = out.push('+'); }
+        Neg    => { let _ = out.push('-'); }
+        BitNot => { let _ = out.push('~'); }
+      }
+      let need_paren = expr_prec(ast, operand) < 11;
+      if need_paren { let _ = out.push('('); }
+      render_expr(ast, interner, operand, out);
+      if need_paren { let _ = out.push(')'); }
+    }
+    Borrow { is_mut, operand } => {
+      if is_mut {
+        let _ = out.push_slice("&!");
+      } else {
+        let _ = out.push('&');
+      }
+      let need_paren = expr_prec(ast, operand) < 11;
+      if need_paren { let _ = out.push('('); }
+      render_expr(ast, interner, operand, out);
+      if need_paren { let _ = out.push(')'); }
+    }
+    Cast { operand, target } => {
+      let need_paren = expr_prec(ast, operand) < 10;
+      if need_paren { let _ = out.push('('); }
+      render_expr(ast, interner, operand, out);
+      if need_paren { let _ = out.push(')'); }
+      let _ = out.push_slice(" as ");
+      render_type_ref(ast, interner, target, out);
+    }
+    Binary { op, left, right } => {
+      let my_prec = binop_prec(op);
+      let lp = expr_prec(ast, left);
+      let rp = expr_prec(ast, right);
+      let l_paren = lp < my_prec || (my_prec == 3 && lp == 3);
+      let r_paren = rp <= my_prec;
+      if l_paren { let _ = out.push('('); }
+      render_expr(ast, interner, left, out);
+      if l_paren { let _ = out.push(')'); }
+      render_binop(op, out);
+      if r_paren { let _ = out.push('('); }
+      render_expr(ast, interner, right, out);
+      if r_paren { let _ = out.push(')'); }
+    }
+    Call { callee, args, is_unsafe } => {
+      if is_unsafe {
+        let _ = out.push_slice("unsafe ");
+      }
+      let need_paren = expr_prec(ast, callee) < 12;
+      if need_paren { let _ = out.push('('); }
+      render_expr(ast, interner, callee, out);
+      if need_paren { let _ = out.push(')'); }
+      let _ = out.push('(');
+      var i: u32 = 0;
+      while i < args.len() {
+        if i > 0 {
+          let _ = out.push_slice(", ");
+        }
+        if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+          render_expr(ast, interner, ast_expr_id(ast, args, i), out);
+        }
+        i = i + 1;
+      }
+      let _ = out.push(')');
+    }
+    Field { object, field } => {
+      let need_paren = expr_prec(ast, object) < 12;
+      if need_paren { let _ = out.push('('); }
+      render_expr(ast, interner, object, out);
+      if need_paren { let _ = out.push(')'); }
+      let _ = out.push('.');
+      diff_push_sym(interner, field, out);
+    }
+    StructLit { type_name, fields } => {
+      let _ = out.push('(');
+      diff_push_sym(interner, type_name, out);
+      render_field_inits(ast, interner, fields, out);
+      let _ = out.push(')');
+    }
+    EnumCtor { enum_name, variant, fields, has_fields } => {
+      if has_fields {
+        let _ = out.push('(');
+      }
+      diff_push_sym(interner, enum_name, out);
+      let _ = out.push('.');
+      diff_push_sym(interner, variant, out);
+      if has_fields {
+        render_field_inits(ast, interner, fields, out);
+        let _ = out.push(')');
+      }
+    }
+    Old { operand } => {
+      let _ = out.push_slice("old(");
+      render_expr(ast, interner, operand, out);
+      let _ = out.push(')');
+    }
+  }
+}
+
+fn fn_has_contracts(ast: Ref<Ast>, fn_idx: u32) -> bool {
+  if (fn_idx as usize) >= ast.fn_count() {
+    return false;
+  }
+  let f = ast.fn_decl(fn_idx);
+  return !f.preconditions.is_empty() || !f.postconditions.is_empty();
+}
+
+fn any_fn_has_contracts(ast: Ref<Ast>, range: Range) -> bool {
+  var i: u32 = 0;
+  while i < range.len() {
+    if (range.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, range, i);
+      if fn_has_contracts(ast, fidx) {
+        return true;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn render_fn_contract<R: Region>(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  fn_idx: u32,
+  indent: Slice<u8, R>,
+  out: Mut<ByteBuffer>
+) {
+  if (fn_idx as usize) >= ast.fn_count() {
+    return;
+  }
+  let f = ast.fn_decl(fn_idx);
+  let _ = out.push_slice(indent);
+  if f.is_unsafe {
+    let _ = out.push_slice("unsafe ");
+  }
+  let _ = out.push_slice("fn ");
+  diff_push_sym(interner, f.name, out);
+  render_type_params(ast, interner, f.type_params, out);
+  let _ = out.push('(');
+
+  var param_written = false;
+  if f.has_self {
+    let _ = out.push_slice("self: ");
+    if f.self_mut {
+      let _ = out.push_slice("Mut<Self");
+    } else {
+      let _ = out.push_slice("Ref<Self");
+    }
+    if f.self_region.is_valid() {
+      let _ = out.push_slice(", ");
+      diff_push_sym(interner, f.self_region, out);
+    }
+    let _ = out.push('>');
+    param_written = true;
+  }
+
+  var pi: u32 = 0;
+  while pi < f.params.len() {
+    if param_written {
+      let _ = out.push_slice(", ");
+    }
+    if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+      let p = ast_param(ast, f.params, pi);
+      diff_push_sym(interner, p.name, out);
+      let _ = out.push_slice(": ");
+      if p.is_borrow {
+        if p.is_mut {
+          let _ = out.push_slice("Mut<");
+        } else {
+          let _ = out.push_slice("Ref<");
+        }
+        render_type_ref(ast, interner, p.ty, out);
+        if p.region.is_valid() {
+          let _ = out.push_slice(", ");
+          diff_push_sym(interner, p.region, out);
+        }
+        let _ = out.push('>');
+      } else {
+        render_type_ref(ast, interner, p.ty, out);
+      }
+      param_written = true;
+    }
+    pi = pi + 1;
+  }
+  let _ = out.push(')');
+
+  if !f.effects.is_empty() {
+    let _ = out.push_slice(" uses ");
+    var ei: u32 = 0;
+    while ei < f.effects.len() {
+      if ei > 0 {
+        let _ = out.push_slice(", ");
+      }
+      if (f.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+        diff_push_sym(interner, ast_sym_id(ast, f.effects, ei), out);
+      }
+      ei = ei + 1;
+    }
+  }
+
+  if f.ret_type.is_valid() {
+    let _ = out.push_slice(" -> ");
+    if f.ret_name.is_valid() {
+      diff_push_sym(interner, f.ret_name, out);
+      let _ = out.push_slice(": ");
+    }
+    render_type_ref(ast, interner, f.ret_type, out);
+  }
+  let _ = out.push('\n');
+
+  var ri: u32 = 0;
+  while ri < f.preconditions.len() {
+    if (f.preconditions.start() as usize) + (ri as usize) < ast.expr_id_count() {
+      let _ = out.push_slice(indent);
+      let _ = out.push_slice("  requires ");
+      render_expr(ast, interner, ast_expr_id(ast, f.preconditions, ri), out);
+      let _ = out.push('\n');
+    }
+    ri = ri + 1;
+  }
+
+  var ni: u32 = 0;
+  while ni < f.postconditions.len() {
+    if (f.postconditions.start() as usize) + (ni as usize) < ast.expr_id_count() {
+      let _ = out.push_slice(indent);
+      let _ = out.push_slice("  ensures ");
+      render_expr(ast, interner, ast_expr_id(ast, f.postconditions, ni), out);
+      let _ = out.push('\n');
+    }
+    ni = ni + 1;
+  }
+}
+
+fn render_prop_source<R1: Region, R2: Region>(
+  src: Slice<u8, R1>,
+  ast: Ref<Ast>,
+  fn_idx: u32,
+  indent: Slice<u8, R2>,
+  out: Mut<ByteBuffer>
+) {
+  if (fn_idx as usize) >= ast.fn_count() {
+    return;
+  }
+  let f = ast.fn_decl(fn_idx);
+  let start = f.span.start() as usize;
+  var end = f.span.end() as usize;
+  if end > src.len() {
+    end = src.len();
+  }
+  if start >= end {
+    return;
+  }
+
+  // Detect leading indentation of the line containing `prop` so we can
+  // cleanly re-indent the whole property block.
+  var line_start = start;
+  while line_start > 0 && src.get(line_start - 1) != '\n'
+    invariant line_start <= start && start <= src.len()
+  {
+    line_start = line_start - 1;
+  }
+  var base_indent: usize = 0;
+  var scan = line_start;
+  var only_ws = true;
+  while scan < start
+    invariant scan <= start && start <= src.len()
+  {
+    let b = src.get(scan);
+    if b != ' ' && b != '\t' {
+      only_ws = false;
+      break;
+    }
+    scan = scan + 1;
+  }
+  if only_ws {
+    base_indent = start - line_start;
+  }
+
+  var pos = start;
+  var first_line = true;
+  while pos < end
+    invariant pos <= end && end <= src.len()
+  {
+    let lstart = pos;
+    while pos < end && src.get(pos) != '\n'
+      invariant lstart <= pos && pos <= end && end <= src.len()
+    {
+      pos = pos + 1;
+    }
+    var lend = pos;
+    if pos < end {
+      pos = pos + 1;
+    }
+    if lend > lstart && src.get(lend - 1) == '\r' {
+      lend = lend - 1;
+    }
+
+    if first_line {
+      let _ = out.push_slice(indent);
+      let _ = out.push_slice(src.slice(lstart, lend));
+      let _ = out.push('\n');
+      first_line = false;
+    } else {
+      // Check whether the line is blank.
+      var k = lstart;
+      while k < lend && (src.get(k) == ' ' || src.get(k) == '\t')
+        invariant lstart <= k && k <= lend && lend <= src.len()
+      {
+        k = k + 1;
+      }
+      if k == lend {
+        let _ = out.push('\n');
+      } else {
+        var skip: usize = 0;
+        var s = lstart;
+        while s < lend && skip < base_indent && (src.get(s) == ' ' || src.get(s) == '\t')
+          invariant lstart <= s && s <= lend && lend <= src.len()
+        {
+          s = s + 1;
+          skip = skip + 1;
+        }
+        let _ = out.push_slice(indent);
+        let _ = out.push_slice(src.slice(s, lend));
+        let _ = out.push('\n');
+      }
+    }
+  }
+}
+
+/// Project a Hermit source buffer down to its contracts and properties.
+///
+/// Includes:
+/// - `fn` declarations that have `requires` or `ensures` clauses
+/// - `struct` declarations with `invariant` clauses and/or contracted methods
+/// - `enum`, `effect`, and `interface` declarations with contracted methods/ops
+/// - `spec` blocks and `prop` declarations (with their full bodies)
+///
+/// Function and method implementation bodies, contractless helpers, fields,
+/// imports, exports, and constants are omitted.
+fn extract_contracts_and_props<R: Region>(src: Slice<u8, R>, out: Mut<ByteBuffer>) {
+  out.clear();
+  if src.is_empty() {
+    return;
+  }
+
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  let _ = parse_source(src, &!ast, &!interner, &!diags);
+
+  var di: usize = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let decl = ast.decl_at(di);
+    match decl.kind {
+      Fn { fn_idx } => {
+        if fn_has_contracts(&ast, fn_idx) {
+          if !out.is_empty() {
+            let _ = out.push('\n');
+          }
+          render_fn_contract(&ast, &interner, fn_idx, "", out);
+        }
+      }
+      Struct { name, type_params, conformances, invariants, methods, .. } => {
+        if !invariants.is_empty() || any_fn_has_contracts(&ast, methods) {
+          if !out.is_empty() {
+            let _ = out.push('\n');
+          }
+          let _ = out.push_slice("struct ");
+          diff_push_sym(&interner, name, out);
+          render_type_params(&ast, &interner, type_params, out);
+          render_conformances(&ast, &interner, conformances, out);
+          let _ = out.push_slice(" {\n");
+
+          var wrote_item = false;
+          var ii: u32 = 0;
+          while ii < invariants.len() {
+            if (invariants.start() as usize) + (ii as usize) < ast.expr_id_count() {
+              let _ = out.push_slice("  invariant ");
+              render_expr(&ast, &interner, ast_expr_id(&ast, invariants, ii), out);
+              let _ = out.push_slice(";\n");
+              wrote_item = true;
+            }
+            ii = ii + 1;
+          }
+
+          var mi: u32 = 0;
+          while mi < methods.len() {
+            if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(&ast) {
+              let fidx = ast_u32_id(&ast, methods, mi);
+              if fn_has_contracts(&ast, fidx) {
+                if wrote_item {
+                  let _ = out.push('\n');
+                }
+                render_fn_contract(&ast, &interner, fidx, "  ", out);
+                wrote_item = true;
+              }
+            }
+            mi = mi + 1;
+          }
+          let _ = out.push_slice("}\n");
+        }
+      }
+      Enum { name, type_params, conformances, methods, .. } => {
+        if any_fn_has_contracts(&ast, methods) {
+          if !out.is_empty() {
+            let _ = out.push('\n');
+          }
+          let _ = out.push_slice("enum ");
+          diff_push_sym(&interner, name, out);
+          render_type_params(&ast, &interner, type_params, out);
+          render_conformances(&ast, &interner, conformances, out);
+          let _ = out.push_slice(" {\n");
+
+          var wrote_item = false;
+          var mi: u32 = 0;
+          while mi < methods.len() {
+            if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(&ast) {
+              let fidx = ast_u32_id(&ast, methods, mi);
+              if fn_has_contracts(&ast, fidx) {
+                if wrote_item {
+                  let _ = out.push('\n');
+                }
+                render_fn_contract(&ast, &interner, fidx, "  ", out);
+                wrote_item = true;
+              }
+            }
+            mi = mi + 1;
+          }
+          let _ = out.push_slice("}\n");
+        }
+      }
+      Effect { name, ops } => {
+        if any_fn_has_contracts(&ast, ops) {
+          if !out.is_empty() {
+            let _ = out.push('\n');
+          }
+          let _ = out.push_slice("effect ");
+          diff_push_sym(&interner, name, out);
+          let _ = out.push_slice(" {\n");
+
+          var wrote_item = false;
+          var oi: u32 = 0;
+          while oi < ops.len() {
+            if (ops.start() as usize) + (oi as usize) < ast_u32_id_count(&ast) {
+              let fidx = ast_u32_id(&ast, ops, oi);
+              if fn_has_contracts(&ast, fidx) {
+                if wrote_item {
+                  let _ = out.push('\n');
+                }
+                render_fn_contract(&ast, &interner, fidx, "  ", out);
+                wrote_item = true;
+              }
+            }
+            oi = oi + 1;
+          }
+          let _ = out.push_slice("}\n");
+        }
+      }
+      Interface { name, methods } => {
+        if any_fn_has_contracts(&ast, methods) {
+          if !out.is_empty() {
+            let _ = out.push('\n');
+          }
+          let _ = out.push_slice("interface ");
+          diff_push_sym(&interner, name, out);
+          let _ = out.push_slice(" {\n");
+
+          var wrote_item = false;
+          var mi: u32 = 0;
+          while mi < methods.len() {
+            if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(&ast) {
+              let fidx = ast_u32_id(&ast, methods, mi);
+              if fn_has_contracts(&ast, fidx) {
+                if wrote_item {
+                  let _ = out.push('\n');
+                }
+                render_fn_contract(&ast, &interner, fidx, "  ", out);
+                wrote_item = true;
+              }
+            }
+            mi = mi + 1;
+          }
+          let _ = out.push_slice("}\n");
+        }
+      }
+      Spec { target, props } => {
+        if !out.is_empty() {
+          let _ = out.push('\n');
+        }
+        let _ = out.push_slice("spec ");
+        diff_push_sym(&interner, target, out);
+        let _ = out.push_slice(" {\n");
+        var pi: u32 = 0;
+        while pi < props.len() {
+          if (props.start() as usize) + (pi as usize) < ast_u32_id_count(&ast) {
+            if pi > 0 {
+              let _ = out.push('\n');
+            }
+            let fidx = ast_u32_id(&ast, props, pi);
+            render_prop_source(src, &ast, fidx, "  ", out);
+          }
+          pi = pi + 1;
+        }
+        let _ = out.push_slice("}\n");
+      }
+      Prop { fn_idx } => {
+        if !out.is_empty() {
+          let _ = out.push('\n');
+        }
+        render_prop_source(src, &ast, fn_idx, "", out);
+      }
+      _ => {}
+    }
+    di = di + 1;
+  }
+
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+}
+
+// =========================================================================
+// Line splitting & linear-space Myers diff engine
+// =========================================================================
+
+enum EditKind : Free + Eq {
+  Equal,
+  Delete,
+  Insert,
+}
+
+struct EditOp : Free + Eq {
+  kind: EditKind,
+  old_idx: u32,
+  new_idx: u32,
+}
+
+fn clamp_span(start: usize, end: usize) -> Span {
+  var s = start;
+  var e = end;
+  if s > 4294967295 { s = 4294967295; }
+  if e > 4294967295 { e = 4294967295; }
+  if s > e { s = e; }
+  return Span.new(s as u32, e as u32);
+}
+
+fn split_lines<R: Region>(text: Slice<u8, R>, out: Mut<Vec<Span, SystemAllocator>>) {
+  out.clear();
+  var pos: usize = 0;
+  while pos < text.len()
+    invariant pos <= text.len()
+  {
+    let start = pos;
+    while pos < text.len() && text.get(pos) != '\n'
+      invariant start <= pos && pos <= text.len()
+    {
+      pos = pos + 1;
+    }
+    var end = pos;
+    if pos < text.len() {
+      pos = pos + 1;
+    }
+    if end > start && text.get(end - 1) == '\r' {
+      end = end - 1;
+    }
+    let _ = out.push(clamp_span(start, end));
+  }
+}
+
+fn span_slice<R: Region>(text: Slice<u8, R>, sp: Span) -> Slice<u8, R> {
+  let s = sp.start() as usize;
+  let e = sp.end() as usize;
+  if s <= e && e <= text.len() {
+    return text.slice(s, e);
+  }
+  return text.slice(0, 0);
+}
+
+fn line_at_eq<R1: Region, R2: Region>(
+  a_text: Slice<u8, R1>,
+  a_lines: Ref<Vec<Span, SystemAllocator>>,
+  ai: usize,
+  b_text: Slice<u8, R2>,
+  b_lines: Ref<Vec<Span, SystemAllocator>>,
+  bi: usize
+) -> bool {
+  if ai >= a_lines.len() || bi >= b_lines.len() {
+    return false;
+  }
+  return slice_eq(span_slice(a_text, a_lines.get(ai)), span_slice(b_text, b_lines.get(bi)));
+}
+
+struct MiddleSnake : Free {
+  found: bool,
+  sx: usize,
+  sy: usize,
+  ex: usize,
+  ey: usize,
+}
+
+fn find_middle_snake<R1: Region, R2: Region>(
+  a_text: Slice<u8, R1>,
+  a_lines: Ref<Vec<Span, SystemAllocator>>,
+  x0: usize,
+  x1: usize,
+  b_text: Slice<u8, R2>,
+  b_lines: Ref<Vec<Span, SystemAllocator>>,
+  y0: usize,
+  y1: usize,
+  vf: Mut<Vec<i64, SystemAllocator>>,
+  vb: Mut<Vec<i64, SystemAllocator>>
+) -> MiddleSnake {
+  let none = MiddleSnake { found: false, sx: x0, sy: y0, ex: x0, ey: y0 };
+  if x0 >= x1 || y0 >= y1 {
+    return none;
+  }
+  let n = x1 - x0;
+  let m = y1 - y0;
+  let delta: i64 = (n as i64) - (m as i64);
+  let odd = (delta & 1) != 0;
+  let max_d: i64 = ((n + m + 1) / 2) as i64;
+  let offset: i64 = max_d + 1;
+  let vec_len = ((2 * max_d) + 3) as usize;
+
+  vf.clear();
+  vb.clear();
+  if !vf.resize(vec_len, 0) || !vb.resize(vec_len, 0) {
+    return none;
+  }
+  if (offset + 1) >= 0 && ((offset + 1) as usize) < vf.len() {
+    vf.set((offset + 1) as usize, 0);
+  }
+  if (offset - 1) >= 0 && ((offset - 1) as usize) < vb.len() {
+    vb.set((offset - 1) as usize, n as i64);
+  }
+
+  var d: i64 = 0;
+  while d <= max_d {
+    // Forward search
+    var k: i64 = -d;
+    while k <= d {
+      let idx_m = (k - 1 + offset) as usize;
+      let idx_p = (k + 1 + offset) as usize;
+      let idx_k = (k + offset) as usize;
+      var x: i64 = 0;
+      if k == -d || (k != d && idx_m < vf.len() && idx_p < vf.len() && vf.get(idx_m) < vf.get(idx_p)) {
+        if idx_p < vf.len() {
+          x = vf.get(idx_p);
+        }
+      } else {
+        if idx_m < vf.len() {
+          x = vf.get(idx_m) + 1;
+        }
+      }
+      var y = x - k;
+      let px = x;
+      let py = y;
+      while x >= 0 && y >= 0 && (x as usize) < n && (y as usize) < m
+            && line_at_eq(a_text, a_lines, x0 + (x as usize), b_text, b_lines, y0 + (y as usize))
+      {
+        x = x + 1;
+        y = y + 1;
+      }
+      if idx_k < vf.len() {
+        vf.set(idx_k, x);
+      }
+      if odd && k >= delta - (d - 1) && k <= delta + (d - 1) {
+        let c = k - delta;
+        let c_idx = (c + offset) as usize;
+        if c_idx < vb.len() && x >= vb.get(c_idx) {
+          if px >= 0 && py >= 0 && x >= 0 && y >= 0 {
+            return MiddleSnake {
+              found: true,
+              sx: x0 + (px as usize),
+              sy: y0 + (py as usize),
+              ex: x0 + (x as usize),
+              ey: y0 + (y as usize),
+            };
+          }
+        }
+      }
+      k = k + 2;
+    }
+
+    // Reverse search
+    var c: i64 = -d;
+    while c <= d {
+      let idx_m = (c - 1 + offset) as usize;
+      let idx_p = (c + 1 + offset) as usize;
+      let idx_c = (c + offset) as usize;
+      var x: i64 = n as i64;
+      if c == d || (c != -d && idx_m < vb.len() && idx_p < vb.len() && vb.get(idx_m) < vb.get(idx_p)) {
+        if idx_m < vb.len() {
+          x = vb.get(idx_m);
+        }
+      } else {
+        if idx_p < vb.len() {
+          x = vb.get(idx_p) - 1;
+        }
+      }
+      var y = x - (c + delta);
+      let ex = x;
+      let ey = y;
+      while x > 0 && y > 0 && (x as usize) <= n && (y as usize) <= m
+            && line_at_eq(a_text, a_lines, x0 + ((x - 1) as usize), b_text, b_lines, y0 + ((y - 1) as usize))
+      {
+        x = x - 1;
+        y = y - 1;
+      }
+      if idx_c < vb.len() {
+        vb.set(idx_c, x);
+      }
+      if !odd && c + delta >= -d && c + delta <= d {
+        let fk = c + delta;
+        let fk_idx = (fk + offset) as usize;
+        if fk_idx < vf.len() && vf.get(fk_idx) >= x {
+          if x >= 0 && y >= 0 && ex >= 0 && ey >= 0 {
+            return MiddleSnake {
+              found: true,
+              sx: x0 + (x as usize),
+              sy: y0 + (y as usize),
+              ex: x0 + (ex as usize),
+              ey: y0 + (ey as usize),
+            };
+          }
+        }
+      }
+      c = c + 2;
+    }
+    d = d + 1;
+  }
+  return none;
+}
+
+fn myers_rec<R1: Region, R2: Region>(
+  a_text: Slice<u8, R1>,
+  a_lines: Ref<Vec<Span, SystemAllocator>>,
+  x0_in: usize,
+  x1_in: usize,
+  b_text: Slice<u8, R2>,
+  b_lines: Ref<Vec<Span, SystemAllocator>>,
+  y0_in: usize,
+  y1_in: usize,
+  vf: Mut<Vec<i64, SystemAllocator>>,
+  vb: Mut<Vec<i64, SystemAllocator>>,
+  ops: Mut<Vec<EditOp, SystemAllocator>>
+) {
+  var x0 = x0_in;
+  var x1 = x1_in;
+  var y0 = y0_in;
+  var y1 = y1_in;
+
+  // Strip common prefix
+  while x0 < x1 && y0 < y1 && line_at_eq(a_text, a_lines, x0, b_text, b_lines, y0) {
+    let _ = ops.push(EditOp { kind: EditKind.Equal, old_idx: x0 as u32, new_idx: y0 as u32 });
+    x0 = x0 + 1;
+    y0 = y0 + 1;
+  }
+
+  // Strip common suffix
+  var suffix: usize = 0;
+  while x0 < x1 && y0 < y1 && line_at_eq(a_text, a_lines, x1 - 1, b_text, b_lines, y1 - 1) {
+    x1 = x1 - 1;
+    y1 = y1 - 1;
+    suffix = suffix + 1;
+  }
+
+  if x0 == x1 {
+    var j = y0;
+    while j < y1 {
+      let _ = ops.push(EditOp { kind: EditKind.Insert, old_idx: x0 as u32, new_idx: j as u32 });
+      j = j + 1;
+    }
+  } else if y0 == y1 {
+    var i = x0;
+    while i < x1 {
+      let _ = ops.push(EditOp { kind: EditKind.Delete, old_idx: i as u32, new_idx: y0 as u32 });
+      i = i + 1;
+    }
+  } else {
+    let snake = find_middle_snake(a_text, a_lines, x0, x1, b_text, b_lines, y0, y1, vf, vb);
+    let stuck_start = snake.sx == x0 && snake.sy == y0 && snake.ex == x0 && snake.ey == y0;
+    let stuck_end = snake.sx == x1 && snake.sy == y1 && snake.ex == x1 && snake.ey == y1;
+    if !snake.found || stuck_start || stuck_end
+       || snake.sx < x0 || snake.ex > x1 || snake.sx > snake.ex
+       || snake.sy < y0 || snake.ey > y1 || snake.sy > snake.ey
+    {
+      var i = x0;
+      while i < x1 {
+        let _ = ops.push(EditOp { kind: EditKind.Delete, old_idx: i as u32, new_idx: y0 as u32 });
+        i = i + 1;
+      }
+      var j = y0;
+      while j < y1 {
+        let _ = ops.push(EditOp { kind: EditKind.Insert, old_idx: x1 as u32, new_idx: j as u32 });
+        j = j + 1;
+      }
+    } else {
+      myers_rec(a_text, a_lines, x0, snake.sx, b_text, b_lines, y0, snake.sy, vf, vb, ops);
+      var sx = snake.sx;
+      var sy = snake.sy;
+      while sx < snake.ex && sy < snake.ey {
+        let _ = ops.push(EditOp { kind: EditKind.Equal, old_idx: sx as u32, new_idx: sy as u32 });
+        sx = sx + 1;
+        sy = sy + 1;
+      }
+      myers_rec(a_text, a_lines, snake.ex, x1, b_text, b_lines, snake.ey, y1, vf, vb, ops);
+    }
+  }
+
+  // Re-emit stripped common suffix in order
+  var s: usize = 0;
+  while s < suffix {
+    let _ = ops.push(EditOp {
+      kind: EditKind.Equal,
+      old_idx: (x1 + s) as u32,
+      new_idx: (y1 + s) as u32,
+    });
+    s = s + 1;
+  }
+}
+
+/// Group consecutive Delete/Insert edits so all Deletes precede Inserts,
+/// matching standard `git diff` presentation.
+fn normalize_edit_order(ops: Mut<Vec<EditOp, SystemAllocator>>) {
+  let n = ops.len();
+  var i: usize = 0;
+  while i < n
+    invariant i <= n && n == ops.len()
+  {
+    if ops.get(i).kind == EditKind.Equal {
+      i = i + 1;
+      continue;
+    }
+    let start = i;
+    while i < n && ops.get(i).kind != EditKind.Equal
+      invariant start <= i && i <= n && n == ops.len()
+    {
+      i = i + 1;
+    }
+    let end = i;
+    if end - start > 1 {
+      var dels: Vec<EditOp, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var ins: Vec<EditOp, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var k = start;
+      while k < end && k < n
+        invariant start <= k && k <= end && n == ops.len()
+      {
+        let op = ops.get(k);
+        if op.kind == EditKind.Delete {
+          let _ = dels.push(op);
+        } else {
+          let _ = ins.push(op);
+        }
+        k = k + 1;
+      }
+      var dst = start;
+      var di: usize = 0;
+      while di < dels.len() && dst < n
+        invariant di <= dels.len() && n == ops.len()
+      {
+        ops.set(dst, dels.get(di));
+        dst = dst + 1;
+        di = di + 1;
+      }
+      var ii: usize = 0;
+      while ii < ins.len() && dst < n
+        invariant ii <= ins.len() && n == ops.len()
+      {
+        ops.set(dst, ins.get(ii));
+        dst = dst + 1;
+        ii = ii + 1;
+      }
+      Vec.free(dels);
+      Vec.free(ins);
+    }
+  }
+}
+
+fn compute_line_diff<R1: Region, R2: Region>(
+  a_text: Slice<u8, R1>,
+  a_lines: Ref<Vec<Span, SystemAllocator>>,
+  b_text: Slice<u8, R2>,
+  b_lines: Ref<Vec<Span, SystemAllocator>>,
+  ops: Mut<Vec<EditOp, SystemAllocator>>
+) {
+  ops.clear();
+  var vf: Vec<i64, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var vb: Vec<i64, SystemAllocator> = Vec.new(SystemAllocator.new());
+  myers_rec(a_text, a_lines, 0, a_lines.len(), b_text, b_lines, 0, b_lines.len(), &!vf, &!vb, ops);
+  Vec.free(vf);
+  Vec.free(vb);
+  normalize_edit_order(ops);
+}
+
+// =========================================================================
+// Unified diff & diffstat formatting
+// =========================================================================
+
+struct DiffCounts : Free {
+  insertions: u64,
+  deletions: u64,
+}
+
+fn count_edits(ops: Ref<Vec<EditOp, SystemAllocator>>) -> DiffCounts {
+  var ins: u64 = 0;
+  var del: u64 = 0;
+  var i: usize = 0;
+  while i < ops.len()
+    invariant i <= ops.len()
+  {
+    match ops.get(i).kind {
+      Insert => { ins = ins + 1; }
+      Delete => { del = del + 1; }
+      Equal  => {}
+    }
+    i = i + 1;
+  }
+  return DiffCounts { insertions: ins, deletions: del };
+}
+
+fn push_ansi(color: bool, code: Slice<u8, Static>, out: Mut<ByteBuffer>) {
+  if !color {
+    return;
+  }
+  let _ = out.push(27);
+  let _ = out.push_slice(code);
+}
+
+fn push_hunk_range(start_0: usize, count: usize, out: Mut<ByteBuffer>) {
+  if count == 0 {
+    let _ = out.push_u64(start_0 as u64);
+    let _ = out.push_slice(",0");
+  } else if count == 1 {
+    let _ = out.push_u64((start_0 + 1) as u64);
+  } else {
+    let _ = out.push_u64((start_0 + 1) as u64);
+    let _ = out.push(',');
+    let _ = out.push_u64(count as u64);
+  }
+}
+
+fn format_unified_diff<R1: Region, R2: Region, R3: Region, R4: Region>(
+  old_path: Slice<u8, R1>,
+  new_path: Slice<u8, R2>,
+  status: u8,
+  a_text: Slice<u8, R3>,
+  a_lines: Ref<Vec<Span, SystemAllocator>>,
+  b_text: Slice<u8, R4>,
+  b_lines: Ref<Vec<Span, SystemAllocator>>,
+  ops: Ref<Vec<EditOp, SystemAllocator>>,
+  context: usize,
+  color: bool,
+  out: Mut<ByteBuffer>
+) {
+  // Header
+  push_ansi(color, "[1m", out);
+  let _ = out.push_slice("diff --git a/");
+  let _ = out.push_slice(old_path);
+  let _ = out.push_slice(" b/");
+  let _ = out.push_slice(new_path);
+  push_ansi(color, "[m", out);
+  let _ = out.push('\n');
+
+  if status == 'A' {
+    push_ansi(color, "[1m", out);
+    let _ = out.push_slice("new file");
+    push_ansi(color, "[m", out);
+    let _ = out.push('\n');
+  } else if status == 'D' {
+    push_ansi(color, "[1m", out);
+    let _ = out.push_slice("deleted file");
+    push_ansi(color, "[m", out);
+    let _ = out.push('\n');
+  } else if status == 'R' || status == 'C' {
+    push_ansi(color, "[1m", out);
+    if status == 'R' {
+      let _ = out.push_slice("rename from ");
+    } else {
+      let _ = out.push_slice("copy from ");
+    }
+    let _ = out.push_slice(old_path);
+    push_ansi(color, "[m", out);
+    let _ = out.push('\n');
+
+    push_ansi(color, "[1m", out);
+    if status == 'R' {
+      let _ = out.push_slice("rename to ");
+    } else {
+      let _ = out.push_slice("copy to ");
+    }
+    let _ = out.push_slice(new_path);
+    push_ansi(color, "[m", out);
+    let _ = out.push('\n');
+  }
+
+  push_ansi(color, "[1m", out);
+  if status == 'A' {
+    let _ = out.push_slice("--- /dev/null");
+  } else {
+    let _ = out.push_slice("--- a/");
+    let _ = out.push_slice(old_path);
+  }
+  push_ansi(color, "[m", out);
+  let _ = out.push('\n');
+
+  push_ansi(color, "[1m", out);
+  if status == 'D' {
+    let _ = out.push_slice("+++ /dev/null");
+  } else {
+    let _ = out.push_slice("+++ b/");
+    let _ = out.push_slice(new_path);
+  }
+  push_ansi(color, "[m", out);
+  let _ = out.push('\n');
+
+  // Partition edit script into unified diff hunks with `context` lines.
+  let n_ops = ops.len();
+  var idx: usize = 0;
+  while idx < n_ops
+    invariant idx <= n_ops && n_ops == ops.len()
+  {
+    // Advance to next non-Equal op.
+    while idx < n_ops && ops.get(idx).kind == EditKind.Equal
+      invariant idx <= n_ops && n_ops == ops.len()
+    {
+      idx = idx + 1;
+    }
+    if idx >= n_ops {
+      break;
+    }
+
+    var hunk_start = idx;
+    if hunk_start > context {
+      hunk_start = hunk_start - context;
+    } else {
+      hunk_start = 0;
+    }
+
+    var hunk_end = idx;
+    while hunk_end < n_ops
+      invariant hunk_start <= hunk_end && hunk_end <= n_ops && n_ops == ops.len()
+    {
+      if ops.get(hunk_end).kind != EditKind.Equal {
+        hunk_end = hunk_end + 1;
+        continue;
+      }
+      // Count consecutive Equal ops ahead.
+      var eq_end = hunk_end;
+      while eq_end < n_ops && ops.get(eq_end).kind == EditKind.Equal
+        invariant hunk_end <= eq_end && eq_end <= n_ops && n_ops == ops.len()
+      {
+        eq_end = eq_end + 1;
+      }
+      let eq_len = eq_end - hunk_end;
+      if eq_end >= n_ops {
+        // Trailing context at end of file.
+        if eq_len > context {
+          hunk_end = hunk_end + context;
+        } else {
+          hunk_end = eq_end;
+        }
+        break;
+      }
+      if context < eq_len && eq_len - context > context {
+        // Split hunk here.
+        hunk_end = hunk_end + context;
+        break;
+      }
+      // Merge across short Equal gap into next change.
+      hunk_end = eq_end;
+    }
+
+    // Compute old/new start & line counts for [hunk_start, hunk_end).
+    var old_count: usize = 0;
+    var new_count: usize = 0;
+    var old_start: usize = 0;
+    var new_start: usize = 0;
+    var has_old = false;
+    var has_new = false;
+
+    var k = hunk_start;
+    while k < hunk_end && k < n_ops
+      invariant hunk_start <= k && k <= hunk_end && n_ops == ops.len()
+    {
+      let op = ops.get(k);
+      match op.kind {
+        Equal => {
+          if !has_old { old_start = op.old_idx as usize; has_old = true; }
+          if !has_new { new_start = op.new_idx as usize; has_new = true; }
+          old_count = old_count + 1;
+          new_count = new_count + 1;
+        }
+        Delete => {
+          if !has_old { old_start = op.old_idx as usize; has_old = true; }
+          if !has_new { new_start = op.new_idx as usize; }
+          old_count = old_count + 1;
+        }
+        Insert => {
+          if !has_old { old_start = op.old_idx as usize; }
+          if !has_new { new_start = op.new_idx as usize; has_new = true; }
+          new_count = new_count + 1;
+        }
+      }
+      k = k + 1;
+    }
+
+    push_ansi(color, "[36m", out);
+    let _ = out.push_slice("@@ -");
+    push_hunk_range(old_start, old_count, out);
+    let _ = out.push_slice(" +");
+    push_hunk_range(new_start, new_count, out);
+    let _ = out.push_slice(" @@");
+    push_ansi(color, "[m", out);
+    let _ = out.push('\n');
+
+    var p = hunk_start;
+    while p < hunk_end && p < n_ops
+      invariant hunk_start <= p && p <= hunk_end && n_ops == ops.len()
+    {
+      let op = ops.get(p);
+      match op.kind {
+        Equal => {
+          let _ = out.push(' ');
+          if (op.old_idx as usize) < a_lines.len() {
+            let _ = out.push_slice(span_slice(a_text, a_lines.get(op.old_idx as usize)));
+          }
+          let _ = out.push('\n');
+        }
+        Delete => {
+          push_ansi(color, "[31m", out);
+          let _ = out.push('-');
+          if (op.old_idx as usize) < a_lines.len() {
+            let _ = out.push_slice(span_slice(a_text, a_lines.get(op.old_idx as usize)));
+          }
+          push_ansi(color, "[m", out);
+          let _ = out.push('\n');
+        }
+        Insert => {
+          push_ansi(color, "[32m", out);
+          let _ = out.push('+');
+          if (op.new_idx as usize) < b_lines.len() {
+            let _ = out.push_slice(span_slice(b_text, b_lines.get(op.new_idx as usize)));
+          }
+          push_ansi(color, "[m", out);
+          let _ = out.push('\n');
+        }
+      }
+      p = p + 1;
+    }
+
+    idx = hunk_end;
+  }
+}
+
+struct StatEntry : Free {
+  path: Range,
+  insertions: u64,
+  deletions: u64,
+}
+
+fn push_stat_summary(
+  entries: Ref<Vec<StatEntry, SystemAllocator>>,
+  path_bytes: Ref<ByteBuffer>,
+  color: bool,
+  out: Mut<ByteBuffer>
+) {
+  if entries.is_empty() {
+    return;
+  }
+  var max_path: usize = 0;
+  var max_changes: u64 = 0;
+  var total_ins: u64 = 0;
+  var total_del: u64 = 0;
+  var i: usize = 0;
+  while i < entries.len()
+    invariant i <= entries.len()
+  {
+    let e = entries.get(i);
+    if (e.path.len() as usize) > max_path {
+      max_path = e.path.len() as usize;
+    }
+    let ch = e.insertions + e.deletions;
+    if ch > max_changes {
+      max_changes = ch;
+    }
+    total_ins = total_ins + e.insertions;
+    total_del = total_del + e.deletions;
+    i = i + 1;
+  }
+
+  let max_bar: u64 = 40;
+  var ei: usize = 0;
+  while ei < entries.len()
+    invariant ei <= entries.len()
+  {
+    let e = entries.get(ei);
+    let _ = out.push(' ');
+    with pb = &path_bytes {
+      let all = pb.as_slice();
+      let s = e.path.start() as usize;
+      let len = e.path.len() as usize;
+      if s <= all.len() && len <= all.len() - s {
+        let _ = out.push_slice(all.slice(s, s + len));
+      }
+    }
+    var pad = max_path - (e.path.len() as usize);
+    while pad > 0 {
+      let _ = out.push(' ');
+      pad = pad - 1;
+    }
+    let _ = out.push_slice(" | ");
+    let ch = e.insertions + e.deletions;
+    let _ = out.push_u64(ch);
+    let _ = out.push(' ');
+
+    var plus_n = e.insertions;
+    var minus_n = e.deletions;
+    if max_changes > max_bar && max_changes > 0 {
+      plus_n = (e.insertions * max_bar) / max_changes;
+      minus_n = (e.deletions * max_bar) / max_changes;
+      if e.insertions > 0 && plus_n == 0 { plus_n = 1; }
+      if e.deletions > 0 && minus_n == 0 { minus_n = 1; }
+    }
+    if plus_n > 0 {
+      push_ansi(color, "[32m", out);
+      var k: u64 = 0;
+      while k < plus_n {
+        let _ = out.push('+');
+        k = k + 1;
+      }
+      push_ansi(color, "[m", out);
+    }
+    if minus_n > 0 {
+      push_ansi(color, "[31m", out);
+      var k: u64 = 0;
+      while k < minus_n {
+        let _ = out.push('-');
+        k = k + 1;
+      }
+      push_ansi(color, "[m", out);
+    }
+    let _ = out.push('\n');
+    ei = ei + 1;
+  }
+
+  let _ = out.push(' ');
+  let _ = out.push_u64(entries.len() as u64);
+  if entries.len() == 1 {
+    let _ = out.push_slice(" file changed");
+  } else {
+    let _ = out.push_slice(" files changed");
+  }
+  if total_ins > 0 {
+    let _ = out.push_slice(", ");
+    let _ = out.push_u64(total_ins);
+    if total_ins == 1 {
+      let _ = out.push_slice(" insertion(+)");
+    } else {
+      let _ = out.push_slice(" insertions(+)");
+    }
+  }
+  if total_del > 0 {
+    let _ = out.push_slice(", ");
+    let _ = out.push_u64(total_del);
+    if total_del == 1 {
+      let _ = out.push_slice(" deletion(-)");
+    } else {
+      let _ = out.push_slice(" deletions(-)");
+    }
+  }
+  let _ = out.push('\n');
+}
+
+// =========================================================================
+// Git raw diff parsing & blob loading
+// =========================================================================
+
+struct RawDiffEntry : Free {
+  old_mode: Span,
+  new_mode: Span,
+  old_sha: Span,
+  new_sha: Span,
+  status: u8,
+  old_path: Span,
+  new_path: Span,
+}
+
+fn is_all_zeros<R: Region>(s: Slice<u8, R>) -> bool {
+  if s.is_empty() {
+    return true;
+  }
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    if s.get(i) != '0' {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn is_regular_or_zero_mode<R: Region>(mode: Slice<u8, R>) -> bool {
+  return slice_eq(mode, "000000") || slice_eq(mode, "100644") || slice_eq(mode, "100755");
+}
+
+fn scan_until_byte<R: Region>(buf: Slice<u8, R>, start: usize, delim: u8) -> p: usize
+  requires start <= buf.len()
+  ensures start <= p && p <= buf.len()
+{
+  var pos = start;
+  while pos < buf.len() && buf.get(pos) != delim
+    invariant start <= pos && pos <= buf.len()
+  {
+    pos = pos + 1;
+  }
+  return pos;
+}
+
+/// Parse `git diff --raw --no-abbrev -z` output into zero-copy `RawDiffEntry` spans.
+fn parse_git_raw_records<R: Region>(
+  raw: Slice<u8, R>,
+  out: Mut<Vec<RawDiffEntry, SystemAllocator>>
+) {
+  out.clear();
+  var pos: usize = 0;
+  while pos < raw.len()
+    invariant pos <= raw.len()
+  {
+    if raw.get(pos) != ':' {
+      // Advance past unexpected byte/record to NUL.
+      pos = scan_until_byte(raw, pos, 0);
+      if pos < raw.len() { pos = pos + 1; }
+      continue;
+    }
+    pos = pos + 1;
+
+    let m1_start = pos;
+    let m1_end = scan_until_byte(raw, pos, ' ');
+    pos = m1_end;
+    if pos < raw.len() { pos = pos + 1; }
+
+    let m2_start = pos;
+    let m2_end = scan_until_byte(raw, pos, ' ');
+    pos = m2_end;
+    if pos < raw.len() { pos = pos + 1; }
+
+    let s1_start = pos;
+    let s1_end = scan_until_byte(raw, pos, ' ');
+    pos = s1_end;
+    if pos < raw.len() { pos = pos + 1; }
+
+    let s2_start = pos;
+    let s2_end = scan_until_byte(raw, pos, ' ');
+    pos = s2_end;
+    if pos < raw.len() { pos = pos + 1; }
+
+    let st_start = pos;
+    let st_end = scan_until_byte(raw, pos, 0);
+    var status: u8 = 'M';
+    if st_start < st_end && st_start < raw.len() {
+      status = raw.get(st_start);
+    }
+    pos = st_end;
+    if pos < raw.len() { pos = pos + 1; }
+
+    let p1_start = pos;
+    let p1_end = scan_until_byte(raw, pos, 0);
+    pos = p1_end;
+    if pos < raw.len() { pos = pos + 1; }
+
+    var p2_start = p1_start;
+    var p2_end = p1_end;
+    if status == 'R' || status == 'C' {
+      p2_start = pos;
+      p2_end = scan_until_byte(raw, pos, 0);
+      pos = p2_end;
+      if pos < raw.len() { pos = pos + 1; }
+    }
+
+    let _ = out.push(RawDiffEntry {
+      old_mode: clamp_span(m1_start, m1_end),
+      new_mode: clamp_span(m2_start, m2_end),
+      old_sha: clamp_span(s1_start, s1_end),
+      new_sha: clamp_span(s2_start, s2_end),
+      status: status,
+      old_path: clamp_span(p1_start, p1_end),
+      new_path: clamp_span(p2_start, p2_end),
+    });
+  }
+}
+
+fn git_cat_blob<R: Region>(sha: Slice<u8, R>, out: Mut<Vec<u8, SystemAllocator>>) uses Fs, Process -> bool {
+  var cmd = ArgList.new();
+  cmd.push("git");
+  cmd.push("cat-file");
+  cmd.push("blob");
+  cmd.push(sha);
+  let rc = run_capture(&cmd, "", out, true);
+  ArgList.free(cmd);
+  return rc == 0;
+}
+
+fn git_repo_toplevel(out: Mut<ByteBuffer>) uses Fs, Process -> bool {
+  out.clear();
+  var cmd = ArgList.new();
+  cmd.push("git");
+  cmd.push("rev-parse");
+  cmd.push("--show-toplevel");
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let rc = run_capture(&cmd, "", &!buf, true);
+  ArgList.free(cmd);
+  if rc != 0 {
+    Vec.free(buf);
+    return false;
+  }
+  with b = &buf {
+    var s = b.as_slice();
+    while !s.is_empty() && (s.get(s.len() - 1) == '\n' || s.get(s.len() - 1) == '\r') {
+      s = s.slice(0, s.len() - 1);
+    }
+    let _ = out.push_slice(s);
+  }
+  Vec.free(buf);
+  return !out.is_empty();
+}
+
+fn read_worktree_file<R: Region>(
+  toplevel: Ref<ByteBuffer>,
+  rel_path: Slice<u8, R>,
+  out: Mut<Vec<u8, SystemAllocator>>
+) uses Fs -> bool {
+  var full = ByteBuffer.new();
+  with tl = &toplevel {
+    let t = tl.as_slice();
+    if !t.is_empty() {
+      let _ = full.push_slice(t);
+      let _ = full.push('/');
+    }
+  }
+  let _ = full.push_slice(rel_path);
+  var ok = false;
+  with fp = &full {
+    ok = read_file(fp.as_slice(), out);
+  }
+  ByteBuffer.free(full);
+  return ok;
+}
+
+// =========================================================================
+// Output mode & per-file diff driver
+// =========================================================================
+
+enum OutputMode : Free + Eq {
+  Unified,
+  Stat,
+  NameOnly,
+  NameStatus,
+  Quiet,
+}
+
+fn diff_one_pair<R1: Region, R2: Region, R3: Region, R4: Region>(
+  old_path: Slice<u8, R1>,
+  new_path: Slice<u8, R2>,
+  status: u8,
+  old_src: Slice<u8, R3>,
+  new_src: Slice<u8, R4>,
+  mode: OutputMode,
+  context: usize,
+  color: bool,
+  stat_entries: Mut<Vec<StatEntry, SystemAllocator>>,
+  stat_paths: Mut<ByteBuffer>,
+  out: Mut<ByteBuffer>
+) -> bool {
+  var old_proj = ByteBuffer.new();
+  var new_proj = ByteBuffer.new();
+  extract_contracts_and_props(old_src, &!old_proj);
+  extract_contracts_and_props(new_src, &!new_proj);
+
+  var same = false;
+  with op = &old_proj {
+    with np = &new_proj {
+      same = slice_eq(op.as_slice(), np.as_slice());
+    }
+  }
+  if same {
+    ByteBuffer.free(old_proj);
+    ByteBuffer.free(new_proj);
+    return false;
+  }
+
+  match mode {
+    Quiet => {}
+    NameOnly => {
+      if status == 'D' {
+        let _ = out.push_slice(old_path);
+      } else {
+        let _ = out.push_slice(new_path);
+      }
+      let _ = out.push('\n');
+    }
+    NameStatus => {
+      let _ = out.push(status);
+      let _ = out.push('\t');
+      if status == 'R' || status == 'C' {
+        let _ = out.push_slice(old_path);
+        let _ = out.push('\t');
+        let _ = out.push_slice(new_path);
+      } else if status == 'D' {
+        let _ = out.push_slice(old_path);
+      } else {
+        let _ = out.push_slice(new_path);
+      }
+      let _ = out.push('\n');
+    }
+    Stat => {
+      var a_lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var b_lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var ops: Vec<EditOp, SystemAllocator> = Vec.new(SystemAllocator.new());
+      with op = &old_proj {
+        with np = &new_proj {
+          split_lines(op.as_slice(), &!a_lines);
+          split_lines(np.as_slice(), &!b_lines);
+          compute_line_diff(op.as_slice(), &a_lines, np.as_slice(), &b_lines, &!ops);
+        }
+      }
+      let counts = count_edits(&ops);
+      let pstart = stat_paths.len() as u32;
+      if status == 'R' || status == 'C' {
+        let _ = stat_paths.push_slice(old_path);
+        let _ = stat_paths.push_slice(" => ");
+        let _ = stat_paths.push_slice(new_path);
+      } else if status == 'D' {
+        let _ = stat_paths.push_slice(old_path);
+      } else {
+        let _ = stat_paths.push_slice(new_path);
+      }
+      let plen = (stat_paths.len() as u32) - pstart;
+      let _ = stat_entries.push(StatEntry {
+        path: Range.new(pstart, plen),
+        insertions: counts.insertions,
+        deletions: counts.deletions,
+      });
+      Vec.free(ops);
+      Vec.free(b_lines);
+      Vec.free(a_lines);
+    }
+    Unified => {
+      var a_lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var b_lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var ops: Vec<EditOp, SystemAllocator> = Vec.new(SystemAllocator.new());
+      with op = &old_proj {
+        with np = &new_proj {
+          split_lines(op.as_slice(), &!a_lines);
+          split_lines(np.as_slice(), &!b_lines);
+          compute_line_diff(op.as_slice(), &a_lines, np.as_slice(), &b_lines, &!ops);
+          format_unified_diff(
+            old_path, new_path, status,
+            op.as_slice(), &a_lines,
+            np.as_slice(), &b_lines,
+            &ops, context, color, out
+          );
+        }
+      }
+      Vec.free(ops);
+      Vec.free(b_lines);
+      Vec.free(a_lines);
+    }
+  }
+
+  ByteBuffer.free(old_proj);
+  ByteBuffer.free(new_proj);
+  return true;
+}
+
+fn run_no_index(
+  git_args: Ref<ArgList>,
+  mode: OutputMode,
+  context: usize,
+  color: bool,
+  exit_code_mode: bool
+) uses Fs -> i32 {
+  var path_indices: Vec<usize, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with ga = &git_args {
+    var i: usize = 0;
+    while i < ga.len()
+      invariant i <= ga.len()
+    {
+      let a = ga.get(i);
+      if !slice_eq(a, "--") {
+        let _ = path_indices.push(i);
+      }
+      i = i + 1;
+    }
+  }
+  if path_indices.len() != 2 {
+    Vec.free(path_indices);
+    print("hermit diff --no-index: expected exactly 2 file paths\n");
+    return 2;
+  }
+  let idx0 = path_indices.get(0);
+  let idx1 = path_indices.get(1);
+  Vec.free(path_indices);
+
+  var old_src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var new_src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var read_err = false;
+  var status: u8 = 'M';
+
+  with ga = &git_args {
+    let p0 = ga.get(idx0);
+    let p1 = ga.get(idx1);
+    if slice_eq(p0, "/dev/null") {
+      status = 'A';
+    } else if !read_file(p0, &!old_src) {
+      print("hermit diff: cannot read '");
+      print(p0);
+      print("'\n");
+      read_err = true;
+    }
+    if !read_err {
+      if slice_eq(p1, "/dev/null") {
+        status = 'D';
+      } else if !read_file(p1, &!new_src) {
+        print("hermit diff: cannot read '");
+        print(p1);
+        print("'\n");
+        read_err = true;
+      }
+    }
+  }
+  if read_err {
+    Vec.free(old_src);
+    Vec.free(new_src);
+    return 2;
+  }
+
+  var stat_entries: Vec<StatEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var stat_paths = ByteBuffer.new();
+  var out = ByteBuffer.new();
+  var has_diffs = false;
+
+  with ga = &git_args {
+    let p0 = ga.get(idx0);
+    let p1 = ga.get(idx1);
+    with os = &old_src {
+      with ns = &new_src {
+        has_diffs = diff_one_pair(
+          p0, p1, status,
+          os.as_slice(), ns.as_slice(),
+          mode, context, color,
+          &!stat_entries, &!stat_paths, &!out
+        );
+      }
+    }
+  }
+
+  if mode == OutputMode.Stat {
+    push_stat_summary(&stat_entries, &stat_paths, color, &!out);
+  }
+  if !out.is_empty() {
+    with o = &out {
+      print(o.as_slice());
+    }
+  }
+
+  ByteBuffer.free(out);
+  ByteBuffer.free(stat_paths);
+  Vec.free(stat_entries);
+  Vec.free(old_src);
+  Vec.free(new_src);
+
+  if exit_code_mode && has_diffs {
+    return 1;
+  }
+  return 0;
+}
+
+/// Implement `hermit diff [options] [<commit> [<commit>]] [--] [<path>...]`.
+fn cmd_diff(start_idx: usize) uses Fs, Process -> i32 {
+  let argc = Process.arg_count();
+  var mode = OutputMode.Unified;
+  var context: usize = 3;
+  var color = false;
+  var exit_code_mode = false;
+  var no_index = false;
+  var seen_dashdash = false;
+  var git_args = ArgList.new();
+
+  var i = start_idx;
+  while i < argc {
+    let arg = Process.arg(i);
+    if seen_dashdash {
+      git_args.push(arg);
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--") {
+      seen_dashdash = true;
+      git_args.push(arg);
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "-h") || slice_eq(arg, "--help") {
+      ArgList.free(git_args);
+      print_diff_usage();
+      return 0;
+    }
+    if slice_eq(arg, "--stat") {
+      mode = OutputMode.Stat;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--name-only") {
+      mode = OutputMode.NameOnly;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--name-status") {
+      mode = OutputMode.NameStatus;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--exit-code") {
+      exit_code_mode = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "-q") || slice_eq(arg, "--quiet") {
+      mode = OutputMode.Quiet;
+      exit_code_mode = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--no-index") {
+      no_index = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--color") || slice_eq(arg, "--color=always") {
+      color = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--no-color") || slice_eq(arg, "--color=never") || slice_eq(arg, "--color=auto") {
+      color = false;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "-U") {
+      if i + 1 >= argc {
+        ArgList.free(git_args);
+        print("hermit diff: missing value after -U\n");
+        return 2;
+      }
+      var ok = false;
+      context = parse_usize_arg(Process.arg(i + 1), &!ok);
+      if !ok {
+        ArgList.free(git_args);
+        print("hermit diff: invalid context line count after -U\n");
+        return 2;
+      }
+      i = i + 2;
+      continue;
+    }
+    if diff_starts_with(arg, "-U") {
+      var ok = false;
+      context = parse_usize_arg(arg.slice(2, arg.len()), &!ok);
+      if !ok {
+        ArgList.free(git_args);
+        print("hermit diff: invalid -U value\n");
+        return 2;
+      }
+      i = i + 1;
+      continue;
+    }
+    if diff_starts_with(arg, "--unified=") {
+      var ok = false;
+      context = parse_usize_arg(arg.slice(10, arg.len()), &!ok);
+      if !ok {
+        ArgList.free(git_args);
+        print("hermit diff: invalid --unified value\n");
+        return 2;
+      }
+      i = i + 1;
+      continue;
+    }
+
+    // Forward all other flags, revisions, and pathspecs to `git diff`.
+    git_args.push(arg);
+    i = i + 1;
+  }
+
+  if no_index {
+    let rc = run_no_index(&git_args, mode, context, color, exit_code_mode);
+    ArgList.free(git_args);
+    return rc;
+  }
+
+  // Run `git diff --raw --no-abbrev --no-ext-diff --no-textconv -z <git_args...>`.
+  var cmd = ArgList.new();
+  cmd.push("git");
+  cmd.push("diff");
+  cmd.push("--raw");
+  cmd.push("--no-abbrev");
+  cmd.push("--no-ext-diff");
+  cmd.push("--no-textconv");
+  cmd.push("-z");
+  with ga = &git_args {
+    var gi: usize = 0;
+    while gi < ga.len()
+      invariant gi <= ga.len()
+    {
+      cmd.push(ga.get(gi));
+      gi = gi + 1;
+    }
+  }
+  ArgList.free(git_args);
+
+  var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let git_rc = run_capture(&cmd, "", &!raw_out, false);
+  ArgList.free(cmd);
+  if git_rc != 0 {
+    Vec.free(raw_out);
+    return git_rc;
+  }
+
+  var entries: Vec<RawDiffEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with ro = &raw_out {
+    parse_git_raw_records(ro.as_slice(), &!entries);
+  }
+
+  var toplevel = ByteBuffer.new();
+  var have_toplevel = false;
+  var stat_entries: Vec<StatEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var stat_paths = ByteBuffer.new();
+  var out = ByteBuffer.new();
+  var has_diffs = false;
+
+  var ei: usize = 0;
+  while ei < entries.len()
+    invariant ei <= entries.len()
+  {
+    let e = entries.get(ei);
+    var should_process = false;
+    var old_is_hm = false;
+    var new_is_hm = false;
+    var need_old_blob = false;
+    var need_old_wt = false;
+    var need_new_blob = false;
+    var need_new_wt = false;
+
+    with ro = &raw_out {
+      let raw = ro.as_slice();
+      let om = span_slice(raw, e.old_mode);
+      let nm = span_slice(raw, e.new_mode);
+      let op = span_slice(raw, e.old_path);
+      let np = span_slice(raw, e.new_path);
+      let os = span_slice(raw, e.old_sha);
+      let ns = span_slice(raw, e.new_sha);
+      old_is_hm = diff_ends_with(op, ".hm");
+      new_is_hm = diff_ends_with(np, ".hm");
+      if (old_is_hm || new_is_hm) && is_regular_or_zero_mode(om) && is_regular_or_zero_mode(nm) {
+        should_process = true;
+        if e.status != 'A' && old_is_hm {
+          if is_all_zeros(os) {
+            need_old_wt = true;
+          } else {
+            need_old_blob = true;
+          }
+        }
+        if e.status != 'D' && new_is_hm {
+          if is_all_zeros(ns) {
+            need_new_wt = true;
+          } else {
+            need_new_blob = true;
+          }
+        }
+      }
+    }
+
+    if should_process {
+      if (need_old_wt || need_new_wt) && !have_toplevel {
+        have_toplevel = git_repo_toplevel(&!toplevel);
+      }
+
+      var old_src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var new_src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+      with ro = &raw_out {
+        let raw = ro.as_slice();
+        if need_old_blob {
+          let _ = git_cat_blob(span_slice(raw, e.old_sha), &!old_src);
+        } else if need_old_wt {
+          let _ = read_worktree_file(&toplevel, span_slice(raw, e.old_path), &!old_src);
+        }
+        if need_new_blob {
+          let _ = git_cat_blob(span_slice(raw, e.new_sha), &!new_src);
+        } else if need_new_wt {
+          let _ = read_worktree_file(&toplevel, span_slice(raw, e.new_path), &!new_src);
+        }
+
+        let op = span_slice(raw, e.old_path);
+        let np = span_slice(raw, e.new_path);
+        with osrc = &old_src {
+          with nsrc = &new_src {
+            let changed = diff_one_pair(
+              op, np, e.status,
+              osrc.as_slice(), nsrc.as_slice(),
+              mode, context, color,
+              &!stat_entries, &!stat_paths, &!out
+            );
+            if changed {
+              has_diffs = true;
+            }
+          }
+        }
+      }
+
+      Vec.free(old_src);
+      Vec.free(new_src);
+    }
+
+    ei = ei + 1;
+  }
+
+  if mode == OutputMode.Stat {
+    push_stat_summary(&stat_entries, &stat_paths, color, &!out);
+  }
+  if !out.is_empty() {
+    with o = &out {
+      print(o.as_slice());
+    }
+  }
+
+  ByteBuffer.free(out);
+  ByteBuffer.free(stat_paths);
+  Vec.free(stat_entries);
+  ByteBuffer.free(toplevel);
+  Vec.free(entries);
+  Vec.free(raw_out);
+
+  if exit_code_mode && has_diffs {
+    return 1;
+  }
+  return 0;
+}

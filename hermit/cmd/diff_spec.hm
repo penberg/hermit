@@ -1,0 +1,164 @@
+//! Specification for `cmd.diff`.
+//!
+//! ## Intents
+//! 1. `parse_usize_arg` round-trips decimal integers in range and rejects
+//!    empty or non-digit inputs.
+//! 2. `compute_line_diff` produces a valid edit script whose `Equal`/`Delete`
+//!    ops reconstruct the old line sequence, whose `Equal`/`Insert` ops
+//!    reconstruct the new line sequence, and whose `Equal` ops match identical
+//!    lines; diffing identical inputs produces zero insertions and deletions.
+//! 3. `extract_contracts_and_props` is invariant to changes inside function
+//!    bodies and sensitive to changes in contract expressions.
+
+/// Formatting any `u32` within bounds as decimal and parsing with
+/// `parse_usize_arg` succeeds and returns the exact original value.
+prop parse_usize_arg_roundtrip(value: u32)
+  requires value <= 100000000
+{
+  var buf = ByteBuffer.new();
+  assert(buf.push_u64(value as u64));
+  var ok = false;
+  var got: usize = 0;
+  with r = &buf {
+    got = parse_usize_arg(r.as_slice(), &!ok);
+  }
+  assert(ok);
+  assert(got == (value as usize));
+  ByteBuffer.free(buf);
+}
+
+/// `parse_usize_arg` rejects empty slices and any slice containing a non-digit.
+prop parse_usize_arg_rejects_non_digits(s: Slice<u8>) {
+  var has_bad = s.is_empty();
+  var i: usize = 0;
+  while i < s.len() {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      has_bad = true;
+      break;
+    }
+    i = i + 1;
+  }
+  var ok = false;
+  let _ = parse_usize_arg(s, &!ok);
+  if has_bad {
+    assert(!ok);
+  }
+}
+
+/// For any two line-oriented byte slices, `compute_line_diff` emits a valid
+/// edit script that reconstructs both inputs in order and matches equal lines.
+prop compute_line_diff_roundtrip(a: Slice<u8>, b: Slice<u8>) {
+  var a_lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var b_lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ops: Vec<EditOp, SystemAllocator> = Vec.new(SystemAllocator.new());
+  split_lines(a, &!a_lines);
+  split_lines(b, &!b_lines);
+  compute_line_diff(a, &a_lines, b, &b_lines, &!ops);
+
+  var next_old: usize = 0;
+  var next_new: usize = 0;
+  var i: usize = 0;
+  while i < ops.len() {
+    let op = ops.get(i);
+    match op.kind {
+      Equal => {
+        assert((op.old_idx as usize) == next_old);
+        assert((op.new_idx as usize) == next_new);
+        assert(line_at_eq(a, &a_lines, next_old, b, &b_lines, next_new));
+        next_old = next_old + 1;
+        next_new = next_new + 1;
+      }
+      Delete => {
+        assert((op.old_idx as usize) == next_old);
+        next_old = next_old + 1;
+      }
+      Insert => {
+        assert((op.new_idx as usize) == next_new);
+        next_new = next_new + 1;
+      }
+    }
+    i = i + 1;
+  }
+  assert(next_old == a_lines.len());
+  assert(next_new == b_lines.len());
+
+  Vec.free(ops);
+  Vec.free(b_lines);
+  Vec.free(a_lines);
+}
+
+/// Diffing a buffer against itself produces zero insertions and zero deletions.
+prop compute_line_diff_identical_no_edits(a: Slice<u8>) {
+  var lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ops: Vec<EditOp, SystemAllocator> = Vec.new(SystemAllocator.new());
+  split_lines(a, &!lines);
+  compute_line_diff(a, &lines, a, &lines, &!ops);
+  let counts = count_edits(&ops);
+  assert(counts.insertions == 0);
+  assert(counts.deletions == 0);
+  assert(ops.len() == lines.len());
+  Vec.free(ops);
+  Vec.free(lines);
+}
+
+/// Changing only a function's body leaves its extracted contract projection identical.
+prop extract_ignores_fn_body(x: u32, y: u32) {
+  var src1 = ByteBuffer.new();
+  let _ = src1.push_slice("fn f(n: u32) -> r: u32\n  requires n > 0\n  ensures r >= n\n{\n  return n + ");
+  let _ = src1.push_u64(x as u64);
+  let _ = src1.push_slice(";\n}\n");
+
+  var src2 = ByteBuffer.new();
+  let _ = src2.push_slice("fn f(n: u32) -> r: u32\n  requires n > 0\n  ensures r >= n\n{\n  return n + ");
+  let _ = src2.push_u64(y as u64);
+  let _ = src2.push_slice(";\n}\n");
+
+  var proj1 = ByteBuffer.new();
+  var proj2 = ByteBuffer.new();
+  with s1 = &src1 { extract_contracts_and_props(s1.as_slice(), &!proj1); }
+  with s2 = &src2 { extract_contracts_and_props(s2.as_slice(), &!proj2); }
+
+  with p1 = &proj1 {
+    with p2 = &proj2 {
+      assert(!p1.as_slice().is_empty());
+      assert(slice_eq(p1.as_slice(), p2.as_slice()));
+    }
+  }
+
+  ByteBuffer.free(proj2);
+  ByteBuffer.free(proj1);
+  ByteBuffer.free(src2);
+  ByteBuffer.free(src1);
+}
+
+/// Changing a contract threshold changes the extracted contract projection.
+prop extract_detects_contract_change(a: u32, b: u32)
+  requires a != b
+{
+  var src1 = ByteBuffer.new();
+  let _ = src1.push_slice("fn f(n: u32) -> r: u32\n  requires n >= ");
+  let _ = src1.push_u64(a as u64);
+  let _ = src1.push_slice("\n{\n  return n;\n}\n");
+
+  var src2 = ByteBuffer.new();
+  let _ = src2.push_slice("fn f(n: u32) -> r: u32\n  requires n >= ");
+  let _ = src2.push_u64(b as u64);
+  let _ = src2.push_slice("\n{\n  return n;\n}\n");
+
+  var proj1 = ByteBuffer.new();
+  var proj2 = ByteBuffer.new();
+  with s1 = &src1 { extract_contracts_and_props(s1.as_slice(), &!proj1); }
+  with s2 = &src2 { extract_contracts_and_props(s2.as_slice(), &!proj2); }
+
+  with p1 = &proj1 {
+    with p2 = &proj2 {
+      assert(!slice_eq(p1.as_slice(), p2.as_slice()));
+    }
+  }
+
+  ByteBuffer.free(proj2);
+  ByteBuffer.free(proj1);
+  ByteBuffer.free(src2);
+  ByteBuffer.free(src1);
+}
