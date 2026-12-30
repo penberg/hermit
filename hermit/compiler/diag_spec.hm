@@ -1,0 +1,80 @@
+//! Specification for `compiler.diag`.
+//!
+//! ## Intents
+//! 1. `DiagBag.warning` records a diagnostic without setting `has_errors`,
+//!    while `DiagBag.error` records a diagnostic and sets `has_errors`.
+//! 2. `DiagBag.mute` suppresses all diagnostics until `unmute` is called.
+//! 3. `DiagBag.format_all` never crashes on arbitrary spans or messages and
+//!    always emits `<path>:<line>:<col>: <severity>: <msg>\n`.
+
+/// # DiagBag
+///
+/// Diagnostic collector backed by flat message and item arenas.
+spec DiagBag {
+  /// Recording a warning increases `count` by 1 without setting `has_errors`.
+  prop warning_does_not_set_has_errors(span: Span, msg: Slice<u8>) {
+    var bag = DiagBag.new();
+    assert(bag.count() == 0 && !bag.has_errors());
+    assert(bag.warning(span, msg));
+    assert(bag.count() == 1 && !bag.has_errors());
+    DiagBag.free(bag);
+  }
+
+  /// Recording an error increases `count` by 1 and sets `has_errors`.
+  prop error_sets_has_errors(span: Span, msg: Slice<u8>) {
+    var bag = DiagBag.new();
+    assert(bag.error(span, msg));
+    assert(bag.count() == 1 && bag.has_errors());
+    DiagBag.free(bag);
+  }
+
+  /// While muted, both `error` and `warning` return `false` and leave the bag
+  /// unchanged; after `unmute`, diagnostics are recorded again.
+  prop mute_drops_until_unmute(span: Span, msg: Slice<u8>) {
+    var bag = DiagBag.new();
+    bag.mute();
+    assert(!bag.error(span, msg));
+    assert(!bag.warning(span, msg));
+    assert(bag.count() == 0 && !bag.has_errors());
+    bag.unmute();
+    assert(bag.error(span, msg));
+    assert(bag.count() == 1 && bag.has_errors());
+    DiagBag.free(bag);
+  }
+
+  /// `format_all` formats any diagnostic with the given path, severity tag,
+  /// exact message bytes, and trailing newline, even when `span` exceeds `src`.
+  prop format_all_preserves_path_severity_and_msg(
+    path: Slice<u8>,
+    src: Slice<u8>,
+    span: Span,
+    msg: Slice<u8>,
+    is_err: bool
+  ) {
+    var bag = DiagBag.new();
+    if is_err {
+      assert(bag.error(span, msg));
+    } else {
+      assert(bag.warning(span, msg));
+    }
+    var out = ByteBuffer.new();
+    bag.format_all(path, src, &!out);
+    with r = &out {
+      let s = r.as_slice();
+      var tag: Slice<u8, Static> = ": warning: ";
+      if is_err {
+        tag = ": error: ";
+      }
+      assert(s.len() >= path.len() + tag.len() + msg.len() + 4);
+      assert(slice_eq(s.slice(0, path.len()), path));
+      assert(s.get(path.len()) == ':');
+      assert(s.get(s.len() - 1) == '\n');
+      let msg_start = s.len() - 1 - msg.len();
+      let tag_start = msg_start - tag.len();
+      assert(slice_eq(s.slice(tag_start, msg_start), tag));
+      assert(slice_eq(s.slice(msg_start, s.len() - 1), msg));
+    }
+    ByteBuffer.free(out);
+    DiagBag.free(bag);
+  }
+}

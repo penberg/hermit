@@ -1,0 +1,59 @@
+//! Specification for `compiler.interner`.
+//!
+//! ## Intents
+//! 1. Two `SymId`s from the same `Interner` are equal if and only if their
+//!    underlying byte strings are equal.
+//! 2. Once a string is interned, its `SymId` never changes and `lookup` and
+//!    `get` always agree, even across rehashes.
+//! 3. Failed operations leave all previously interned symbols intact.
+
+/// # Interner
+///
+/// Bijection between interned byte slices and compact `SymId` handles.
+spec Interner {
+  /// Interning the same byte slice twice returns the exact same `SymId`,
+  /// and `lookup` finds it.
+  prop intern_idempotent(s: Slice<u8>) {
+    var it = Interner.new();
+    let first = it.intern(s);
+    let second = it.intern(s);
+    assert(first == second);
+    assert(it.lookup(s) == first);
+    Interner.free(it);
+  }
+
+  /// Two distinct byte slices never receive the same `SymId`.
+  prop distinct_strings_distinct_ids(a: Slice<u8>, b: Slice<u8>)
+    requires !slice_eq(a, b)
+  {
+    var it = Interner.new();
+    let id_a = it.intern(a);
+    let id_b = it.intern(b);
+    assert(id_a != id_b);
+    Interner.free(it);
+  }
+
+  /// `get(intern(s))` returns the exact bytes that were interned.
+  prop intern_get_roundtrip(s: Slice<u8>) {
+    var it = Interner.new();
+    let id = it.intern(s);
+    if id.is_valid() {
+      with r = &it {
+        assert(slice_eq(r.get(id), s));
+      }
+    }
+    Interner.free(it);
+  }
+
+  /// Rehashing to any requested capacity — even one that fails or is too
+  /// small — must never lose previously interned symbols.
+  prop rehash_preserves_lookup(a: Slice<u8>, b: Slice<u8>, cap: usize) {
+    var it = Interner.new();
+    let id_a = it.intern(a);
+    let id_b = it.intern(b);
+    let _ = it.rehash(cap);
+    assert(it.lookup(a) == id_a);
+    assert(it.lookup(b) == id_b);
+    Interner.free(it);
+  }
+}

@@ -1,0 +1,229 @@
+//! Specification for `compiler.lexer`.
+//!
+//! ## Intents
+//! 1. `digit_value` returns `-1` for invalid digits or a value in `0..base`.
+//! 2. `Lexer.next` is total on arbitrary byte input: it advances monotonically,
+//!    never reads past `src.len()`, emits in-bounds spans, and terminates with
+//!    `TokenKind.Eof` in at most `src.len() + 1` steps.
+//! 3. Decimal and hexadecimal integer literals round-trip every `u64` value.
+//! 4. Escaped string literals and byte literals round-trip their payloads.
+//! 5. Line comments skip to EOF cleanly, and `__` is rejected except after `C.`.
+
+/// `digit_value` returns either `-1` or a value strictly less than `base`.
+prop digit_value_in_range(b: u8, base: u64)
+  requires base == 2 || base == 8 || base == 10 || base == 16
+{
+  let v = digit_value(b, base);
+  assert(v == -1 || (v >= 0 && (v as u64) < base));
+}
+
+/// Lexing any arbitrary byte slice terminates in at most `src.len() + 1` steps,
+/// advances `pos` monotonically within `src.len()`, and emits in-bounds spans.
+prop lex_total_and_monotonic(src: Slice<u8>) {
+  var lex = Lexer.new(src);
+  var diags = DiagBag.new();
+  var prev_pos: usize = 0;
+  var steps: usize = 0;
+  var saw_eof = false;
+  while steps <= src.len() + 1 {
+    let tok = lex.next(&!diags);
+    let cur_pos = lex.pos();
+    assert(cur_pos >= prev_pos && cur_pos <= src.len());
+    assert((tok.span.start() as usize) <= (tok.span.end() as usize));
+    assert((tok.span.end() as usize) <= src.len());
+    prev_pos = cur_pos;
+    steps = steps + 1;
+    if tok.kind == TokenKind.Eof {
+      assert(cur_pos == src.len());
+      saw_eof = true;
+      break;
+    }
+    assert(cur_pos > 0);
+  }
+  assert(saw_eof);
+  DiagBag.free(diags);
+}
+
+/// Formatting any `u64` in decimal and lexing it recovers the exact `int_val`
+/// with zero diagnostics.
+prop lex_u64_decimal_roundtrip(value: u64) {
+  var buf = ByteBuffer.new();
+  assert(buf.push_u64(value));
+  var diags = DiagBag.new();
+  with r = &buf {
+    var lex = Lexer.new(r.as_slice());
+    let t0 = lex.next(&!diags);
+    let t1 = lex.next(&!diags);
+    assert(!diags.has_errors());
+    assert(t0.kind == TokenKind.IntLit);
+    assert(t0.int_val == value);
+    assert(t1.kind == TokenKind.Eof);
+  }
+  DiagBag.free(diags);
+  ByteBuffer.free(buf);
+}
+
+/// Formatting any `u64` as `0x...` hexadecimal and lexing it recovers the
+/// exact `int_val` with zero diagnostics.
+prop lex_u64_hex_roundtrip(value: u64) {
+  var buf = ByteBuffer.new();
+  assert(buf.push_slice("0x"));
+  var shift: u64 = 64;
+  while shift > 0 {
+    shift = shift - 8;
+    let byte: u8 = ((value >> shift) & 255) as u8;
+    assert(buf.push_hex_u8(byte));
+  }
+  var diags = DiagBag.new();
+  with r = &buf {
+    var lex = Lexer.new(r.as_slice());
+    let t0 = lex.next(&!diags);
+    let t1 = lex.next(&!diags);
+    assert(!diags.has_errors());
+    assert(t0.kind == TokenKind.IntLit);
+    assert(t0.int_val == value);
+    assert(t1.kind == TokenKind.Eof);
+  }
+  DiagBag.free(diags);
+  ByteBuffer.free(buf);
+}
+
+/// Escaping any byte slice into a quoted string literal, lexing it, and
+/// calling `decode_string_literal` recovers the exact original bytes.
+prop lex_and_decode_string_roundtrip(raw: Slice<u8>) {
+  var src = ByteBuffer.new();
+  assert(src.push('"'));
+  var i: usize = 0;
+  while i < raw.len() {
+    let b = raw.get(i);
+    if b == '\n' {
+      assert(src.push_slice("\\n"));
+    } else if b == '\t' {
+      assert(src.push_slice("\\t"));
+    } else if b == '\r' {
+      assert(src.push_slice("\\r"));
+    } else if b == '\\' {
+      assert(src.push_slice("\\\\"));
+    } else if b == '"' {
+      assert(src.push_slice("\\\""));
+    } else {
+      assert(src.push(b));
+    }
+    i = i + 1;
+  }
+  assert(src.push('"'));
+
+  var diags = DiagBag.new();
+  var decoded = ByteBuffer.new();
+  with r = &src {
+    let s = r.as_slice();
+    var lex = Lexer.new(s);
+    let tok = lex.next(&!diags);
+    let eof = lex.next(&!diags);
+    assert(!diags.has_errors());
+    assert(tok.kind == TokenKind.StrLit);
+    assert(eof.kind == TokenKind.Eof);
+    let lit = s.slice(tok.span.start() as usize, tok.span.end() as usize);
+    assert(decode_string_literal(lit, &!decoded));
+  }
+  with dr = &decoded {
+    assert(slice_eq(dr.as_slice(), raw));
+  }
+  ByteBuffer.free(decoded);
+  DiagBag.free(diags);
+  ByteBuffer.free(src);
+}
+
+/// Encoding a printable ASCII byte or standard escape as a byte literal lexes
+/// to `TokenKind.ByteLit` with `int_val == b as u64`.
+prop lex_byte_literal_roundtrip(b: u8)
+  requires (b >= 32 && b <= 126) || b == '\n' || b == '\t' || b == '\r' || b == 0
+{
+  var src = ByteBuffer.new();
+  assert(src.push('\''));
+  if b == '\n' {
+    assert(src.push_slice("\\n"));
+  } else if b == '\t' {
+    assert(src.push_slice("\\t"));
+  } else if b == '\r' {
+    assert(src.push_slice("\\r"));
+  } else if b == 0 {
+    assert(src.push_slice("\\0"));
+  } else if b == '\\' {
+    assert(src.push_slice("\\\\"));
+  } else if b == '\'' {
+    assert(src.push_slice("\\'"));
+  } else {
+    assert(src.push(b));
+  }
+  assert(src.push('\''));
+
+  var diags = DiagBag.new();
+  with r = &src {
+    var lex = Lexer.new(r.as_slice());
+    let tok = lex.next(&!diags);
+    let eof = lex.next(&!diags);
+    assert(!diags.has_errors());
+    assert(tok.kind == TokenKind.ByteLit);
+    assert(tok.int_val == (b as u64));
+    assert(eof.kind == TokenKind.Eof);
+  }
+  DiagBag.free(diags);
+  ByteBuffer.free(src);
+}
+
+/// Line comments (`// ...`) without a trailing newline skip cleanly to `Eof`
+/// with zero diagnostics, regardless of arbitrary non-newline bytes inside.
+prop lex_comment_to_eof(body: Slice<u8>) {
+  var src = ByteBuffer.new();
+  assert(src.push_slice("//"));
+  var i: usize = 0;
+  while i < body.len() {
+    let b = body.get(i);
+    if b != '\n' {
+      assert(src.push(b));
+    }
+    i = i + 1;
+  }
+  var diags = DiagBag.new();
+  with r = &src {
+    var lex = Lexer.new(r.as_slice());
+    let tok = lex.next(&!diags);
+    assert(!diags.has_errors());
+    assert(tok.kind == TokenKind.Eof);
+  }
+  DiagBag.free(diags);
+  ByteBuffer.free(src);
+}
+
+/// Identifiers containing `__` are rejected unless they immediately follow `C.`.
+prop lex_double_underscore_c_member_rule(tag: u8) {
+  let _ = tag;
+  var d1 = DiagBag.new();
+  var l1 = Lexer.new("foo__bar");
+  let _ = l1.next(&!d1);
+  assert(d1.has_errors());
+  DiagBag.free(d1);
+
+  var d2 = DiagBag.new();
+  var l2 = Lexer.new("C.foo__bar");
+  let t0 = l2.next(&!d2);
+  let t1 = l2.next(&!d2);
+  let t2 = l2.next(&!d2);
+  assert(!d2.has_errors());
+  assert(t0.kind == TokenKind.Ident);
+  assert(t1.kind == TokenKind.Punct { p: Punct.Dot });
+  assert(t2.kind == TokenKind.Ident);
+  DiagBag.free(d2);
+}
+
+/// `decode_string_literal` rejects slices shorter than two bytes without
+/// mutating the output buffer.
+prop decode_string_literal_short_rejected(raw: Slice<u8>)
+  requires raw.len() < 2
+{
+  var out = ByteBuffer.new();
+  assert(!decode_string_literal(raw, &!out));
+  assert(out.is_empty());
+  ByteBuffer.free(out);
+}

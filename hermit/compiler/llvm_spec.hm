@@ -1,0 +1,298 @@
+//! Specification for `compiler.llvm`.
+//!
+//! ## Intents
+//! 1. `align_up(v, a)` is the identity when `a <= 1`, and for valid non-overflowing
+//!    alignments returns the smallest multiple of `a` that is `>= v` and is
+//!    idempotent.
+//! 2. `untyped_default_ty(c)` selects `i32` if and only if `c` (interpreted as
+//!    two's-complement `i64`) fits in `i32`, and `i64` otherwise.
+//! 3. `fold_signed_div` satisfies `q * b + r == a`, truncates toward zero with
+//!    remainder sign matching `a`, and wraps `i64::MIN / -1` to `i64::MIN` with
+//!    remainder `0`.
+//! 4. `fold_untyped_binary` obeys commutativity for associative/commutative ops
+//!    and declines division by zero, shifts, and comparisons.
+//! 5. `emit_llvm_module` is deterministic and never emits spec/prop code or
+//!    `hermit_pbt_` declarations.
+
+/// `align_up(v, a)` returns `v` unchanged when `a <= 1`.
+prop align_up_unit_identity(v: u64, a: u64)
+  requires a <= 1
+{
+  assert(align_up(v, a) == v);
+}
+
+/// For any alignment `a` in `1..=4096` and non-overflowing `v`, `align_up(v, a)`
+/// produces the smallest multiple of `a` at or above `v` and is idempotent.
+prop align_up_aligned_and_minimal(v: u64, a: u64)
+  requires a >= 1 && a <= 4096 && v <= 18446744073709547519
+{
+  let r = align_up(v, a);
+  assert(r >= v);
+  assert(r % a == 0);
+  assert(r - v < a);
+  assert(align_up(r, a) == r);
+}
+
+/// `untyped_default_ty` picks `TY_I32` if and only if the two's-complement
+/// signed value fits in `[-2147483648, 2147483647]`, and `TY_I64` otherwise.
+prop untyped_default_ty_matches_i32_bounds(c: u64) {
+  let ty = untyped_default_ty(c);
+  let fits_i32 = (c <= 2147483647) || (c >= 18446744071562067968);
+  if fits_i32 {
+    assert(ty == TY_I32);
+  } else {
+    assert(ty == TY_I64);
+  }
+}
+
+/// Signed two's-complement division and remainder satisfy `q * b + r == a`,
+/// `|r| < |b|`, remainder takes the sign of `a`, and `i64::MIN / -1` wraps.
+prop fold_signed_div_identity(a: u64, b: u64)
+  requires b != 0
+{
+  let q = fold_signed_div(a, b, false);
+  let r = fold_signed_div(a, b, true);
+  // Wrapping two's-complement identity holds even for i64::MIN / -1.
+  assert(q * b + r == a);
+  let min_i64: u64 = 9223372036854775808;
+  let neg_one: u64 = 18446744073709551615;
+  if a == min_i64 && b == neg_one {
+    assert(q == min_i64 && r == 0);
+  } else {
+    let a_neg = a > 9223372036854775807;
+    let b_neg = b > 9223372036854775807;
+    let r_neg = r > 9223372036854775807;
+    var ur = r;
+    if r_neg { ur = (0 as u64) - r; }
+    var ub = b;
+    if b_neg { ub = (0 as u64) - b; }
+    assert(ur < ub);
+    if r != 0 {
+      assert(r_neg == a_neg);
+    }
+  }
+}
+
+/// `fold_untyped_binary` is commutative for `Add`, `Mul`, `BitAnd`, `BitOr`,
+/// and `BitXor`, rejects division/remainder by zero, and declines shifts and
+/// comparisons.
+prop fold_untyped_binary_laws(a: u64, b: u64) {
+  assert(fold_untyped_binary(BinaryOp.Add, a, b) == fold_untyped_binary(BinaryOp.Add, b, a));
+  assert(fold_untyped_binary(BinaryOp.Mul, a, b) == fold_untyped_binary(BinaryOp.Mul, b, a));
+  assert(fold_untyped_binary(BinaryOp.BitAnd, a, b) == fold_untyped_binary(BinaryOp.BitAnd, b, a));
+  assert(fold_untyped_binary(BinaryOp.BitOr, a, b) == fold_untyped_binary(BinaryOp.BitOr, b, a));
+  assert(fold_untyped_binary(BinaryOp.BitXor, a, b) == fold_untyped_binary(BinaryOp.BitXor, b, a));
+  assert(!fold_untyped_binary(BinaryOp.Div, a, 0).ok);
+  assert(!fold_untyped_binary(BinaryOp.Mod, a, 0).ok);
+  assert(!fold_untyped_binary(BinaryOp.Shl, a, b).ok);
+  assert(!fold_untyped_binary(BinaryOp.Shr, a, b).ok);
+  assert(!fold_untyped_binary(BinaryOp.Eq, a, b).ok);
+  assert(!fold_untyped_binary(BinaryOp.Lt, a, b).ok);
+}
+
+/// Emitting LLVM IR for a minimal module containing both `main` and a `prop`
+/// is deterministic and never emits the `prop` or any PBT runtime declaration.
+prop emit_llvm_module_deterministic_and_erases_props(k: u64) {
+  var ast = Ast.new();
+  var interner = Interner.new();
+  let main_name = interner.intern("main");
+  let prop_name = interner.intern("never_emitted_prop");
+  let x_name = interner.intern("x");
+  let u64_name = interner.intern("u64");
+  let sp = Span.empty(0);
+
+  let u64_ty = ast.add_type_ref(TypeRef {
+    kind: TypeRefKind.Named { name: u64_name, args: Range.empty() },
+    span: sp,
+  });
+  let void_ty = ast.add_type_ref(TypeRef {
+    kind: TypeRefKind.Void,
+    span: sp,
+  });
+  let lit_e = ast.add_expr(Expr {
+    kind: ExprKind.IntLit { value: k },
+    span: sp,
+  });
+  let let_s = ast.add_stmt(Stmt {
+    kind: StmtKind.Let { name: x_name, ty: u64_ty, init: lit_e },
+    span: sp,
+  });
+  var body_vec: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(body_vec.push(let_s));
+  var body_range = Range.empty();
+  with bv = &body_vec { body_range = ast_push_stmt_ids(&!ast, bv.as_slice()); }
+  Vec.free(body_vec);
+
+  let main_fn_idx = ast.add_fn(FnDecl {
+    name: main_name,
+    type_params: Range.empty(),
+    params: Range.empty(),
+    effects: Range.empty(),
+    ret_name: SymId.invalid(),
+    ret_type: void_ty,
+    preconditions: Range.empty(),
+    postconditions: Range.empty(),
+    body: body_range,
+    has_body: true,
+    is_unsafe: false,
+    has_self: false,
+    self_mut: false,
+    self_region: SymId.invalid(),
+    intrinsic: Range.empty(),
+    span: sp,
+  });
+  let _ = ast.add_decl(Decl { kind: DeclKind.Fn { fn_idx: main_fn_idx }, span: sp });
+
+  let prop_fn_idx = ast.add_fn(FnDecl {
+    name: prop_name,
+    type_params: Range.empty(),
+    params: Range.empty(),
+    effects: Range.empty(),
+    ret_name: SymId.invalid(),
+    ret_type: void_ty,
+    preconditions: Range.empty(),
+    postconditions: Range.empty(),
+    body: body_range,
+    has_body: true,
+    is_unsafe: false,
+    has_self: false,
+    self_mut: false,
+    self_region: SymId.invalid(),
+    intrinsic: Range.empty(),
+    span: sp,
+  });
+  let _ = ast.add_decl(Decl { kind: DeclKind.Prop { fn_idx: prop_fn_idx }, span: sp });
+
+  var diags1 = DiagBag.new();
+  var ir1 = ByteBuffer.new();
+  assert(emit_llvm_module(&ast, &!interner, &!diags1, &!ir1));
+  assert(!diags1.has_errors());
+
+  var diags2 = DiagBag.new();
+  var ir2 = ByteBuffer.new();
+  assert(emit_llvm_module(&ast, &!interner, &!diags2, &!ir2));
+  assert(!diags2.has_errors());
+
+  with r1 = &ir1, r2 = &ir2 {
+    let s1 = r1.as_slice();
+    let s2 = r2.as_slice();
+    assert(slice_eq(s1, s2));
+    assert(s1.len() > 0);
+    var i: usize = 0;
+    while i + 11 <= s1.len() {
+      assert(!slice_eq(s1.slice(i, i + 11), "hermit_pbt_"));
+      if i + 18 <= s1.len() {
+        assert(!slice_eq(s1.slice(i, i + 18), "never_emitted_prop"));
+      }
+      i = i + 1;
+    }
+  }
+
+  ByteBuffer.free(ir2);
+  DiagBag.free(diags2);
+  ByteBuffer.free(ir1);
+  DiagBag.free(diags1);
+  Interner.free(interner);
+  Ast.free(ast);
+}
+
+/// Emitting LLVM IR for an arbitrary generated chain of arithmetic and bitwise
+/// operations over `u64` always succeeds cleanly and produces deterministic IR.
+prop emit_llvm_random_arith_chain(ops: Slice<u8>, seed_val: u64) {
+  var ast = Ast.new();
+  var interner = Interner.new();
+  let main_name = interner.intern("main");
+  let acc_name = interner.intern("acc");
+  let u64_name = interner.intern("u64");
+  let sp = Span.empty(0);
+
+  let u64_ty = ast.add_type_ref(TypeRef {
+    kind: TypeRefKind.Named { name: u64_name, args: Range.empty() },
+    span: sp,
+  });
+  let void_ty = ast.add_type_ref(TypeRef {
+    kind: TypeRefKind.Void,
+    span: sp,
+  });
+
+  var cur_expr = ast.add_expr(Expr {
+    kind: ExprKind.IntLit { value: seed_val },
+    span: sp,
+  });
+  var limit = ops.len();
+  if limit > 16 {
+    limit = 16;
+  }
+  var i: usize = 0;
+  while i < limit {
+    let b = ops.get(i);
+    let rhs = ast.add_expr(Expr {
+      kind: ExprKind.IntLit { value: (b as u64) + 1 },
+      span: sp,
+    });
+    let sel: u8 = b % 6;
+    var bop = BinaryOp.Add;
+    if sel == 0 { bop = BinaryOp.Add; }
+    else if sel == 1 { bop = BinaryOp.Sub; }
+    else if sel == 2 { bop = BinaryOp.Mul; }
+    else if sel == 3 { bop = BinaryOp.BitAnd; }
+    else if sel == 4 { bop = BinaryOp.BitOr; }
+    else { bop = BinaryOp.BitXor; }
+    cur_expr = ast.add_expr(Expr {
+      kind: ExprKind.Binary { op: bop, left: cur_expr, right: rhs },
+      span: sp,
+    });
+    i = i + 1;
+  }
+
+  let let_s = ast.add_stmt(Stmt {
+    kind: StmtKind.Let { name: acc_name, ty: u64_ty, init: cur_expr },
+    span: sp,
+  });
+  var body_vec: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(body_vec.push(let_s));
+  var body_range = Range.empty();
+  with bv = &body_vec { body_range = ast_push_stmt_ids(&!ast, bv.as_slice()); }
+  Vec.free(body_vec);
+
+  let main_fn_idx = ast.add_fn(FnDecl {
+    name: main_name,
+    type_params: Range.empty(),
+    params: Range.empty(),
+    effects: Range.empty(),
+    ret_name: SymId.invalid(),
+    ret_type: void_ty,
+    preconditions: Range.empty(),
+    postconditions: Range.empty(),
+    body: body_range,
+    has_body: true,
+    is_unsafe: false,
+    has_self: false,
+    self_mut: false,
+    self_region: SymId.invalid(),
+    intrinsic: Range.empty(),
+    span: sp,
+  });
+  let _ = ast.add_decl(Decl { kind: DeclKind.Fn { fn_idx: main_fn_idx }, span: sp });
+
+  var d1 = DiagBag.new();
+  var ir1 = ByteBuffer.new();
+  assert(emit_llvm_module(&ast, &!interner, &!d1, &!ir1));
+  assert(!d1.has_errors());
+
+  var d2 = DiagBag.new();
+  var ir2 = ByteBuffer.new();
+  assert(emit_llvm_module(&ast, &!interner, &!d2, &!ir2));
+  assert(!d2.has_errors());
+
+  with r1 = &ir1, r2 = &ir2 {
+    assert(slice_eq(r1.as_slice(), r2.as_slice()));
+  }
+
+  ByteBuffer.free(ir2);
+  DiagBag.free(d2);
+  ByteBuffer.free(ir1);
+  DiagBag.free(d1);
+  Interner.free(interner);
+  Ast.free(ast);
+}

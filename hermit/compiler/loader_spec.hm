@@ -1,0 +1,90 @@
+//! Specification for `compiler.loader`.
+//!
+//! ## Intents
+//! 1. `slice_ends_with` is reflexive and accepts the empty suffix on any slice.
+//! 2. `derive_spec_path` and `derive_impl_path` are exact inverses for every
+//!    non-spec `.hm` path.
+//! 3. `derive_spec_path` rejects paths that already end with `_spec.hm` or do
+//!    not end with `.hm`.
+//! 4. `dir_of_path` never produces an empty directory: it returns `"."` when
+//!    there is no `'/'`, `"/"` when the only `'/'` is at index 0, and the
+//!    prefix before the last `'/'` otherwise.
+
+/// Every byte slice ends with itself and with the empty slice.
+prop slice_ends_with_reflexive(s: Slice<u8>) {
+  assert(slice_ends_with(s, s));
+  assert(slice_ends_with(s, ""));
+}
+
+/// For any non-spec `.hm` path, deriving the companion `_spec.hm` path and
+/// mapping back via `derive_impl_path` recovers the exact original path.
+prop spec_impl_path_roundtrip(stem: Slice<u8>) {
+  var impl_buf = ByteBuffer.new();
+  assert(impl_buf.push_slice(stem));
+  assert(impl_buf.push_slice(".hm"));
+
+  var spec_buf = ByteBuffer.new();
+  var back_buf = ByteBuffer.new();
+  with ib = &impl_buf {
+    let impl_p = ib.as_slice();
+    if !is_spec_path(impl_p) {
+      assert(derive_spec_path(impl_p, &!spec_buf));
+      with sb = &spec_buf {
+        let spec_p = sb.as_slice();
+        assert(is_spec_path(spec_p));
+        assert(derive_impl_path(spec_p, &!back_buf));
+        with bb = &back_buf {
+          assert(slice_eq(bb.as_slice(), impl_p));
+        }
+      }
+    }
+  }
+  ByteBuffer.free(back_buf);
+  ByteBuffer.free(spec_buf);
+  ByteBuffer.free(impl_buf);
+}
+
+/// `derive_spec_path` rejects paths already ending in `_spec.hm` as well as
+/// paths that do not end in `.hm`.
+prop derive_spec_rejects_spec_and_non_hm(path: Slice<u8>) {
+  var out = ByteBuffer.new();
+  let ok = derive_spec_path(path, &!out);
+  if is_spec_path(path) || !slice_ends_with(path, ".hm") {
+    assert(!ok);
+  } else {
+    assert(ok);
+    with r = &out {
+      assert(is_spec_path(r.as_slice()));
+    }
+  }
+  ByteBuffer.free(out);
+}
+
+/// `dir_of_path` returns a non-empty parent directory matching the last `'/'`
+/// in `path`, or `"."` if `path` contains no `'/'`.
+prop dir_of_path_well_formed(path: Slice<u8>) {
+  var out = ByteBuffer.new();
+  dir_of_path(path, &!out);
+  var has_slash = false;
+  var last_slash: usize = 0;
+  var i: usize = 0;
+  while i < path.len() {
+    if path.get(i) == '/' {
+      has_slash = true;
+      last_slash = i;
+    }
+    i = i + 1;
+  }
+  with r = &out {
+    let d = r.as_slice();
+    assert(!d.is_empty());
+    if !has_slash {
+      assert(slice_eq(d, "."));
+    } else if last_slash == 0 {
+      assert(slice_eq(d, "/"));
+    } else {
+      assert(slice_eq(d, path.slice(0, last_slash)));
+    }
+  }
+  ByteBuffer.free(out);
+}

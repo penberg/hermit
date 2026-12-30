@@ -62,8 +62,10 @@ struct Span : Free + Eq {
   fn merge(self: Ref<Self>, other: Span) -> s: Span
     ensures s.start <= self.start
     ensures s.start <= other.start
+    ensures s.start == self.start || s.start == other.start
     ensures s.end >= self.end
     ensures s.end >= other.end
+    ensures s.end == self.end || s.end == other.end
   {
     var lo = self.start;
     if other.start < lo {
