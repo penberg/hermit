@@ -1,0 +1,15 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: called
+//
+// A semicolon separates a call statement from a following parenthesized
+// expression statement.
+
+fn f(x: i32) {
+  assert(x == 1);
+  print("called\n");
+}
+
+fn main() {
+  f(1);
+  (2);
+}

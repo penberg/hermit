@@ -1,0 +1,14 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: this expression is not a function and cannot be called
+// CHECK: exit=1
+//
+// Newlines do not terminate statements, so 'f(1)' followed by '(2);'
+// parses as the call 'f(1)(2);', whose callee is not callable.
+
+fn f(x: i32) {
+}
+
+fn main() {
+  f(1)
+  (2);
+}

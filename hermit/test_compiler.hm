@@ -151,6 +151,14 @@ fn test_mandatory_semicolons() {
   check_parse_ok("import unsafe;\nconst X: i32 = 1;\neffect Clock { fn now() -> u64; }\ninterface Foo { fn bar(self: Ref<Self>) -> i32; }\nstruct S { x: i32, invariant self.x >= 0; }\nfn main() { let x = 1; var y = x; y = 2; while false { break; continue; } }\n", true);
 }
 
+fn test_call_callees() {
+  check_parse_ok("fn f(x: i32) {}\nfn main() {\n  f(1)\n  (2);\n}\n", false);
+  check_parse_ok("fn f(x: i32) -> i32 { return x; }\nfn main() {\n  f(1)(2);\n}\n", false);
+  check_parse_ok("fn main() {\n  1(2);\n}\n", false);
+  check_parse_ok("fn main() {\n  (1 + 2)(3);\n}\n", false);
+  check_parse_ok("fn f(x: i32) {}\nfn main() {\n  f(1);\n  (2);\n}\n", true);
+}
+
 fn main() {
   test_span();
   test_buffer();
@@ -159,5 +167,6 @@ fn main() {
   test_parse_and_llvm();
   test_return_statements();
   test_mandatory_semicolons();
+  test_call_callees();
   print("hermit compiler tests passed\n");
 }

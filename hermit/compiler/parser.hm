@@ -610,7 +610,19 @@ fn parse_postfix<R1: Region, R2: Region>(
       });
       continue;
     }
-    if c.eat_punct(Punct.LParen) {
+    if c.is_punct(Punct.LParen) {
+      let lparen_span = c.advance().span;
+      var callee_ok = false;
+      if (expr.index() as usize) < ast.expr_count() {
+        match ast.expr(expr).kind {
+          Ident { .. } => { callee_ok = true; }
+          Field { .. } => { callee_ok = true; }
+          _ => {}
+        }
+      }
+      if !callee_ok {
+        diags.error(lparen_span, "this expression is not a function and cannot be called");
+      }
       var args: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
       let saved = c.no_struct_lit;
       c.no_struct_lit = false;

@@ -1239,6 +1239,10 @@ static struct expression *parse_postfix(struct parser *parser)
 		}
 
 		if (token_is_op(&token, "(")) {
+			if (expr->type != EXPR_IDENT && expr->type != EXPR_FIELD_ACCESS) {
+				parse_error(parser, &token,
+				            "this expression is not a function and cannot be called");
+			}
 			expr = parse_call(parser, expr);
 			continue;
 		}
