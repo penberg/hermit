@@ -1911,6 +1911,7 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
 - `struct MutSlice<T: Free, R: Region> : Linear` — an exclusive mutable contiguous view valid for region `R`. Being `Linear`, it cannot be copied and must be consumed explicitly. Operations: `unsafe MutSlice.from_raw_parts(ptr, len)`, `unsafe s.as_ptr() -> Ptr<T>`, `s.len()`, `s.is_empty()`, `s.get(index)`, `s.set(index, value)`, `MutSlice.slice(s, start, end) -> MutSlice<T, R>`, `MutSlice.into_slice(s) -> Slice<T, R>`, `MutSlice.split_at(s, mid) -> SplitMut<T, R>` (consuming `s` and returning two disjoint halves `{ left, right }`), and `MutSlice.release(s)` (explicitly releasing the mutable view).
 - `struct SplitMut<T: Free, R: Region>` — virally `Linear` pair of disjoint `MutSlice<T, R>` halves (`left`, `right`) returned by `MutSlice.split_at`.
 - `fn slice_eq<T: Free + Eq, R1: Region, R2: Region>(a: Slice<T, R1>, b: Slice<T, R2>) -> bool` — compares two slices element-wise across any two regions.
+- `fn slice_starts_with<T: Free + Eq, R1: Region, R2: Region>(s: Slice<T, R1>, prefix: Slice<T, R2>) -> bool` and `fn slice_ends_with<T: Free + Eq, R1: Region, R2: Region>(s: Slice<T, R1>, suffix: Slice<T, R2>) -> bool` — check element-wise prefix and suffix matching across any two regions.
 
 ### Standard library modules
 

@@ -126,13 +126,6 @@ fn ensure_dir_exists<R: Region>(dir: Slice<u8, R>) uses Fs, Process -> bool {
   return status == 0;
 }
 
-fn ends_with_hm<R: Region>(s: Slice<u8, R>) -> bool {
-  if s.len() < 3 {
-    return false;
-  }
-  return slice_eq(s.slice(s.len() - 3, s.len()), ".hm");
-}
-
 fn is_dir_path<R: Region>(path: Slice<u8, R>) uses Process -> bool {
   var arg_bytes = ByteBuffer.new();
   let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("test"); let e0 = arg_bytes.len();
@@ -371,7 +364,7 @@ fn expand_input_paths(
     invariant i <= raw_inputs.len()
   {
     let arg = raw_inputs.get(i);
-    if !ends_with_hm(arg) && is_dir_path(arg) {
+    if !slice_ends_with(arg, ".hm") && is_dir_path(arg) {
       discover_dir_modules(arg, interner, out_paths);
     } else {
       let sym = interner.intern(arg);

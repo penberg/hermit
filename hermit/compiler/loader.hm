@@ -571,16 +571,6 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   return ok;
 }
 
-fn slice_ends_with<R1: Region, R2: Region>(s: Slice<u8, R1>, suffix: Slice<u8, R2>) -> b: bool
-  ensures !b || s.len() >= suffix.len()
-{
-  if s.len() < suffix.len() {
-    return false;
-  }
-  let off = s.len() - suffix.len();
-  return slice_eq(s.slice(off, s.len()), suffix);
-}
-
 fn is_spec_path<R: Region>(path: Slice<u8, R>) -> b: bool
   ensures !b || path.len() >= 8
 {

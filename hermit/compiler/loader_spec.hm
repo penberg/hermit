@@ -1,20 +1,13 @@
 //! Specification for `compiler.loader`.
 //!
 //! ## Intents
-//! 1. `slice_ends_with` is reflexive and accepts the empty suffix on any slice.
-//! 2. `derive_spec_path` and `derive_impl_path` are exact inverses for every
+//! 1. `derive_spec_path` and `derive_impl_path` are exact inverses for every
 //!    non-spec `.hm` path.
-//! 3. `derive_spec_path` rejects paths that already end with `_spec.hm` or do
+//! 2. `derive_spec_path` rejects paths that already end with `_spec.hm` or do
 //!    not end with `.hm`.
-//! 4. `dir_of_path` never produces an empty directory: it returns `"."` when
+//! 3. `dir_of_path` never produces an empty directory: it returns `"."` when
 //!    there is no `'/'`, `"/"` when the only `'/'` is at index 0, and the
 //!    prefix before the last `'/'` otherwise.
-
-/// Every byte slice ends with itself and with the empty slice.
-prop slice_ends_with_reflexive(s: Slice<u8>) {
-  assert(slice_ends_with(s, s));
-  assert(slice_ends_with(s, ""));
-}
 
 /// For any non-spec `.hm` path, deriving the companion `_spec.hm` path and
 /// mapping back via `derive_impl_path` recovers the exact original path.
