@@ -3,7 +3,7 @@
 //! system the program is compiled for.
 //!
 //! `Process` is a normal handleable effect: programs wire
-//! `SystemProcess.new()` at their entry point with `with proc: Process { ... }`,
+//! `SystemProcess.new()` at their entry point with `with SystemProcess.new() { ... }`,
 //! and tests can supply a deterministic mock handler.
 
 import unsafe;

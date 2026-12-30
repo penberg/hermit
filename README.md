@@ -250,7 +250,7 @@ struct FakeClock : Clock {
 
 fn main() {
     let fake = FakeClock { t: 100 };
-    with fake: Clock {
+    with fake {
         assert(elapsed(40) == 60);
     }
 }
@@ -396,9 +396,7 @@ fn copy<R1: Region, R2: Region>(from: Slice<u8, R1>, to: Slice<u8, R2>) uses Fs 
 }
 
 fn main() {
-    let fs = SystemFs.new();
-    let proc = SystemProcess.new();
-    with fs: Fs, proc: Process {
+    with SystemFs.new(), SystemProcess.new() {
         if Process.arg_count() != 3 {
             print("usage: copy <from> <to>\n");
             Process.exit(2);
