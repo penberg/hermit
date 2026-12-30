@@ -1,0 +1,2753 @@
+//! Formal contract refinement (weakening) checker via Z3.
+//!
+//! Compares baseline (`ast_old`) and current (`ast_new`) modules to prove that
+//! no contract or property specification was weakened:
+//!
+//! - Functions, methods, interface methods, effect operations, and intrinsics:
+//!   - Preconditions not strengthened: `(Inv_old(pre) && P_old) => P_new`
+//!   - Postconditions not weakened:    `(Inv_old(pre) && P_old && Inv_new(post) && Q_new) => Q_old`
+//! - Struct invariants:
+//!   - Invariants not weakened:        `Inv_new(self) => Inv_old(self)`
+//! - Properties (`prop` / `spec`):
+//!   - No `prop` removed
+//!   - `requires` not strengthened:    `(Inv_old(pre) && P_old) => P_new`
+//!   - Body unchanged, assertion-extended, or straight-line assertions not weakened
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.ast;
+import compiler.loader;
+import verify.z3;
+import verify.result;
+import verify.index;
+import verify.vcgen;
+import verify.pbt;
+
+export {
+  RefineOptions,
+  check_contract_refinement,
+}
+
+struct RefineOptions : Free {
+  verify_all: bool,
+  check_contracts: bool,
+  check_props: bool,
+  fn_filter: SymId,
+  prop_filter: SymId,
+  dump_smt_dir: SymId,
+}
+
+struct SymPair : Free {
+  old_sym: SymId,
+  new_sym: SymId,
+}
+
+struct RefineFnTarget : Free {
+  fn_old_idx: u32,
+  fn_new_idx: u32,
+  owner_old_idx: i32,
+  owner_new_idx: i32,
+  is_abstract_self: bool,
+  display_name: SymId,
+  mod_new: usize,
+}
+
+struct RefinePropTarget : Free {
+  old_item: PropCheckItem,
+  new_item: PropCheckItem,
+  has_new: bool,
+}
+
+// =========================================================================
+// Alpha-Equivalence Over AST Expressions and Statements
+// =========================================================================
+
+fn map_old_sym(map: Ref<Vec<SymPair, SystemAllocator>>, s: SymId) -> SymId {
+  var i = map.len();
+  while i > 0
+    invariant i <= map.len()
+  {
+    i = i - 1;
+    let p = map.get(i);
+    if p.old_sym == s {
+      return p.new_sym;
+    }
+  }
+  return s;
+}
+
+fn type_ref_alpha_eq(
+  ast_old: Ref<Ast>,
+  a: TypeRefId,
+  ast_new: Ref<Ast>,
+  b: TypeRefId,
+  tmap: Ref<Vec<SymPair, SystemAllocator>>,
+  depth: u32
+) -> bool {
+  if depth > 32 {
+    return false;
+  }
+  if !a.is_valid() && !b.is_valid() {
+    return true;
+  }
+  if !a.is_valid() || !b.is_valid() {
+    return false;
+  }
+  if (a.index() as usize) >= ast_old.type_ref_count() || (b.index() as usize) >= ast_new.type_ref_count() {
+    return false;
+  }
+  let ta = ast_old.type_ref(a);
+  let tb = ast_new.type_ref(b);
+  match ta.kind {
+    Void => {
+      match tb.kind {
+        Void => { return true; }
+        _ => { return false; }
+      }
+    }
+    SelfType => {
+      match tb.kind {
+        SelfType => { return true; }
+        _ => { return false; }
+      }
+    }
+    CAbi { name as na } => {
+      match tb.kind {
+        CAbi { name as nb } => { return na == nb; }
+        _ => { return false; }
+      }
+    }
+    Named { name as na, args as aa } => {
+      match tb.kind {
+        Named { name as nb, args as ab } => {
+          if map_old_sym(tmap, na) != nb || aa.len() != ab.len() {
+            return false;
+          }
+          var i: u32 = 0;
+          while i < aa.len()
+            invariant i <= aa.len()
+          {
+            if (aa.start() as usize) + (i as usize) >= ast_type_id_count(ast_old)
+               || (ab.start() as usize) + (i as usize) >= ast_type_id_count(ast_new) {
+              return false;
+            }
+            if !type_ref_alpha_eq(
+              ast_old, ast_type_id(ast_old, aa, i),
+              ast_new, ast_type_id(ast_new, ab, i),
+              tmap, depth + 1
+            ) {
+              return false;
+            }
+            i = i + 1;
+          }
+          return true;
+        }
+        _ => { return false; }
+      }
+    }
+  }
+}
+
+fn expr_alpha_eq(
+  ast_old: Ref<Ast>,
+  a: ExprId,
+  ast_new: Ref<Ast>,
+  b: ExprId,
+  vmap: Ref<Vec<SymPair, SystemAllocator>>,
+  tmap: Ref<Vec<SymPair, SystemAllocator>>,
+  depth: u32
+) -> bool {
+  if depth > 64 {
+    return false;
+  }
+  if !a.is_valid() && !b.is_valid() {
+    return true;
+  }
+  if !a.is_valid() || !b.is_valid() {
+    return false;
+  }
+  if (a.index() as usize) >= ast_old.expr_count() || (b.index() as usize) >= ast_new.expr_count() {
+    return false;
+  }
+  let ea = ast_old.expr(a);
+  let eb = ast_new.expr(b);
+  match ea.kind {
+    Ident { name as na } => {
+      match eb.kind {
+        Ident { name as nb } => { return map_old_sym(vmap, na) == nb; }
+        _ => { return false; }
+      }
+    }
+    IntLit { value as va } => {
+      match eb.kind {
+        IntLit { value as vb } => { return va == vb; }
+        _ => { return false; }
+      }
+    }
+    ByteLit { value as va } => {
+      match eb.kind {
+        ByteLit { value as vb } => { return va == vb; }
+        _ => { return false; }
+      }
+    }
+    BoolLit { value as va } => {
+      match eb.kind {
+        BoolLit { value as vb } => { return va == vb; }
+        _ => { return false; }
+      }
+    }
+    StrLit { bytes as ba } => {
+      match eb.kind {
+        StrLit { bytes as bb } => {
+          var eq = false;
+          with ao = &ast_old, an = &ast_new {
+            eq = slice_eq(ao.string_slice(ba), an.string_slice(bb));
+          }
+          return eq;
+        }
+        _ => { return false; }
+      }
+    }
+    Unary { op as oa, operand as xa } => {
+      match eb.kind {
+        Unary { op as ob, operand as xb } => {
+          return oa == ob && expr_alpha_eq(ast_old, xa, ast_new, xb, vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    Borrow { is_mut as ma, operand as xa } => {
+      match eb.kind {
+        Borrow { is_mut as mb, operand as xb } => {
+          return ma == mb && expr_alpha_eq(ast_old, xa, ast_new, xb, vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    Cast { operand as xa, target as ta } => {
+      match eb.kind {
+        Cast { operand as xb, target as tb } => {
+          return expr_alpha_eq(ast_old, xa, ast_new, xb, vmap, tmap, depth + 1)
+                 && type_ref_alpha_eq(ast_old, ta, ast_new, tb, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    Binary { op as oa, left as la, right as ra } => {
+      match eb.kind {
+        Binary { op as ob, left as lb, right as rb } => {
+          return oa == ob
+                 && expr_alpha_eq(ast_old, la, ast_new, lb, vmap, tmap, depth + 1)
+                 && expr_alpha_eq(ast_old, ra, ast_new, rb, vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    Call { callee as ca, args as aa, is_unsafe as ua } => {
+      match eb.kind {
+        Call { callee as cb, args as ab, is_unsafe as ub } => {
+          if ua != ub || aa.len() != ab.len() {
+            return false;
+          }
+          if !expr_alpha_eq(ast_old, ca, ast_new, cb, vmap, tmap, depth + 1) {
+            return false;
+          }
+          var i: u32 = 0;
+          while i < aa.len()
+            invariant i <= aa.len()
+          {
+            if (aa.start() as usize) + (i as usize) >= ast_old.expr_id_count()
+               || (ab.start() as usize) + (i as usize) >= ast_new.expr_id_count() {
+              return false;
+            }
+            if !expr_alpha_eq(
+              ast_old, ast_expr_id(ast_old, aa, i),
+              ast_new, ast_expr_id(ast_new, ab, i),
+              vmap, tmap, depth + 1
+            ) {
+              return false;
+            }
+            i = i + 1;
+          }
+          return true;
+        }
+        _ => { return false; }
+      }
+    }
+    Field { object as oa, field as fa } => {
+      match eb.kind {
+        Field { object as ob, field as fb } => {
+          return fa == fb && expr_alpha_eq(ast_old, oa, ast_new, ob, vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    StructLit { type_name as ta, fields as fa } => {
+      match eb.kind {
+        StructLit { type_name as tb, fields as fb } => {
+          if ta != tb || fa.len() != fb.len() {
+            return false;
+          }
+          var i: u32 = 0;
+          while i < fa.len()
+            invariant i <= fa.len()
+          {
+            if (fa.start() as usize) + (i as usize) >= ast_field_init_count(ast_old)
+               || (fb.start() as usize) + (i as usize) >= ast_field_init_count(ast_new) {
+              return false;
+            }
+            let fia = ast_field_init(ast_old, fa, i);
+            let fib = ast_field_init(ast_new, fb, i);
+            if fia.name != fib.name
+               || !expr_alpha_eq(ast_old, fia.value, ast_new, fib.value, vmap, tmap, depth + 1) {
+              return false;
+            }
+            i = i + 1;
+          }
+          return true;
+        }
+        _ => { return false; }
+      }
+    }
+    EnumCtor { enum_name as ea_n, variant as va, fields as fa, has_fields as hfa } => {
+      match eb.kind {
+        EnumCtor { enum_name as eb_n, variant as vb, fields as fb, has_fields as hfb } => {
+          if ea_n != eb_n || va != vb || hfa != hfb || fa.len() != fb.len() {
+            return false;
+          }
+          var i: u32 = 0;
+          while i < fa.len()
+            invariant i <= fa.len()
+          {
+            if (fa.start() as usize) + (i as usize) >= ast_field_init_count(ast_old)
+               || (fb.start() as usize) + (i as usize) >= ast_field_init_count(ast_new) {
+              return false;
+            }
+            let fia = ast_field_init(ast_old, fa, i);
+            let fib = ast_field_init(ast_new, fb, i);
+            if fia.name != fib.name
+               || !expr_alpha_eq(ast_old, fia.value, ast_new, fib.value, vmap, tmap, depth + 1) {
+              return false;
+            }
+            i = i + 1;
+          }
+          return true;
+        }
+        _ => { return false; }
+      }
+    }
+    Old { operand as xa } => {
+      match eb.kind {
+        Old { operand as xb } => {
+          return expr_alpha_eq(ast_old, xa, ast_new, xb, vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+  }
+}
+
+fn stmt_alpha_eq(
+  ast_old: Ref<Ast>,
+  a: StmtId,
+  ast_new: Ref<Ast>,
+  b: StmtId,
+  vmap: Mut<Vec<SymPair, SystemAllocator>>,
+  tmap: Ref<Vec<SymPair, SystemAllocator>>,
+  depth: u32
+) -> bool {
+  if depth > 64 {
+    return false;
+  }
+  if !a.is_valid() || !b.is_valid() {
+    return !a.is_valid() && !b.is_valid();
+  }
+  if (a.index() as usize) >= ast_old.stmt_count() || (b.index() as usize) >= ast_new.stmt_count() {
+    return false;
+  }
+  let sa = ast_old.stmt(a);
+  let sb = ast_new.stmt(b);
+  match sa.kind {
+    Let { name as na, ty as tya, init as ia } => {
+      match sb.kind {
+        Let { name as nb, ty as tyb, init as ib } => {
+          if !type_ref_alpha_eq(ast_old, tya, ast_new, tyb, tmap, depth + 1)
+             || !expr_alpha_eq(ast_old, ia, ast_new, ib, &vmap, tmap, depth + 1) {
+            return false;
+          }
+          let _ = vmap.push(SymPair { old_sym: na, new_sym: nb });
+          return true;
+        }
+        _ => { return false; }
+      }
+    }
+    Var { name as na, ty as tya, init as ia } => {
+      match sb.kind {
+        Var { name as nb, ty as tyb, init as ib } => {
+          if !type_ref_alpha_eq(ast_old, tya, ast_new, tyb, tmap, depth + 1)
+             || !expr_alpha_eq(ast_old, ia, ast_new, ib, &vmap, tmap, depth + 1) {
+            return false;
+          }
+          let _ = vmap.push(SymPair { old_sym: na, new_sym: nb });
+          return true;
+        }
+        _ => { return false; }
+      }
+    }
+    Assign { lhs as la, rhs as ra } => {
+      match sb.kind {
+        Assign { lhs as lb, rhs as rb } => {
+          return expr_alpha_eq(ast_old, la, ast_new, lb, &vmap, tmap, depth + 1)
+                 && expr_alpha_eq(ast_old, ra, ast_new, rb, &vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    If { cond as ca, then_stmts as ta, else_stmts as ea } => {
+      match sb.kind {
+        If { cond as cb, then_stmts as tb, else_stmts as eb } => {
+          return expr_alpha_eq(ast_old, ca, ast_new, cb, &vmap, tmap, depth + 1)
+                 && block_alpha_eq(ast_old, ta, ast_new, tb, vmap, tmap, depth + 1)
+                 && block_alpha_eq(ast_old, ea, ast_new, eb, vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    While { cond as ca, body as ba, .. } => {
+      match sb.kind {
+        While { cond as cb, body as bb, .. } => {
+          return expr_alpha_eq(ast_old, ca, ast_new, cb, &vmap, tmap, depth + 1)
+                 && block_alpha_eq(ast_old, ba, ast_new, bb, vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    Break => {
+      match sb.kind {
+        Break => { return true; }
+        _ => { return false; }
+      }
+    }
+    Continue => {
+      match sb.kind {
+        Continue => { return true; }
+        _ => { return false; }
+      }
+    }
+    Return { value as va } => {
+      match sb.kind {
+        Return { value as vb } => {
+          return expr_alpha_eq(ast_old, va, ast_new, vb, &vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    Expr { expr as xa } => {
+      match sb.kind {
+        Expr { expr as xb } => {
+          return expr_alpha_eq(ast_old, xa, ast_new, xb, &vmap, tmap, depth + 1);
+        }
+        _ => { return false; }
+      }
+    }
+    Match { subject as suba, arms as arma } => {
+      match sb.kind {
+        Match { subject as subb, arms as armb } => {
+          if !expr_alpha_eq(ast_old, suba, ast_new, subb, &vmap, tmap, depth + 1)
+             || arma.len() != armb.len() {
+            return false;
+          }
+          var i: u32 = 0;
+          while i < arma.len()
+            invariant i <= arma.len()
+          {
+            if (arma.start() as usize) + (i as usize) >= ast_match_arm_count(ast_old)
+               || (armb.start() as usize) + (i as usize) >= ast_match_arm_count(ast_new) {
+              return false;
+            }
+            let aa = ast_match_arm(ast_old, arma, i);
+            let ab = ast_match_arm(ast_new, armb, i);
+            if aa.variant != ab.variant || aa.is_wildcard != ab.is_wildcard
+               || aa.bindings.len() != ab.bindings.len() {
+              return false;
+            }
+            let saved = vmap.len();
+            var bi: u32 = 0;
+            while bi < aa.bindings.len()
+              invariant bi <= aa.bindings.len()
+            {
+              if (aa.bindings.start() as usize) + (bi as usize) >= ast_field_binding_count(ast_old)
+                 || (ab.bindings.start() as usize) + (bi as usize) >= ast_field_binding_count(ast_new) {
+                vmap.truncate(saved);
+                return false;
+              }
+              let fba = ast_field_binding(ast_old, aa.bindings, bi);
+              let fbb = ast_field_binding(ast_new, ab.bindings, bi);
+              if fba.field != fbb.field {
+                vmap.truncate(saved);
+                return false;
+              }
+              var ba_name = fba.field;
+              if fba.binding.is_valid() { ba_name = fba.binding; }
+              var bb_name = fbb.field;
+              if fbb.binding.is_valid() { bb_name = fbb.binding; }
+              let _ = vmap.push(SymPair { old_sym: ba_name, new_sym: bb_name });
+              bi = bi + 1;
+            }
+            let arm_ok = block_alpha_eq(ast_old, aa.body, ast_new, ab.body, vmap, tmap, depth + 1);
+            vmap.truncate(saved);
+            if !arm_ok {
+              return false;
+            }
+            i = i + 1;
+          }
+          return true;
+        }
+        _ => { return false; }
+      }
+    }
+    With { handlers as ha, borrows as bra, body as ba } => {
+      match sb.kind {
+        With { handlers as hb, borrows as brb, body as bb } => {
+          if ha.len() != hb.len() || bra.len() != brb.len() {
+            return false;
+          }
+          let saved = vmap.len();
+          var hi: u32 = 0;
+          while hi < ha.len()
+            invariant hi <= ha.len()
+          {
+            if (ha.start() as usize) + (hi as usize) >= ast_handler_count(ast_old)
+               || (hb.start() as usize) + (hi as usize) >= ast_handler_count(ast_new) {
+              vmap.truncate(saved);
+              return false;
+            }
+            let hba = ast_handler(ast_old, ha, hi);
+            let hbb = ast_handler(ast_new, hb, hi);
+            if map_old_sym(&vmap, hba.binding) != hbb.binding {
+              vmap.truncate(saved);
+              return false;
+            }
+            hi = hi + 1;
+          }
+          var bi: u32 = 0;
+          while bi < bra.len()
+            invariant bi <= bra.len()
+          {
+            if (bra.start() as usize) + (bi as usize) >= ast_borrow_count(ast_old)
+               || (brb.start() as usize) + (bi as usize) >= ast_borrow_count(ast_new) {
+              vmap.truncate(saved);
+              return false;
+            }
+            let bba = ast_borrow(ast_old, bra, bi);
+            let bbb = ast_borrow(ast_new, brb, bi);
+            if bba.is_mut != bbb.is_mut
+               || !expr_alpha_eq(ast_old, bba.target, ast_new, bbb.target, &vmap, tmap, depth + 1) {
+              vmap.truncate(saved);
+              return false;
+            }
+            let _ = vmap.push(SymPair { old_sym: bba.name, new_sym: bbb.name });
+            bi = bi + 1;
+          }
+          let ok = block_alpha_eq(ast_old, ba, ast_new, bb, vmap, tmap, depth + 1);
+          vmap.truncate(saved);
+          return ok;
+        }
+        _ => { return false; }
+      }
+    }
+  }
+}
+
+fn block_alpha_eq(
+  ast_old: Ref<Ast>,
+  ra: Range,
+  ast_new: Ref<Ast>,
+  rb: Range,
+  vmap: Mut<Vec<SymPair, SystemAllocator>>,
+  tmap: Ref<Vec<SymPair, SystemAllocator>>,
+  depth: u32
+) -> bool {
+  if ra.len() != rb.len() {
+    return false;
+  }
+  let saved = vmap.len();
+  var i: u32 = 0;
+  while i < ra.len()
+    invariant i <= ra.len()
+  {
+    if (ra.start() as usize) + (i as usize) >= ast_old.stmt_id_count()
+       || (rb.start() as usize) + (i as usize) >= ast_new.stmt_id_count() {
+      vmap.truncate(saved);
+      return false;
+    }
+    if !stmt_alpha_eq(
+      ast_old, ast_stmt_id(ast_old, ra, i),
+      ast_new, ast_stmt_id(ast_new, rb, i),
+      vmap, tmap, depth + 1
+    ) {
+      vmap.truncate(saved);
+      return false;
+    }
+    i = i + 1;
+  }
+  vmap.truncate(saved);
+  return true;
+}
+
+fn fn_bodies_alpha_eq(
+  ast_old: Ref<Ast>,
+  f_old: FnDecl,
+  ast_new: Ref<Ast>,
+  f_new: FnDecl
+) -> bool {
+  if !f_old.has_body || !f_new.has_body {
+    return !f_old.has_body && !f_new.has_body;
+  }
+  if f_old.params.len() != f_new.params.len() {
+    return false;
+  }
+  var vmap: Vec<SymPair, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var tmap: Vec<SymPair, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var i: u32 = 0;
+  while i < f_old.params.len()
+    invariant i <= f_old.params.len()
+  {
+    if (f_old.params.start() as usize) + (i as usize) < ast_old.param_count()
+       && (f_new.params.start() as usize) + (i as usize) < ast_new.param_count() {
+      let po = ast_param(ast_old, f_old.params, i);
+      let pn = ast_param(ast_new, f_new.params, i);
+      let _ = vmap.push(SymPair { old_sym: po.name, new_sym: pn.name });
+    }
+    i = i + 1;
+  }
+  let ok = block_alpha_eq(ast_old, f_old.body, ast_new, f_new.body, &!vmap, &tmap, 0);
+  Vec.free(tmap);
+  Vec.free(vmap);
+  return ok;
+}
+
+// =========================================================================
+// Type & Layout Compatibility Helpers
+// =========================================================================
+
+fn collect_non_region_tparams(
+  idx: Ref<ProgramIndex>,
+  ast: Ref<Ast>,
+  tp_range: Range,
+  out: Mut<Vec<SymId, SystemAllocator>>
+) {
+  var i: u32 = 0;
+  while i < tp_range.len()
+    invariant i <= tp_range.len()
+  {
+    if (tp_range.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tp_range, i);
+      if !idx.is_region_param(ast, tp) {
+        let _ = out.push(tp.name);
+      }
+    }
+    i = i + 1;
+  }
+}
+
+fn build_tp_remap(
+  idx_old: Ref<ProgramIndex>,
+  ast_old: Ref<Ast>,
+  old_owner_tp: Range,
+  old_fn_tp: Range,
+  idx_new: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  new_owner_tp: Range,
+  new_fn_tp: Range,
+  interner: Mut<Interner>,
+  out_tmap: Mut<Vec<TypeMapEntry, SystemAllocator>>,
+  out_sym_pairs: Mut<Vec<SymPair, SystemAllocator>>
+) -> bool {
+  out_tmap.clear();
+  out_sym_pairs.clear();
+  var old_nonreg: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var new_nonreg: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_non_region_tparams(idx_old, ast_old, old_owner_tp, &!old_nonreg);
+  collect_non_region_tparams(idx_old, ast_old, old_fn_tp, &!old_nonreg);
+  collect_non_region_tparams(idx_new, ast_new, new_owner_tp, &!new_nonreg);
+  collect_non_region_tparams(idx_new, ast_new, new_fn_tp, &!new_nonreg);
+
+  if old_nonreg.len() != new_nonreg.len() {
+    Vec.free(new_nonreg);
+    Vec.free(old_nonreg);
+    return false;
+  }
+  var i: usize = 0;
+  while i < old_nonreg.len() && i < new_nonreg.len()
+    invariant i <= old_nonreg.len()
+  {
+    let os = old_nonreg.get(i);
+    let ns = new_nonreg.get(i);
+    let _ = out_tmap.push(TypeMapEntry { param: os, target: ns });
+    let _ = out_sym_pairs.push(SymPair { old_sym: os, new_sym: ns });
+    i = i + 1;
+  }
+  Vec.free(new_nonreg);
+  Vec.free(old_nonreg);
+
+  // Map all old region parameters to `Static` for signature comparison.
+  let sym_static = interner.intern("Static");
+  var ro: u32 = 0;
+  while ro < old_owner_tp.len()
+    invariant ro <= old_owner_tp.len()
+  {
+    if (old_owner_tp.start() as usize) + (ro as usize) < ast_type_param_count(ast_old) {
+      let tp = ast_type_param(ast_old, old_owner_tp, ro);
+      if idx_old.is_region_param(ast_old, tp) {
+        let _ = out_tmap.push(TypeMapEntry { param: tp.name, target: sym_static });
+      }
+    }
+    ro = ro + 1;
+  }
+  var rf: u32 = 0;
+  while rf < old_fn_tp.len()
+    invariant rf <= old_fn_tp.len()
+  {
+    if (old_fn_tp.start() as usize) + (rf as usize) < ast_type_param_count(ast_old) {
+      let tp = ast_type_param(ast_old, old_fn_tp, rf);
+      if idx_old.is_region_param(ast_old, tp) {
+        let _ = out_tmap.push(TypeMapEntry { param: tp.name, target: sym_static });
+      }
+    }
+    rf = rf + 1;
+  }
+  return true;
+}
+
+fn norm_type_with_fn_regions(
+  idx: Ref<ProgramIndex>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  tr: TypeRefId,
+  self_ty: SymId,
+  owner_tp: Range,
+  fn_tp: Range
+) -> SymId {
+  let raw = format_type_ref_sym(ast, interner, tr, self_ty);
+  let sym_static = interner.intern("Static");
+  var rmap: Vec<TypeMapEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var i: u32 = 0;
+  while i < owner_tp.len()
+    invariant i <= owner_tp.len()
+  {
+    if (owner_tp.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, owner_tp, i);
+      if idx.is_region_param(ast, tp) {
+        let _ = rmap.push(TypeMapEntry { param: tp.name, target: sym_static });
+      }
+    }
+    i = i + 1;
+  }
+  var j: u32 = 0;
+  while j < fn_tp.len()
+    invariant j <= fn_tp.len()
+  {
+    if (fn_tp.start() as usize) + (j as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, fn_tp, j);
+      if idx.is_region_param(ast, tp) {
+        let _ = rmap.push(TypeMapEntry { param: tp.name, target: sym_static });
+      }
+    }
+    j = j + 1;
+  }
+  let sub = subst_type_sym(interner, raw, &rmap);
+  Vec.free(rmap);
+  return idx.normalize_type(ast, interner, sub);
+}
+
+/// Check that every field/variant of `ty` in `idx_old` exists with the same
+/// normalized type in `idx_new` (so sharing SMT datatypes declared from
+/// `ast_new` is sound and complete for both old and new contracts).
+fn type_layout_compatible(
+  ast_old: Ref<Ast>,
+  idx_old: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  idx_new: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  ty: SymId,
+  depth: u32
+) -> bool {
+  if depth > 8 || !ty.is_valid() {
+    return true;
+  }
+  let norm_ty = idx_new.normalize_type(ast_new, interner, ty);
+  let oi = idx_old.lookup_type_idx(interner, norm_ty);
+  let ni = idx_new.lookup_type_idx(interner, norm_ty);
+  if oi < 0 && ni < 0 {
+    return true;
+  }
+  if oi < 0 || ni < 0 || (oi as usize) >= idx_old.type_count() || (ni as usize) >= idx_new.type_count() {
+    return false;
+  }
+  let to = idx_old.type_at(oi as usize);
+  let tn = idx_new.type_at(ni as usize);
+  if to.is_enum != tn.is_enum || to.has_intrinsic != tn.has_intrinsic {
+    return false;
+  }
+  if to.has_intrinsic {
+    return true;
+  }
+  if !to.is_enum {
+    var ofields: Vec<FieldTypeEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var nfields: Vec<FieldTypeEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+    idx_old.struct_fields(ast_old, interner, norm_ty, &!ofields);
+    idx_new.struct_fields(ast_new, interner, norm_ty, &!nfields);
+
+    var ok = true;
+    var i: usize = 0;
+    while i < ofields.len()
+      invariant i <= ofields.len()
+    {
+      let of = ofields.get(i);
+      let o_fty = idx_old.normalize_type(ast_old, interner, of.ty);
+      var found = false;
+      var j: usize = 0;
+      while j < nfields.len()
+        invariant j <= nfields.len()
+      {
+        let nf = nfields.get(j);
+        if nf.name == of.name {
+          let n_fty = idx_new.normalize_type(ast_new, interner, nf.ty);
+          if o_fty == n_fty && type_layout_compatible(ast_old, idx_old, ast_new, idx_new, interner, n_fty, depth + 1) {
+            found = true;
+          }
+          break;
+        }
+        j = j + 1;
+      }
+      if !found {
+        ok = false;
+        break;
+      }
+      i = i + 1;
+    }
+    Vec.free(nfields);
+    Vec.free(ofields);
+    return ok;
+  }
+
+  // Enum: every variant of `to` must exist in `tn` with identical field names and types.
+  var vi: u32 = 0;
+  while vi < to.variants.len()
+    invariant vi <= to.variants.len()
+  {
+    if (to.variants.start() as usize) + (vi as usize) >= ast_variant_count(ast_old) {
+      return false;
+    }
+    let vd = ast_variant(ast_old, to.variants, vi);
+    var has_var = false;
+    var vj: u32 = 0;
+    while vj < tn.variants.len()
+      invariant vj <= tn.variants.len()
+    {
+      if (tn.variants.start() as usize) + (vj as usize) < ast_variant_count(ast_new) {
+        if ast_variant(ast_new, tn.variants, vj).name == vd.name {
+          has_var = true;
+          break;
+        }
+      }
+      vj = vj + 1;
+    }
+    if !has_var {
+      return false;
+    }
+    var ofields: Vec<FieldTypeEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var nfields: Vec<FieldTypeEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+    idx_old.enum_variant_fields(ast_old, interner, norm_ty, vd.name, &!ofields);
+    idx_new.enum_variant_fields(ast_new, interner, norm_ty, vd.name, &!nfields);
+    var vok = ofields.len() == nfields.len();
+    var fi: usize = 0;
+    while vok && fi < ofields.len() && fi < nfields.len()
+      invariant fi <= ofields.len()
+    {
+      let of = ofields.get(fi);
+      let nf = nfields.get(fi);
+      let o_fty = idx_old.normalize_type(ast_old, interner, of.ty);
+      let n_fty = idx_new.normalize_type(ast_new, interner, nf.ty);
+      if of.name != nf.name || o_fty != n_fty
+         || !type_layout_compatible(ast_old, idx_old, ast_new, idx_new, interner, n_fty, depth + 1) {
+        vok = false;
+      }
+      fi = fi + 1;
+    }
+    Vec.free(nfields);
+    Vec.free(ofields);
+    if !vok {
+      return false;
+    }
+    vi = vi + 1;
+  }
+  return true;
+}
+
+// =========================================================================
+// Z3 Implication Helper & Diagnostics Recording
+// =========================================================================
+
+fn check_implication(
+  ctx: Mut<FnCtx>,
+  ast_ce: Ref<Ast>,
+  idx_ce: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  report: Mut<VerifyReport>,
+  premise: SymId,
+  goal: SymId,
+  ce_env: Ref<Env>,
+  message: SymId,
+  path: SymId,
+  loc: Location
+) uses Process -> u8 {
+  if premise == ctx.sym_false_id() {
+    report.add_obligation(ObligationResult {
+      status: OB_PROVED,
+      message: message,
+      path: path,
+      line: loc.line,
+      column: loc.column,
+      ce_start: 0,
+      ce_len: 0,
+    });
+    return OB_PROVED;
+  }
+
+  z3.send("(push 1)");
+  let neg = not_bool(interner, goal);
+  let query = and_bool(&ctx, interner, premise, neg);
+  var cmd = ByteBuffer.new();
+  let _ = cmd.push_slice("(assert ");
+  vpush_sym(&!cmd, &interner, query);
+  let _ = cmd.push(')');
+  send_buf(z3, &cmd);
+  ByteBuffer.free(cmd);
+
+  let sat = z3.check_sat();
+  var st = OB_UNKNOWN;
+  if sat == Z3_UNSAT {
+    st = OB_PROVED;
+    report.add_obligation(ObligationResult {
+      status: OB_PROVED,
+      message: message,
+      path: path,
+      line: loc.line,
+      column: loc.column,
+      ce_start: 0,
+      ce_len: 0,
+    });
+  } else if sat == Z3_SAT {
+    st = OB_FAILED;
+    var ce_start: u32 = 0;
+    var ce_len: u32 = 0;
+    extract_counterexample(ctx, ast_ce, idx_ce, interner, z3, report, ce_env, &!ce_start, &!ce_len);
+    report.add_obligation(ObligationResult {
+      status: OB_FAILED,
+      message: message,
+      path: path,
+      line: loc.line,
+      column: loc.column,
+      ce_start: ce_start,
+      ce_len: ce_len,
+    });
+  } else {
+    st = OB_UNKNOWN;
+    report.add_obligation(ObligationResult {
+      status: OB_UNKNOWN,
+      message: message,
+      path: path,
+      line: loc.line,
+      column: loc.column,
+      ce_start: 0,
+      ce_len: 0,
+    });
+  }
+  z3.send("(pop 1)");
+  return st;
+}
+
+fn record_refine_failure(
+  report: Mut<VerifyReport>,
+  display_name: SymId,
+  message: SymId,
+  path: SymId,
+  loc: Location
+) {
+  let ob_start = report.obligation_count() as u32;
+  report.add_obligation(ObligationResult {
+    status: OB_FAILED,
+    message: message,
+    path: path,
+    line: loc.line,
+    column: loc.column,
+    ce_start: 0,
+    ce_len: 0,
+  });
+  report.add_function(FunctionResult {
+    name: display_name,
+    path: path,
+    line: loc.line,
+    status: OB_FAILED,
+    ob_start: ob_start,
+    ob_len: 1,
+    has_unmodeled: false,
+  });
+}
+
+fn finish_refine_item(
+  report: Mut<VerifyReport>,
+  display_name: SymId,
+  path: SymId,
+  line: u32,
+  ob_start: u32
+) {
+  let ob_end = report.obligation_count() as u32;
+  var ob_len: u32 = 0;
+  if ob_end >= ob_start {
+    ob_len = ob_end - ob_start;
+  }
+  var status = OB_PROVED;
+  var i: u32 = 0;
+  while i < ob_len
+    invariant i <= ob_len
+  {
+    let idx = (ob_start as usize) + (i as usize);
+    if idx < report.obligation_count() {
+      let st = report.obligation_at(idx).status;
+      if st == OB_FAILED {
+        status = OB_FAILED;
+        break;
+      }
+      if st == OB_UNKNOWN {
+        status = OB_UNKNOWN;
+      }
+    }
+    i = i + 1;
+  }
+  report.add_function(FunctionResult {
+    name: display_name,
+    path: path,
+    line: line,
+    status: status,
+    ob_start: ob_start,
+    ob_len: ob_len,
+    has_unmodeled: false,
+  });
+}
+
+fn dump_refine_smt(
+  dump_smt_dir: SymId,
+  display_name: SymId,
+  interner: Ref<Interner>,
+  z3: Ref<Z3Session>
+) uses Fs {
+  if !dump_smt_dir.is_valid() {
+    return;
+  }
+  var spath = ByteBuffer.new();
+  vpush_sym(&!spath, interner, dump_smt_dir);
+  let _ = spath.push_slice("/refine_");
+  if display_name.is_valid() && (display_name.index() as usize) < interner.len() {
+    with it = &interner {
+      smt_ident(it.get(display_name), &!spath);
+    }
+  }
+  let _ = spath.push_slice(".smt2");
+  with pr = &spath, zr = &z3 {
+    let _ = write_file(pr.as_slice(), zr.log_slice());
+  }
+  ByteBuffer.free(spath);
+}
+
+fn collect_changed_non_inlined_funs(
+  ast_old: Ref<Ast>,
+  idx_old: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  idx_new: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  out: Mut<Vec<SymId, SystemAllocator>>
+) {
+  // Top-level functions.
+  var fi: usize = 0;
+  while fi < idx_old.fn_count()
+    invariant fi <= idx_old.fn_count()
+  {
+    let fe = idx_old.fn_at(fi);
+    let nf = idx_new.lookup_function(fe.name);
+    if nf >= 0 && (fe.fn_idx as usize) < ast_old.fn_count() && (nf as usize) < ast_new.fn_count() {
+      let fo = ast_old.fn_decl(fe.fn_idx);
+      let fnw = ast_new.fn_decl(nf as u32);
+      if !single_return_expr(ast_old, fe.fn_idx).is_valid()
+         || !single_return_expr(ast_new, nf as u32).is_valid() {
+        if !fn_bodies_alpha_eq(ast_old, fo, ast_new, fnw) {
+          let _ = out.push(fe.name);
+        }
+      }
+    }
+    fi = fi + 1;
+  }
+
+  // Type methods.
+  var ti: usize = 0;
+  while ti < idx_old.type_count()
+    invariant ti <= idx_old.type_count()
+  {
+    let to = idx_old.type_at(ti);
+    let nti = idx_new.lookup_type_idx(interner, to.name);
+    if nti >= 0 && (nti as usize) < idx_new.type_count() {
+      let tn = idx_new.type_at(nti as usize);
+      var mi: u32 = 0;
+      while mi < to.methods.len()
+        invariant mi <= to.methods.len()
+      {
+        if (to.methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast_old) {
+          let fidx_o = ast_u32_id(ast_old, to.methods, mi);
+          if (fidx_o as usize) < ast_old.fn_count() {
+            let mo = ast_old.fn_decl(fidx_o);
+            var n_fidx: i32 = -1;
+            var mj: u32 = 0;
+            while mj < tn.methods.len()
+              invariant mj <= tn.methods.len()
+            {
+              if (tn.methods.start() as usize) + (mj as usize) < ast_u32_id_count(ast_new) {
+                let cand = ast_u32_id(ast_new, tn.methods, mj);
+                if (cand as usize) < ast_new.fn_count() && ast_new.fn_decl(cand).name == mo.name {
+                  n_fidx = cand as i32;
+                  break;
+                }
+              }
+              mj = mj + 1;
+            }
+            if n_fidx >= 0 && (n_fidx as usize) < ast_new.fn_count() {
+              let mn = ast_new.fn_decl(n_fidx as u32);
+              if !single_return_expr(ast_old, fidx_o).is_valid()
+                 || !single_return_expr(ast_new, n_fidx as u32).is_valid() {
+                if !fn_bodies_alpha_eq(ast_old, mo, ast_new, mn) {
+                  var qbuf = ByteBuffer.new();
+                  vpush_sym(&!qbuf, &interner, to.name);
+                  let _ = qbuf.push('.');
+                  vpush_sym(&!qbuf, &interner, mo.name);
+                  let qname = intern_buf(interner, &qbuf);
+                  ByteBuffer.free(qbuf);
+                  let _ = out.push(qname);
+                }
+              }
+            }
+          }
+        }
+        mi = mi + 1;
+      }
+    }
+    ti = ti + 1;
+  }
+}
+
+fn apply_changed_funs(ctx: Mut<FnCtx>, changed: Ref<Vec<SymId, SystemAllocator>>) {
+  var i: usize = 0;
+  while i < changed.len()
+    invariant i <= changed.len()
+  {
+    ctx.add_changed_fun(changed.get(i));
+    i = i + 1;
+  }
+}
+
+// =========================================================================
+// Struct Invariant Refinement
+// =========================================================================
+
+fn check_struct_invariants_refinement(
+  ast_old: Ref<Ast>,
+  sources_old: Ref<SourceMap>,
+  idx_old: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  sources_new: Ref<SourceMap>,
+  idx_new: Ref<ProgramIndex>,
+  tidx_old: usize,
+  tidx_new: usize,
+  changed_funs: Ref<Vec<SymId, SystemAllocator>>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  opts: RefineOptions,
+  report: Mut<VerifyReport>,
+  first_query: bool
+) uses Fs, Process -> bool
+  requires tidx_old < idx_old.type_count()
+  requires tidx_new < idx_new.type_count()
+{
+  let to = idx_old.type_at(tidx_old);
+  let tn = idx_new.type_at(tidx_new);
+  if to.is_enum || tn.is_enum || to.invariants.len() == 0 {
+    return first_query;
+  }
+
+  var path = SymId.invalid();
+  let mod_new = tn.mod_idx as usize;
+  if mod_new < sources_new.module_count() {
+    path = sources_new.module_at(mod_new).path;
+  }
+  var decl_span = Span.new(0, 0);
+  if (tn.decl_idx as usize) < ast_new.decl_count() {
+    decl_span = ast_new.decl_at(tn.decl_idx as usize).span;
+  }
+  let loc = sources_new.location(mod_new, decl_span);
+
+  var tmap: Vec<TypeMapEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var spairs: Vec<SymPair, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let tp_ok = build_tp_remap(
+    idx_old, ast_old, to.type_params, Range.empty(),
+    idx_new, ast_new, tn.type_params, Range.empty(),
+    interner, &!tmap, &!spairs
+  );
+  Vec.free(spairs);
+  Vec.free(tmap);
+
+  let self_ty_new = idx_new.self_type_name(ast_new, interner, tidx_new);
+  if !tp_ok || !type_layout_compatible(ast_old, idx_old, ast_new, idx_new, interner, self_ty_new, 0) {
+    let msg = interner.intern("struct layout changed; cannot prove invariant refinement");
+    record_refine_failure(report, tn.name, msg, path, loc);
+    return first_query;
+  }
+
+  if !first_query {
+    z3.reset();
+  }
+
+  let ob_start = report.obligation_count() as u32;
+  var ctx = FnCtx.new(
+    ast_new, idx_new, interner, 4294967295, tidx_new as i32, -1, mod_new, path, false, ob_start
+  );
+  ctx.set_pure_contract_mode(true);
+  apply_changed_funs(&!ctx, changed_funs);
+  let pref_old = interner.intern("fn_old_");
+  let pref_new = interner.intern("fn_new_");
+  init_preamble(&ctx, &interner, z3);
+
+  let _ = ensure_sort(&!ctx, ast_new, idx_new, interner, z3, self_ty_new);
+  let self_sym = fresh_sym(&!ctx, ast_new, idx_new, interner, z3, "self", self_ty_new);
+  var env = Env.new();
+  env.set(ctx.sym_self_id(), self_sym, self_ty_new);
+
+  var pc = ctx.sym_true_id();
+  let rc = range_constraint(&!ctx, ast_new, idx_new, interner, z3, self_sym, self_ty_new);
+  if rc.is_valid() {
+    var cmd = ByteBuffer.new();
+    let _ = cmd.push_slice("(assert ");
+    vpush_sym(&!cmd, &interner, rc);
+    let _ = cmd.push(')');
+    send_buf(z3, &cmd);
+    ByteBuffer.free(cmd);
+  }
+
+  // Assume all new invariants.
+  ctx.set_uf_prefix(pref_new);
+  var ni: u32 = 0;
+  while ni < tn.invariants.len()
+    invariant ni <= tn.invariants.len()
+  {
+    if (tn.invariants.start() as usize) + (ni as usize) < ast_new.expr_id_count() {
+      let inv_id = ast_expr_id(ast_new, tn.invariants, ni);
+      let er = encode_expr(
+        &!ctx, ast_new, sources_new, idx_new, interner, z3, report,
+        inv_id, &!env, pc, false, ctx.sym_bool_id(), false
+      );
+      pc = and_bool(&ctx, interner, er.pc, er.smt);
+    }
+    ni = ni + 1;
+  }
+
+  // Check each old invariant is implied by the new invariants.
+  ctx.set_uf_prefix(pref_old);
+  var oi: u32 = 0;
+  while oi < to.invariants.len()
+    invariant oi <= to.invariants.len()
+  {
+    if (to.invariants.start() as usize) + (oi as usize) < ast_old.expr_id_count() {
+      let inv_id = ast_expr_id(ast_old, to.invariants, oi);
+      let er = encode_expr(
+        &!ctx, ast_old, sources_old, idx_old, interner, z3, report,
+        inv_id, &!env, pc, false, ctx.sym_bool_id(), false
+      );
+      var mbuf = ByteBuffer.new();
+      let _ = mbuf.push_slice("struct invariant `");
+      format_ast_expr(ast_old, &interner, inv_id, &!mbuf);
+      let _ = mbuf.push_slice("` weakened");
+      let msg = intern_buf(interner, &mbuf);
+      ByteBuffer.free(mbuf);
+      let _ = check_implication(
+        &!ctx, ast_new, idx_new, interner, z3, report,
+        er.pc, er.smt, &env, msg, path, loc
+      );
+    }
+    oi = oi + 1;
+  }
+
+  dump_refine_smt(opts.dump_smt_dir, tn.name, &interner, &z3);
+  finish_refine_item(report, tn.name, path, loc.line, ob_start);
+
+  Env.free(env);
+  FnCtx.free(ctx);
+  return false;
+}
+
+// =========================================================================
+// Function / Method / Interface / Effect Contract Refinement
+// =========================================================================
+
+fn make_old_label(interner: Mut<Interner>, name: SymId) -> SymId {
+  var buf = ByteBuffer.new();
+  let _ = buf.push_slice("old(");
+  vpush_sym(&!buf, &interner, name);
+  let _ = buf.push(')');
+  let sym = intern_buf(interner, &buf);
+  ByteBuffer.free(buf);
+  return sym;
+}
+
+struct FnSigInfo : Free {
+  ok: bool,
+  layout_ok: bool,
+  self_ty_new: SymId,
+  ret_ty_new: SymId,
+}
+
+fn check_fn_sig_and_layout(
+  ast_old: Ref<Ast>,
+  idx_old: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  idx_new: Ref<ProgramIndex>,
+  target: RefineFnTarget,
+  interner: Mut<Interner>,
+  out_param_tys: Mut<Vec<SymId, SystemAllocator>>
+) -> FnSigInfo {
+  var info = FnSigInfo {
+    ok: false,
+    layout_ok: true,
+    self_ty_new: SymId.invalid(),
+    ret_ty_new: SymId.invalid(),
+  };
+  if (target.fn_old_idx as usize) >= ast_old.fn_count() || (target.fn_new_idx as usize) >= ast_new.fn_count() {
+    return info;
+  }
+  let fo = ast_old.fn_decl(target.fn_old_idx);
+  let fnw = ast_new.fn_decl(target.fn_new_idx);
+
+  var old_owner_tp = Range.empty();
+  var new_owner_tp = Range.empty();
+  var self_ty_old = SymId.invalid();
+  var self_ty_new = SymId.invalid();
+  let sym_self_cap = interner.intern("Self");
+  if target.is_abstract_self {
+    self_ty_old = sym_self_cap;
+    self_ty_new = sym_self_cap;
+  } else {
+    if target.owner_old_idx >= 0 && (target.owner_old_idx as usize) < idx_old.type_count() {
+      old_owner_tp = idx_old.type_at(target.owner_old_idx as usize).type_params;
+      self_ty_old = idx_old.self_type_name(ast_old, interner, target.owner_old_idx as usize);
+    }
+    if target.owner_new_idx >= 0 && (target.owner_new_idx as usize) < idx_new.type_count() {
+      new_owner_tp = idx_new.type_at(target.owner_new_idx as usize).type_params;
+      self_ty_new = idx_new.self_type_name(ast_new, interner, target.owner_new_idx as usize);
+    }
+  }
+  info.self_ty_new = self_ty_new;
+
+  var tmap: Vec<TypeMapEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var spairs: Vec<SymPair, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var sig_ok = fo.has_self == fnw.has_self
+            && fo.self_mut == fnw.self_mut
+            && fo.params.len() == fnw.params.len()
+            && build_tp_remap(
+                 idx_old, ast_old, old_owner_tp, fo.type_params,
+                 idx_new, ast_new, new_owner_tp, fnw.type_params,
+                 interner, &!tmap, &!spairs
+               );
+  Vec.free(spairs);
+
+  var pi: u32 = 0;
+  while sig_ok && pi < fnw.params.len()
+    invariant pi <= fnw.params.len()
+  {
+    if (fo.params.start() as usize) + (pi as usize) >= ast_old.param_count()
+       || (fnw.params.start() as usize) + (pi as usize) >= ast_new.param_count() {
+      sig_ok = false;
+      break;
+    }
+    let po = ast_param(ast_old, fo.params, pi);
+    let pn = ast_param(ast_new, fnw.params, pi);
+    let raw_o = norm_type_with_fn_regions(idx_old, ast_old, interner, po.ty, self_ty_old, old_owner_tp, fo.type_params);
+    let sub_o = idx_new.normalize_type(ast_new, interner, subst_type_sym(interner, raw_o, &tmap));
+    let ty_n = norm_type_with_fn_regions(idx_new, ast_new, interner, pn.ty, self_ty_new, new_owner_tp, fnw.type_params);
+    if po.is_mut != pn.is_mut || sub_o != ty_n {
+      sig_ok = false;
+      break;
+    }
+    let _ = out_param_tys.push(ty_n);
+    pi = pi + 1;
+  }
+
+  let raw_ret_o = norm_type_with_fn_regions(idx_old, ast_old, interner, fo.ret_type, self_ty_old, old_owner_tp, fo.type_params);
+  let sub_ret_o = idx_new.normalize_type(ast_new, interner, subst_type_sym(interner, raw_ret_o, &tmap));
+  let ret_ty_n = norm_type_with_fn_regions(idx_new, ast_new, interner, fnw.ret_type, self_ty_new, new_owner_tp, fnw.type_params);
+  if sig_ok && sub_ret_o != ret_ty_n {
+    sig_ok = false;
+  }
+  Vec.free(tmap);
+
+  info.ok = sig_ok;
+  info.ret_ty_new = ret_ty_n;
+  if !sig_ok {
+    return info;
+  }
+
+  if fnw.has_self && !target.is_abstract_self && self_ty_new.is_valid() {
+    if !type_layout_compatible(ast_old, idx_old, ast_new, idx_new, interner, self_ty_new, 0) {
+      info.layout_ok = false;
+    }
+  }
+  var li: usize = 0;
+  while info.layout_ok && li < out_param_tys.len()
+    invariant li <= out_param_tys.len()
+  {
+    if !type_layout_compatible(ast_old, idx_old, ast_new, idx_new, interner, out_param_tys.get(li), 0) {
+      info.layout_ok = false;
+    }
+    li = li + 1;
+  }
+  if info.layout_ok && !type_layout_compatible(ast_old, idx_old, ast_new, idx_new, interner, ret_ty_n, 0) {
+    info.layout_ok = false;
+  }
+  return info;
+}
+
+struct PostCheckCtx : Free {
+  target: RefineFnTarget,
+  self_ty_new: SymId,
+  ret_ty_new: SymId,
+  self_pre_sym: SymId,
+  pc_pre: SymId,
+  path: SymId,
+  fn_loc: Location,
+}
+
+fn check_fn_postconditions(
+  ctx: Mut<FnCtx>,
+  ast_old: Ref<Ast>,
+  sources_old: Ref<SourceMap>,
+  idx_old: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  sources_new: Ref<SourceMap>,
+  idx_new: Ref<ProgramIndex>,
+  pinfo: PostCheckCtx,
+  param_tys: Ref<Vec<SymId, SystemAllocator>>,
+  param_pre_syms: Ref<Vec<SymId, SystemAllocator>>,
+  old_pre_env: Ref<Env>,
+  new_pre_env: Ref<Env>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  report: Mut<VerifyReport>
+) uses Process {
+  if (pinfo.target.fn_old_idx as usize) >= ast_old.fn_count()
+     || (pinfo.target.fn_new_idx as usize) >= ast_new.fn_count() {
+    return;
+  }
+  let fo = ast_old.fn_decl(pinfo.target.fn_old_idx);
+  let fnw = ast_new.fn_decl(pinfo.target.fn_new_idx);
+  let pref_old = interner.intern("fn_old_");
+  let pref_new = interner.intern("fn_new_");
+
+  var old_post_env = Env.new();
+  var new_post_env = Env.new();
+  var ce_env = Env.new();
+  var pc_post = pinfo.pc_pre;
+
+  ctx.set_uf_prefix(pref_new);
+  if fnw.has_self && pinfo.self_ty_new.is_valid() {
+    if fnw.self_mut {
+      let self_post = fresh_sym(ctx, ast_new, idx_new, interner, z3, "self_post", pinfo.self_ty_new);
+      pc_post = assume_type_constraints(
+        ctx, ast_new, sources_new, idx_new, interner, z3, report,
+        self_post, pinfo.self_ty_new, pc_post, !pinfo.target.is_abstract_self
+      );
+      old_post_env.set(ctx.sym_self_id(), self_post, pinfo.self_ty_new);
+      new_post_env.set(ctx.sym_self_id(), self_post, pinfo.self_ty_new);
+      ce_env.set(make_old_label(interner, ctx.sym_self_id()), pinfo.self_pre_sym, pinfo.self_ty_new);
+      ce_env.set(ctx.sym_self_id(), self_post, pinfo.self_ty_new);
+    } else {
+      old_post_env.set(ctx.sym_self_id(), pinfo.self_pre_sym, pinfo.self_ty_new);
+      new_post_env.set(ctx.sym_self_id(), pinfo.self_pre_sym, pinfo.self_ty_new);
+      ce_env.set(ctx.sym_self_id(), pinfo.self_pre_sym, pinfo.self_ty_new);
+    }
+  }
+
+  var pk: u32 = 0;
+  while pk < fnw.params.len() && (pk as usize) < param_tys.len() && (pk as usize) < param_pre_syms.len()
+    invariant pk <= fnw.params.len()
+  {
+    if (fo.params.start() as usize) + (pk as usize) < ast_old.param_count()
+       && (fnw.params.start() as usize) + (pk as usize) < ast_new.param_count() {
+      let po = ast_param(ast_old, fo.params, pk);
+      let pn = ast_param(ast_new, fnw.params, pk);
+      let pty = param_tys.get(pk as usize);
+      let pre_s = param_pre_syms.get(pk as usize);
+      if pn.is_mut {
+        let post_s = fresh_named(ctx, ast_new, idx_new, interner, z3, pn.name, "_post", pty);
+        pc_post = assume_type_constraints(
+          ctx, ast_new, sources_new, idx_new, interner, z3, report,
+          post_s, pty, pc_post, true
+        );
+        old_post_env.set(po.name, post_s, pty);
+        new_post_env.set(pn.name, post_s, pty);
+        ce_env.set(make_old_label(interner, pn.name), pre_s, pty);
+        ce_env.set(pn.name, post_s, pty);
+      } else {
+        old_post_env.set(po.name, pre_s, pty);
+        new_post_env.set(pn.name, pre_s, pty);
+        ce_env.set(pn.name, pre_s, pty);
+      }
+    }
+    pk = pk + 1;
+  }
+
+  if pinfo.ret_ty_new != ctx.sym_void_id() {
+    let ret_sym = fresh_sym(ctx, ast_new, idx_new, interner, z3, "ret", pinfo.ret_ty_new);
+    pc_post = assume_type_constraints(
+      ctx, ast_new, sources_new, idx_new, interner, z3, report,
+      ret_sym, pinfo.ret_ty_new, pc_post, true
+    );
+    if fnw.ret_name.is_valid() {
+      new_post_env.set(fnw.ret_name, ret_sym, pinfo.ret_ty_new);
+    }
+    if fo.ret_name.is_valid() {
+      old_post_env.set(fo.ret_name, ret_sym, pinfo.ret_ty_new);
+    }
+    var ret_lbl = interner.intern("result");
+    if fnw.ret_name.is_valid() {
+      ret_lbl = fnw.ret_name;
+    } else if fo.ret_name.is_valid() {
+      ret_lbl = fo.ret_name;
+    }
+    ce_env.set(ret_lbl, ret_sym, pinfo.ret_ty_new);
+  }
+
+  // Assume all new postconditions `Q_new`.
+  ctx.set_uf_prefix(pref_new);
+  ctx.set_old_env(new_pre_env);
+  var nei: u32 = 0;
+  while nei < fnw.postconditions.len()
+    invariant nei <= fnw.postconditions.len()
+  {
+    if (fnw.postconditions.start() as usize) + (nei as usize) < ast_new.expr_id_count() {
+      let ens_id = ast_expr_id(ast_new, fnw.postconditions, nei);
+      let er = encode_expr(
+        ctx, ast_new, sources_new, idx_new, interner, z3, report,
+        ens_id, &!new_post_env, pc_post, false, ctx.sym_bool_id(), false
+      );
+      pc_post = and_bool(&ctx, interner, er.pc, er.smt);
+    }
+    nei = nei + 1;
+  }
+
+  // Check each old postcondition `ens_old`.
+  ctx.set_uf_prefix(pref_old);
+  ctx.set_old_env(old_pre_env);
+  var oei: u32 = 0;
+  while oei < fo.postconditions.len()
+    invariant oei <= fo.postconditions.len()
+  {
+    if (fo.postconditions.start() as usize) + (oei as usize) < ast_old.expr_id_count() {
+      let ens_id = ast_expr_id(ast_old, fo.postconditions, oei);
+      let er = encode_expr(
+        ctx, ast_old, sources_old, idx_old, interner, z3, report,
+        ens_id, &!old_post_env, pc_post, false, ctx.sym_bool_id(), false
+      );
+      var mbuf = ByteBuffer.new();
+      let _ = mbuf.push_slice("postcondition `");
+      format_ast_expr(ast_old, &interner, ens_id, &!mbuf);
+      let _ = mbuf.push_slice("` weakened");
+      let msg = intern_buf(interner, &mbuf);
+      ByteBuffer.free(mbuf);
+      let _ = check_implication(
+        ctx, ast_new, idx_new, interner, z3, report,
+        er.pc, er.smt, &ce_env, msg, pinfo.path, pinfo.fn_loc
+      );
+    }
+    oei = oei + 1;
+  }
+
+  Env.free(ce_env);
+  Env.free(new_post_env);
+  Env.free(old_post_env);
+}
+
+fn check_fn_contract_refinement(
+  ast_old: Ref<Ast>,
+  sources_old: Ref<SourceMap>,
+  idx_old: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  sources_new: Ref<SourceMap>,
+  idx_new: Ref<ProgramIndex>,
+  target: RefineFnTarget,
+  changed_funs: Ref<Vec<SymId, SystemAllocator>>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  opts: RefineOptions,
+  report: Mut<VerifyReport>,
+  first_query: bool
+) uses Fs, Process -> bool {
+  if (target.fn_old_idx as usize) >= ast_old.fn_count() || (target.fn_new_idx as usize) >= ast_new.fn_count() {
+    return first_query;
+  }
+  let fo = ast_old.fn_decl(target.fn_old_idx);
+  let fnw = ast_new.fn_decl(target.fn_new_idx);
+
+  // Fast path: if old has no postconditions and new has no preconditions,
+  // refinement is trivially satisfied regardless of body edits.
+  if fo.postconditions.len() == 0 && fnw.preconditions.len() == 0 {
+    return first_query;
+  }
+
+  var path = SymId.invalid();
+  if target.mod_new < sources_new.module_count() {
+    path = sources_new.module_at(target.mod_new).path;
+  }
+  let fn_loc = sources_new.location(target.mod_new, fnw.span);
+
+  var param_tys: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let sinfo = check_fn_sig_and_layout(ast_old, idx_old, ast_new, idx_new, target, interner, &!param_tys);
+  if !sinfo.ok {
+    Vec.free(param_tys);
+    let msg = interner.intern("signature changed incompatibly; cannot prove contract refinement");
+    record_refine_failure(report, target.display_name, msg, path, fn_loc);
+    return first_query;
+  }
+  if !sinfo.layout_ok {
+    Vec.free(param_tys);
+    let msg = interner.intern("referenced type layout changed; cannot prove contract refinement");
+    record_refine_failure(report, target.display_name, msg, path, fn_loc);
+    return first_query;
+  }
+
+  if !first_query {
+    z3.reset();
+  }
+
+  let ob_start = report.obligation_count() as u32;
+  var ctx = FnCtx.new(
+    ast_new, idx_new, interner, target.fn_new_idx, target.owner_new_idx, -1, target.mod_new, path, false, ob_start
+  );
+  ctx.set_pure_contract_mode(true);
+  apply_changed_funs(&!ctx, changed_funs);
+  if target.is_abstract_self {
+    let sym_self_cap = interner.intern("Self");
+    ctx.set_self_type_name(sym_self_cap);
+    ctx.add_type_param(sym_self_cap);
+  }
+  let pref_old = interner.intern("fn_old_");
+  let pref_new = interner.intern("fn_new_");
+  init_preamble(&ctx, &interner, z3);
+
+  if fnw.has_self && sinfo.self_ty_new.is_valid() {
+    let _ = ensure_sort(&!ctx, ast_new, idx_new, interner, z3, sinfo.self_ty_new);
+  }
+  var si: usize = 0;
+  while si < param_tys.len()
+    invariant si <= param_tys.len()
+  {
+    let _ = ensure_sort(&!ctx, ast_new, idx_new, interner, z3, param_tys.get(si));
+    si = si + 1;
+  }
+  if sinfo.ret_ty_new != ctx.sym_void_id() {
+    let _ = ensure_sort(&!ctx, ast_new, idx_new, interner, z3, sinfo.ret_ty_new);
+  }
+
+  var old_pre_env = Env.new();
+  var new_pre_env = Env.new();
+  var pc_pre = ctx.sym_true_id();
+
+  ctx.set_uf_prefix(pref_old);
+  var self_pre_sym = SymId.invalid();
+  if fnw.has_self && sinfo.self_ty_new.is_valid() {
+    self_pre_sym = fresh_sym(&!ctx, ast_new, idx_new, interner, z3, "self", sinfo.self_ty_new);
+    old_pre_env.set(ctx.sym_self_id(), self_pre_sym, sinfo.self_ty_new);
+    new_pre_env.set(ctx.sym_self_id(), self_pre_sym, sinfo.self_ty_new);
+    pc_pre = assume_type_constraints(
+      &!ctx, ast_old, sources_old, idx_old, interner, z3, report,
+      self_pre_sym, sinfo.self_ty_new, pc_pre, !target.is_abstract_self
+    );
+  }
+
+  var param_pre_syms: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var pj: u32 = 0;
+  while pj < fnw.params.len() && (pj as usize) < param_tys.len()
+    invariant pj <= fnw.params.len()
+  {
+    if (fo.params.start() as usize) + (pj as usize) < ast_old.param_count()
+       && (fnw.params.start() as usize) + (pj as usize) < ast_new.param_count() {
+      let po = ast_param(ast_old, fo.params, pj);
+      let pn = ast_param(ast_new, fnw.params, pj);
+      let pty = param_tys.get(pj as usize);
+      let psym = fresh_named(&!ctx, ast_new, idx_new, interner, z3, pn.name, "", pty);
+      let _ = param_pre_syms.push(psym);
+      old_pre_env.set(po.name, psym, pty);
+      new_pre_env.set(pn.name, psym, pty);
+      pc_pre = assume_type_constraints(
+        &!ctx, ast_old, sources_old, idx_old, interner, z3, report,
+        psym, pty, pc_pre, true
+      );
+    }
+    pj = pj + 1;
+  }
+
+  // Assume all old preconditions `P_old`.
+  var qi: u32 = 0;
+  while qi < fo.preconditions.len()
+    invariant qi <= fo.preconditions.len()
+  {
+    if (fo.preconditions.start() as usize) + (qi as usize) < ast_old.expr_id_count() {
+      let req_id = ast_expr_id(ast_old, fo.preconditions, qi);
+      let er = encode_expr(
+        &!ctx, ast_old, sources_old, idx_old, interner, z3, report,
+        req_id, &!old_pre_env, pc_pre, false, ctx.sym_bool_id(), false
+      );
+      pc_pre = and_bool(&ctx, interner, er.pc, er.smt);
+    }
+    qi = qi + 1;
+  }
+
+  // Check 1: Each new precondition `req_new` is implied by `P_old` (contravariant).
+  ctx.set_uf_prefix(pref_new);
+  var nqi: u32 = 0;
+  while nqi < fnw.preconditions.len()
+    invariant nqi <= fnw.preconditions.len()
+  {
+    if (fnw.preconditions.start() as usize) + (nqi as usize) < ast_new.expr_id_count() {
+      let req_id = ast_expr_id(ast_new, fnw.preconditions, nqi);
+      let er = encode_expr(
+        &!ctx, ast_new, sources_new, idx_new, interner, z3, report,
+        req_id, &!new_pre_env, pc_pre, false, ctx.sym_bool_id(), false
+      );
+      var req_span = fnw.span;
+      if req_id.is_valid() && (req_id.index() as usize) < ast_new.expr_count() {
+        req_span = ast_new.expr(req_id).span;
+      }
+      let req_loc = sources_new.location(target.mod_new, req_span);
+      var mbuf = ByteBuffer.new();
+      let _ = mbuf.push_slice("precondition `");
+      format_ast_expr(ast_new, &interner, req_id, &!mbuf);
+      let _ = mbuf.push_slice("` strengthened");
+      let msg = intern_buf(interner, &mbuf);
+      ByteBuffer.free(mbuf);
+      let _ = check_implication(
+        &!ctx, ast_new, idx_new, interner, z3, report,
+        er.pc, er.smt, &new_pre_env, msg, path, req_loc
+      );
+    }
+    nqi = nqi + 1;
+  }
+
+  // Check 2: Postconditions not weakened.
+  if fo.postconditions.len() > 0 {
+    let pinfo = PostCheckCtx {
+      target: target,
+      self_ty_new: sinfo.self_ty_new,
+      ret_ty_new: sinfo.ret_ty_new,
+      self_pre_sym: self_pre_sym,
+      pc_pre: pc_pre,
+      path: path,
+      fn_loc: fn_loc,
+    };
+    check_fn_postconditions(
+      &!ctx, ast_old, sources_old, idx_old, ast_new, sources_new, idx_new,
+      pinfo, &param_tys, &param_pre_syms, &old_pre_env, &new_pre_env,
+      interner, z3, report
+    );
+  }
+
+  dump_refine_smt(opts.dump_smt_dir, target.display_name, &interner, &z3);
+  finish_refine_item(report, target.display_name, path, fn_loc.line, ob_start);
+
+  Vec.free(param_pre_syms);
+  Env.free(new_pre_env);
+  Env.free(old_pre_env);
+  FnCtx.free(ctx);
+  Vec.free(param_tys);
+  return false;
+}
+
+// =========================================================================
+// Property (`prop` / `spec`) Refinement
+// =========================================================================
+
+fn stmt_assert_arg(ast: Ref<Ast>, sid: StmtId, sym_assert: SymId) -> ExprId {
+  if !sid.is_valid() || (sid.index() as usize) >= ast.stmt_count() {
+    return ExprId.invalid();
+  }
+  match ast.stmt(sid).kind {
+    Expr { expr } => {
+      if expr.is_valid() && (expr.index() as usize) < ast.expr_count() {
+        match ast.expr(expr).kind {
+          Call { callee, args, .. } => {
+            if args.len() == 1 && callee.is_valid() && (callee.index() as usize) < ast.expr_count() {
+              match ast.expr(callee).kind {
+                Ident { name } => {
+                  if name == sym_assert && (args.start() as usize) < ast.expr_id_count() {
+                    return ast_expr_id(ast, args, 0);
+                  }
+                }
+                _ => {}
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  return ExprId.invalid();
+}
+
+fn is_straight_line_prop_body(ast: Ref<Ast>, body: Range, sym_assert: SymId) -> bool {
+  var i: u32 = 0;
+  while i < body.len()
+    invariant i <= body.len()
+  {
+    if (body.start() as usize) + (i as usize) >= ast.stmt_id_count() {
+      return false;
+    }
+    let sid = ast_stmt_id(ast, body, i);
+    if !sid.is_valid() || (sid.index() as usize) >= ast.stmt_count() {
+      return false;
+    }
+    match ast.stmt(sid).kind {
+      Let { .. } => {}
+      Expr { .. } => {
+        if !stmt_assert_arg(ast, sid, sym_assert).is_valid() {
+          return false;
+        }
+      }
+      _ => { return false; }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// True when `new_body` starts with `old_body` (alpha-equivalent) and every
+/// additional trailing statement is only a `let` or `assert(...)`.
+fn is_prop_assertion_extension(
+  ast_old: Ref<Ast>,
+  old_body: Range,
+  ast_new: Ref<Ast>,
+  new_body: Range,
+  base_vmap: Ref<Vec<SymPair, SystemAllocator>>,
+  tmap: Ref<Vec<SymPair, SystemAllocator>>,
+  sym_assert: SymId
+) -> bool {
+  if new_body.len() < old_body.len() {
+    return false;
+  }
+  var vmap: Vec<SymPair, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var bi: usize = 0;
+  while bi < base_vmap.len()
+    invariant bi <= base_vmap.len()
+  {
+    let _ = vmap.push(base_vmap.get(bi));
+    bi = bi + 1;
+  }
+  var i: u32 = 0;
+  while i < old_body.len()
+    invariant i <= old_body.len()
+  {
+    if (old_body.start() as usize) + (i as usize) >= ast_old.stmt_id_count()
+       || (new_body.start() as usize) + (i as usize) >= ast_new.stmt_id_count() {
+      Vec.free(vmap);
+      return false;
+    }
+    if !stmt_alpha_eq(
+      ast_old, ast_stmt_id(ast_old, old_body, i),
+      ast_new, ast_stmt_id(ast_new, new_body, i),
+      &!vmap, tmap, 0
+    ) {
+      Vec.free(vmap);
+      return false;
+    }
+    i = i + 1;
+  }
+  Vec.free(vmap);
+
+  var j = old_body.len();
+  while j < new_body.len()
+    invariant j <= new_body.len()
+  {
+    if (new_body.start() as usize) + (j as usize) >= ast_new.stmt_id_count() {
+      return false;
+    }
+    let sid = ast_stmt_id(ast_new, new_body, j);
+    if !sid.is_valid() || (sid.index() as usize) >= ast_new.stmt_count() {
+      return false;
+    }
+    match ast_new.stmt(sid).kind {
+      Let { .. } => {}
+      Expr { .. } => {
+        if !stmt_assert_arg(ast_new, sid, sym_assert).is_valid() {
+          return false;
+        }
+      }
+      _ => { return false; }
+    }
+    j = j + 1;
+  }
+  return true;
+}
+
+fn collect_in_scope_props(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  verify_all: bool,
+  out: Mut<Vec<PropCheckItem, SystemAllocator>>
+) {
+  var di: usize = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let mod_i = sources.module_for_decl(di);
+    let in_scope = mod_i >= 0 && (mod_i as usize) < sources.module_count()
+                && (verify_all || sources.module_at(mod_i as usize).is_entry);
+    if in_scope {
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Spec { target, props as prange } => {
+          var pi: u32 = 0;
+          while pi < prange.len()
+            invariant pi <= prange.len()
+          {
+            if (prange.start() as usize) + (pi as usize) < ast_u32_id_count(ast) {
+              let fidx = ast_u32_id(ast, prange, pi);
+              let _ = out.push(PropCheckItem {
+                owner: target,
+                fn_idx: fidx,
+                mod_idx: mod_i as usize,
+                z3_status: PROP_Z3_INCONCLUSIVE,
+              });
+            }
+            pi = pi + 1;
+          }
+        }
+        Prop { fn_idx } => {
+          let _ = out.push(PropCheckItem {
+            owner: SymId.invalid(),
+            fn_idx: fn_idx,
+            mod_idx: mod_i as usize,
+            z3_status: PROP_Z3_INCONCLUSIVE,
+          });
+        }
+        _ => {}
+      }
+    }
+    di = di + 1;
+  }
+}
+
+fn format_prop_name(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  item: PropCheckItem
+) -> SymId {
+  var buf = ByteBuffer.new();
+  if item.owner.is_valid() {
+    vpush_sym(&!buf, &interner, item.owner);
+    let _ = buf.push('.');
+  }
+  if (item.fn_idx as usize) < ast.fn_count() {
+    vpush_sym(&!buf, &interner, ast.fn_decl(item.fn_idx).name);
+  }
+  let sym = intern_buf(interner, &buf);
+  ByteBuffer.free(buf);
+  return sym;
+}
+
+struct PropBodyCheckInfo : Free {
+  old_body: Range,
+  new_body: Range,
+  self_ty_old: SymId,
+  self_ty_new: SymId,
+  pc_in: SymId,
+  sym_assert: SymId,
+  path: SymId,
+  loc: Location,
+}
+
+fn check_prop_straight_line_assertions(
+  ctx: Mut<FnCtx>,
+  ast_old: Ref<Ast>,
+  sources_old: Ref<SourceMap>,
+  idx_old: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  sources_new: Ref<SourceMap>,
+  idx_new: Ref<ProgramIndex>,
+  binfo: PropBodyCheckInfo,
+  old_env: Mut<Env>,
+  new_env: Mut<Env>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  report: Mut<VerifyReport>
+) uses Process {
+  ctx.set_no_inline_calls(true);
+  ctx.set_uf_prefix(SymId.invalid());
+  var pc_body = binfo.pc_in;
+  var nbi: u32 = 0;
+  while nbi < binfo.new_body.len()
+    invariant nbi <= binfo.new_body.len()
+  {
+    if (binfo.new_body.start() as usize) + (nbi as usize) < ast_new.stmt_id_count() {
+      let sid = ast_stmt_id(ast_new, binfo.new_body, nbi);
+      if sid.is_valid() && (sid.index() as usize) < ast_new.stmt_count() {
+        match ast_new.stmt(sid).kind {
+          Let { name, ty, init } => {
+            var exp_ty = SymId.invalid();
+            if ty.is_valid() {
+              exp_ty = format_type_ref_sym(ast_new, interner, ty, binfo.self_ty_new);
+            }
+            let er = encode_expr(
+              ctx, ast_new, sources_new, idx_new, interner, z3, report,
+              init, new_env, pc_body, false, exp_ty, false
+            );
+            pc_body = er.pc;
+            var bty = er.ty;
+            if exp_ty.is_valid() { bty = exp_ty; }
+            new_env.set(name, er.smt, bty);
+          }
+          Expr { .. } => {
+            let aarg = stmt_assert_arg(ast_new, sid, binfo.sym_assert);
+            if aarg.is_valid() {
+              let er = encode_expr(
+                ctx, ast_new, sources_new, idx_new, interner, z3, report,
+                aarg, new_env, pc_body, false, ctx.sym_bool_id(), false
+              );
+              pc_body = and_bool(&ctx, interner, er.pc, er.smt);
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    nbi = nbi + 1;
+  }
+
+  var obi: u32 = 0;
+  while obi < binfo.old_body.len()
+    invariant obi <= binfo.old_body.len()
+  {
+    if (binfo.old_body.start() as usize) + (obi as usize) < ast_old.stmt_id_count() {
+      let sid = ast_stmt_id(ast_old, binfo.old_body, obi);
+      if sid.is_valid() && (sid.index() as usize) < ast_old.stmt_count() {
+        match ast_old.stmt(sid).kind {
+          Let { name, ty, init } => {
+            var exp_ty = SymId.invalid();
+            if ty.is_valid() {
+              exp_ty = format_type_ref_sym(ast_old, interner, ty, binfo.self_ty_old);
+            }
+            let er = encode_expr(
+              ctx, ast_old, sources_old, idx_old, interner, z3, report,
+              init, old_env, pc_body, false, exp_ty, false
+            );
+            pc_body = er.pc;
+            var bty = er.ty;
+            if exp_ty.is_valid() { bty = exp_ty; }
+            old_env.set(name, er.smt, bty);
+          }
+          Expr { .. } => {
+            let aarg = stmt_assert_arg(ast_old, sid, binfo.sym_assert);
+            if aarg.is_valid() {
+              let er = encode_expr(
+                ctx, ast_old, sources_old, idx_old, interner, z3, report,
+                aarg, old_env, pc_body, false, ctx.sym_bool_id(), false
+              );
+              var mbuf = ByteBuffer.new();
+              let _ = mbuf.push_slice("prop assertion `");
+              format_ast_expr(ast_old, &interner, aarg, &!mbuf);
+              let _ = mbuf.push_slice("` weakened");
+              let msg = intern_buf(interner, &mbuf);
+              ByteBuffer.free(mbuf);
+              let _ = check_implication(
+                ctx, ast_new, idx_new, interner, z3, report,
+                er.pc, er.smt, &new_env, msg, binfo.path, binfo.loc
+              );
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    obi = obi + 1;
+  }
+  ctx.set_no_inline_calls(false);
+}
+
+fn check_prop_refinement(
+  ast_old: Ref<Ast>,
+  sources_old: Ref<SourceMap>,
+  idx_old: Ref<ProgramIndex>,
+  ast_new: Ref<Ast>,
+  sources_new: Ref<SourceMap>,
+  idx_new: Ref<ProgramIndex>,
+  target: RefinePropTarget,
+  changed_funs: Ref<Vec<SymId, SystemAllocator>>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  opts: RefineOptions,
+  report: Mut<VerifyReport>,
+  first_query: bool
+) uses Fs, Process -> bool {
+  let old_item = target.old_item;
+  let new_item = target.new_item;
+  let has_new = target.has_new;
+  if (old_item.fn_idx as usize) >= ast_old.fn_count() {
+    return first_query;
+  }
+  let disp = format_prop_name(ast_old, interner, old_item);
+  let fo = ast_old.fn_decl(old_item.fn_idx);
+
+  if !has_new || (new_item.fn_idx as usize) >= ast_new.fn_count() {
+    var path = SymId.invalid();
+    if sources_new.module_count() > 0 {
+      var mi: usize = 0;
+      while mi < sources_new.module_count()
+        invariant mi <= sources_new.module_count()
+      {
+        if sources_new.module_at(mi).is_entry {
+          path = sources_new.module_at(mi).path;
+          break;
+        }
+        mi = mi + 1;
+      }
+    }
+    var mbuf = ByteBuffer.new();
+    let _ = mbuf.push_slice("prop `");
+    vpush_sym(&!mbuf, &interner, disp);
+    let _ = mbuf.push_slice("` removed");
+    let msg = intern_buf(interner, &mbuf);
+    ByteBuffer.free(mbuf);
+    record_refine_failure(report, disp, msg, path, Location { line: 1, column: 1 });
+    return first_query;
+  }
+
+  let fnw = ast_new.fn_decl(new_item.fn_idx);
+  var path = SymId.invalid();
+  if new_item.mod_idx < sources_new.module_count() {
+    path = sources_new.module_at(new_item.mod_idx).path;
+  }
+  let loc = sources_new.location(new_item.mod_idx, fnw.span);
+
+  var owner_old_idx: i32 = -1;
+  var owner_new_idx: i32 = -1;
+  var old_owner_tp = Range.empty();
+  var new_owner_tp = Range.empty();
+  var self_ty_old = SymId.invalid();
+  var self_ty_new = SymId.invalid();
+  if old_item.owner.is_valid() {
+    owner_old_idx = idx_old.lookup_type_idx(interner, old_item.owner);
+    owner_new_idx = idx_new.lookup_type_idx(interner, new_item.owner);
+    if owner_old_idx >= 0 && (owner_old_idx as usize) < idx_old.type_count() {
+      old_owner_tp = idx_old.type_at(owner_old_idx as usize).type_params;
+      self_ty_old = idx_old.self_type_name(ast_old, interner, owner_old_idx as usize);
+    }
+    if owner_new_idx >= 0 && (owner_new_idx as usize) < idx_new.type_count() {
+      new_owner_tp = idx_new.type_at(owner_new_idx as usize).type_params;
+      self_ty_new = idx_new.self_type_name(ast_new, interner, owner_new_idx as usize);
+    }
+  }
+
+  var tmap: Vec<TypeMapEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var spairs: Vec<SymPair, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var sig_ok = fo.has_self == fnw.has_self
+            && fo.params.len() == fnw.params.len()
+            && build_tp_remap(
+                 idx_old, ast_old, old_owner_tp, fo.type_params,
+                 idx_new, ast_new, new_owner_tp, fnw.type_params,
+                 interner, &!tmap, &!spairs
+               );
+
+  var param_tys: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var vmap: Vec<SymPair, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var pi: u32 = 0;
+  while sig_ok && pi < fnw.params.len()
+    invariant pi <= fnw.params.len()
+  {
+    if (fo.params.start() as usize) + (pi as usize) >= ast_old.param_count()
+       || (fnw.params.start() as usize) + (pi as usize) >= ast_new.param_count() {
+      sig_ok = false;
+      break;
+    }
+    let po = ast_param(ast_old, fo.params, pi);
+    let pn = ast_param(ast_new, fnw.params, pi);
+    let raw_o = norm_type_with_fn_regions(idx_old, ast_old, interner, po.ty, self_ty_old, old_owner_tp, fo.type_params);
+    let sub_o = idx_new.normalize_type(ast_new, interner, subst_type_sym(interner, raw_o, &tmap));
+    let ty_n = norm_type_with_fn_regions(idx_new, ast_new, interner, pn.ty, self_ty_new, new_owner_tp, fnw.type_params);
+    if sub_o != ty_n {
+      sig_ok = false;
+      break;
+    }
+    let _ = param_tys.push(ty_n);
+    let _ = vmap.push(SymPair { old_sym: po.name, new_sym: pn.name });
+    pi = pi + 1;
+  }
+  Vec.free(tmap);
+
+  if !sig_ok {
+    Vec.free(vmap);
+    Vec.free(spairs);
+    Vec.free(param_tys);
+    let msg = interner.intern("prop signature changed; cannot prove refinement");
+    record_refine_failure(report, disp, msg, path, loc);
+    return first_query;
+  }
+
+  let sym_assert = interner.intern("assert");
+  let body_unchanged_or_ext = is_prop_assertion_extension(
+    ast_old, fo.body, ast_new, fnw.body, &vmap, &spairs, sym_assert
+  );
+  Vec.free(vmap);
+  Vec.free(spairs);
+
+  let both_straight = is_straight_line_prop_body(ast_old, fo.body, sym_assert)
+                   && is_straight_line_prop_body(ast_new, fnw.body, sym_assert);
+  let need_body_z3 = !body_unchanged_or_ext && both_straight;
+  let body_unverifiable = !body_unchanged_or_ext && !both_straight;
+
+  // Fast path: unchanged/extended body and no new preconditions.
+  if body_unchanged_or_ext && fnw.preconditions.len() == 0 {
+    Vec.free(param_tys);
+    let ob_start = report.obligation_count() as u32;
+    finish_refine_item(report, disp, path, loc.line, ob_start);
+    return first_query;
+  }
+
+  // Verify layout compatibility before invoking Z3.
+  var layout_ok = true;
+  if fnw.has_self && self_ty_new.is_valid() {
+    if !type_layout_compatible(ast_old, idx_old, ast_new, idx_new, interner, self_ty_new, 0) {
+      layout_ok = false;
+    }
+  }
+  var li: usize = 0;
+  while layout_ok && li < param_tys.len()
+    invariant li <= param_tys.len()
+  {
+    if !type_layout_compatible(ast_old, idx_old, ast_new, idx_new, interner, param_tys.get(li), 0) {
+      layout_ok = false;
+    }
+    li = li + 1;
+  }
+  if !layout_ok {
+    Vec.free(param_tys);
+    let msg = interner.intern("referenced type layout changed; cannot prove prop refinement");
+    record_refine_failure(report, disp, msg, path, loc);
+    return first_query;
+  }
+
+  if !first_query {
+    z3.reset();
+  }
+
+  let ob_start = report.obligation_count() as u32;
+  var ctx = FnCtx.new(
+    ast_new, idx_new, interner, new_item.fn_idx, owner_new_idx, -1, new_item.mod_idx, path, false, ob_start
+  );
+  ctx.set_pure_contract_mode(true);
+  apply_changed_funs(&!ctx, changed_funs);
+  let pref_old = interner.intern("fn_old_");
+  let pref_new = interner.intern("fn_new_");
+  init_preamble(&ctx, &interner, z3);
+
+  if fnw.has_self && self_ty_new.is_valid() {
+    let _ = ensure_sort(&!ctx, ast_new, idx_new, interner, z3, self_ty_new);
+  }
+  var si: usize = 0;
+  while si < param_tys.len()
+    invariant si <= param_tys.len()
+  {
+    let _ = ensure_sort(&!ctx, ast_new, idx_new, interner, z3, param_tys.get(si));
+    si = si + 1;
+  }
+
+  var old_env = Env.new();
+  var new_env = Env.new();
+  var pc = ctx.sym_true_id();
+
+  ctx.set_uf_prefix(pref_old);
+  if fnw.has_self && self_ty_new.is_valid() {
+    let self_sym = fresh_sym(&!ctx, ast_new, idx_new, interner, z3, "self", self_ty_new);
+    old_env.set(ctx.sym_self_id(), self_sym, self_ty_new);
+    new_env.set(ctx.sym_self_id(), self_sym, self_ty_new);
+    pc = assume_type_constraints(
+      &!ctx, ast_old, sources_old, idx_old, interner, z3, report,
+      self_sym, self_ty_new, pc, true
+    );
+  }
+
+  var pj: u32 = 0;
+  while pj < fnw.params.len() && (pj as usize) < param_tys.len()
+    invariant pj <= fnw.params.len()
+  {
+    if (fo.params.start() as usize) + (pj as usize) < ast_old.param_count()
+       && (fnw.params.start() as usize) + (pj as usize) < ast_new.param_count() {
+      let po = ast_param(ast_old, fo.params, pj);
+      let pn = ast_param(ast_new, fnw.params, pj);
+      let pty = param_tys.get(pj as usize);
+      let psym = fresh_named(&!ctx, ast_new, idx_new, interner, z3, pn.name, "", pty);
+      old_env.set(po.name, psym, pty);
+      new_env.set(pn.name, psym, pty);
+      pc = assume_type_constraints(
+        &!ctx, ast_old, sources_old, idx_old, interner, z3, report,
+        psym, pty, pc, true
+      );
+    }
+    pj = pj + 1;
+  }
+
+  // Assume old prop preconditions `P_old`.
+  var qi: u32 = 0;
+  while qi < fo.preconditions.len()
+    invariant qi <= fo.preconditions.len()
+  {
+    if (fo.preconditions.start() as usize) + (qi as usize) < ast_old.expr_id_count() {
+      let req_id = ast_expr_id(ast_old, fo.preconditions, qi);
+      let er = encode_expr(
+        &!ctx, ast_old, sources_old, idx_old, interner, z3, report,
+        req_id, &!old_env, pc, false, ctx.sym_bool_id(), false
+      );
+      pc = and_bool(&ctx, interner, er.pc, er.smt);
+    }
+    qi = qi + 1;
+  }
+
+  // Check prop preconditions not strengthened.
+  ctx.set_uf_prefix(pref_new);
+  var nqi: u32 = 0;
+  while nqi < fnw.preconditions.len()
+    invariant nqi <= fnw.preconditions.len()
+  {
+    if (fnw.preconditions.start() as usize) + (nqi as usize) < ast_new.expr_id_count() {
+      let req_id = ast_expr_id(ast_new, fnw.preconditions, nqi);
+      let er = encode_expr(
+        &!ctx, ast_new, sources_new, idx_new, interner, z3, report,
+        req_id, &!new_env, pc, false, ctx.sym_bool_id(), false
+      );
+      var req_span = fnw.span;
+      if req_id.is_valid() && (req_id.index() as usize) < ast_new.expr_count() {
+        req_span = ast_new.expr(req_id).span;
+      }
+      let req_loc = sources_new.location(new_item.mod_idx, req_span);
+      var mbuf = ByteBuffer.new();
+      let _ = mbuf.push_slice("prop precondition `");
+      format_ast_expr(ast_new, &interner, req_id, &!mbuf);
+      let _ = mbuf.push_slice("` strengthened");
+      let msg = intern_buf(interner, &mbuf);
+      ByteBuffer.free(mbuf);
+      let _ = check_implication(
+        &!ctx, ast_new, idx_new, interner, z3, report,
+        er.pc, er.smt, &new_env, msg, path, req_loc
+      );
+    }
+    nqi = nqi + 1;
+  }
+
+  // Check straight-line prop assertions if body was edited.
+  if need_body_z3 {
+    let binfo = PropBodyCheckInfo {
+      old_body: fo.body,
+      new_body: fnw.body,
+      self_ty_old: self_ty_old,
+      self_ty_new: self_ty_new,
+      pc_in: pc,
+      sym_assert: sym_assert,
+      path: path,
+      loc: loc,
+    };
+    check_prop_straight_line_assertions(
+      &!ctx, ast_old, sources_old, idx_old, ast_new, sources_new, idx_new,
+      binfo, &!old_env, &!new_env, interner, z3, report
+    );
+  } else if body_unverifiable {
+    let msg = interner.intern("prop body modified; cannot prove refinement");
+    report.add_obligation(ObligationResult {
+      status: OB_FAILED,
+      message: msg,
+      path: path,
+      line: loc.line,
+      column: loc.column,
+      ce_start: 0,
+      ce_len: 0,
+    });
+  }
+
+  dump_refine_smt(opts.dump_smt_dir, disp, &interner, &z3);
+  finish_refine_item(report, disp, path, loc.line, ob_start);
+
+  Env.free(new_env);
+  Env.free(old_env);
+  FnCtx.free(ctx);
+  Vec.free(param_tys);
+  return false;
+}
+
+// =========================================================================
+// Whole-Program Refinement Entry Point
+// =========================================================================
+
+fn find_fn_in_range(ast: Ref<Ast>, fns: Range, name: SymId) -> i32 {
+  var i: u32 = 0;
+  while i < fns.len()
+    invariant i <= fns.len()
+  {
+    if (fns.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, fns, i);
+      if (fidx as usize) < ast.fn_count() && ast.fn_decl(fidx).name == name {
+        return fidx as i32;
+      }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Compare all in-scope contracts and properties between `ast_old` and
+/// `ast_new`, appending refinement results into `report`.
+fn check_contract_refinement(
+  ast_old: Ref<Ast>,
+  sources_old: Ref<SourceMap>,
+  ast_new: Ref<Ast>,
+  sources_new: Ref<SourceMap>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  opts: RefineOptions,
+  report: Mut<VerifyReport>,
+  first_query_in: bool
+) uses Fs, Process -> bool {
+  let idx_old = ProgramIndex.build(ast_old, sources_old, interner);
+  let idx_new = ProgramIndex.build(ast_new, sources_new, interner);
+  var changed_funs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_changed_non_inlined_funs(ast_old, &idx_old, ast_new, &idx_new, interner, &!changed_funs);
+  var first_query = first_query_in;
+
+  if opts.check_contracts {
+    // 1. Top-level functions (including intrinsics).
+    var fi: usize = 0;
+    while fi < idx_old.fn_count()
+      invariant fi <= idx_old.fn_count()
+    {
+      let fe_o = idx_old.fn_at(fi);
+      let mod_o = fe_o.mod_idx as usize;
+      let in_scope_o = mod_o < sources_old.module_count()
+                    && (opts.verify_all || sources_old.module_at(mod_o).is_entry);
+      if in_scope_o && filter_matches(&interner, opts.fn_filter, fe_o.name, fe_o.name) {
+        var n_fi: usize = 0;
+        while n_fi < idx_new.fn_count()
+          invariant n_fi <= idx_new.fn_count()
+        {
+          let fe_n = idx_new.fn_at(n_fi);
+          let mod_n = fe_n.mod_idx as usize;
+          let in_scope_n = mod_n < sources_new.module_count()
+                        && (opts.verify_all || sources_new.module_at(mod_n).is_entry);
+          if in_scope_n && fe_n.name == fe_o.name {
+            let tgt = RefineFnTarget {
+              fn_old_idx: fe_o.fn_idx,
+              fn_new_idx: fe_n.fn_idx,
+              owner_old_idx: -1,
+              owner_new_idx: -1,
+              is_abstract_self: false,
+              display_name: fe_n.name,
+              mod_new: mod_n,
+            };
+            first_query = check_fn_contract_refinement(
+              ast_old, sources_old, &idx_old,
+              ast_new, sources_new, &idx_new,
+              tgt, &changed_funs, interner, z3, opts, report, first_query
+            );
+            break;
+          }
+          n_fi = n_fi + 1;
+        }
+      }
+      fi = fi + 1;
+    }
+
+    // 2. Struct invariants and struct/enum methods (including intrinsics).
+    var ti: usize = 0;
+    while ti < idx_old.type_count()
+      invariant ti <= idx_old.type_count()
+    {
+      let to = idx_old.type_at(ti);
+      let mod_o = to.mod_idx as usize;
+      let in_scope_o = mod_o < sources_old.module_count()
+                    && (opts.verify_all || sources_old.module_at(mod_o).is_entry);
+      if in_scope_o {
+        var nti: usize = 0;
+        while nti < idx_new.type_count()
+          invariant nti <= idx_new.type_count()
+        {
+          let tn = idx_new.type_at(nti);
+          let mod_n = tn.mod_idx as usize;
+          let in_scope_n = mod_n < sources_new.module_count()
+                        && (opts.verify_all || sources_new.module_at(mod_n).is_entry);
+          if in_scope_n && tn.name == to.name {
+            if !to.is_enum && to.invariants.len() > 0
+               && filter_matches(&interner, opts.fn_filter, tn.name, tn.name) {
+              first_query = check_struct_invariants_refinement(
+                ast_old, sources_old, &idx_old,
+                ast_new, sources_new, &idx_new,
+                ti, nti, &changed_funs, interner, z3, opts, report, first_query
+              );
+            }
+
+            var mi: u32 = 0;
+            while mi < to.methods.len()
+              invariant mi <= to.methods.len()
+            {
+              if (to.methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast_old) {
+                let fidx_o = ast_u32_id(ast_old, to.methods, mi);
+                if (fidx_o as usize) < ast_old.fn_count() {
+                  let mo = ast_old.fn_decl(fidx_o);
+                  let fidx_n = find_fn_in_range(ast_new, tn.methods, mo.name);
+                  if fidx_n >= 0 {
+                    var qbuf = ByteBuffer.new();
+                    vpush_sym(&!qbuf, &interner, tn.name);
+                    let _ = qbuf.push('.');
+                    vpush_sym(&!qbuf, &interner, mo.name);
+                    let qname = intern_buf(interner, &qbuf);
+                    ByteBuffer.free(qbuf);
+                    if filter_matches(&interner, opts.fn_filter, qname, mo.name) {
+                      let tgt = RefineFnTarget {
+                        fn_old_idx: fidx_o,
+                        fn_new_idx: fidx_n as u32,
+                        owner_old_idx: ti as i32,
+                        owner_new_idx: nti as i32,
+                        is_abstract_self: false,
+                        display_name: qname,
+                        mod_new: mod_n,
+                      };
+                      first_query = check_fn_contract_refinement(
+                        ast_old, sources_old, &idx_old,
+                        ast_new, sources_new, &idx_new,
+                        tgt, &changed_funs, interner, z3, opts, report, first_query
+                      );
+                    }
+                  }
+                }
+              }
+              mi = mi + 1;
+            }
+            break;
+          }
+          nti = nti + 1;
+        }
+      }
+      ti = ti + 1;
+    }
+
+    // 3. Interface methods.
+    var ii: usize = 0;
+    while ii < idx_old.interface_count()
+      invariant ii <= idx_old.interface_count()
+    {
+      let io = idx_old.interface_at(ii);
+      let mod_o = io.mod_idx as usize;
+      let in_scope_o = mod_o < sources_old.module_count()
+                    && (opts.verify_all || sources_old.module_at(mod_o).is_entry);
+      if in_scope_o {
+        var nii: usize = 0;
+        while nii < idx_new.interface_count()
+          invariant nii <= idx_new.interface_count()
+        {
+          let inw = idx_new.interface_at(nii);
+          let mod_n = inw.mod_idx as usize;
+          let in_scope_n = mod_n < sources_new.module_count()
+                        && (opts.verify_all || sources_new.module_at(mod_n).is_entry);
+          if in_scope_n && inw.name == io.name {
+            var mi: u32 = 0;
+            while mi < io.methods.len()
+              invariant mi <= io.methods.len()
+            {
+              if (io.methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast_old) {
+                let fidx_o = ast_u32_id(ast_old, io.methods, mi);
+                if (fidx_o as usize) < ast_old.fn_count() {
+                  let mo = ast_old.fn_decl(fidx_o);
+                  let fidx_n = find_fn_in_range(ast_new, inw.methods, mo.name);
+                  if fidx_n >= 0 {
+                    var qbuf = ByteBuffer.new();
+                    vpush_sym(&!qbuf, &interner, inw.name);
+                    let _ = qbuf.push('.');
+                    vpush_sym(&!qbuf, &interner, mo.name);
+                    let qname = intern_buf(interner, &qbuf);
+                    ByteBuffer.free(qbuf);
+                    if filter_matches(&interner, opts.fn_filter, qname, mo.name) {
+                      let tgt = RefineFnTarget {
+                        fn_old_idx: fidx_o,
+                        fn_new_idx: fidx_n as u32,
+                        owner_old_idx: -1,
+                        owner_new_idx: -1,
+                        is_abstract_self: true,
+                        display_name: qname,
+                        mod_new: mod_n,
+                      };
+                      first_query = check_fn_contract_refinement(
+                        ast_old, sources_old, &idx_old,
+                        ast_new, sources_new, &idx_new,
+                        tgt, &changed_funs, interner, z3, opts, report, first_query
+                      );
+                    }
+                  }
+                }
+              }
+              mi = mi + 1;
+            }
+            break;
+          }
+          nii = nii + 1;
+        }
+      }
+      ii = ii + 1;
+    }
+
+    // 4. Effect operations.
+    var ei: usize = 0;
+    while ei < idx_old.effect_count()
+      invariant ei <= idx_old.effect_count()
+    {
+      let eo = idx_old.effect_at(ei);
+      let mod_o = eo.mod_idx as usize;
+      let in_scope_o = mod_o < sources_old.module_count()
+                    && (opts.verify_all || sources_old.module_at(mod_o).is_entry);
+      if in_scope_o {
+        var nei: usize = 0;
+        while nei < idx_new.effect_count()
+          invariant nei <= idx_new.effect_count()
+        {
+          let enw = idx_new.effect_at(nei);
+          let mod_n = enw.mod_idx as usize;
+          let in_scope_n = mod_n < sources_new.module_count()
+                        && (opts.verify_all || sources_new.module_at(mod_n).is_entry);
+          if in_scope_n && enw.name == eo.name {
+            var oi: u32 = 0;
+            while oi < eo.ops.len()
+              invariant oi <= eo.ops.len()
+            {
+              if (eo.ops.start() as usize) + (oi as usize) < ast_u32_id_count(ast_old) {
+                let fidx_o = ast_u32_id(ast_old, eo.ops, oi);
+                if (fidx_o as usize) < ast_old.fn_count() {
+                  let op_o = ast_old.fn_decl(fidx_o);
+                  let fidx_n = find_fn_in_range(ast_new, enw.ops, op_o.name);
+                  if fidx_n >= 0 {
+                    var qbuf = ByteBuffer.new();
+                    vpush_sym(&!qbuf, &interner, enw.name);
+                    let _ = qbuf.push('.');
+                    vpush_sym(&!qbuf, &interner, op_o.name);
+                    let qname = intern_buf(interner, &qbuf);
+                    ByteBuffer.free(qbuf);
+                    if filter_matches(&interner, opts.fn_filter, qname, op_o.name) {
+                      let tgt = RefineFnTarget {
+                        fn_old_idx: fidx_o,
+                        fn_new_idx: fidx_n as u32,
+                        owner_old_idx: -1,
+                        owner_new_idx: -1,
+                        is_abstract_self: false,
+                        display_name: qname,
+                        mod_new: mod_n,
+                      };
+                      first_query = check_fn_contract_refinement(
+                        ast_old, sources_old, &idx_old,
+                        ast_new, sources_new, &idx_new,
+                        tgt, &changed_funs, interner, z3, opts, report, first_query
+                      );
+                    }
+                  }
+                }
+              }
+              oi = oi + 1;
+            }
+            break;
+          }
+          nei = nei + 1;
+        }
+      }
+      ei = ei + 1;
+    }
+  }
+
+  // 5. Properties and spec blocks (`prop` / `spec`).
+  if opts.check_props {
+    var old_props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var new_props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+    collect_in_scope_props(ast_old, sources_old, opts.verify_all, &!old_props);
+    collect_in_scope_props(ast_new, sources_new, opts.verify_all, &!new_props);
+
+    var pi: usize = 0;
+    while pi < old_props.len()
+      invariant pi <= old_props.len()
+    {
+      let oitem = old_props.get(pi);
+      if (oitem.fn_idx as usize) < ast_old.fn_count() {
+        let ofn = ast_old.fn_decl(oitem.fn_idx);
+        var match_filter = true;
+        if opts.prop_filter.is_valid() {
+          let disp = format_prop_name(ast_old, interner, oitem);
+          match_filter = filter_matches(&interner, opts.prop_filter, disp, ofn.name);
+        }
+        if match_filter {
+          var found = false;
+          var matched = PropCheckItem {
+            owner: SymId.invalid(),
+            fn_idx: 0,
+            mod_idx: 0,
+            z3_status: PROP_Z3_INCONCLUSIVE,
+          };
+          var ni: usize = 0;
+          while ni < new_props.len()
+            invariant ni <= new_props.len()
+          {
+            let nitem = new_props.get(ni);
+            if nitem.owner == oitem.owner && (nitem.fn_idx as usize) < ast_new.fn_count() {
+              if ast_new.fn_decl(nitem.fn_idx).name == ofn.name {
+                matched = nitem;
+                found = true;
+                break;
+              }
+            }
+            ni = ni + 1;
+          }
+          let ptgt = RefinePropTarget {
+            old_item: oitem,
+            new_item: matched,
+            has_new: found,
+          };
+          first_query = check_prop_refinement(
+            ast_old, sources_old, &idx_old,
+            ast_new, sources_new, &idx_new,
+            ptgt, &changed_funs, interner, z3, opts, report, first_query
+          );
+        }
+      }
+      pi = pi + 1;
+    }
+
+    Vec.free(new_props);
+    Vec.free(old_props);
+  }
+
+  Vec.free(changed_funs);
+  ProgramIndex.free(idx_new);
+  ProgramIndex.free(idx_old);
+  return first_query;
+}
