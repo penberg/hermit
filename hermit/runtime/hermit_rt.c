@@ -16,14 +16,24 @@ extern void hm_main(void);
 static int hermit_argc;
 static char **hermit_argv;
 
+#ifdef HERMIT_PBT_RT
+extern void hermit_pbt_on_fail(const char *msg);
+#endif
+
 void hermit_assert(int32_t cond) {
   if (!cond) {
+#ifdef HERMIT_PBT_RT
+    hermit_pbt_on_fail("assertion failed");
+#endif
     fputs("assertion failed\n", stderr);
     exit(1);
   }
 }
 
 _Noreturn void hermit_div_zero(void) {
+#ifdef HERMIT_PBT_RT
+  hermit_pbt_on_fail("division by zero");
+#endif
   fputs("division by zero\n", stderr);
   exit(1);
 }
