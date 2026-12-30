@@ -1,0 +1,3479 @@
+//! C header importer for the self-hosted Hermit compiler.
+//!
+//! Invokes `clang -x c -std=c17 -fsyntax-only -Xclang -ast-dump=json -` to
+//! extract C functions, structs, unions, opaque types, typedefs, enum
+//! constants, and extern variables, and `clang -dM -E` / `clang -E -P` to
+//! extract object-like `#define` integer, float, and string constants.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+
+export {
+  ArgList,
+  ArgList.new,
+  ArgList.len,
+  ArgList.is_empty,
+  ArgList.push,
+  ArgList.get,
+  ArgList.free,
+  run_capture,
+  CHeaderList,
+  CHeaderList.new,
+  CHeaderList.len,
+  CHeaderList.is_empty,
+  CHeaderList.add,
+  CHeaderList.header_at,
+  CHeaderList.dir_at,
+  CHeaderList.free,
+  CTypeKind,
+  CTypeNode,
+  CFieldDecl,
+  CRecordDecl,
+  CTypeAlias,
+  CConstKind,
+  CConstDecl,
+  CVarDecl,
+  CFuncDecl,
+  CEnv,
+  CEnv.new,
+  CEnv.is_empty,
+  CEnv.type_node,
+  CEnv.type_count,
+  CEnv.lookup_func,
+  CEnv.func_at,
+  CEnv.func_count,
+  CEnv.lookup_record,
+  CEnv.record_at,
+  CEnv.record_count,
+  CEnv.field_at,
+  CEnv.field_count,
+  CEnv.param_ty_at,
+  CEnv.param_ty_count,
+  CEnv.lookup_alias,
+  CEnv.alias_at,
+  CEnv.lookup_const,
+  CEnv.const_at,
+  CEnv.lookup_var,
+  CEnv.var_at,
+  CEnv.var_count,
+  CEnv.str_slice,
+  CEnv.free,
+  load_c_headers,
+}
+
+const C_TY_INVALID: u32 = 4294967295;
+
+// =========================================================================
+// ArgList & stdout-capturing subprocess helper
+// =========================================================================
+
+/// Growable list of byte-slice arguments stored in one contiguous buffer.
+struct ArgList : Linear {
+  bytes: ByteBuffer,
+  ranges: Vec<Range, SystemAllocator>,
+
+  fn new() -> ArgList {
+    return ArgList {
+      bytes: ByteBuffer.new(),
+      ranges: Vec.new(SystemAllocator.new()),
+    };
+  }
+
+  fn len(self: Ref<Self>) -> n: usize
+    ensures n == self.ranges.len()
+  {
+    return self.ranges.len();
+  }
+
+  fn is_empty(self: Ref<Self>) -> b: bool
+    ensures b == (self.ranges.len() == 0)
+  {
+    return self.ranges.len() == 0;
+  }
+
+  fn push<R: Region>(self: Mut<Self>, s: Slice<u8, R>) {
+    let start = self.bytes.len() as u32;
+    self.bytes.push_slice(s);
+    self.ranges.push(Range.new(start, s.len() as u32));
+  }
+
+  fn get<R: Region>(self: Ref<Self, R>, idx: usize) -> Slice<u8, R> {
+    let all = self.bytes.as_slice();
+    if idx < self.ranges.len() {
+      let r = self.ranges.get(idx);
+      let start = r.start() as usize;
+      let len = r.len() as usize;
+      if start <= all.len() && len <= all.len() - start {
+        return all.slice(start, start + len);
+      }
+    }
+    return all.slice(0, 0);
+  }
+
+  fn free(list: ArgList) {
+    match list {
+      ArgList { bytes, ranges } => {
+        ByteBuffer.free(bytes);
+        Vec.free(ranges);
+      }
+    }
+  }
+}
+
+fn make_temp_path(out: Mut<ByteBuffer>) uses Fs, Process {
+  out.clear();
+  var has_tmp = false;
+  match Process.env("TMPDIR") {
+    Found { value } => {
+      if !value.is_empty() {
+        out.push_slice(value);
+        has_tmp = true;
+      }
+    }
+    NotSet => {}
+  }
+  if !has_tmp {
+    out.push_slice("/tmp");
+  }
+  out.push_slice("/hermit_cap_");
+
+  // Try 8 bytes from /dev/urandom for a race-free unique filename.
+  var got_rand = false;
+  match Fs.open("/dev/urandom", OpenMode.Read) {
+    Ok { file } => {
+      var f = file;
+      var rnd: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+      if rnd.resize(8, 0) {
+        var count_read: usize = 0;
+        with m = &!rnd {
+          var ms = m.as_mut_slice();
+          match Fs.read(&!f, &!ms) {
+            Ok { count } => { count_read = count; }
+            Err { .. } => {}
+          }
+          MutSlice.release(ms);
+        }
+        if count_read >= 8 {
+          var i: usize = 0;
+          while i < 8 && i < rnd.len()
+            invariant i <= 8
+          {
+            out.push_hex_u8(rnd.get(i));
+            i = i + 1;
+          }
+          got_rand = true;
+        }
+      }
+      Vec.free(rnd);
+      Fs.close(f);
+    }
+    Err { .. } => {}
+  }
+  if got_rand {
+    return;
+  }
+
+  // Deterministic fallback if /dev/urandom is unavailable.
+  let prefix_len = out.len();
+  var n: u64 = 0;
+  while n < 100000 {
+    var cand = ByteBuffer.new();
+    with o = &out {
+      let s = o.as_slice();
+      if prefix_len <= s.len() {
+        cand.push_slice(s.slice(0, prefix_len));
+      }
+    }
+    cand.push_u64(n);
+    var exists = false;
+    with c = &cand {
+      exists = Fs.exists(c.as_slice());
+    }
+    if !exists {
+      out.clear();
+      with c = &cand {
+        out.push_slice(c.as_slice());
+      }
+      ByteBuffer.free(cand);
+      return;
+    }
+    ByteBuffer.free(cand);
+    n = n + 1;
+  }
+  out.push_u64(0);
+}
+
+fn remove_temp_file(path: Ref<ByteBuffer>) uses Process {
+  var rm_args = ArgList.new();
+  rm_args.push("rm");
+  rm_args.push("-f");
+  with p = &path {
+    rm_args.push(p.as_slice());
+  }
+  with ra = &rm_args {
+    var argv: Vec<Slice<u8, ra>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var i: usize = 0;
+    while i < ra.len()
+      invariant i <= ra.len()
+    {
+      argv.push(ra.get(i));
+      i = i + 1;
+    }
+    with av = &argv {
+      Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ArgList.free(rm_args);
+}
+
+/// Run `cmd_args` with `input` on stdin and capture its stdout into `out`.
+/// Uses POSIX `sh -c 'exec "$@" > "$0"'` so arguments are passed verbatim
+/// without shell quoting or injection risks, and stdout goes to a regular
+/// temp file to avoid pipe deadlocks.
+fn run_capture<R: Region>(
+  cmd_args: Ref<ArgList>,
+  input: Slice<u8, R>,
+  out: Mut<Vec<u8, SystemAllocator>>,
+  silence_stderr: bool
+) uses Fs, Process -> i32 {
+  var tmp_path = ByteBuffer.new();
+  make_temp_path(&!tmp_path);
+
+  var sh_args = ArgList.new();
+  sh_args.push("sh");
+  sh_args.push("-c");
+  if silence_stderr {
+    sh_args.push("exec \"$@\" > \"$0\" 2>/dev/null");
+  } else {
+    sh_args.push("exec \"$@\" > \"$0\"");
+  }
+  with tp = &tmp_path {
+    sh_args.push(tp.as_slice());
+  }
+  with ca = &cmd_args {
+    var i: usize = 0;
+    while i < ca.len()
+      invariant i <= ca.len()
+    {
+      sh_args.push(ca.get(i));
+      i = i + 1;
+    }
+  }
+
+  var status: i32 = 127;
+  with sa = &sh_args {
+    var argv: Vec<Slice<u8, sa>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var i: usize = 0;
+    while i < sa.len()
+      invariant i <= sa.len()
+    {
+      argv.push(sa.get(i));
+      i = i + 1;
+    }
+    with av = &argv {
+      status = Process.run(av.as_slice(), input);
+    }
+    Vec.free(argv);
+  }
+
+  out.clear();
+  with tp = &tmp_path {
+    read_file(tp.as_slice(), out);
+  }
+  remove_temp_file(&tmp_path);
+  ArgList.free(sh_args);
+  ByteBuffer.free(tmp_path);
+  return status;
+}
+
+// =========================================================================
+// Collected `import C "<header>"` list
+// =========================================================================
+
+struct CHeaderItem : Free + Eq {
+  header: Range,
+  dir: Range,
+}
+
+/// Deduplicated list of C headers and their importing module directories.
+struct CHeaderList : Linear {
+  bytes: ByteBuffer,
+  items: Vec<CHeaderItem, SystemAllocator>,
+
+  fn new() -> CHeaderList {
+    return CHeaderList {
+      bytes: ByteBuffer.new(),
+      items: Vec.new(SystemAllocator.new()),
+    };
+  }
+
+  fn len(self: Ref<Self>) -> n: usize
+    ensures n == self.items.len()
+  {
+    return self.items.len();
+  }
+
+  fn is_empty(self: Ref<Self>) -> b: bool
+    ensures b == (self.items.len() == 0)
+  {
+    return self.items.len() == 0;
+  }
+
+  fn header_at<R: Region>(self: Ref<Self, R>, idx: usize) -> Slice<u8, R> {
+    let all = self.bytes.as_slice();
+    if idx < self.items.len() {
+      let r = self.items.get(idx).header;
+      let start = r.start() as usize;
+      let len = r.len() as usize;
+      if start <= all.len() && len <= all.len() - start {
+        return all.slice(start, start + len);
+      }
+    }
+    return all.slice(0, 0);
+  }
+
+  fn dir_at<R: Region>(self: Ref<Self, R>, idx: usize) -> Slice<u8, R> {
+    let all = self.bytes.as_slice();
+    if idx < self.items.len() {
+      let r = self.items.get(idx).dir;
+      let start = r.start() as usize;
+      let len = r.len() as usize;
+      if start <= all.len() && len <= all.len() - start {
+        return all.slice(start, start + len);
+      }
+    }
+    return all.slice(0, 0);
+  }
+
+  fn add<R1: Region, R2: Region>(
+    self: Mut<Self>,
+    header: Slice<u8, R1>,
+    dir: Slice<u8, R2>
+  ) {
+    if header.is_empty() {
+      return;
+    }
+    var dup = false;
+    with s = &self {
+      var i: usize = 0;
+      while i < s.len()
+        invariant i <= s.len()
+      {
+        if slice_eq(s.header_at(i), header) && slice_eq(s.dir_at(i), dir) {
+          dup = true;
+          break;
+        }
+        i = i + 1;
+      }
+    }
+    if dup {
+      return;
+    }
+    let h_start = self.bytes.len() as u32;
+    self.bytes.push_slice(header);
+    let h_range = Range.new(h_start, header.len() as u32);
+    let d_start = self.bytes.len() as u32;
+    self.bytes.push_slice(dir);
+    let d_range = Range.new(d_start, dir.len() as u32);
+    self.items.push(CHeaderItem { header: h_range, dir: d_range });
+  }
+
+  fn free(list: CHeaderList) {
+    match list {
+      CHeaderList { bytes, items } => {
+        ByteBuffer.free(bytes);
+        Vec.free(items);
+      }
+    }
+  }
+}
+
+// =========================================================================
+// Imported C environment (`CEnv`)
+// =========================================================================
+
+enum CTypeKind : Free + Eq {
+  Void,
+  Bool,
+  I8,
+  I16,
+  I32,
+  I64,
+  U8,
+  U16,
+  U32,
+  U64,
+  Float,
+  Double,
+  CStr,
+  RawPtr,
+  ConstRawPtr,
+  Ptr,
+  ConstPtr,
+  Record,
+  Array,
+}
+
+struct CTypeNode : Free + Eq {
+  kind: CTypeKind,
+  elem: u32,
+  name: SymId,
+  array_len: u64,
+}
+
+struct CFieldDecl : Free + Eq {
+  name: SymId,
+  ty: u32,
+}
+
+struct CRecordDecl : Free + Eq {
+  name: SymId,
+  is_union: bool,
+  is_opaque: bool,
+  fields_start: u32,
+  fields_len: u32,
+}
+
+struct CTypeAlias : Free + Eq {
+  name: SymId,
+  target_ty: u32,
+}
+
+enum CConstKind : Free + Eq {
+  Int,
+  Float,
+  Str,
+}
+
+struct CConstDecl : Free + Eq {
+  name: SymId,
+  kind: CConstKind,
+  ty: u32,
+  int_val: u64,
+  str_range: Range,
+}
+
+struct CVarDecl : Free + Eq {
+  name: SymId,
+  ty: u32,
+}
+
+struct CFuncDecl : Free + Eq {
+  name: SymId,
+  ret_ty: u32,
+  params_start: u32,
+  params_len: u32,
+  is_variadic: bool,
+  unsupported: bool,
+}
+
+/// Imported C declarations extracted from `import C "<header>"`.
+struct CEnv : Linear {
+  types: Vec<CTypeNode, SystemAllocator>,
+  param_tys: Vec<u32, SystemAllocator>,
+  fields: Vec<CFieldDecl, SystemAllocator>,
+  records: Vec<CRecordDecl, SystemAllocator>,
+  aliases: Vec<CTypeAlias, SystemAllocator>,
+  consts: Vec<CConstDecl, SystemAllocator>,
+  vars: Vec<CVarDecl, SystemAllocator>,
+  funcs: Vec<CFuncDecl, SystemAllocator>,
+  str_bytes: ByteBuffer,
+
+  fn new() -> CEnv {
+    return CEnv {
+      types: Vec.new(SystemAllocator.new()),
+      param_tys: Vec.new(SystemAllocator.new()),
+      fields: Vec.new(SystemAllocator.new()),
+      records: Vec.new(SystemAllocator.new()),
+      aliases: Vec.new(SystemAllocator.new()),
+      consts: Vec.new(SystemAllocator.new()),
+      vars: Vec.new(SystemAllocator.new()),
+      funcs: Vec.new(SystemAllocator.new()),
+      str_bytes: ByteBuffer.new(),
+    };
+  }
+
+  fn is_empty(self: Ref<Self>) -> bool {
+    return self.funcs.is_empty() && self.records.is_empty() &&
+           self.aliases.is_empty() && self.consts.is_empty() &&
+           self.vars.is_empty();
+  }
+
+  fn type_count(self: Ref<Self>) -> n: usize
+    ensures n == self.types.len()
+  {
+    return self.types.len();
+  }
+
+  fn type_node(self: Ref<Self>, id: u32) -> CTypeNode {
+    if (id as usize) < self.types.len() {
+      return self.types.get(id as usize);
+    }
+    return CTypeNode { kind: CTypeKind.Void, elem: C_TY_INVALID, name: SymId.invalid(), array_len: 0 };
+  }
+
+  fn func_count(self: Ref<Self>) -> n: usize
+    ensures n == self.funcs.len()
+  {
+    return self.funcs.len();
+  }
+
+  fn func_at(self: Ref<Self>, idx: usize) -> CFuncDecl
+    requires idx < self.funcs.len()
+  {
+    return self.funcs.get(idx);
+  }
+
+  fn lookup_func(self: Ref<Self>, name: SymId) -> idx: i32
+    ensures idx < 0 || (idx as usize) < self.funcs.len()
+  {
+    var i: usize = 0;
+    while i < self.funcs.len()
+      invariant i <= self.funcs.len()
+    {
+      if self.funcs.get(i).name == name {
+        if i <= 2147483647 {
+          return i as i32;
+        }
+        return -1;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn record_count(self: Ref<Self>) -> n: usize
+    ensures n == self.records.len()
+  {
+    return self.records.len();
+  }
+
+  fn record_at(self: Ref<Self>, idx: usize) -> CRecordDecl
+    requires idx < self.records.len()
+  {
+    return self.records.get(idx);
+  }
+
+  fn lookup_record(self: Ref<Self>, name: SymId) -> idx: i32
+    ensures idx < 0 || (idx as usize) < self.records.len()
+  {
+    var i: usize = 0;
+    while i < self.records.len()
+      invariant i <= self.records.len()
+    {
+      if self.records.get(i).name == name {
+        if i <= 2147483647 {
+          return i as i32;
+        }
+        return -1;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn field_count(self: Ref<Self>) -> n: usize
+    ensures n == self.fields.len()
+  {
+    return self.fields.len();
+  }
+
+  fn field_at(self: Ref<Self>, idx: usize) -> CFieldDecl
+    requires idx < self.fields.len()
+  {
+    return self.fields.get(idx);
+  }
+
+  fn param_ty_count(self: Ref<Self>) -> n: usize
+    ensures n == self.param_tys.len()
+  {
+    return self.param_tys.len();
+  }
+
+  fn param_ty_at(self: Ref<Self>, idx: usize) -> u32
+    requires idx < self.param_tys.len()
+  {
+    return self.param_tys.get(idx);
+  }
+
+  fn lookup_alias(self: Ref<Self>, name: SymId) -> idx: i32
+    ensures idx < 0 || (idx as usize) < self.aliases.len()
+  {
+    var i: usize = 0;
+    while i < self.aliases.len()
+      invariant i <= self.aliases.len()
+    {
+      if self.aliases.get(i).name == name {
+        if i <= 2147483647 {
+          return i as i32;
+        }
+        return -1;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn alias_at(self: Ref<Self>, idx: usize) -> CTypeAlias
+    requires idx < self.aliases.len()
+  {
+    return self.aliases.get(idx);
+  }
+
+  fn lookup_const(self: Ref<Self>, name: SymId) -> idx: i32
+    ensures idx < 0 || (idx as usize) < self.consts.len()
+  {
+    var i: usize = 0;
+    while i < self.consts.len()
+      invariant i <= self.consts.len()
+    {
+      if self.consts.get(i).name == name {
+        if i <= 2147483647 {
+          return i as i32;
+        }
+        return -1;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn const_at(self: Ref<Self>, idx: usize) -> CConstDecl
+    requires idx < self.consts.len()
+  {
+    return self.consts.get(idx);
+  }
+
+  fn lookup_var(self: Ref<Self>, name: SymId) -> idx: i32
+    ensures idx < 0 || (idx as usize) < self.vars.len()
+  {
+    var i: usize = 0;
+    while i < self.vars.len()
+      invariant i <= self.vars.len()
+    {
+      if self.vars.get(i).name == name {
+        if i <= 2147483647 {
+          return i as i32;
+        }
+        return -1;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn var_count(self: Ref<Self>) -> n: usize
+    ensures n == self.vars.len()
+  {
+    return self.vars.len();
+  }
+
+  fn var_at(self: Ref<Self>, idx: usize) -> CVarDecl
+    requires idx < self.vars.len()
+  {
+    return self.vars.get(idx);
+  }
+
+  fn str_slice<R: Region>(self: Ref<Self, R>, r: Range) -> Slice<u8, R> {
+    let all = self.str_bytes.as_slice();
+    let start = r.start() as usize;
+    let len = r.len() as usize;
+    if start <= all.len() && len <= all.len() - start {
+      return all.slice(start, start + len);
+    }
+    return all.slice(0, 0);
+  }
+
+  fn free(env: CEnv) {
+    match env {
+      CEnv { types, param_tys, fields, records, aliases, consts, vars, funcs, str_bytes } => {
+        Vec.free(types);
+        Vec.free(param_tys);
+        Vec.free(fields);
+        Vec.free(records);
+        Vec.free(aliases);
+        Vec.free(consts);
+        Vec.free(vars);
+        Vec.free(funcs);
+        ByteBuffer.free(str_bytes);
+      }
+    }
+  }
+}
+
+fn cenv_add_type(env: Mut<CEnv>, node: CTypeNode) -> u32 {
+  var i: usize = 0;
+  while i < env.types.len()
+    invariant i <= env.types.len()
+  {
+    if env.types.get(i) == node {
+      return i as u32;
+    }
+    i = i + 1;
+  }
+  let id = env.types.len() as u32;
+  env.types.push(node);
+  return id;
+}
+
+fn cenv_prim_type(env: Mut<CEnv>, kind: CTypeKind) -> u32 {
+  return cenv_add_type(env, CTypeNode {
+    kind: kind,
+    elem: C_TY_INVALID,
+    name: SymId.invalid(),
+    array_len: 0,
+  });
+}
+
+fn cenv_add_str<R: Region>(env: Mut<CEnv>, s: Slice<u8, R>) -> Range {
+  let start = env.str_bytes.len() as u32;
+  env.str_bytes.push_slice(s);
+  return Range.new(start, s.len() as u32);
+}
+
+fn cenv_add_const(
+  env: Mut<CEnv>,
+  name: SymId,
+  kind: CConstKind,
+  ty: u32,
+  int_val: u64,
+  str_range: Range
+) {
+  if env.lookup_const(name) >= 0 {
+    return;
+  }
+  env.consts.push(CConstDecl {
+    name: name,
+    kind: kind,
+    ty: ty,
+    int_val: int_val,
+    str_range: str_range,
+  });
+}
+
+fn cenv_add_alias(env: Mut<CEnv>, name: SymId, target_ty: u32) {
+  let idx = env.lookup_alias(name);
+  if idx >= 0 {
+    env.aliases.set(idx as usize, CTypeAlias { name: name, target_ty: target_ty });
+    return;
+  }
+  env.aliases.push(CTypeAlias { name: name, target_ty: target_ty });
+}
+
+fn cenv_add_var(env: Mut<CEnv>, name: SymId, ty: u32) {
+  let idx = env.lookup_var(name);
+  if idx >= 0 {
+    env.vars.set(idx as usize, CVarDecl { name: name, ty: ty });
+    return;
+  }
+  env.vars.push(CVarDecl { name: name, ty: ty });
+}
+
+fn cenv_upsert_record(env: Mut<CEnv>, name: SymId, is_union: bool, is_opaque: bool) -> usize {
+  let idx = env.lookup_record(name);
+  if idx >= 0 {
+    var rec = env.records.get(idx as usize);
+    rec.is_union = is_union;
+    rec.is_opaque = is_opaque;
+    env.records.set(idx as usize, rec);
+    return idx as usize;
+  }
+  let pos = env.records.len();
+  env.records.push(CRecordDecl {
+    name: name,
+    is_union: is_union,
+    is_opaque: is_opaque,
+    fields_start: 0,
+    fields_len: 0,
+  });
+  return pos;
+}
+
+// =========================================================================
+// Byte & string helpers
+// =========================================================================
+
+fn ci_is_ws(b: u8) -> bool {
+  return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+fn ci_is_alpha(b: u8) -> bool {
+  return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z');
+}
+
+fn ci_is_digit(b: u8) -> bool {
+  return b >= '0' && b <= '9';
+}
+
+fn ci_is_hex(b: u8) -> bool {
+  return ci_is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+}
+
+fn ci_is_ident_start(b: u8) -> bool {
+  return ci_is_alpha(b) || b == '_';
+}
+
+fn ci_is_ident_cont(b: u8) -> bool {
+  return ci_is_alpha(b) || ci_is_digit(b) || b == '_';
+}
+
+fn is_valid_c_ident<R: Region>(s: Slice<u8, R>) -> bool {
+  if s.is_empty() || s.len() >= 64 {
+    return false;
+  }
+  if !ci_is_ident_start(s.get(0)) {
+    return false;
+  }
+  var i: usize = 1;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    if !ci_is_ident_cont(s.get(i)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn ci_starts_with<R1: Region, R2: Region>(s: Slice<u8, R1>, prefix: Slice<u8, R2>) -> b: bool
+  ensures !b || s.len() >= prefix.len()
+{
+  if s.len() < prefix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(0, prefix.len()), prefix);
+}
+
+fn ci_ends_with<R1: Region, R2: Region>(s: Slice<u8, R1>, suffix: Slice<u8, R2>) -> b: bool
+  ensures !b || s.len() >= suffix.len()
+{
+  if s.len() < suffix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(s.len() - suffix.len(), s.len()), suffix);
+}
+
+fn ci_trim_slice<R: Region>(s: Slice<u8, R>) -> Slice<u8, R> {
+  var lo: usize = 0;
+  var hi: usize = s.len();
+  while lo < hi && ci_is_ws(s.get(lo))
+    invariant lo <= hi && hi <= s.len()
+  {
+    lo = lo + 1;
+  }
+  while hi > lo && ci_is_ws(s.get(hi - 1))
+    invariant lo <= hi && hi <= s.len()
+  {
+    hi = hi - 1;
+  }
+  return s.slice(lo, hi);
+}
+
+fn ci_find_byte<R: Region>(s: Slice<u8, R>, target: u8) -> i64 {
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    if s.get(i) == target {
+      return i as i64;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn ci_rfind_byte<R: Region>(s: Slice<u8, R>, target: u8) -> i64 {
+  var i = s.len();
+  while i > 0
+    invariant i <= s.len()
+  {
+    i = i - 1;
+    if s.get(i) == target {
+      return i as i64;
+    }
+  }
+  return -1;
+}
+
+fn ci_contains_sub<R1: Region, R2: Region>(hay: Slice<u8, R1>, needle: Slice<u8, R2>) -> bool {
+  if needle.is_empty() {
+    return true;
+  }
+  if hay.len() < needle.len() {
+    return false;
+  }
+  let limit = hay.len() - needle.len();
+  var i: usize = 0;
+  while i <= limit
+    invariant i <= limit + 1
+  {
+    if slice_eq(hay.slice(i, i + needle.len()), needle) {
+      return true;
+    }
+    if i == limit {
+      break;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn ci_hex_val(b: u8) -> u64 {
+  if b >= '0' && b <= '9' { return (b - '0') as u64; }
+  if b >= 'a' && b <= 'f' { return (b - 'a' + 10) as u64; }
+  if b >= 'A' && b <= 'F' { return (b - 'A' + 10) as u64; }
+  return 0;
+}
+
+fn ci_parse_signed_dec<R: Region>(s: Slice<u8, R>) -> i64 {
+  let t = ci_trim_slice(s);
+  if t.is_empty() {
+    return 0;
+  }
+  var neg = false;
+  var i: usize = 0;
+  if t.get(0) == '-' {
+    neg = true;
+    i = 1;
+  } else if t.get(0) == '+' {
+    i = 1;
+  }
+  var acc: u64 = 0;
+  while i < t.len()
+    invariant i <= t.len()
+  {
+    let b = t.get(i);
+    if !ci_is_digit(b) {
+      break;
+    }
+    acc = acc * 10 + ((b - '0') as u64);
+    i = i + 1;
+  }
+  if neg {
+    return ((0 as u64) - acc) as i64;
+  }
+  return acc as i64;
+}
+
+fn range_slice<R: Region>(buf: Ref<ByteBuffer, R>, r: Range) -> Slice<u8, R> {
+  let all = buf.as_slice();
+  let start = r.start() as usize;
+  let len = r.len() as usize;
+  if start <= all.len() && len <= all.len() - start {
+    return all.slice(start, start + len);
+  }
+  return all.slice(0, 0);
+}
+
+fn range_eq_str(buf: Ref<ByteBuffer>, r: Range, s: Slice<u8, Static>) -> bool {
+  var eq = false;
+  with b = &buf {
+    eq = slice_eq(range_slice(b, r), s);
+  }
+  return eq;
+}
+
+fn range_eq_range(buf: Ref<ByteBuffer>, a: Range, b: Range) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  var eq = false;
+  with bb = &buf {
+    eq = slice_eq(range_slice(bb, a), range_slice(bb, b));
+  }
+  return eq;
+}
+
+// =========================================================================
+// Streaming JSON cursor (zero-allocation skip for ignored subtrees)
+// =========================================================================
+
+struct JsonPos : Free {
+  i: usize,
+}
+
+fn json_skip_ws<R: Region>(src: Slice<u8, R>, p: Mut<JsonPos>) {
+  while p.i < src.len() && ci_is_ws(src.get(p.i))
+  {
+    p.i = p.i + 1;
+  }
+}
+
+fn json_skip_str<R: Region>(src: Slice<u8, R>, p: Mut<JsonPos>) {
+  if p.i >= src.len() || src.get(p.i) != '"' {
+    return;
+  }
+  p.i = p.i + 1;
+  while p.i < src.len()
+    invariant p.i <= src.len()
+  {
+    let b = src.get(p.i);
+    if b == '\\' {
+      p.i = p.i + 1;
+      if p.i < src.len() {
+        p.i = p.i + 1;
+      }
+      continue;
+    }
+    p.i = p.i + 1;
+    if b == '"' {
+      return;
+    }
+  }
+}
+
+fn json_parse_str<R: Region>(
+  src: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  out: Mut<ByteBuffer>
+) -> Range {
+  json_skip_ws(src, p);
+  if p.i >= src.len() || src.get(p.i) != '"' {
+    return Range.empty();
+  }
+  p.i = p.i + 1;
+  let start_out = out.len() as u32;
+  let start_in = p.i;
+
+  // Fast path: scan for strings without escapes.
+  var scan = start_in;
+  while scan < src.len() && src.get(scan) != '"' && src.get(scan) != '\\'
+    invariant scan <= src.len()
+  {
+    scan = scan + 1;
+  }
+  if scan < src.len() && src.get(scan) == '"' {
+    if start_in <= scan {
+      out.push_slice(src.slice(start_in, scan));
+    }
+    p.i = scan + 1;
+    return Range.new(start_out, (out.len() as u32) - start_out);
+  }
+
+  while p.i < src.len()
+    invariant p.i <= src.len()
+  {
+    let b = src.get(p.i);
+    if b == '"' {
+      p.i = p.i + 1;
+      break;
+    }
+    if b == '\\' {
+      p.i = p.i + 1;
+      if p.i >= src.len() {
+        break;
+      }
+      let esc = src.get(p.i);
+      p.i = p.i + 1;
+      if esc == '"' { out.push('"'); }
+      else if esc == '\\' { out.push('\\'); }
+      else if esc == '/' { out.push('/'); }
+      else if esc == 'b' { out.push(8); }
+      else if esc == 'f' { out.push(12); }
+      else if esc == 'n' { out.push('\n'); }
+      else if esc == 'r' { out.push('\r'); }
+      else if esc == 't' { out.push('\t'); }
+      else if esc == 'u' {
+        var code: u64 = 0;
+        var k: u32 = 0;
+        while k < 4 && p.i < src.len() && ci_is_hex(src.get(p.i))
+          invariant k <= 4 && p.i <= src.len()
+        {
+          code = (code << 4) | ci_hex_val(src.get(p.i));
+          p.i = p.i + 1;
+          k = k + 1;
+        }
+        if code < 128 {
+          out.push(code as u8);
+        } else {
+          out.push('?');
+        }
+      } else {
+        out.push(esc);
+      }
+    } else {
+      out.push(b);
+      p.i = p.i + 1;
+    }
+  }
+  return Range.new(start_out, (out.len() as u32) - start_out);
+}
+
+fn json_parse_bool<R: Region>(src: Slice<u8, R>, p: Mut<JsonPos>) -> bool {
+  json_skip_ws(src, p);
+  if src.len() >= 4 && p.i <= src.len() - 4 && slice_eq(src.slice(p.i, p.i + 4), "true") {
+    p.i = p.i + 4;
+    return true;
+  }
+  if src.len() >= 5 && p.i <= src.len() - 5 && slice_eq(src.slice(p.i, p.i + 5), "false") {
+    p.i = p.i + 5;
+    return false;
+  }
+  json_skip_value(src, p);
+  return false;
+}
+
+/// Skip any single JSON value iteratively with zero allocations.
+fn json_skip_value<R: Region>(src: Slice<u8, R>, p: Mut<JsonPos>) {
+  json_skip_ws(src, p);
+  if p.i >= src.len() {
+    return;
+  }
+  let first = src.get(p.i);
+  if first == '"' {
+    json_skip_str(src, p);
+    return;
+  }
+  if first == '{' || first == '[' {
+    var depth: usize = 0;
+    while p.i < src.len()
+    {
+      let b = src.get(p.i);
+      if b == '"' {
+        json_skip_str(src, p);
+        continue;
+      }
+      if b == '{' || b == '[' {
+        depth = depth + 1;
+        p.i = p.i + 1;
+        continue;
+      }
+      if b == '}' || b == ']' {
+        p.i = p.i + 1;
+        if depth <= 1 {
+          return;
+        }
+        depth = depth - 1;
+        continue;
+      }
+      p.i = p.i + 1;
+    }
+    return;
+  }
+  while p.i < src.len()
+  {
+    let b = src.get(p.i);
+    if ci_is_ws(b) || b == ',' || b == '}' || b == ']' {
+      return;
+    }
+    p.i = p.i + 1;
+  }
+}
+
+/// Parse `"key"` directly as a slice into `src` (only for ASCII keys without escapes).
+fn json_read_key_span<R: Region>(src: Slice<u8, R>, p: Mut<JsonPos>) -> Range {
+  json_skip_ws(src, p);
+  if p.i >= src.len() || src.get(p.i) != '"' {
+    return Range.empty();
+  }
+  p.i = p.i + 1;
+  let start = p.i;
+  while p.i < src.len()
+    invariant p.i <= src.len()
+  {
+    let b = src.get(p.i);
+    if b == '\\' {
+      p.i = p.i + 1;
+      if p.i < src.len() {
+        p.i = p.i + 1;
+      }
+      continue;
+    }
+    if b == '"' {
+      let end = p.i;
+      p.i = p.i + 1;
+      if start <= end {
+        return Range.new(start as u32, (end - start) as u32);
+      }
+      return Range.empty();
+    }
+    p.i = p.i + 1;
+  }
+  return Range.empty();
+}
+
+fn key_is<R: Region>(src: Slice<u8, R>, key: Range, expected: Slice<u8, Static>) -> bool {
+  let start = key.start() as usize;
+  let len = key.len() as usize;
+  if start <= src.len() && len <= src.len() - start {
+    return slice_eq(src.slice(start, start + len), expected);
+  }
+  return false;
+}
+
+// =========================================================================
+// Raw Clang AST collection (Pass 1)
+// =========================================================================
+
+struct RawTypePair : Free {
+  qual: Range,
+  desug: Range,
+}
+
+struct RawField : Free {
+  name: Range,
+  qual: Range,
+  desug: Range,
+}
+
+struct RawRecord : Free {
+  id: Range,
+  tag_name: Range,
+  typedef_name: Range,
+  is_union: bool,
+  complete: bool,
+  fields_start: u32,
+  fields_len: u32,
+}
+
+struct RawTypedef : Free {
+  name: Range,
+  qual: Range,
+  desug: Range,
+  record_id: Range,
+  is_enum: bool,
+}
+
+struct RawFunc : Free {
+  name: Range,
+  ret_qual: Range,
+  ret_desug: Range,
+  params_start: u32,
+  params_len: u32,
+  is_variadic: bool,
+  is_implicit: bool,
+}
+
+struct RawVar : Free {
+  name: Range,
+  qual: Range,
+  desug: Range,
+}
+
+struct AstCtx : Linear {
+  strings: ByteBuffer,
+  records: Vec<RawRecord, SystemAllocator>,
+  rec_fields: Vec<RawField, SystemAllocator>,
+  typedefs: Vec<RawTypedef, SystemAllocator>,
+  funcs: Vec<RawFunc, SystemAllocator>,
+  func_params: Vec<RawTypePair, SystemAllocator>,
+  vars: Vec<RawVar, SystemAllocator>,
+
+  fn new() -> AstCtx {
+    return AstCtx {
+      strings: ByteBuffer.new(),
+      records: Vec.new(SystemAllocator.new()),
+      rec_fields: Vec.new(SystemAllocator.new()),
+      typedefs: Vec.new(SystemAllocator.new()),
+      funcs: Vec.new(SystemAllocator.new()),
+      func_params: Vec.new(SystemAllocator.new()),
+      vars: Vec.new(SystemAllocator.new()),
+    };
+  }
+
+  fn free(ctx: AstCtx) {
+    match ctx {
+      AstCtx { strings, records, rec_fields, typedefs, funcs, func_params, vars } => {
+        ByteBuffer.free(strings);
+        Vec.free(records);
+        Vec.free(rec_fields);
+        Vec.free(typedefs);
+        Vec.free(funcs);
+        Vec.free(func_params);
+        Vec.free(vars);
+      }
+    }
+  }
+}
+
+fn parse_type_obj<R: Region>(
+  src: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  strings: Mut<ByteBuffer>
+) -> RawTypePair {
+  var res = RawTypePair { qual: Range.empty(), desug: Range.empty() };
+  json_skip_ws(src, p);
+  if p.i >= src.len() || src.get(p.i) != '{' {
+    json_skip_value(src, p);
+    return res;
+  }
+  p.i = p.i + 1;
+  while p.i < src.len()
+  {
+    json_skip_ws(src, p);
+    if p.i >= src.len() || src.get(p.i) == '}' {
+      if p.i < src.len() { p.i = p.i + 1; }
+      return res;
+    }
+    let key = json_read_key_span(src, p);
+    json_skip_ws(src, p);
+    if p.i < src.len() && src.get(p.i) == ':' {
+      p.i = p.i + 1;
+    }
+    if key_is(src, key, "qualType") {
+      res.qual = json_parse_str(src, p, strings);
+    } else if key_is(src, key, "desugaredQualType") {
+      res.desug = json_parse_str(src, p, strings);
+    } else {
+      json_skip_value(src, p);
+    }
+    json_skip_ws(src, p);
+    if p.i < src.len() && src.get(p.i) == ',' {
+      p.i = p.i + 1;
+    }
+  }
+  return res;
+}
+
+struct TypedefInnerInfo : Free {
+  record_id: Range,
+  is_enum: bool,
+}
+
+fn parse_decl_id_obj<R: Region>(
+  src: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  strings: Mut<ByteBuffer>
+) -> Range {
+  var id_r = Range.empty();
+  json_skip_ws(src, p);
+  if p.i >= src.len() || src.get(p.i) != '{' {
+    json_skip_value(src, p);
+    return id_r;
+  }
+  p.i = p.i + 1;
+  while p.i < src.len()
+  {
+    json_skip_ws(src, p);
+    if p.i >= src.len() || src.get(p.i) == '}' {
+      if p.i < src.len() { p.i = p.i + 1; }
+      return id_r;
+    }
+    let key = json_read_key_span(src, p);
+    json_skip_ws(src, p);
+    if p.i < src.len() && src.get(p.i) == ':' { p.i = p.i + 1; }
+    if key_is(src, key, "id") {
+      id_r = json_parse_str(src, p, strings);
+    } else {
+      json_skip_value(src, p);
+    }
+    json_skip_ws(src, p);
+    if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+  }
+  return id_r;
+}
+
+fn inspect_typedef_inner_at<R: Region>(
+  src: Slice<u8, R>,
+  arr_pos: usize,
+  strings: Mut<ByteBuffer>,
+  depth: u32
+) -> TypedefInnerInfo {
+  var info = TypedefInnerInfo { record_id: Range.empty(), is_enum: false };
+  if depth > 8 {
+    return info;
+  }
+  var p = JsonPos { i: arr_pos };
+  json_skip_ws(src, &!p);
+  if p.i >= src.len() || src.get(p.i) != '[' {
+    return info;
+  }
+  p.i = p.i + 1;
+  json_skip_ws(src, &!p);
+  if p.i >= src.len() || src.get(p.i) != '{' {
+    return info;
+  }
+  p.i = p.i + 1;
+  var kind = Range.empty();
+  var decl_id = Range.empty();
+  var sub_inner: usize = 0;
+  var has_sub = false;
+  while p.i < src.len()
+  {
+    json_skip_ws(src, &!p);
+    if p.i >= src.len() || src.get(p.i) == '}' {
+      break;
+    }
+    let key = json_read_key_span(src, &!p);
+    json_skip_ws(src, &!p);
+    if p.i < src.len() && src.get(p.i) == ':' { p.i = p.i + 1; }
+    if key_is(src, key, "kind") {
+      kind = json_parse_str(src, &!p, strings);
+    } else if key_is(src, key, "decl") {
+      decl_id = parse_decl_id_obj(src, &!p, strings);
+    } else if key_is(src, key, "inner") {
+      json_skip_ws(src, &!p);
+      sub_inner = p.i;
+      has_sub = true;
+      json_skip_value(src, &!p);
+    } else {
+      json_skip_value(src, &!p);
+    }
+    json_skip_ws(src, &!p);
+    if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+  }
+  if range_eq_str(&strings, kind, "RecordType") {
+    info.record_id = decl_id;
+    return info;
+  }
+  if range_eq_str(&strings, kind, "EnumType") {
+    info.is_enum = true;
+    return info;
+  }
+  if range_eq_str(&strings, kind, "ElaboratedType") && has_sub {
+    return inspect_typedef_inner_at(src, sub_inner, strings, depth + 1);
+  }
+  return info;
+}
+
+fn find_const_expr_value<R: Region>(
+  src: Slice<u8, R>,
+  arr_pos: usize,
+  strings: Mut<ByteBuffer>
+) -> Range {
+  var p = JsonPos { i: arr_pos };
+  json_skip_ws(src, &!p);
+  if p.i >= src.len() || src.get(p.i) != '[' {
+    return Range.empty();
+  }
+  p.i = p.i + 1;
+  while p.i < src.len()
+  {
+    json_skip_ws(src, &!p);
+    if p.i >= src.len() || src.get(p.i) == ']' {
+      return Range.empty();
+    }
+    if src.get(p.i) != '{' {
+      json_skip_value(src, &!p);
+    } else {
+      p.i = p.i + 1;
+      var kind = Range.empty();
+      var val_r = Range.empty();
+      while p.i < src.len()
+      {
+        json_skip_ws(src, &!p);
+        if p.i >= src.len() || src.get(p.i) == '}' {
+          if p.i < src.len() { p.i = p.i + 1; }
+          break;
+        }
+        let key = json_read_key_span(src, &!p);
+        json_skip_ws(src, &!p);
+        if p.i < src.len() && src.get(p.i) == ':' { p.i = p.i + 1; }
+        if key_is(src, key, "kind") {
+          kind = json_parse_str(src, &!p, strings);
+        } else if key_is(src, key, "value") {
+          val_r = json_parse_str(src, &!p, strings);
+        } else {
+          json_skip_value(src, &!p);
+        }
+        json_skip_ws(src, &!p);
+        if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+      }
+      if range_eq_str(&strings, kind, "ConstantExpr") && !val_r.is_empty() {
+        return val_r;
+      }
+    }
+    json_skip_ws(src, &!p);
+    if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+  }
+  return Range.empty();
+}
+
+fn parse_enum_inner<R: Region>(
+  src: Slice<u8, R>,
+  arr_pos: usize,
+  strings: Mut<ByteBuffer>,
+  interner: Mut<Interner>,
+  env: Mut<CEnv>
+) {
+  var p = JsonPos { i: arr_pos };
+  json_skip_ws(src, &!p);
+  if p.i >= src.len() || src.get(p.i) != '[' {
+    return;
+  }
+  p.i = p.i + 1;
+  var next_val: i64 = 0;
+  let cint_ty = cenv_prim_type(env, CTypeKind.I32);
+  while p.i < src.len()
+  {
+    json_skip_ws(src, &!p);
+    if p.i >= src.len() || src.get(p.i) == ']' {
+      return;
+    }
+    if src.get(p.i) != '{' {
+      json_skip_value(src, &!p);
+    } else {
+      p.i = p.i + 1;
+      var kind = Range.empty();
+      var name_r = Range.empty();
+      var sub_inner: usize = 0;
+      var has_sub = false;
+      while p.i < src.len()
+      {
+        json_skip_ws(src, &!p);
+        if p.i >= src.len() || src.get(p.i) == '}' {
+          if p.i < src.len() { p.i = p.i + 1; }
+          break;
+        }
+        let key = json_read_key_span(src, &!p);
+        json_skip_ws(src, &!p);
+        if p.i < src.len() && src.get(p.i) == ':' { p.i = p.i + 1; }
+        if key_is(src, key, "kind") {
+          kind = json_parse_str(src, &!p, strings);
+        } else if key_is(src, key, "name") {
+          name_r = json_parse_str(src, &!p, strings);
+        } else if key_is(src, key, "inner") {
+          json_skip_ws(src, &!p);
+          sub_inner = p.i;
+          has_sub = true;
+          json_skip_value(src, &!p);
+        } else {
+          json_skip_value(src, &!p);
+        }
+        json_skip_ws(src, &!p);
+        if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+      }
+      if range_eq_str(&strings, kind, "EnumConstantDecl") {
+        var cur_val = next_val;
+        if has_sub {
+          let vr = find_const_expr_value(src, sub_inner, strings);
+          if !vr.is_empty() {
+            with sb = &strings {
+              cur_val = ci_parse_signed_dec(range_slice(sb, vr));
+            }
+          }
+        }
+        var valid = false;
+        var sym = SymId.invalid();
+        with sb = &strings {
+          let ns = range_slice(sb, name_r);
+          if is_valid_c_ident(ns) {
+            valid = true;
+            sym = interner.intern(ns);
+          }
+        }
+        if valid && sym.is_valid() {
+          cenv_add_const(env, sym, CConstKind.Int, cint_ty, cur_val as u64, Range.empty());
+        }
+        next_val = cur_val + 1;
+      }
+    }
+    json_skip_ws(src, &!p);
+    if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+  }
+}
+
+fn parse_record_inner<R: Region>(
+  src: Slice<u8, R>,
+  arr_pos: usize,
+  ctx: Mut<AstCtx>,
+  depth: u32
+) {
+  if depth > 8 {
+    return;
+  }
+  var p = JsonPos { i: arr_pos };
+  json_skip_ws(src, &!p);
+  if p.i >= src.len() || src.get(p.i) != '[' {
+    return;
+  }
+  p.i = p.i + 1;
+  while p.i < src.len()
+  {
+    json_skip_ws(src, &!p);
+    if p.i >= src.len() || src.get(p.i) == ']' {
+      return;
+    }
+    if src.get(p.i) != '{' {
+      json_skip_value(src, &!p);
+    } else {
+      p.i = p.i + 1;
+      var kind = Range.empty();
+      var name_r = Range.empty();
+      var ty = RawTypePair { qual: Range.empty(), desug: Range.empty() };
+      var is_bitfield = false;
+      var sub_inner: usize = 0;
+      var has_sub = false;
+      while p.i < src.len()
+      {
+        json_skip_ws(src, &!p);
+        if p.i >= src.len() || src.get(p.i) == '}' {
+          if p.i < src.len() { p.i = p.i + 1; }
+          break;
+        }
+        let key = json_read_key_span(src, &!p);
+        json_skip_ws(src, &!p);
+        if p.i < src.len() && src.get(p.i) == ':' { p.i = p.i + 1; }
+        if key_is(src, key, "kind") {
+          kind = json_parse_str(src, &!p, &!ctx.strings);
+        } else if key_is(src, key, "name") {
+          name_r = json_parse_str(src, &!p, &!ctx.strings);
+        } else if key_is(src, key, "type") {
+          ty = parse_type_obj(src, &!p, &!ctx.strings);
+        } else if key_is(src, key, "isBitfield") {
+          is_bitfield = json_parse_bool(src, &!p);
+        } else if key_is(src, key, "inner") {
+          json_skip_ws(src, &!p);
+          sub_inner = p.i;
+          has_sub = true;
+          json_skip_value(src, &!p);
+        } else {
+          json_skip_value(src, &!p);
+        }
+        json_skip_ws(src, &!p);
+        if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+      }
+      if range_eq_str(&ctx.strings, kind, "RecordDecl") && name_r.is_empty() && has_sub {
+        parse_record_inner(src, sub_inner, ctx, depth + 1);
+      } else if range_eq_str(&ctx.strings, kind, "FieldDecl") && !is_bitfield && !name_r.is_empty() {
+        ctx.rec_fields.push(RawField { name: name_r, qual: ty.qual, desug: ty.desug });
+      }
+    }
+    json_skip_ws(src, &!p);
+    if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+  }
+}
+
+fn parse_func_params<R: Region>(
+  src: Slice<u8, R>,
+  arr_pos: usize,
+  ctx: Mut<AstCtx>
+) {
+  var p = JsonPos { i: arr_pos };
+  json_skip_ws(src, &!p);
+  if p.i >= src.len() || src.get(p.i) != '[' {
+    return;
+  }
+  p.i = p.i + 1;
+  while p.i < src.len()
+  {
+    json_skip_ws(src, &!p);
+    if p.i >= src.len() || src.get(p.i) == ']' {
+      return;
+    }
+    if src.get(p.i) != '{' {
+      json_skip_value(src, &!p);
+    } else {
+      p.i = p.i + 1;
+      var kind = Range.empty();
+      var ty = RawTypePair { qual: Range.empty(), desug: Range.empty() };
+      while p.i < src.len()
+      {
+        json_skip_ws(src, &!p);
+        if p.i >= src.len() || src.get(p.i) == '}' {
+          if p.i < src.len() { p.i = p.i + 1; }
+          break;
+        }
+        let key = json_read_key_span(src, &!p);
+        json_skip_ws(src, &!p);
+        if p.i < src.len() && src.get(p.i) == ':' { p.i = p.i + 1; }
+        if key_is(src, key, "kind") {
+          kind = json_parse_str(src, &!p, &!ctx.strings);
+        } else if key_is(src, key, "type") {
+          ty = parse_type_obj(src, &!p, &!ctx.strings);
+        } else {
+          json_skip_value(src, &!p);
+        }
+        json_skip_ws(src, &!p);
+        if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+      }
+      if range_eq_str(&ctx.strings, kind, "ParmVarDecl") {
+        ctx.func_params.push(ty);
+      }
+    }
+    json_skip_ws(src, &!p);
+    if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+  }
+}
+
+fn extract_func_return_qual(strings: Mut<ByteBuffer>, func_qual: Range) -> Range {
+  if func_qual.is_empty() {
+    return Range.empty();
+  }
+  var paren: i64 = -1;
+  var is_fn_ptr_ret = false;
+  with sb = &strings {
+    let s = range_slice(sb, func_qual);
+    paren = ci_find_byte(s, '(');
+    if paren >= 0 && ((paren as usize) + 1) < s.len() && s.get((paren as usize) + 1) == '*' {
+      is_fn_ptr_ret = true;
+    }
+  }
+  if paren < 0 {
+    return Range.empty();
+  }
+  if is_fn_ptr_ret {
+    let start = strings.len() as u32;
+    strings.push_slice("void *");
+    return Range.new(start, 6);
+  }
+  var n = paren as usize;
+  with sb = &strings {
+    let s = range_slice(sb, func_qual);
+    if n > s.len() {
+      n = s.len();
+    }
+    while n > 0 && ci_is_ws(s.get(n - 1))
+      invariant n <= s.len()
+    {
+      n = n - 1;
+    }
+  }
+  if n == 0 {
+    return Range.empty();
+  }
+  return Range.new(func_qual.start(), n as u32);
+}
+
+fn ctx_find_record_by_id(ctx: Ref<AstCtx>, id: Range) -> i32 {
+  if id.is_empty() {
+    return -1;
+  }
+  var i: usize = 0;
+  while i < ctx.records.len()
+    invariant i <= ctx.records.len()
+  {
+    if range_eq_range(&ctx.strings, ctx.records.get(i).id, id) {
+      if i <= 2147483647 { return i as i32; }
+      return -1;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn ctx_find_record_by_tag<R: Region>(ctx: Ref<AstCtx>, is_union: bool, tag: Slice<u8, R>) -> i32 {
+  if tag.is_empty() {
+    return -1;
+  }
+  var best: i32 = -1;
+  var i: usize = 0;
+  while i < ctx.records.len()
+    invariant i <= ctx.records.len()
+  {
+    let r = ctx.records.get(i);
+    if r.is_union == is_union && !r.tag_name.is_empty() {
+      var eq = false;
+      with sb = &ctx.strings {
+        eq = slice_eq(range_slice(sb, r.tag_name), tag);
+      }
+      if eq && (best < 0 || r.complete) {
+        if i <= 2147483647 { best = i as i32; }
+      }
+    }
+    i = i + 1;
+  }
+  return best;
+}
+
+fn should_replace_typedef_name(strings: Ref<ByteBuffer>, cur: Range, next: Range) -> bool {
+  if cur.is_empty() {
+    return true;
+  }
+  var cur_under = false;
+  var next_under = false;
+  with sb = &strings {
+    let cs = range_slice(sb, cur);
+    let ns = range_slice(sb, next);
+    if !cs.is_empty() && cs.get(0) == '_' { cur_under = true; }
+    if !ns.is_empty() && ns.get(0) == '_' { next_under = true; }
+  }
+  return cur_under && !next_under;
+}
+
+fn record_hermit_name_range(r: RawRecord) -> Range {
+  if !r.typedef_name.is_empty() {
+    return r.typedef_name;
+  }
+  return r.tag_name;
+}
+
+fn link_typedef_to_record(ctx: Mut<AstCtx>, rec_id: Range, td_name: Range) {
+  let idx = ctx_find_record_by_id(&ctx, rec_id);
+  if idx < 0 {
+    return;
+  }
+  let ui = idx as usize;
+  if ui >= ctx.records.len() {
+    return;
+  }
+  var r = ctx.records.get(ui);
+  if should_replace_typedef_name(&ctx.strings, r.typedef_name, td_name) {
+    r.typedef_name = td_name;
+    ctx.records.set(ui, r);
+  }
+  if !r.tag_name.is_empty() {
+    var best: i32 = -1;
+    with sb = &ctx.strings {
+      let tag = range_slice(sb, r.tag_name);
+      var i: usize = 0;
+      while i < ctx.records.len()
+        invariant i <= ctx.records.len()
+      {
+        let cand = ctx.records.get(i);
+        if cand.is_union == r.is_union && !cand.tag_name.is_empty() &&
+           slice_eq(range_slice(sb, cand.tag_name), tag) {
+          if best < 0 || cand.complete {
+            if i <= 2147483647 { best = i as i32; }
+          }
+        }
+        i = i + 1;
+      }
+    }
+    if best >= 0 && (best as usize) < ctx.records.len() {
+      var br = ctx.records.get(best as usize);
+      if should_replace_typedef_name(&ctx.strings, br.typedef_name, td_name) {
+        br.typedef_name = td_name;
+        ctx.records.set(best as usize, br);
+      }
+    }
+  }
+}
+
+fn parse_top_decl<R: Region>(
+  src: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  ctx: Mut<AstCtx>,
+  interner: Mut<Interner>,
+  env: Mut<CEnv>
+) {
+  json_skip_ws(src, p);
+  if p.i >= src.len() || src.get(p.i) != '{' {
+    json_skip_value(src, p);
+    return;
+  }
+  p.i = p.i + 1;
+  var id_r = Range.empty();
+  var kind_r = Range.empty();
+  var name_r = Range.empty();
+  var tag_r = Range.empty();
+  var storage_r = Range.empty();
+  var ty = RawTypePair { qual: Range.empty(), desug: Range.empty() };
+  var complete = false;
+  var is_implicit = false;
+  var is_variadic = false;
+  var inner_pos: usize = 0;
+  var has_inner = false;
+
+  while p.i < src.len()
+  {
+    json_skip_ws(src, p);
+    if p.i >= src.len() || src.get(p.i) == '}' {
+      if p.i < src.len() { p.i = p.i + 1; }
+      break;
+    }
+    let key = json_read_key_span(src, p);
+    json_skip_ws(src, p);
+    if p.i < src.len() && src.get(p.i) == ':' { p.i = p.i + 1; }
+    if key_is(src, key, "id") {
+      id_r = json_parse_str(src, p, &!ctx.strings);
+    } else if key_is(src, key, "kind") {
+      kind_r = json_parse_str(src, p, &!ctx.strings);
+    } else if key_is(src, key, "name") {
+      name_r = json_parse_str(src, p, &!ctx.strings);
+    } else if key_is(src, key, "tagUsed") {
+      tag_r = json_parse_str(src, p, &!ctx.strings);
+    } else if key_is(src, key, "completeDefinition") {
+      complete = json_parse_bool(src, p);
+    } else if key_is(src, key, "isImplicit") {
+      is_implicit = json_parse_bool(src, p);
+    } else if key_is(src, key, "variadic") {
+      is_variadic = json_parse_bool(src, p);
+    } else if key_is(src, key, "storageClass") {
+      storage_r = json_parse_str(src, p, &!ctx.strings);
+    } else if key_is(src, key, "type") {
+      ty = parse_type_obj(src, p, &!ctx.strings);
+    } else if key_is(src, key, "inner") {
+      json_skip_ws(src, p);
+      inner_pos = p.i;
+      has_inner = true;
+      json_skip_value(src, p);
+    } else {
+      json_skip_value(src, p);
+    }
+    json_skip_ws(src, p);
+    if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+  }
+
+  if range_eq_str(&ctx.strings, kind_r, "RecordDecl") {
+    let is_struct = range_eq_str(&ctx.strings, tag_r, "struct");
+    let is_union = range_eq_str(&ctx.strings, tag_r, "union");
+    if is_struct || is_union {
+      let f_start = ctx.rec_fields.len() as u32;
+      if complete && has_inner {
+        parse_record_inner(src, inner_pos, ctx, 0);
+      }
+      let f_len = (ctx.rec_fields.len() as u32) - f_start;
+      ctx.records.push(RawRecord {
+        id: id_r,
+        tag_name: name_r,
+        typedef_name: Range.empty(),
+        is_union: is_union,
+        complete: complete,
+        fields_start: f_start,
+        fields_len: f_len,
+      });
+    }
+  } else if range_eq_str(&ctx.strings, kind_r, "TypedefDecl") {
+    if !name_r.is_empty() {
+      var td_info = TypedefInnerInfo { record_id: Range.empty(), is_enum: false };
+      if has_inner {
+        td_info = inspect_typedef_inner_at(src, inner_pos, &!ctx.strings, 0);
+      }
+      ctx.typedefs.push(RawTypedef {
+        name: name_r,
+        qual: ty.qual,
+        desug: ty.desug,
+        record_id: td_info.record_id,
+        is_enum: td_info.is_enum,
+      });
+      if !td_info.record_id.is_empty() {
+        link_typedef_to_record(ctx, td_info.record_id, name_r);
+      }
+    }
+  } else if range_eq_str(&ctx.strings, kind_r, "EnumDecl") {
+    if has_inner {
+      parse_enum_inner(src, inner_pos, &!ctx.strings, interner, env);
+    }
+  } else if range_eq_str(&ctx.strings, kind_r, "FunctionDecl") {
+    var valid = false;
+    with sb = &ctx.strings {
+      valid = is_valid_c_ident(range_slice(sb, name_r));
+    }
+    if valid {
+      let ret_q = extract_func_return_qual(&!ctx.strings, ty.qual);
+      let ret_d = extract_func_return_qual(&!ctx.strings, ty.desug);
+      let p_start = ctx.func_params.len() as u32;
+      if has_inner {
+        parse_func_params(src, inner_pos, ctx);
+      }
+      let p_len = (ctx.func_params.len() as u32) - p_start;
+      ctx.funcs.push(RawFunc {
+        name: name_r,
+        ret_qual: ret_q,
+        ret_desug: ret_d,
+        params_start: p_start,
+        params_len: p_len,
+        is_variadic: is_variadic,
+        is_implicit: is_implicit,
+      });
+    }
+  } else if range_eq_str(&ctx.strings, kind_r, "VarDecl") {
+    if range_eq_str(&ctx.strings, storage_r, "extern") {
+      var valid = false;
+      with sb = &ctx.strings {
+        let ns = range_slice(sb, name_r);
+        if is_valid_c_ident(ns) && !ns.is_empty() && ns.get(0) != '_' {
+          valid = true;
+        }
+      }
+      if valid {
+        ctx.vars.push(RawVar { name: name_r, qual: ty.qual, desug: ty.desug });
+      }
+    }
+  }
+}
+
+fn parse_translation_unit<R: Region>(
+  src: Slice<u8, R>,
+  ctx: Mut<AstCtx>,
+  interner: Mut<Interner>,
+  env: Mut<CEnv>
+) -> bool {
+  var p = JsonPos { i: 0 };
+  json_skip_ws(src, &!p);
+  if p.i >= src.len() || src.get(p.i) != '{' {
+    return false;
+  }
+  p.i = p.i + 1;
+  var found_inner = false;
+  while p.i < src.len()
+  {
+    json_skip_ws(src, &!p);
+    if p.i >= src.len() || src.get(p.i) == '}' {
+      return found_inner;
+    }
+    let key = json_read_key_span(src, &!p);
+    json_skip_ws(src, &!p);
+    if p.i < src.len() && src.get(p.i) == ':' { p.i = p.i + 1; }
+    if key_is(src, key, "inner") {
+      found_inner = true;
+      json_skip_ws(src, &!p);
+      if p.i < src.len() && src.get(p.i) == '[' {
+        p.i = p.i + 1;
+        while p.i < src.len()
+        {
+          json_skip_ws(src, &!p);
+          if p.i >= src.len() || src.get(p.i) == ']' {
+            if p.i < src.len() { p.i = p.i + 1; }
+            break;
+          }
+          parse_top_decl(src, &!p, ctx, interner, env);
+          json_skip_ws(src, &!p);
+          if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+        }
+      } else {
+        json_skip_value(src, &!p);
+      }
+    } else {
+      json_skip_value(src, &!p);
+    }
+    json_skip_ws(src, &!p);
+    if p.i < src.len() && src.get(p.i) == ',' { p.i = p.i + 1; }
+  }
+  return found_inner;
+}
+
+// =========================================================================
+// C type string -> CTypeNode mapping (Pass 2)
+// =========================================================================
+
+struct StripResult<R: Region> : Free {
+  text: Slice<u8, R>,
+  saw_const: bool,
+}
+
+fn strip_outer_ptr_quals<R: Region>(raw: Slice<u8, R>) -> Slice<u8, R> {
+  var s = ci_trim_slice(raw);
+  while true {
+    var stripped = false;
+    if ci_ends_with(s, " restrict") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if ci_ends_with(s, " __restrict") { s = ci_trim_slice(s.slice(0, s.len() - 11)); stripped = true; }
+    else if ci_ends_with(s, " __restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 13)); stripped = true; }
+    else if ci_ends_with(s, " _Nullable") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
+    else if ci_ends_with(s, " _Nonnull") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if ci_ends_with(s, " _Null_unspecified") { s = ci_trim_slice(s.slice(0, s.len() - 18)); stripped = true; }
+    else if ci_ends_with(s, " volatile") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if ci_ends_with(s, " const") && ci_rfind_byte(s, '*') >= 0 && (ci_rfind_byte(s, '*') as usize) < s.len() - 6 {
+      s = ci_trim_slice(s.slice(0, s.len() - 6));
+      stripped = true;
+    } else if ci_ends_with(s, "*__restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 12)); stripped = true; }
+    else if ci_ends_with(s, "*__restrict") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
+    else if ci_ends_with(s, "*restrict") { s = ci_trim_slice(s.slice(0, s.len() - 8)); stripped = true; }
+    if !stripped {
+      break;
+    }
+  }
+  return s;
+}
+
+fn strip_type_quals<R: Region>(raw: Slice<u8, R>) -> StripResult<R> {
+  var s = ci_trim_slice(raw);
+  var saw_const = false;
+  while true {
+    var stripped = false;
+    if ci_ends_with(s, " restrict") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if ci_ends_with(s, " __restrict") { s = ci_trim_slice(s.slice(0, s.len() - 11)); stripped = true; }
+    else if ci_ends_with(s, " __restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 13)); stripped = true; }
+    else if ci_ends_with(s, " _Nullable") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
+    else if ci_ends_with(s, " _Nonnull") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if ci_ends_with(s, " _Null_unspecified") { s = ci_trim_slice(s.slice(0, s.len() - 18)); stripped = true; }
+    else if ci_ends_with(s, " volatile") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if ci_ends_with(s, " const") { s = ci_trim_slice(s.slice(0, s.len() - 6)); saw_const = true; stripped = true; }
+    else if ci_ends_with(s, "*__restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 12)); stripped = true; }
+    else if ci_ends_with(s, "*__restrict") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
+    else if ci_ends_with(s, "*restrict") { s = ci_trim_slice(s.slice(0, s.len() - 8)); stripped = true; }
+    if !stripped {
+      break;
+    }
+  }
+  while true {
+    if ci_starts_with(s, "const ") { s = ci_trim_slice(s.slice(6, s.len())); saw_const = true; }
+    else if ci_starts_with(s, "volatile ") { s = ci_trim_slice(s.slice(9, s.len())); }
+    else if ci_starts_with(s, "restrict ") { s = ci_trim_slice(s.slice(9, s.len())); }
+    else if ci_starts_with(s, "__restrict ") { s = ci_trim_slice(s.slice(11, s.len())); }
+    else { break; }
+  }
+  return StripResult { text: s, saw_const: saw_const };
+}
+
+fn map_builtin_scalar<R: Region>(s: Slice<u8, R>, env: Mut<CEnv>) -> u32 {
+  if slice_eq(s, "void") { return cenv_prim_type(env, CTypeKind.Void); }
+  if slice_eq(s, "_Bool") || slice_eq(s, "bool") { return cenv_prim_type(env, CTypeKind.Bool); }
+  if slice_eq(s, "size_t") || slice_eq(s, "__size_t") || slice_eq(s, "uintptr_t") ||
+     slice_eq(s, "uint64_t") || slice_eq(s, "unsigned long") || slice_eq(s, "unsigned long int") ||
+     slice_eq(s, "unsigned long long") || slice_eq(s, "unsigned long long int") {
+    return cenv_prim_type(env, CTypeKind.U64);
+  }
+  if slice_eq(s, "ptrdiff_t") || slice_eq(s, "__ptrdiff_t") || slice_eq(s, "intptr_t") ||
+     slice_eq(s, "int64_t") || slice_eq(s, "long") || slice_eq(s, "long int") ||
+     slice_eq(s, "signed long") || slice_eq(s, "signed long int") ||
+     slice_eq(s, "long long") || slice_eq(s, "long long int") ||
+     slice_eq(s, "signed long long") || slice_eq(s, "signed long long int") {
+    return cenv_prim_type(env, CTypeKind.I64);
+  }
+  if slice_eq(s, "int8_t") || slice_eq(s, "char") || slice_eq(s, "signed char") {
+    return cenv_prim_type(env, CTypeKind.I8);
+  }
+  if slice_eq(s, "uint8_t") || slice_eq(s, "unsigned char") {
+    return cenv_prim_type(env, CTypeKind.U8);
+  }
+  if slice_eq(s, "int16_t") || slice_eq(s, "short") || slice_eq(s, "short int") ||
+     slice_eq(s, "signed short") || slice_eq(s, "signed short int") {
+    return cenv_prim_type(env, CTypeKind.I16);
+  }
+  if slice_eq(s, "uint16_t") || slice_eq(s, "unsigned short") || slice_eq(s, "unsigned short int") {
+    return cenv_prim_type(env, CTypeKind.U16);
+  }
+  if slice_eq(s, "int32_t") || slice_eq(s, "int") || slice_eq(s, "signed") || slice_eq(s, "signed int") {
+    return cenv_prim_type(env, CTypeKind.I32);
+  }
+  if slice_eq(s, "uint32_t") || slice_eq(s, "unsigned") || slice_eq(s, "unsigned int") {
+    return cenv_prim_type(env, CTypeKind.U32);
+  }
+  if slice_eq(s, "float") { return cenv_prim_type(env, CTypeKind.Float); }
+  if slice_eq(s, "double") { return cenv_prim_type(env, CTypeKind.Double); }
+  return C_TY_INVALID;
+}
+
+fn ctx_find_typedef_by_name<R: Region>(ctx: Ref<AstCtx>, name: Slice<u8, R>) -> i32 {
+  var i = ctx.typedefs.len();
+  while i > 0
+    invariant i <= ctx.typedefs.len()
+  {
+    i = i - 1;
+    var eq = false;
+    with sb = &ctx.strings {
+      eq = slice_eq(range_slice(sb, ctx.typedefs.get(i).name), name);
+    }
+    if eq {
+      if i <= 2147483647 { return i as i32; }
+      return -1;
+    }
+  }
+  return -1;
+}
+
+fn map_c_type_depth<R1: Region, R2: Region>(
+  qual: Slice<u8, R1>,
+  desug: Slice<u8, R2>,
+  ctx: Ref<AstCtx>,
+  interner: Mut<Interner>,
+  env: Mut<CEnv>,
+  allow_array: bool,
+  depth: u32
+) -> u32 {
+  if qual.is_empty() || depth > 16 {
+    return C_TY_INVALID;
+  }
+  let s = strip_outer_ptr_quals(qual);
+  if s.is_empty() {
+    return C_TY_INVALID;
+  }
+
+  // Function pointer like `void (*)(int)` -> RawPtr.
+  if ci_contains_sub(s, "(*)") || ci_contains_sub(s, "(*") {
+    return cenv_prim_type(env, CTypeKind.RawPtr);
+  }
+
+  // Fixed-size array like `Uint8 [56]` (allowed for struct/union fields).
+  let lbr = ci_find_byte(s, '[');
+  if lbr >= 0 {
+    if !allow_array {
+      return C_TY_INVALID;
+    }
+    let rbr = ci_rfind_byte(s, ']');
+    let lbu = lbr as usize;
+    if rbr <= lbr || (rbr as usize) >= s.len() || lbu + 1 >= (rbr as usize) {
+      return C_TY_INVALID;
+    }
+    let count_s = ci_trim_slice(s.slice(lbu + 1, rbr as usize));
+    if count_s.is_empty() {
+      return C_TY_INVALID;
+    }
+    var n: u64 = 0;
+    var ci: usize = 0;
+    while ci < count_s.len()
+      invariant ci <= count_s.len()
+    {
+      let ch = count_s.get(ci);
+      if !ci_is_digit(ch) {
+        return C_TY_INVALID;
+      }
+      n = n * 10 + ((ch - '0') as u64);
+      ci = ci + 1;
+    }
+    let elem_s = ci_trim_slice(s.slice(0, lbu));
+    let elem_ty = map_c_type_depth(elem_s, "", ctx, interner, env, true, depth + 1);
+    if elem_ty == C_TY_INVALID || env.type_node(elem_ty).kind == CTypeKind.Void {
+      return C_TY_INVALID;
+    }
+    return cenv_add_type(env, CTypeNode {
+      kind: CTypeKind.Array,
+      elem: elem_ty,
+      name: SymId.invalid(),
+      array_len: n,
+    });
+  }
+
+  // Pointer type ending with `*`.
+  if s.get(s.len() - 1) == '*' {
+    let pointee_raw = s.slice(0, s.len() - 1);
+    let pr = strip_type_quals(pointee_raw);
+    let pointee = pr.text;
+    let pconst = pr.saw_const;
+    if slice_eq(pointee, "void") {
+      if pconst { return cenv_prim_type(env, CTypeKind.ConstRawPtr); }
+      return cenv_prim_type(env, CTypeKind.RawPtr);
+    }
+    if pconst && slice_eq(pointee, "char") {
+      return cenv_prim_type(env, CTypeKind.CStr);
+    }
+    let inner = map_c_type_depth(pointee, "", ctx, interner, env, false, depth + 1);
+    if inner == C_TY_INVALID {
+      return C_TY_INVALID;
+    }
+    if env.type_node(inner).kind == CTypeKind.Void {
+      if pconst { return cenv_prim_type(env, CTypeKind.ConstRawPtr); }
+      return cenv_prim_type(env, CTypeKind.RawPtr);
+    }
+    var pkind = CTypeKind.Ptr;
+    if pconst { pkind = CTypeKind.ConstPtr; }
+    return cenv_add_type(env, CTypeNode {
+      kind: pkind,
+      elem: inner,
+      name: SymId.invalid(),
+      array_len: 0,
+    });
+  }
+
+  // Strip leading/trailing qualifiers for non-pointer types.
+  let base = strip_type_quals(s).text;
+
+  // 1. Standard scalars / stdint / size_t / ptrdiff_t.
+  let prim = map_builtin_scalar(base, env);
+  if prim != C_TY_INVALID {
+    return prim;
+  }
+
+  // 2. `enum ...` -> C.Int.
+  if ci_starts_with(base, "enum ") {
+    return cenv_prim_type(env, CTypeKind.I32);
+  }
+
+  // 3. `struct Foo` / `union Foo` -> Record.
+  let is_struct_tag = ci_starts_with(base, "struct ");
+  let is_union_tag = ci_starts_with(base, "union ");
+  if is_struct_tag || is_union_tag {
+    var off: usize = 7;
+    if is_union_tag { off = 6; }
+    let tag = ci_trim_slice(base.slice(off, base.len()));
+    let ridx = ctx_find_record_by_tag(ctx, is_union_tag, tag);
+    if ridx >= 0 && (ridx as usize) < ctx.records.len() {
+      let hr = record_hermit_name_range(ctx.records.get(ridx as usize));
+      var sym = SymId.invalid();
+      with sb = &ctx.strings {
+        let hs = range_slice(sb, hr);
+        if is_valid_c_ident(hs) {
+          sym = interner.intern(hs);
+        }
+      }
+      if sym.is_valid() {
+        return cenv_add_type(env, CTypeNode {
+          kind: CTypeKind.Record,
+          elem: C_TY_INVALID,
+          name: sym,
+          array_len: 0,
+        });
+      }
+    }
+    if is_valid_c_ident(tag) {
+      let sym = interner.intern(tag);
+      return cenv_add_type(env, CTypeNode {
+        kind: CTypeKind.Record,
+        elem: C_TY_INVALID,
+        name: sym,
+        array_len: 0,
+      });
+    }
+    return C_TY_INVALID;
+  }
+
+  // 4. Known TypedefDecl.
+  let td_idx = ctx_find_typedef_by_name(ctx, base);
+  if td_idx >= 0 && (td_idx as usize) < ctx.typedefs.len() {
+    let td = ctx.typedefs.get(td_idx as usize);
+    if !td.record_id.is_empty() {
+      let ridx = ctx_find_record_by_id(ctx, td.record_id);
+      var hr = td.name;
+      if ridx >= 0 && (ridx as usize) < ctx.records.len() {
+        var r = ctx.records.get(ridx as usize);
+        if !r.tag_name.is_empty() {
+          var best: i32 = -1;
+          with sb = &ctx.strings {
+            best = ctx_find_record_by_tag(ctx, r.is_union, range_slice(sb, r.tag_name));
+          }
+          if best >= 0 && (best as usize) < ctx.records.len() {
+            r = ctx.records.get(best as usize);
+          }
+        }
+        let cand_hr = record_hermit_name_range(r);
+        if !cand_hr.is_empty() {
+          hr = cand_hr;
+        }
+      }
+      var sym = SymId.invalid();
+      with sb = &ctx.strings {
+        let hs = range_slice(sb, hr);
+        if is_valid_c_ident(hs) {
+          sym = interner.intern(hs);
+        }
+      }
+      if sym.is_valid() {
+        return cenv_add_type(env, CTypeNode {
+          kind: CTypeKind.Record,
+          elem: C_TY_INVALID,
+          name: sym,
+          array_len: 0,
+        });
+      }
+    }
+    if td.is_enum {
+      return cenv_prim_type(env, CTypeKind.I32);
+    }
+    var mapped = C_TY_INVALID;
+    with sb = &ctx.strings {
+      let tq = range_slice(sb, td.qual);
+      let td_d = range_slice(sb, td.desug);
+      if !tq.is_empty() && !slice_eq(tq, base) {
+        mapped = map_c_type_depth(tq, td_d, ctx, interner, env, allow_array, depth + 1);
+      }
+    }
+    if mapped != C_TY_INVALID {
+      return mapped;
+    }
+  }
+
+  // 5. Fallback to Clang's desugared type.
+  if !desug.is_empty() && !slice_eq(desug, base) {
+    return map_c_type_depth(desug, "", ctx, interner, env, allow_array, depth + 1);
+  }
+  return C_TY_INVALID;
+}
+
+fn materialize_ast(ctx: Mut<AstCtx>, interner: Mut<Interner>, env: Mut<CEnv>) {
+  // Propagate typedef_name from forward decls to complete definitions.
+  var i: usize = 0;
+  while i < ctx.records.len()
+    invariant i <= ctx.records.len()
+  {
+    let r = ctx.records.get(i);
+    if !r.typedef_name.is_empty() && !r.tag_name.is_empty() {
+      var best: i32 = -1;
+      with sb = &ctx.strings {
+        let tag = range_slice(sb, r.tag_name);
+        var j: usize = 0;
+        while j < ctx.records.len()
+          invariant j <= ctx.records.len()
+        {
+          let cand = ctx.records.get(j);
+          if cand.is_union == r.is_union && !cand.tag_name.is_empty() &&
+             slice_eq(range_slice(sb, cand.tag_name), tag) {
+            if best < 0 || cand.complete {
+              if j <= 2147483647 { best = j as i32; }
+            }
+          }
+          j = j + 1;
+        }
+      }
+      if best >= 0 && (best as usize) < ctx.records.len() {
+        var br = ctx.records.get(best as usize);
+        if should_replace_typedef_name(&ctx.strings, br.typedef_name, r.typedef_name) {
+          br.typedef_name = r.typedef_name;
+          ctx.records.set(best as usize, br);
+        }
+      }
+    }
+    i = i + 1;
+  }
+
+  // Pass 2a: materialize records (and their fields).
+  i = 0;
+  while i < ctx.records.len()
+    invariant i <= ctx.records.len()
+  {
+    let r = ctx.records.get(i);
+    var skip = false;
+    if !r.complete && !r.tag_name.is_empty() {
+      var best: i32 = -1;
+      with sb = &ctx.strings {
+        best = ctx_find_record_by_tag(&ctx, r.is_union, range_slice(sb, r.tag_name));
+      }
+      if best >= 0 && (best as usize) < ctx.records.len() && ctx.records.get(best as usize).complete {
+        skip = true;
+      }
+    }
+    if !skip {
+      let hr = record_hermit_name_range(r);
+      var hsym = SymId.invalid();
+      with sb = &ctx.strings {
+        let hs = range_slice(sb, hr);
+        if is_valid_c_ident(hs) {
+          hsym = interner.intern(hs);
+        }
+      }
+      if hsym.is_valid() {
+        let rec_idx = cenv_upsert_record(env, hsym, r.is_union, !r.complete);
+        if r.complete && r.fields_len > 0 {
+          let f_start = env.fields.len() as u32;
+          var fi: u32 = 0;
+          while fi < r.fields_len
+            invariant fi <= r.fields_len
+          {
+            let pool_idx = (r.fields_start as usize) + (fi as usize);
+            if pool_idx < ctx.rec_fields.len() {
+              let rf = ctx.rec_fields.get(pool_idx);
+              var fsym = SymId.invalid();
+              var fty = C_TY_INVALID;
+              with sb = &ctx.strings {
+                let fn_s = range_slice(sb, rf.name);
+                if is_valid_c_ident(fn_s) {
+                  fsym = interner.intern(fn_s);
+                  fty = map_c_type_depth(
+                    range_slice(sb, rf.qual),
+                    range_slice(sb, rf.desug),
+                    &ctx, interner, env, true, 0
+                  );
+                }
+              }
+              if fsym.is_valid() && fty != C_TY_INVALID && env.type_node(fty).kind != CTypeKind.Void {
+                // Avoid duplicate field names within the same record.
+                var dup = false;
+                var k: usize = f_start as usize;
+                while k < env.fields.len()
+                {
+                  if env.fields.get(k).name == fsym {
+                    dup = true;
+                    break;
+                  }
+                  k = k + 1;
+                }
+                if !dup {
+                  env.fields.push(CFieldDecl { name: fsym, ty: fty });
+                }
+              }
+            }
+            fi = fi + 1;
+          }
+          let f_len = (env.fields.len() as u32) - f_start;
+          if rec_idx < env.records.len() {
+            var upd = env.records.get(rec_idx);
+            upd.fields_start = f_start;
+            upd.fields_len = f_len;
+            env.records.set(rec_idx, upd);
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+
+  // Pass 2b: materialize typedef aliases.
+  i = 0;
+  while i < ctx.typedefs.len()
+    invariant i <= ctx.typedefs.len()
+  {
+    let td = ctx.typedefs.get(i);
+    var tsym = SymId.invalid();
+    var target = C_TY_INVALID;
+    with sb = &ctx.strings {
+      let ns = range_slice(sb, td.name);
+      if is_valid_c_ident(ns) {
+        tsym = interner.intern(ns);
+        if env.lookup_record(tsym) < 0 {
+          target = map_c_type_depth(ns, range_slice(sb, td.desug), &ctx, interner, env, false, 0);
+        }
+      }
+    }
+    if tsym.is_valid() && target != C_TY_INVALID && env.type_node(target).kind != CTypeKind.Void {
+      cenv_add_alias(env, tsym, target);
+    }
+    i = i + 1;
+  }
+
+  // Pass 2c: materialize functions.
+  i = 0;
+  while i < ctx.funcs.len()
+    invariant i <= ctx.funcs.len()
+  {
+    let rf = ctx.funcs.get(i);
+    var fsym = SymId.invalid();
+    var ret_ty = C_TY_INVALID;
+    with sb = &ctx.strings {
+      let ns = range_slice(sb, rf.name);
+      if is_valid_c_ident(ns) {
+        fsym = interner.intern(ns);
+        ret_ty = map_c_type_depth(
+          range_slice(sb, rf.ret_qual),
+          range_slice(sb, rf.ret_desug),
+          &ctx, interner, env, false, 0
+        );
+      }
+    }
+    if fsym.is_valid() {
+      var unsup = ret_ty == C_TY_INVALID;
+      if ret_ty == C_TY_INVALID {
+        ret_ty = cenv_prim_type(env, CTypeKind.Void);
+      }
+      let p_start = env.param_tys.len() as u32;
+      var pi: u32 = 0;
+      while pi < rf.params_len
+        invariant pi <= rf.params_len
+      {
+        let pool_idx = (rf.params_start as usize) + (pi as usize);
+        if pool_idx < ctx.func_params.len() {
+          let tp = ctx.func_params.get(pool_idx);
+          var pty = C_TY_INVALID;
+          with sb = &ctx.strings {
+            pty = map_c_type_depth(
+              range_slice(sb, tp.qual),
+              range_slice(sb, tp.desug),
+              &ctx, interner, env, false, 0
+            );
+          }
+          if pty == C_TY_INVALID || env.type_node(pty).kind == CTypeKind.Void {
+            unsup = true;
+            pty = cenv_prim_type(env, CTypeKind.I32);
+          }
+          env.param_tys.push(pty);
+        }
+        pi = pi + 1;
+      }
+      let p_len = (env.param_tys.len() as u32) - p_start;
+      let existing = env.lookup_func(fsym);
+      let decl = CFuncDecl {
+        name: fsym,
+        ret_ty: ret_ty,
+        params_start: p_start,
+        params_len: p_len,
+        is_variadic: rf.is_variadic,
+        unsupported: unsup,
+      };
+      if existing >= 0 {
+        let prev = env.funcs.get(existing as usize);
+        // Do not overwrite an explicit declaration with a Clang implicit builtin decl.
+        if !(rf.is_implicit && !prev.unsupported) {
+          env.funcs.set(existing as usize, decl);
+        }
+      } else {
+        env.funcs.push(decl);
+      }
+    }
+    i = i + 1;
+  }
+
+  // Pass 2d: materialize extern variables.
+  i = 0;
+  while i < ctx.vars.len()
+    invariant i <= ctx.vars.len()
+  {
+    let rv = ctx.vars.get(i);
+    var vsym = SymId.invalid();
+    var vty = C_TY_INVALID;
+    with sb = &ctx.strings {
+      let ns = range_slice(sb, rv.name);
+      if is_valid_c_ident(ns) {
+        vsym = interner.intern(ns);
+        vty = map_c_type_depth(
+          range_slice(sb, rv.qual),
+          range_slice(sb, rv.desug),
+          &ctx, interner, env, false, 0
+        );
+      }
+    }
+    if vsym.is_valid() && vty != C_TY_INVALID && env.type_node(vty).kind != CTypeKind.Void {
+      cenv_add_var(env, vsym, vty);
+    }
+    i = i + 1;
+  }
+}
+
+// =========================================================================
+// Macro constant extraction (`clang -dM -E` + `clang -E -P`)
+// =========================================================================
+
+fn is_c_int_cast_name<R: Region>(s: Slice<u8, R>) -> bool {
+  return slice_eq(s, "int") || slice_eq(s, "unsigned") || slice_eq(s, "signed") ||
+         slice_eq(s, "short") || slice_eq(s, "long") || slice_eq(s, "char") ||
+         slice_eq(s, "int8_t") || slice_eq(s, "int16_t") || slice_eq(s, "int32_t") ||
+         slice_eq(s, "int64_t") || slice_eq(s, "intptr_t") ||
+         slice_eq(s, "uint8_t") || slice_eq(s, "uint16_t") || slice_eq(s, "uint32_t") ||
+         slice_eq(s, "uint64_t") || slice_eq(s, "uintptr_t") ||
+         slice_eq(s, "size_t") || slice_eq(s, "ptrdiff_t") ||
+         slice_eq(s, "Sint8") || slice_eq(s, "Sint16") || slice_eq(s, "Sint32") || slice_eq(s, "Sint64") ||
+         slice_eq(s, "Uint8") || slice_eq(s, "Uint16") || slice_eq(s, "Uint32") || slice_eq(s, "Uint64");
+}
+
+struct EvalRes : Free {
+  ok: bool,
+  val: u64,
+}
+
+fn eval_skip_ws<R: Region>(s: Slice<u8, R>, p: Mut<JsonPos>) {
+  while p.i < s.len() && ci_is_ws(s.get(p.i))
+  {
+    p.i = p.i + 1;
+  }
+}
+
+fn try_skip_int_cast<R: Region>(s: Slice<u8, R>, p: Mut<JsonPos>) -> bool {
+  let saved = p.i;
+  if p.i >= s.len() || s.get(p.i) != '(' {
+    return false;
+  }
+  p.i = p.i + 1;
+  var count: u32 = 0;
+  while p.i < s.len()
+    invariant p.i <= s.len()
+  {
+    eval_skip_ws(s, p);
+    if p.i < s.len() && s.get(p.i) == ')' {
+      if count > 0 {
+        p.i = p.i + 1;
+        return true;
+      }
+      p.i = saved;
+      return false;
+    }
+    if p.i >= s.len() || !ci_is_ident_start(s.get(p.i)) {
+      p.i = saved;
+      return false;
+    }
+    let start = p.i;
+    while p.i < s.len() && ci_is_ident_cont(s.get(p.i))
+      invariant p.i <= s.len()
+    {
+      p.i = p.i + 1;
+    }
+    if start > p.i || !is_c_int_cast_name(s.slice(start, p.i)) {
+      p.i = saved;
+      return false;
+    }
+    count = count + 1;
+  }
+  p.i = saved;
+  return false;
+}
+
+fn eval_primary<R: Region>(
+  s: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  interner: Ref<Interner>,
+  env: Ref<CEnv>,
+  depth: u32
+) -> EvalRes {
+  if depth > 32 {
+    return EvalRes { ok: false, val: 0 };
+  }
+  eval_skip_ws(s, p);
+  if p.i >= s.len() {
+    return EvalRes { ok: false, val: 0 };
+  }
+  let b = s.get(p.i);
+  if b == '(' {
+    p.i = p.i + 1;
+    let inner = eval_bitor(s, p, interner, env, depth + 1);
+    if !inner.ok {
+      return inner;
+    }
+    eval_skip_ws(s, p);
+    if p.i >= s.len() || s.get(p.i) != ')' {
+      return EvalRes { ok: false, val: 0 };
+    }
+    p.i = p.i + 1;
+    return inner;
+  }
+  if b == '\'' {
+    p.i = p.i + 1;
+    if p.i >= s.len() { return EvalRes { ok: false, val: 0 }; }
+    var ch: u64 = 0;
+    if s.get(p.i) == '\\' {
+      p.i = p.i + 1;
+      if p.i >= s.len() { return EvalRes { ok: false, val: 0 }; }
+      let e = s.get(p.i);
+      p.i = p.i + 1;
+      if e == 'n' { ch = 10; }
+      else if e == 'r' { ch = 13; }
+      else if e == 't' { ch = 9; }
+      else if e == '0' { ch = 0; }
+      else { ch = e as u64; }
+    } else {
+      ch = s.get(p.i) as u64;
+      p.i = p.i + 1;
+    }
+    if p.i >= s.len() || s.get(p.i) != '\'' {
+      return EvalRes { ok: false, val: 0 };
+    }
+    p.i = p.i + 1;
+    return EvalRes { ok: true, val: ch };
+  }
+  if ci_is_digit(b) {
+    var acc: u64 = 0;
+    if b == '0' && p.i + 1 < s.len() && (s.get(p.i + 1) == 'x' || s.get(p.i + 1) == 'X') {
+      p.i = p.i + 2;
+      if p.i >= s.len() || !ci_is_hex(s.get(p.i)) {
+        return EvalRes { ok: false, val: 0 };
+      }
+      while p.i < s.len() && ci_is_hex(s.get(p.i))
+        invariant p.i <= s.len()
+      {
+        acc = (acc << 4) | ci_hex_val(s.get(p.i));
+        p.i = p.i + 1;
+      }
+      if p.i < s.len() && (s.get(p.i) == '.' || s.get(p.i) == 'p' || s.get(p.i) == 'P') {
+        return EvalRes { ok: false, val: 0 };
+      }
+    } else if b == '0' && p.i + 1 < s.len() && s.get(p.i + 1) >= '0' && s.get(p.i + 1) <= '7' {
+      p.i = p.i + 1;
+      while p.i < s.len() && s.get(p.i) >= '0' && s.get(p.i) <= '7'
+        invariant p.i <= s.len()
+      {
+        acc = (acc << 3) | ((s.get(p.i) - '0') as u64);
+        p.i = p.i + 1;
+      }
+      if p.i < s.len() && (s.get(p.i) == '.' || s.get(p.i) == 'e' || s.get(p.i) == 'E') {
+        return EvalRes { ok: false, val: 0 };
+      }
+    } else {
+      while p.i < s.len() && ci_is_digit(s.get(p.i))
+        invariant p.i <= s.len()
+      {
+        acc = acc * 10 + ((s.get(p.i) - '0') as u64);
+        p.i = p.i + 1;
+      }
+      if p.i < s.len() && (s.get(p.i) == '.' || s.get(p.i) == 'e' || s.get(p.i) == 'E') {
+        return EvalRes { ok: false, val: 0 };
+      }
+    }
+    while p.i < s.len()
+      invariant p.i <= s.len()
+    {
+      let sf = s.get(p.i);
+      if sf == 'u' || sf == 'U' || sf == 'l' || sf == 'L' {
+        p.i = p.i + 1;
+      } else {
+        break;
+      }
+    }
+    return EvalRes { ok: true, val: acc };
+  }
+  if ci_is_ident_start(b) {
+    let start = p.i;
+    while p.i < s.len() && ci_is_ident_cont(s.get(p.i))
+      invariant p.i <= s.len()
+    {
+      p.i = p.i + 1;
+    }
+    if start < p.i {
+      let id_s = s.slice(start, p.i);
+      let sym = interner.lookup(id_s);
+      if sym.is_valid() {
+        let cidx = env.lookup_const(sym);
+        if cidx >= 0 {
+          let cc = env.const_at(cidx as usize);
+          if cc.kind == CConstKind.Int {
+            return EvalRes { ok: true, val: cc.int_val };
+          }
+        }
+      }
+    }
+  }
+  return EvalRes { ok: false, val: 0 };
+}
+
+fn eval_unary<R: Region>(
+  s: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  interner: Ref<Interner>,
+  env: Ref<CEnv>,
+  depth: u32
+) -> EvalRes {
+  if depth > 32 {
+    return EvalRes { ok: false, val: 0 };
+  }
+  eval_skip_ws(s, p);
+  if p.i >= s.len() {
+    return EvalRes { ok: false, val: 0 };
+  }
+  if try_skip_int_cast(s, p) {
+    return eval_unary(s, p, interner, env, depth + 1);
+  }
+  if p.i >= s.len() {
+    return EvalRes { ok: false, val: 0 };
+  }
+  let b = s.get(p.i);
+  if b == '+' {
+    p.i = p.i + 1;
+    return eval_unary(s, p, interner, env, depth + 1);
+  }
+  if b == '-' {
+    p.i = p.i + 1;
+    let r = eval_unary(s, p, interner, env, depth + 1);
+    if !r.ok { return r; }
+    return EvalRes { ok: true, val: (0 as u64) - r.val };
+  }
+  if b == '~' {
+    p.i = p.i + 1;
+    let r = eval_unary(s, p, interner, env, depth + 1);
+    if !r.ok { return r; }
+    return EvalRes { ok: true, val: ~r.val };
+  }
+  if b == '!' {
+    p.i = p.i + 1;
+    let r = eval_unary(s, p, interner, env, depth + 1);
+    if !r.ok { return r; }
+    if r.val == 0 { return EvalRes { ok: true, val: 1 }; }
+    return EvalRes { ok: true, val: 0 };
+  }
+  return eval_primary(s, p, interner, env, depth + 1);
+}
+
+fn eval_mul<R: Region>(
+  s: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  interner: Ref<Interner>,
+  env: Ref<CEnv>,
+  depth: u32
+) -> EvalRes {
+  var lhs = eval_unary(s, p, interner, env, depth);
+  if !lhs.ok { return lhs; }
+  while true {
+    eval_skip_ws(s, p);
+    if p.i >= s.len() { break; }
+    let op = s.get(p.i);
+    if op != '*' && op != '/' && op != '%' { break; }
+    p.i = p.i + 1;
+    let rhs = eval_unary(s, p, interner, env, depth);
+    if !rhs.ok { return rhs; }
+    if op == '*' {
+      lhs.val = lhs.val * rhs.val;
+    } else if rhs.val == 0 {
+      return EvalRes { ok: false, val: 0 };
+    } else if op == '/' {
+      let a = lhs.val as i64;
+      let b = rhs.val as i64;
+      lhs.val = (a / b) as u64;
+    } else {
+      let a = lhs.val as i64;
+      let b = rhs.val as i64;
+      lhs.val = (a % b) as u64;
+    }
+  }
+  return lhs;
+}
+
+fn eval_add<R: Region>(
+  s: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  interner: Ref<Interner>,
+  env: Ref<CEnv>,
+  depth: u32
+) -> EvalRes {
+  var lhs = eval_mul(s, p, interner, env, depth);
+  if !lhs.ok { return lhs; }
+  while true {
+    eval_skip_ws(s, p);
+    if p.i >= s.len() { break; }
+    let op = s.get(p.i);
+    if op != '+' && op != '-' { break; }
+    p.i = p.i + 1;
+    let rhs = eval_mul(s, p, interner, env, depth);
+    if !rhs.ok { return rhs; }
+    if op == '+' { lhs.val = lhs.val + rhs.val; }
+    else { lhs.val = lhs.val - rhs.val; }
+  }
+  return lhs;
+}
+
+fn eval_shift<R: Region>(
+  s: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  interner: Ref<Interner>,
+  env: Ref<CEnv>,
+  depth: u32
+) -> EvalRes {
+  var lhs = eval_add(s, p, interner, env, depth);
+  if !lhs.ok { return lhs; }
+  while true {
+    eval_skip_ws(s, p);
+    if s.len() < 2 || p.i > s.len() - 2 { break; }
+    let c0 = s.get(p.i);
+    let c1 = s.get(p.i + 1);
+    if c0 == '<' && c1 == '<' {
+      p.i = p.i + 2;
+      let rhs = eval_add(s, p, interner, env, depth);
+      if !rhs.ok { return rhs; }
+      lhs.val = lhs.val << rhs.val;
+    } else if c0 == '>' && c1 == '>' {
+      p.i = p.i + 2;
+      let rhs = eval_add(s, p, interner, env, depth);
+      if !rhs.ok { return rhs; }
+      lhs.val = lhs.val >> rhs.val;
+    } else {
+      break;
+    }
+  }
+  return lhs;
+}
+
+fn eval_bitand<R: Region>(
+  s: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  interner: Ref<Interner>,
+  env: Ref<CEnv>,
+  depth: u32
+) -> EvalRes {
+  var lhs = eval_shift(s, p, interner, env, depth);
+  if !lhs.ok { return lhs; }
+  while true {
+    eval_skip_ws(s, p);
+    if p.i >= s.len() || s.get(p.i) != '&' { break; }
+    if p.i + 1 < s.len() && s.get(p.i + 1) == '&' { break; }
+    p.i = p.i + 1;
+    let rhs = eval_shift(s, p, interner, env, depth);
+    if !rhs.ok { return rhs; }
+    lhs.val = lhs.val & rhs.val;
+  }
+  return lhs;
+}
+
+fn eval_bitxor<R: Region>(
+  s: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  interner: Ref<Interner>,
+  env: Ref<CEnv>,
+  depth: u32
+) -> EvalRes {
+  var lhs = eval_bitand(s, p, interner, env, depth);
+  if !lhs.ok { return lhs; }
+  while true {
+    eval_skip_ws(s, p);
+    if p.i >= s.len() || s.get(p.i) != '^' { break; }
+    p.i = p.i + 1;
+    let rhs = eval_bitand(s, p, interner, env, depth);
+    if !rhs.ok { return rhs; }
+    lhs.val = lhs.val ^ rhs.val;
+  }
+  return lhs;
+}
+
+fn eval_bitor<R: Region>(
+  s: Slice<u8, R>,
+  p: Mut<JsonPos>,
+  interner: Ref<Interner>,
+  env: Ref<CEnv>,
+  depth: u32
+) -> EvalRes {
+  var lhs = eval_bitxor(s, p, interner, env, depth);
+  if !lhs.ok { return lhs; }
+  while true {
+    eval_skip_ws(s, p);
+    if p.i >= s.len() || s.get(p.i) != '|' { break; }
+    if p.i + 1 < s.len() && s.get(p.i + 1) == '|' { break; }
+    p.i = p.i + 1;
+    let rhs = eval_bitxor(s, p, interner, env, depth);
+    if !rhs.ok { return rhs; }
+    lhs.val = lhs.val | rhs.val;
+  }
+  return lhs;
+}
+
+fn try_parse_c_str_macro<R: Region>(expr: Slice<u8, R>, out: Mut<ByteBuffer>) -> bool {
+  var s = ci_trim_slice(expr);
+  // Unwrap balanced outer parentheses around a string literal.
+  while s.len() >= 2 && s.get(0) == '(' && s.get(s.len() - 1) == ')' {
+    s = ci_trim_slice(s.slice(1, s.len() - 1));
+  }
+  if s.is_empty() || s.get(0) != '"' {
+    return false;
+  }
+  out.clear();
+  var i: usize = 0;
+  var saw_any = false;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    while i < s.len() && ci_is_ws(s.get(i))
+      invariant i <= s.len()
+    {
+      i = i + 1;
+    }
+    if i >= s.len() {
+      return saw_any;
+    }
+    if s.get(i) != '"' {
+      return false;
+    }
+    i = i + 1;
+    saw_any = true;
+    var closed = false;
+    while i < s.len()
+      invariant i <= s.len()
+    {
+      let b = s.get(i);
+      i = i + 1;
+      if b == '"' {
+        closed = true;
+        break;
+      }
+      if b == '\\' {
+        if i >= s.len() { return false; }
+        let e = s.get(i);
+        i = i + 1;
+        if e == 'n' { out.push('\n'); }
+        else if e == 'r' { out.push('\r'); }
+        else if e == 't' { out.push('\t'); }
+        else if e == '0' { out.push(0); }
+        else if e == '\\' { out.push('\\'); }
+        else if e == '"' { out.push('"'); }
+        else { out.push(e); }
+      } else {
+        out.push(b);
+      }
+    }
+    if !closed {
+      return false;
+    }
+  }
+  return saw_any;
+}
+
+fn try_parse_float_macro<R: Region>(expr: Slice<u8, R>, out: Mut<ByteBuffer>) -> bool {
+  var s = ci_trim_slice(expr);
+  while s.len() >= 2 && s.get(0) == '(' && s.get(s.len() - 1) == ')' {
+    s = ci_trim_slice(s.slice(1, s.len() - 1));
+  }
+  if s.is_empty() {
+    return false;
+  }
+  var i: usize = 0;
+  var neg = false;
+  if s.get(i) == '-' {
+    neg = true;
+    i = i + 1;
+  } else if s.get(i) == '+' {
+    i = i + 1;
+  }
+  if i >= s.len() {
+    return false;
+  }
+  let num_start = i;
+  var saw_digit = false;
+  var saw_dot_or_exp = false;
+  while i < s.len() && ci_is_digit(s.get(i))
+    invariant i <= s.len()
+  {
+    saw_digit = true;
+    i = i + 1;
+  }
+  if i < s.len() && s.get(i) == '.' {
+    saw_dot_or_exp = true;
+    i = i + 1;
+    while i < s.len() && ci_is_digit(s.get(i))
+      invariant i <= s.len()
+    {
+      saw_digit = true;
+      i = i + 1;
+    }
+  }
+  if i < s.len() && (s.get(i) == 'e' || s.get(i) == 'E') {
+    saw_dot_or_exp = true;
+    i = i + 1;
+    if i < s.len() && (s.get(i) == '+' || s.get(i) == '-') {
+      i = i + 1;
+    }
+    var exp_d = false;
+    while i < s.len() && ci_is_digit(s.get(i))
+      invariant i <= s.len()
+    {
+      exp_d = true;
+      i = i + 1;
+    }
+    if !exp_d {
+      return false;
+    }
+  }
+  let num_end = i;
+  if !saw_digit || !saw_dot_or_exp {
+    return false;
+  }
+  // Optional f/F/l/L suffix.
+  while i < s.len() && (s.get(i) == 'f' || s.get(i) == 'F' || s.get(i) == 'l' || s.get(i) == 'L')
+    invariant i <= s.len()
+  {
+    i = i + 1;
+  }
+  if i != s.len() {
+    return false;
+  }
+  out.clear();
+  if neg {
+    out.push('-');
+  }
+  if num_start < num_end && num_end <= s.len() {
+    // LLVM IR requires a leading digit before `.` (e.g. `0.5`, not `.5`).
+    if s.get(num_start) == '.' {
+      out.push('0');
+    }
+    out.push_slice(s.slice(num_start, num_end));
+  }
+  return true;
+}
+
+fn extract_macro_constants<R: Region>(
+  includes_src: Slice<u8, R>,
+  base_argv: Ref<ArgList>,
+  interner: Mut<Interner>,
+  env: Mut<CEnv>
+) uses Fs, Process {
+  var dm_args = ArgList.new();
+  with ba = &base_argv {
+    var i: usize = 0;
+    while i < ba.len()
+      invariant i <= ba.len()
+    {
+      dm_args.push(ba.get(i));
+      i = i + 1;
+    }
+  }
+  dm_args.push("-dM");
+  dm_args.push("-E");
+  dm_args.push("-");
+
+  var dm_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let rc = run_capture(&dm_args, includes_src, &!dm_out, true);
+  ArgList.free(dm_args);
+  if rc != 0 || dm_out.is_empty() {
+    Vec.free(dm_out);
+    return;
+  }
+
+  var names: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with dmo = &dm_out {
+    let text = dmo.as_slice();
+    var pos: usize = 0;
+    while pos < text.len()
+      invariant pos <= text.len()
+    {
+      var end = pos;
+      while end < text.len() && text.get(end) != '\n'
+        invariant end <= text.len()
+      {
+        end = end + 1;
+      }
+      if pos <= end {
+        let line = text.slice(pos, end);
+        if ci_starts_with(line, "#define ") && line.len() > 8 {
+          let rest = line.slice(8, line.len());
+          var nlen: usize = 0;
+          while nlen < rest.len() && ci_is_ident_cont(rest.get(nlen))
+            invariant nlen <= rest.len()
+          {
+            nlen = nlen + 1;
+          }
+          if nlen > 0 && nlen < 64 && rest.get(0) != '_' &&
+             nlen < rest.len() && rest.get(nlen) == ' ' {
+            let body = ci_trim_slice(rest.slice(nlen + 1, rest.len()));
+            if !body.is_empty() {
+              let name_s = rest.slice(0, nlen);
+              let sym = interner.intern(name_s);
+              if sym.is_valid() &&
+                 env.lookup_const(sym) < 0 &&
+                 env.lookup_func(sym) < 0 &&
+                 env.lookup_var(sym) < 0 &&
+                 env.lookup_record(sym) < 0 {
+                names.push(sym);
+              }
+            }
+          }
+        }
+      }
+      if end < text.len() {
+        pos = end + 1;
+      } else {
+        break;
+      }
+    }
+  }
+  Vec.free(dm_out);
+
+  if names.is_empty() {
+    Vec.free(names);
+    return;
+  }
+
+  var probe = ByteBuffer.new();
+  probe.push_slice(includes_src);
+  var ni: usize = 0;
+  while ni < names.len()
+    invariant ni <= names.len()
+  {
+    let sym = names.get(ni);
+    if sym.is_valid() && (sym.index() as usize) < interner.len() {
+      probe.push_slice("__HC_M__ ");
+      probe.push_u64(ni as u64);
+      probe.push_slice(" = ");
+      with it = &interner {
+        probe.push_slice(it.get(sym));
+      }
+      probe.push('\n');
+    }
+    ni = ni + 1;
+  }
+
+  var exp_args = ArgList.new();
+  with ba = &base_argv {
+    var i: usize = 0;
+    while i < ba.len()
+      invariant i <= ba.len()
+    {
+      exp_args.push(ba.get(i));
+      i = i + 1;
+    }
+  }
+  exp_args.push("-E");
+  exp_args.push("-P");
+  exp_args.push("-");
+
+  var exp_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var rc2: i32 = 1;
+  with pr = &probe {
+    rc2 = run_capture(&exp_args, pr.as_slice(), &!exp_out, true);
+  }
+  ArgList.free(exp_args);
+  ByteBuffer.free(probe);
+
+  if rc2 == 0 && !exp_out.is_empty() {
+    let cint_ty = cenv_prim_type(env, CTypeKind.I32);
+    let cstr_ty = cenv_prim_type(env, CTypeKind.CStr);
+    let cdbl_ty = cenv_prim_type(env, CTypeKind.Double);
+    var tmp_buf = ByteBuffer.new();
+
+    with eo = &exp_out {
+      let text = eo.as_slice();
+      var pos: usize = 0;
+      while pos < text.len()
+        invariant pos <= text.len()
+      {
+        var end = pos;
+        while end < text.len() && text.get(end) != '\n'
+          invariant end <= text.len()
+        {
+          end = end + 1;
+        }
+        if pos <= end {
+          let line = text.slice(pos, end);
+          if ci_starts_with(line, "__HC_M__ ") && line.len() > 9 {
+            let after = line.slice(9, line.len());
+            // Parse index up to ` = `.
+            var k: usize = 0;
+            var idx_val: usize = 0;
+            var has_idx = false;
+            while k < after.len() && ci_is_digit(after.get(k))
+              invariant k <= after.len()
+            {
+              idx_val = idx_val * 10 + ((after.get(k) - '0') as usize);
+              has_idx = true;
+              k = k + 1;
+            }
+            if has_idx && idx_val < names.len() && k + 3 <= after.len() &&
+               slice_eq(after.slice(k, k + 3), " = ") {
+              let expr_s = ci_trim_slice(after.slice(k + 3, after.len()));
+              let sym = names.get(idx_val);
+              if !expr_s.is_empty() {
+                if try_parse_c_str_macro(expr_s, &!tmp_buf) {
+                  var sr = Range.empty();
+                  with tb = &tmp_buf {
+                    sr = cenv_add_str(env, tb.as_slice());
+                  }
+                  cenv_add_const(env, sym, CConstKind.Str, cstr_ty, 0, sr);
+                } else {
+                  var ep = JsonPos { i: 0 };
+                  let ev = eval_bitor(expr_s, &!ep, &interner, &env, 0);
+                  eval_skip_ws(expr_s, &!ep);
+                  if ev.ok && ep.i == expr_s.len() {
+                    cenv_add_const(env, sym, CConstKind.Int, cint_ty, ev.val, Range.empty());
+                  } else if try_parse_float_macro(expr_s, &!tmp_buf) {
+                    var fr = Range.empty();
+                    with tb = &tmp_buf {
+                      fr = cenv_add_str(env, tb.as_slice());
+                    }
+                    cenv_add_const(env, sym, CConstKind.Float, cdbl_ty, 0, fr);
+                  }
+                }
+              }
+            }
+          }
+        }
+        if end < text.len() {
+          pos = end + 1;
+        } else {
+          break;
+        }
+      }
+    }
+    ByteBuffer.free(tmp_buf);
+  }
+
+  Vec.free(exp_out);
+  Vec.free(names);
+}
+
+// =========================================================================
+// Public entry point
+// =========================================================================
+
+fn load_c_headers(
+  headers: Ref<CHeaderList>,
+  cflags: Ref<ArgList>,
+  interner: Mut<Interner>,
+  env: Mut<CEnv>
+) uses Fs, Process -> bool {
+  if headers.is_empty() {
+    return true;
+  }
+
+  // Build synthetic `#include` buffer, resolving local headers relative to dir.
+  var includes = ByteBuffer.new();
+  with hl = &headers {
+    var i: usize = 0;
+    while i < hl.len()
+      invariant i <= hl.len()
+    {
+      let h = hl.header_at(i);
+      let d = hl.dir_at(i);
+      if !h.is_empty() && h.get(0) == '<' {
+        includes.push_slice("#include ");
+        includes.push_slice(h);
+        includes.push('\n');
+      } else {
+        var resolved = ByteBuffer.new();
+        var use_resolved = false;
+        if !d.is_empty() {
+          resolved.push_slice(d);
+          resolved.push('/');
+          resolved.push_slice(h);
+          with r = &resolved {
+            if Fs.exists(r.as_slice()) {
+              use_resolved = true;
+            }
+          }
+        }
+        includes.push_slice("#include \"");
+        if use_resolved {
+          with r = &resolved {
+            includes.push_slice(r.as_slice());
+          }
+        } else {
+          includes.push_slice(h);
+        }
+        includes.push_slice("\"\n");
+        ByteBuffer.free(resolved);
+      }
+      i = i + 1;
+    }
+  }
+
+  // Build base clang argv: `clang -x c -std=c17 [-I <dir> ...] [cflags ...]`.
+  var base_argv = ArgList.new();
+  var has_env_clang = false;
+  match Process.env("HC_CLANG") {
+    Found { value } => {
+      if !value.is_empty() {
+        base_argv.push(value);
+        has_env_clang = true;
+      }
+    }
+    NotSet => {}
+  }
+  if !has_env_clang {
+    base_argv.push("clang");
+  }
+  base_argv.push("-x");
+  base_argv.push("c");
+  base_argv.push("-std=c17");
+  with hl = &headers {
+    var i: usize = 0;
+    while i < hl.len()
+      invariant i <= hl.len()
+    {
+      let d = hl.dir_at(i);
+      if !d.is_empty() {
+        base_argv.push("-I");
+        base_argv.push(d);
+      }
+      i = i + 1;
+    }
+  }
+  with cf = &cflags {
+    var i: usize = 0;
+    while i < cf.len()
+      invariant i <= cf.len()
+    {
+      base_argv.push(cf.get(i));
+      i = i + 1;
+    }
+  }
+
+  // Run `clang ... -fsyntax-only -Xclang -ast-dump=json -`.
+  var ast_argv = ArgList.new();
+  with ba = &base_argv {
+    var i: usize = 0;
+    while i < ba.len()
+      invariant i <= ba.len()
+    {
+      ast_argv.push(ba.get(i));
+      i = i + 1;
+    }
+  }
+  ast_argv.push("-fsyntax-only");
+  ast_argv.push("-Xclang");
+  ast_argv.push("-ast-dump=json");
+  ast_argv.push("-");
+
+  var ast_json: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var rc: i32 = 1;
+  with inc = &includes {
+    rc = run_capture(&ast_argv, inc.as_slice(), &!ast_json, false);
+  }
+  ArgList.free(ast_argv);
+  if rc != 0 {
+    print("hermit build: failed to import C header(s)\n");
+    Vec.free(ast_json);
+    ArgList.free(base_argv);
+    ByteBuffer.free(includes);
+    return false;
+  }
+
+  var ctx = AstCtx.new();
+  var parsed_ok = false;
+  with aj = &ast_json {
+    parsed_ok = parse_translation_unit(aj.as_slice(), &!ctx, interner, env);
+  }
+  Vec.free(ast_json);
+  if !parsed_ok {
+    print("hermit build: failed to parse clang JSON AST for imported C header(s)\n");
+    AstCtx.free(ctx);
+    ArgList.free(base_argv);
+    ByteBuffer.free(includes);
+    return false;
+  }
+
+  materialize_ast(&!ctx, interner, env);
+  AstCtx.free(ctx);
+
+  with inc = &includes {
+    extract_macro_constants(inc.as_slice(), &base_argv, interner, env);
+  }
+
+  ArgList.free(base_argv);
+  ByteBuffer.free(includes);
+  return true;
+}

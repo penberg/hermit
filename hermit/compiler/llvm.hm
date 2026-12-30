@@ -14,10 +14,12 @@ import compiler.buffer;
 import compiler.interner;
 import compiler.diag;
 import compiler.ast;
+import compiler.cimport;
 
 export {
   emit_llvm_module,
   emit_llvm_module_opt,
+  emit_llvm_module_with_c,
 }
 
 const TY_INVALID: u32 = 4294967295;
@@ -35,14 +37,20 @@ const TY_U64: u32 = 10;
 const TY_USIZE: u32 = 11;
 const TY_RAWPTR: u32 = 12;
 const TY_CONSTRAWPTR: u32 = 13;
+const TY_C_STR: u32 = 14;
+const TY_C_FLOAT: u32 = 15;
+const TY_C_DOUBLE: u32 = 16;
 
 enum TyKind : Free + Eq {
   Void,
   Bool,
   Int,
+  Float,
+  CStr,
   RawPtr,
   Ptr,
   Struct,
+  CArray,
   EnumTag,
   EnumUnion,
 }
@@ -72,6 +80,8 @@ struct TyInfo : Free + Eq {
   bits: u32,
   is_unsigned: bool,
   is_const_ptr: bool,
+  is_c_union: bool,
+  is_c_opaque: bool,
   derives_eq: bool,
   fields_start: u32,
   fields_len: u32,
@@ -81,6 +91,7 @@ struct TyInfo : Free + Eq {
   targs_len: u32,
   size_bytes: u64,
   align_bytes: u64,
+  array_len: u64,
   payload_words: u32,
 }
 
@@ -90,6 +101,7 @@ struct Val : Free + Eq {
   is_const: bool,
   const_val: u64,
   is_undef: bool,
+  is_null: bool,
   // An integer literal expression that has not taken a type yet. `ty` is the
   // type it takes if nothing else decides, and `const_val` is its value as a
   // 64-bit two's-complement number, not yet wrapped to the width of `ty`.
@@ -174,19 +186,23 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 fn val_undef(ty: u32) -> Val {
-  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: true, untyped: false };
+  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: true, is_null: false, untyped: false };
+}
+
+fn val_null(ty: u32) -> Val {
+  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: false, is_null: true, untyped: false };
 }
 
 fn val_reg(ty: u32, reg: u32) -> Val {
-  return Val { ty: ty, reg: reg, is_const: false, const_val: 0, is_undef: false, untyped: false };
+  return Val { ty: ty, reg: reg, is_const: false, const_val: 0, is_undef: false, is_null: false, untyped: false };
 }
 
 fn val_const(ty: u32, c: u64) -> Val {
-  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, untyped: false };
+  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, is_null: false, untyped: false };
 }
 
 fn val_untyped(ty: u32, c: u64) -> Val {
-  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, untyped: true };
+  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, is_null: false, untyped: true };
 }
 
 // The type an untyped integer takes when nothing else decides: `i32`, or
@@ -315,7 +331,9 @@ fn push_sanitized_sym(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId)
 }
 
 fn push_val_with_types(types: Ref<Vec<TyInfo, SystemAllocator>>, out: Mut<ByteBuffer>, v: Val) {
-  if v.is_undef {
+  if v.is_null {
+    out.push_slice("null");
+  } else if v.is_undef {
     out.push_slice("zeroinitializer");
   } else if v.is_const {
     var cv = v.const_val;
@@ -353,6 +371,9 @@ struct Emitter : Linear {
   funcs_ir: ByteBuffer,
   allocas: ByteBuffer,
   body: ByteBuffer,
+  c_env: CEnv,
+  used_c_funcs: Vec<usize, SystemAllocator>,
+  used_c_vars: Vec<usize, SystemAllocator>,
   slice_u8_ty: u32,
   // Locals below this index are hidden. Raised while a constant initializer
   // is evaluated, where a name never refers to a local of the using function.
@@ -369,7 +390,7 @@ struct Emitter : Linear {
   size_level: u32,
   terminated: bool,
 
-  fn new() -> Emitter {
+  fn new(c_env: CEnv) -> Emitter {
     return Emitter {
       types: Vec.new(SystemAllocator.new()),
       ty_fields: Vec.new(SystemAllocator.new()),
@@ -387,6 +408,9 @@ struct Emitter : Linear {
       funcs_ir: ByteBuffer.new(),
       allocas: ByteBuffer.new(),
       body: ByteBuffer.new(),
+      c_env: c_env,
+      used_c_funcs: Vec.new(SystemAllocator.new()),
+      used_c_vars: Vec.new(SystemAllocator.new()),
       slice_u8_ty: TY_INVALID,
       locals_floor: 0,
       unsupported_c_ty: SymId.invalid(),
@@ -432,6 +456,8 @@ struct Emitter : Linear {
       bits: 0,
       is_unsigned: false,
       is_const_ptr: false,
+      is_c_union: false,
+      is_c_opaque: false,
       derives_eq: false,
       fields_start: 0,
       fields_len: 0,
@@ -441,8 +467,47 @@ struct Emitter : Linear {
       targs_len: 0,
       size_bytes: 0,
       align_bytes: 1,
+      array_len: 0,
       payload_words: 0,
     };
+  }
+
+  fn add_cstr_global<R: Region>(self: Mut<Self>, bytes: Slice<u8, R>) -> usize {
+    var nul_buf = ByteBuffer.new();
+    nul_buf.push_slice(bytes);
+    nul_buf.push(0);
+    var off: usize = 0;
+    with nb = &nul_buf {
+      off = self.add_string_global(nb.as_slice());
+    }
+    ByteBuffer.free(nul_buf);
+    return off;
+  }
+
+  fn mark_c_func(self: Mut<Self>, fidx: usize) {
+    var i: usize = 0;
+    while i < self.used_c_funcs.len()
+      invariant i <= self.used_c_funcs.len()
+    {
+      if self.used_c_funcs.get(i) == fidx {
+        return;
+      }
+      i = i + 1;
+    }
+    self.used_c_funcs.push(fidx);
+  }
+
+  fn mark_c_var(self: Mut<Self>, vidx: usize) {
+    var i: usize = 0;
+    while i < self.used_c_vars.len()
+      invariant i <= self.used_c_vars.len()
+    {
+      if self.used_c_vars.get(i) == vidx {
+        return;
+      }
+      i = i + 1;
+    }
+    self.used_c_vars.push(vidx);
   }
 
   fn add_string_global<R: Region>(self: Mut<Self>, bytes: Slice<u8, R>) -> usize {
@@ -536,6 +601,9 @@ struct Emitter : Linear {
         funcs_ir,
         allocas,
         body,
+        c_env,
+        used_c_funcs,
+        used_c_vars,
         ..
       } => {
         Vec.free(types);
@@ -554,6 +622,9 @@ struct Emitter : Linear {
         ByteBuffer.free(funcs_ir);
         ByteBuffer.free(allocas);
         ByteBuffer.free(body);
+        CEnv.free(c_env);
+        Vec.free(used_c_funcs);
+        Vec.free(used_c_vars);
       }
     }
   }
@@ -568,6 +639,8 @@ fn make_prim_ty(kind: TyKind, name: SymId, bits: u32, is_unsigned: bool, is_cons
     bits: bits,
     is_unsigned: is_unsigned,
     is_const_ptr: is_const_ptr,
+    is_c_union: false,
+    is_c_opaque: false,
     derives_eq: true,
     fields_start: 0,
     fields_len: 0,
@@ -577,6 +650,7 @@ fn make_prim_ty(kind: TyKind, name: SymId, bits: u32, is_unsigned: bool, is_cons
     targs_len: 0,
     size_bytes: sz,
     align_bytes: al,
+    array_len: 0,
     payload_words: 0,
   };
 }
@@ -596,10 +670,13 @@ fn init_builtin_types(e: Mut<Emitter>, interner: Mut<Interner>) {
   e.types.push(make_prim_ty(TyKind.Int, interner.intern("usize"), 64, true, false, 8, 8));
   e.types.push(make_prim_ty(TyKind.RawPtr, interner.intern("RawPtr"), 64, true, false, 8, 8));
   e.types.push(make_prim_ty(TyKind.RawPtr, interner.intern("ConstRawPtr"), 64, true, true, 8, 8));
+  e.types.push(make_prim_ty(TyKind.CStr, interner.intern("C.Str"), 64, true, true, 8, 8));
+  e.types.push(make_prim_ty(TyKind.Float, interner.intern("C.Float"), 32, false, false, 4, 4));
+  e.types.push(make_prim_ty(TyKind.Float, interner.intern("C.Double"), 64, false, false, 8, 8));
 }
 
-fn push_llvm_ty(types: Ref<Vec<TyInfo, SystemAllocator>>, out: Mut<ByteBuffer>, ty: u32) {
-  if (ty as usize) >= types.len() {
+fn push_llvm_ty_depth(types: Ref<Vec<TyInfo, SystemAllocator>>, out: Mut<ByteBuffer>, ty: u32, depth: u32) {
+  if depth > 16 || (ty as usize) >= types.len() {
     out.push_slice("void");
     return;
   }
@@ -613,9 +690,21 @@ fn push_llvm_ty(types: Ref<Vec<TyInfo, SystemAllocator>>, out: Mut<ByteBuffer>, 
       else if info.bits == 32 { out.push_slice("i32"); }
       else { out.push_slice("i64"); }
     }
+    Float => {
+      if info.bits == 32 { out.push_slice("float"); }
+      else { out.push_slice("double"); }
+    }
+    CStr => { out.push_slice("ptr"); }
     RawPtr => { out.push_slice("ptr"); }
     Ptr => { out.push_slice("ptr"); }
     EnumTag => { out.push_slice("i32"); }
+    CArray => {
+      out.push('[');
+      out.push_u64(info.array_len);
+      out.push_slice(" x ");
+      push_llvm_ty_depth(types, out, info.elem_ty, depth + 1);
+      out.push(']');
+    }
     Struct => {
       out.push_slice("%T.");
       out.push_u64(ty as u64);
@@ -625,6 +714,10 @@ fn push_llvm_ty(types: Ref<Vec<TyInfo, SystemAllocator>>, out: Mut<ByteBuffer>, 
       out.push_u64(ty as u64);
     }
   }
+}
+
+fn push_llvm_ty(types: Ref<Vec<TyInfo, SystemAllocator>>, out: Mut<ByteBuffer>, ty: u32) {
+  push_llvm_ty_depth(types, out, ty, 0);
 }
 
 fn emit_ty_body(e: Mut<Emitter>, ty: u32) {
@@ -1038,6 +1131,8 @@ fn instantiate_ptr_type(
     bits: 64,
     is_unsigned: true,
     is_const_ptr: is_const,
+    is_c_union: false,
+    is_c_opaque: false,
     derives_eq: true,
     fields_start: 0,
     fields_len: 0,
@@ -1047,6 +1142,7 @@ fn instantiate_ptr_type(
     targs_len: 1,
     size_bytes: 8,
     align_bytes: 8,
+    array_len: 0,
     payload_words: 0,
   });
   return ty_id;
@@ -1161,6 +1257,8 @@ fn instantiate_named_type(
     bits: 0,
     is_unsigned: false,
     is_const_ptr: false,
+    is_c_union: false,
+    is_c_opaque: false,
     derives_eq: derives_eq,
     fields_start: 0,
     fields_len: 0,
@@ -1170,6 +1268,7 @@ fn instantiate_named_type(
     targs_len: targs_len,
     size_bytes: 1,
     align_bytes: 1,
+    array_len: 0,
     payload_words: 0,
   });
 
@@ -1303,6 +1402,261 @@ fn instantiate_named_type(
   return ty_id;
 }
 
+fn mangle_c_record_name(interner: Mut<Interner>, rec_name: SymId) -> SymId {
+  var buf = ByteBuffer.new();
+  buf.push_slice("C.");
+  push_sym(&!buf, &interner, rec_name);
+  var sym = SymId.invalid();
+  with r = &buf {
+    sym = interner.intern(r.as_slice());
+  }
+  ByteBuffer.free(buf);
+  return sym;
+}
+
+fn instantiate_c_array(
+  e: Mut<Emitter>,
+  interner: Mut<Interner>,
+  elem_ty: u32,
+  count: u64
+) -> u32 {
+  var buf = ByteBuffer.new();
+  buf.push('[');
+  buf.push_u64(count);
+  buf.push('x');
+  push_sym(&!buf, &interner, e.ty_info(elem_ty).name);
+  buf.push(']');
+  var sym = SymId.invalid();
+  with r = &buf {
+    sym = interner.intern(r.as_slice());
+  }
+  ByteBuffer.free(buf);
+  let existing = lookup_ty_by_name(&e, sym);
+  if existing != TY_INVALID {
+    return existing;
+  }
+  let einfo = e.ty_info(elem_ty);
+  var sz = einfo.size_bytes * count;
+  if sz == 0 { sz = 1; }
+  var al = einfo.align_bytes;
+  if al < 1 { al = 1; }
+  let ty_id = e.types.len() as u32;
+  e.types.push(TyInfo {
+    kind: TyKind.CArray,
+    name: sym,
+    decl_idx: TY_INVALID,
+    elem_ty: elem_ty,
+    bits: 0,
+    is_unsigned: false,
+    is_const_ptr: false,
+    is_c_union: false,
+    is_c_opaque: false,
+    derives_eq: false,
+    fields_start: 0,
+    fields_len: 0,
+    variants_start: 0,
+    variants_len: 0,
+    targs_start: 0,
+    targs_len: 0,
+    size_bytes: sz,
+    align_bytes: al,
+    array_len: count,
+    payload_words: 0,
+  });
+  return ty_id;
+}
+
+fn instantiate_c_record(
+  e: Mut<Emitter>,
+  interner: Mut<Interner>,
+  rec_name: SymId,
+  depth: u32
+) -> u32 {
+  let mangled = mangle_c_record_name(interner, rec_name);
+  let existing = lookup_ty_by_name(&e, mangled);
+  if existing != TY_INVALID {
+    return existing;
+  }
+  let ridx = e.c_env.lookup_record(rec_name);
+  var is_union = false;
+  var is_opaque = true;
+  var c_fstart: u32 = 0;
+  var c_flen: u32 = 0;
+  if ridx >= 0 {
+    let rec = e.c_env.record_at(ridx as usize);
+    is_union = rec.is_union;
+    is_opaque = rec.is_opaque;
+    c_fstart = rec.fields_start;
+    c_flen = rec.fields_len;
+  }
+  let ty_id = e.types.len() as u32;
+  e.types.push(TyInfo {
+    kind: TyKind.Struct,
+    name: mangled,
+    decl_idx: TY_INVALID,
+    elem_ty: TY_INVALID,
+    bits: 0,
+    is_unsigned: false,
+    is_const_ptr: false,
+    is_c_union: is_union,
+    is_c_opaque: is_opaque,
+    derives_eq: false,
+    fields_start: 0,
+    fields_len: 0,
+    variants_start: 0,
+    variants_len: 0,
+    targs_start: 0,
+    targs_len: 0,
+    size_bytes: 1,
+    align_bytes: 1,
+    array_len: 0,
+    payload_words: 0,
+  });
+  if is_opaque || depth > 24 {
+    return ty_id;
+  }
+
+  var f_list: Vec<TyField, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var offset: u64 = 0;
+  var max_size: u64 = 0;
+  var max_align: u64 = 1;
+  var fi: u32 = 0;
+  while fi < c_flen
+    invariant fi <= c_flen
+  {
+    let pool_idx = (c_fstart as usize) + (fi as usize);
+    if pool_idx < e.c_env.field_count() {
+      let cf = e.c_env.field_at(pool_idx);
+      let fty = lower_c_type(e, interner, cf.ty, depth + 1);
+      let finfo = e.ty_info(fty);
+      var fa = finfo.align_bytes;
+      if fa < 1 { fa = 1; }
+      if fa > max_align { max_align = fa; }
+      if is_union {
+        if finfo.size_bytes > max_size { max_size = finfo.size_bytes; }
+      } else {
+        offset = align_up(offset, fa);
+        offset = offset + finfo.size_bytes;
+      }
+      f_list.push(TyField { name: cf.name, ty: fty });
+    }
+    fi = fi + 1;
+  }
+  let f_start = e.ty_fields.len() as u32;
+  let f_len = f_list.len() as u32;
+  var k: usize = 0;
+  while k < f_list.len()
+    invariant k <= f_list.len()
+  {
+    e.ty_fields.push(f_list.get(k));
+    k = k + 1;
+  }
+  Vec.free(f_list);
+
+  var total_sz: u64 = 1;
+  if is_union {
+    total_sz = align_up(max_size, max_align);
+  } else {
+    total_sz = align_up(offset, max_align);
+  }
+  if f_len == 0 || total_sz == 0 {
+    total_sz = 1;
+    max_align = 1;
+  }
+  if (ty_id as usize) < e.types.len() {
+    var upd = e.types.get(ty_id as usize);
+    upd.fields_start = f_start;
+    upd.fields_len = f_len;
+    upd.size_bytes = total_sz;
+    upd.align_bytes = max_align;
+    e.types.set(ty_id as usize, upd);
+  }
+  return ty_id;
+}
+
+fn lower_c_type(
+  e: Mut<Emitter>,
+  interner: Mut<Interner>,
+  c_ty: u32,
+  depth: u32
+) -> u32 {
+  if depth > 24 || (c_ty as usize) >= e.c_env.type_count() {
+    return TY_VOID;
+  }
+  let node = e.c_env.type_node(c_ty);
+  match node.kind {
+    Void => { return TY_VOID; }
+    Bool => { return TY_BOOL; }
+    I8 => { return TY_I8; }
+    I16 => { return TY_I16; }
+    I32 => { return TY_I32; }
+    I64 => { return TY_I64; }
+    U8 => { return TY_U8; }
+    U16 => { return TY_U16; }
+    U32 => { return TY_U32; }
+    U64 => { return TY_U64; }
+    Float => { return TY_C_FLOAT; }
+    Double => { return TY_C_DOUBLE; }
+    CStr => { return TY_C_STR; }
+    RawPtr => { return TY_RAWPTR; }
+    ConstRawPtr => { return TY_CONSTRAWPTR; }
+    Ptr => {
+      let elem = lower_c_type(e, interner, node.elem, depth + 1);
+      let base = interner.intern("Ptr");
+      var didx = TY_INVALID;
+      let td = lookup_type_decl(&e, base);
+      if td >= 0 { didx = e.type_decls.get(td as usize).decl_idx; }
+      return instantiate_ptr_type(e, interner, base, didx, elem, false);
+    }
+    ConstPtr => {
+      let elem = lower_c_type(e, interner, node.elem, depth + 1);
+      let base = interner.intern("ConstPtr");
+      var didx = TY_INVALID;
+      let td = lookup_type_decl(&e, base);
+      if td >= 0 { didx = e.type_decls.get(td as usize).decl_idx; }
+      return instantiate_ptr_type(e, interner, base, didx, elem, true);
+    }
+    Record => {
+      return instantiate_c_record(e, interner, node.name, depth + 1);
+    }
+    Array => {
+      let elem = lower_c_type(e, interner, node.elem, depth + 1);
+      return instantiate_c_array(e, interner, elem, node.array_len);
+    }
+  }
+  return TY_VOID;
+}
+
+fn resolve_c_type_name(e: Mut<Emitter>, interner: Mut<Interner>, name: SymId, depth: u32) -> u32 {
+  if sym_eq_str(&interner, name, "Char") || sym_eq_str(&interner, name, "SChar") { return TY_I8; }
+  if sym_eq_str(&interner, name, "UChar") { return TY_U8; }
+  if sym_eq_str(&interner, name, "Short") { return TY_I16; }
+  if sym_eq_str(&interner, name, "UShort") { return TY_U16; }
+  if sym_eq_str(&interner, name, "Int") { return TY_I32; }
+  if sym_eq_str(&interner, name, "UInt") { return TY_U32; }
+  if sym_eq_str(&interner, name, "SizeT") || sym_eq_str(&interner, name, "ULong") || sym_eq_str(&interner, name, "ULongLong") {
+    return TY_USIZE;
+  }
+  if sym_eq_str(&interner, name, "Long") || sym_eq_str(&interner, name, "LongLong") || sym_eq_str(&interner, name, "PtrDiffT") {
+    return TY_I64;
+  }
+  if sym_eq_str(&interner, name, "Float") { return TY_C_FLOAT; }
+  if sym_eq_str(&interner, name, "Double") { return TY_C_DOUBLE; }
+  if sym_eq_str(&interner, name, "Bool") { return TY_BOOL; }
+  if sym_eq_str(&interner, name, "Str") { return TY_C_STR; }
+
+  let ridx = e.c_env.lookup_record(name);
+  if ridx >= 0 {
+    return instantiate_c_record(e, interner, name, depth + 1);
+  }
+  let aidx = e.c_env.lookup_alias(name);
+  if aidx >= 0 {
+    let target = e.c_env.alias_at(aidx as usize).target_ty;
+    return lower_c_type(e, interner, target, depth + 1);
+  }
+  return TY_INVALID;
+}
+
 fn resolve_type_ref_with(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
@@ -1326,24 +1680,10 @@ fn resolve_type_ref_with(
       return TY_I32;
     }
     CAbi { name } => {
-      if sym_eq_str(&interner, name, "Char") || sym_eq_str(&interner, name, "SChar") { return TY_I8; }
-      if sym_eq_str(&interner, name, "UChar") { return TY_U8; }
-      if sym_eq_str(&interner, name, "Short") { return TY_I16; }
-      if sym_eq_str(&interner, name, "UShort") { return TY_U16; }
-      if sym_eq_str(&interner, name, "Int") { return TY_I32; }
-      if sym_eq_str(&interner, name, "UInt") { return TY_U32; }
-      if sym_eq_str(&interner, name, "SizeT") || sym_eq_str(&interner, name, "ULong") || sym_eq_str(&interner, name, "ULongLong") {
-        return TY_USIZE;
+      let cty = resolve_c_type_name(e, interner, name, depth);
+      if cty != TY_INVALID {
+        return cty;
       }
-      if sym_eq_str(&interner, name, "Long") || sym_eq_str(&interner, name, "LongLong") || sym_eq_str(&interner, name, "PtrDiffT") {
-        return TY_I64;
-      }
-      // `C.Float` and `C.Double` are approximated by an integer for now.
-      if sym_eq_str(&interner, name, "Float") || sym_eq_str(&interner, name, "Double") {
-        return TY_I64;
-      }
-      // `C.Bool`, `C.Str`, and types from C headers have no lowering yet.
-      // Remember the first one for a diagnostic.
       if !e.unsupported_c_ty.is_valid() {
         e.unsupported_c_ty = name;
       }
@@ -1634,8 +1974,71 @@ fn emit_coerce(e: Mut<Emitter>, v: Val, target_ty: u32) -> Val {
     e.body.push('\n');
     return val_reg(target_ty, r);
   }
-  if (src_info.kind == TyKind.RawPtr || src_info.kind == TyKind.Ptr) &&
-     (dst_info.kind == TyKind.RawPtr || dst_info.kind == TyKind.Ptr) {
+  if src_info.kind == TyKind.Int && dst_info.kind == TyKind.Float {
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    if v.is_const {
+      e.body.push_slice(" = sitofp i64 ");
+      e.body.push_i64(v.const_val as i64);
+    } else if src_info.is_unsigned {
+      e.body.push_slice(" = uitofp ");
+      emit_ty_body(e, v.ty);
+      e.body.push(' ');
+      emit_val_body(e, v);
+    } else {
+      e.body.push_slice(" = sitofp ");
+      emit_ty_body(e, v.ty);
+      e.body.push(' ');
+      emit_val_body(e, v);
+    }
+    e.body.push_slice(" to ");
+    emit_ty_body(e, target_ty);
+    e.body.push('\n');
+    return val_reg(target_ty, r);
+  }
+  if src_info.kind == TyKind.Float && dst_info.kind == TyKind.Int {
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    if dst_info.is_unsigned {
+      e.body.push_slice(" = fptoui ");
+    } else {
+      e.body.push_slice(" = fptosi ");
+    }
+    emit_ty_body(e, v.ty);
+    e.body.push(' ');
+    emit_val_body(e, v);
+    e.body.push_slice(" to ");
+    emit_ty_body(e, target_ty);
+    e.body.push('\n');
+    return val_reg(target_ty, r);
+  }
+  if src_info.kind == TyKind.Float && dst_info.kind == TyKind.Float {
+    if src_info.bits == dst_info.bits {
+      return val_reg(target_ty, v.reg);
+    }
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    if dst_info.bits > src_info.bits {
+      e.body.push_slice(" = fpext ");
+    } else {
+      e.body.push_slice(" = fptrunc ");
+    }
+    emit_ty_body(e, v.ty);
+    e.body.push(' ');
+    emit_val_body(e, v);
+    e.body.push_slice(" to ");
+    emit_ty_body(e, target_ty);
+    e.body.push('\n');
+    return val_reg(target_ty, r);
+  }
+  if (src_info.kind == TyKind.RawPtr || src_info.kind == TyKind.Ptr || src_info.kind == TyKind.CStr) &&
+     (dst_info.kind == TyKind.RawPtr || dst_info.kind == TyKind.Ptr || dst_info.kind == TyKind.CStr) {
+    if v.is_null {
+      return val_null(target_ty);
+    }
     return val_reg(target_ty, v.reg);
   }
   return v;
@@ -1679,6 +2082,30 @@ fn emit_lvalue_ptr(
       return AddrResult { ok: true, reg: r, ty: slot.ty };
     }
     Field { object, field } => {
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        let oe = ast.expr(object);
+        match oe.kind {
+          Ident { name } => {
+            if lookup_local(&e, name) < 0 && sym_eq_str(&interner, name, "C") {
+              let vidx = e.c_env.lookup_var(field);
+              if vidx >= 0 {
+                let raw_vty = e.c_env.var_at(vidx as usize).ty;
+                e.mark_c_var(vidx as usize);
+                let vty = lower_c_type(e, interner, raw_vty, 0);
+                let r = e.fresh_reg();
+                e.body.push_slice("  %v");
+                e.body.push_u64(r as u64);
+                e.body.push_slice(" = getelementptr i8, ptr @");
+                push_sym(&!e.body, &interner, field);
+                e.body.push_slice(", i64 0\n");
+                return AddrResult { ok: true, reg: r, ty: vty };
+              }
+              return AddrResult { ok: false, reg: 0, ty: TY_VOID };
+            }
+          }
+          _ => {}
+        }
+      }
       var obj_addr = emit_lvalue_ptr(e, ast, interner, diags, object);
       if !obj_addr.ok {
         let ov = emit_expr(e, ast, interner, diags, object, TY_INVALID);
@@ -1698,6 +2125,9 @@ fn emit_lvalue_ptr(
         return AddrResult { ok: false, reg: 0, ty: TY_VOID };
       }
       let fty = e.ty_fields.get(pool_idx).ty;
+      if info.is_c_union {
+        return AddrResult { ok: true, reg: obj_addr.reg, ty: fty };
+      }
       let r = e.fresh_reg();
       e.body.push_slice("  %v");
       e.body.push_u64(r as u64);
@@ -1748,9 +2178,27 @@ fn emit_eq_values(
   negate: bool
 ) -> Val {
   let info = e.ty_info(a.ty);
+  if info.kind == TyKind.Float {
+    let rb = emit_coerce(e, b, a.ty);
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    if negate {
+      e.body.push_slice(" = fcmp one ");
+    } else {
+      e.body.push_slice(" = fcmp oeq ");
+    }
+    emit_ty_body(e, a.ty);
+    e.body.push(' ');
+    emit_val_body(e, a);
+    e.body.push_slice(", ");
+    emit_val_body(e, rb);
+    e.body.push('\n');
+    return val_reg(TY_BOOL, r);
+  }
   if info.kind == TyKind.Bool || info.kind == TyKind.Int ||
      info.kind == TyKind.RawPtr || info.kind == TyKind.Ptr ||
-     info.kind == TyKind.EnumTag {
+     info.kind == TyKind.CStr || info.kind == TyKind.EnumTag {
     let rb = emit_coerce(e, b, a.ty);
     let r = e.fresh_reg();
     e.body.push_slice("  %v");
@@ -2116,12 +2564,42 @@ fn emit_binary(
   }
 
   var op_ty = lv.ty;
-  if lv.is_const && !rv.is_const && e.ty_info(rv.ty).kind == TyKind.Int {
+  if (lv.is_const && !rv.is_const) &&
+     (e.ty_info(rv.ty).kind == TyKind.Int || e.ty_info(rv.ty).kind == TyKind.Float) {
+    op_ty = rv.ty;
+  } else if e.ty_info(lv.ty).kind == TyKind.Float {
+    op_ty = lv.ty;
+  } else if e.ty_info(rv.ty).kind == TyKind.Float {
     op_ty = rv.ty;
   }
   let lval = emit_coerce(e, lv, op_ty);
   let rval = emit_coerce(e, rv, op_ty);
   let info = e.ty_info(op_ty);
+
+  if info.kind == TyKind.Float {
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    var ret_ty = op_ty;
+    match op {
+      Add => { e.body.push_slice(" = fadd "); }
+      Sub => { e.body.push_slice(" = fsub "); }
+      Mul => { e.body.push_slice(" = fmul "); }
+      Div => { e.body.push_slice(" = fdiv "); }
+      Lt => { ret_ty = TY_BOOL; e.body.push_slice(" = fcmp olt "); }
+      Le => { ret_ty = TY_BOOL; e.body.push_slice(" = fcmp ole "); }
+      Gt => { ret_ty = TY_BOOL; e.body.push_slice(" = fcmp ogt "); }
+      Ge => { ret_ty = TY_BOOL; e.body.push_slice(" = fcmp oge "); }
+      _ => { e.body.push_slice(" = fadd "); }
+    }
+    emit_ty_body(e, op_ty);
+    e.body.push(' ');
+    emit_val_body(e, lval);
+    e.body.push_slice(", ");
+    emit_val_body(e, rval);
+    e.body.push('\n');
+    return val_reg(ret_ty, r);
+  }
 
   if op == BinaryOp.Div || op == BinaryOp.Mod {
     let zcmp = e.fresh_reg();
@@ -2194,6 +2672,45 @@ fn emit_binary(
   return val_reg(ret_ty, r);
 }
 
+fn push_c_abi_ty(
+  types: Ref<Vec<TyInfo, SystemAllocator>>,
+  out: Mut<ByteBuffer>,
+  ty: u32,
+  is_c_bool: bool
+) {
+  if is_c_bool {
+    out.push_slice("i8");
+    return;
+  }
+  if (ty as usize) < types.len() {
+    let info = types.get(ty as usize);
+    if info.kind == TyKind.Struct {
+      if info.size_bytes <= 1 { out.push_slice("i8"); return; }
+      if info.size_bytes <= 2 { out.push_slice("i16"); return; }
+      if info.size_bytes <= 4 { out.push_slice("i32"); return; }
+      if info.size_bytes <= 8 { out.push_slice("i64"); return; }
+      if info.size_bytes <= 16 { out.push_slice("{ i64, i64 }"); return; }
+      out.push_slice("ptr byval(%T.");
+      out.push_u64(ty as u64);
+      out.push(')');
+      return;
+    }
+  }
+  push_llvm_ty(types, out, ty);
+}
+
+fn c_ret_uses_sret(e: Ref<Emitter>, ty: u32) -> bool {
+  let info = e.ty_info(ty);
+  return info.kind == TyKind.Struct && info.size_bytes > 16;
+}
+
+fn c_small_struct_int_bits(size_bytes: u64) -> u32 {
+  if size_bytes <= 1 { return 8; }
+  if size_bytes <= 2 { return 16; }
+  if size_bytes <= 4 { return 32; }
+  return 64;
+}
+
 fn emit_c_call(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
@@ -2202,6 +2719,190 @@ fn emit_c_call(
   member: SymId,
   args: Range
 ) -> Val {
+  let fidx = e.c_env.lookup_func(member);
+  if fidx >= 0 {
+    let cf = e.c_env.func_at(fidx as usize);
+    if cf.is_variadic {
+      var msg = ByteBuffer.new();
+      msg.push_slice("variadic C function 'C.");
+      push_sym(&!msg, &interner, member);
+      msg.push_slice("' is not supported");
+      with m = &msg {
+        diags.error(Span.new(0, 0), m.as_slice());
+      }
+      ByteBuffer.free(msg);
+      return val_undef(TY_VOID);
+    }
+    if cf.unsupported {
+      error_named(diags, &interner, Span.new(0, 0), "unsupported C function ", member);
+      return val_undef(TY_VOID);
+    }
+    e.mark_c_func(fidx as usize);
+
+    let ret_c_node = e.c_env.type_node(cf.ret_ty);
+    let ret_is_bool = ret_c_node.kind == CTypeKind.Bool;
+    let ret_ty = lower_c_type(e, interner, cf.ret_ty, 0);
+    let ret_info = e.ty_info(ret_ty);
+    let uses_sret = c_ret_uses_sret(&e, ret_ty);
+
+    // Evaluate and lower all arguments before emitting the call instruction.
+    var lowered_vals: Vec<Val, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var lowered_is_bool: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var lowered_orig_ty: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+    var ai: u32 = 0;
+    while ai < args.len() && ai < cf.params_len
+      invariant ai <= args.len()
+    {
+      let p_pool = (cf.params_start as usize) + (ai as usize);
+      if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+         p_pool < e.c_env.param_ty_count() {
+        let arg_eid = ast_expr_id(ast, args, ai);
+        let p_cty = e.c_env.param_ty_at(p_pool);
+        let p_is_bool = e.c_env.type_node(p_cty).kind == CTypeKind.Bool;
+        let p_ty = lower_c_type(e, interner, p_cty, 0);
+        let raw_av = emit_expr(e, ast, interner, diags, arg_eid, p_ty);
+        let av = emit_coerce(e, raw_av, p_ty);
+        let pinfo = e.ty_info(p_ty);
+        if p_is_bool {
+          if av.is_const {
+            lowered_vals.push(val_const(TY_U8, av.const_val & 1));
+          } else {
+            let zr = e.fresh_reg();
+            e.body.push_slice("  %v");
+            e.body.push_u64(zr as u64);
+            e.body.push_slice(" = zext i1 ");
+            emit_val_body(e, av);
+            e.body.push_slice(" to i8\n");
+            lowered_vals.push(val_reg(TY_U8, zr));
+          }
+          lowered_is_bool.push(true);
+          lowered_orig_ty.push(p_ty);
+        } else if pinfo.kind == TyKind.Struct {
+          let sp = emit_spill_to_ptr(e, av);
+          if pinfo.size_bytes <= 8 {
+            let bits = c_small_struct_int_bits(pinfo.size_bytes);
+            var ity = TY_I64;
+            if bits == 8 { ity = TY_I8; }
+            else if bits == 16 { ity = TY_I16; }
+            else if bits == 32 { ity = TY_I32; }
+            let lv = emit_load_ptr(e, sp, ity);
+            lowered_vals.push(lv);
+          } else if pinfo.size_bytes <= 16 {
+            let r = e.fresh_reg();
+            e.body.push_slice("  %v");
+            e.body.push_u64(r as u64);
+            e.body.push_slice(" = load { i64, i64 }, ptr %v");
+            e.body.push_u64(sp as u64);
+            e.body.push('\n');
+            lowered_vals.push(val_reg(p_ty, r));
+          } else {
+            lowered_vals.push(val_reg(p_ty, sp));
+          }
+          lowered_is_bool.push(false);
+          lowered_orig_ty.push(p_ty);
+        } else {
+          lowered_vals.push(av);
+          lowered_is_bool.push(false);
+          lowered_orig_ty.push(p_ty);
+        }
+      }
+      ai = ai + 1;
+    }
+
+    var sret_slot: u32 = 0;
+    var raw_ret_reg: u32 = 0;
+    var has_raw_ret = false;
+    if uses_sret {
+      sret_slot = emit_alloca_slot(e, ret_ty);
+      e.body.push_slice("  call void @");
+    } else if ret_ty == TY_VOID {
+      e.body.push_slice("  call void @");
+    } else {
+      raw_ret_reg = e.fresh_reg();
+      has_raw_ret = true;
+      e.body.push_slice("  %v");
+      e.body.push_u64(raw_ret_reg as u64);
+      e.body.push_slice(" = call ");
+      push_c_abi_ty(&e.types, &!e.body, ret_ty, ret_is_bool);
+      e.body.push_slice(" @");
+    }
+    push_sym(&!e.body, &interner, member);
+    e.body.push('(');
+
+    var first = true;
+    if uses_sret {
+      e.body.push_slice("ptr sret(%T.");
+      e.body.push_u64(ret_ty as u64);
+      e.body.push_slice(") %slot.");
+      e.body.push_u64(sret_slot as u64);
+      first = false;
+    }
+    var k: usize = 0;
+    while k < lowered_vals.len() && k < lowered_is_bool.len() && k < lowered_orig_ty.len()
+      invariant k <= lowered_vals.len()
+    {
+      if !first { e.body.push_slice(", "); }
+      first = false;
+      let oty = lowered_orig_ty.get(k);
+      let is_b = lowered_is_bool.get(k);
+      push_c_abi_ty(&e.types, &!e.body, oty, is_b);
+      e.body.push(' ');
+      emit_val_body(e, lowered_vals.get(k));
+      k = k + 1;
+    }
+    e.body.push_slice(")\n");
+
+    Vec.free(lowered_vals);
+    Vec.free(lowered_is_bool);
+    Vec.free(lowered_orig_ty);
+
+    if ret_ty == TY_VOID {
+      return val_undef(TY_VOID);
+    }
+    if uses_sret {
+      let lr = e.fresh_reg();
+      e.body.push_slice("  %v");
+      e.body.push_u64(lr as u64);
+      e.body.push_slice(" = load ");
+      emit_ty_body(e, ret_ty);
+      e.body.push_slice(", ptr %slot.");
+      e.body.push_u64(sret_slot as u64);
+      e.body.push('\n');
+      return val_reg(ret_ty, lr);
+    }
+    if ret_is_bool && has_raw_ret {
+      let br = e.fresh_reg();
+      e.body.push_slice("  %v");
+      e.body.push_u64(br as u64);
+      e.body.push_slice(" = icmp ne i8 %v");
+      e.body.push_u64(raw_ret_reg as u64);
+      e.body.push_slice(", 0\n");
+      return val_reg(TY_BOOL, br);
+    }
+    if ret_info.kind == TyKind.Struct && has_raw_ret {
+      let slot = emit_alloca_slot(e, ret_ty);
+      e.body.push_slice("  store ");
+      push_c_abi_ty(&e.types, &!e.body, ret_ty, false);
+      e.body.push_slice(" %v");
+      e.body.push_u64(raw_ret_reg as u64);
+      e.body.push_slice(", ptr %slot.");
+      e.body.push_u64(slot as u64);
+      e.body.push('\n');
+      let lr = e.fresh_reg();
+      e.body.push_slice("  %v");
+      e.body.push_u64(lr as u64);
+      e.body.push_slice(" = load ");
+      emit_ty_body(e, ret_ty);
+      e.body.push_slice(", ptr %slot.");
+      e.body.push_u64(slot as u64);
+      e.body.push('\n');
+      return val_reg(ret_ty, lr);
+    }
+    return val_reg(ret_ty, raw_ret_reg);
+  }
+
+  // Built-in allocator functions for bare `import C`.
   if sym_eq_str(&interner, member, "malloc") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
     let a0 = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_USIZE);
     let c0 = emit_coerce(e, a0, TY_USIZE);
@@ -2249,8 +2950,6 @@ fn emit_c_call(
     e.body.push_slice(")\n");
     return val_undef(TY_VOID);
   }
-  // Declarations from `import C "<header>"` are not read, so the signature
-  // of any other C function is unknown.
   error_named(diags, &interner, Span.new(0, 0), "unsupported C function ", member);
   return val_undef(TY_VOID);
 }
@@ -2898,6 +3597,58 @@ fn emit_free_fn_call(
   return res;
 }
 
+fn try_emit_c_type_static_call(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  c_obj: ExprId,
+  c_type_name: SymId,
+  method: SymId,
+  args: Range
+) -> Val {
+  if !c_obj.is_valid() || (c_obj.index() as usize) >= ast.expr_count() {
+    return val_undef(TY_INVALID);
+  }
+  match ast.expr(c_obj).kind {
+    Ident { name } => {
+      if lookup_local(&e, name) < 0 && sym_eq_str(&interner, name, "C") {
+        if sym_eq_str(&interner, c_type_name, "Str") {
+          if sym_eq_str(&interner, method, "null") {
+            return val_null(TY_C_STR);
+          }
+          if sym_eq_str(&interner, method, "from_ptr") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+            let av = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_INVALID);
+            return emit_coerce(e, av, TY_C_STR);
+          }
+        }
+        if sym_eq_str(&interner, method, "zeroed") {
+          let rty = resolve_c_type_name(e, interner, c_type_name, 0);
+          if rty != TY_INVALID {
+            let slot = emit_alloca_slot(e, rty);
+            e.body.push_slice("  store ");
+            emit_ty_body(e, rty);
+            e.body.push_slice(" zeroinitializer, ptr %slot.");
+            e.body.push_u64(slot as u64);
+            e.body.push('\n');
+            let r = e.fresh_reg();
+            e.body.push_slice("  %v");
+            e.body.push_u64(r as u64);
+            e.body.push_slice(" = load ");
+            emit_ty_body(e, rty);
+            e.body.push_slice(", ptr %slot.");
+            e.body.push_u64(slot as u64);
+            e.body.push('\n');
+            return val_reg(rty, r);
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  return val_undef(TY_INVALID);
+}
+
 fn emit_call(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
@@ -2979,6 +3730,7 @@ fn emit_call(
       return val_undef(TY_VOID);
     }
     Field { object, field } => {
+      let method_field = field;
       if object.is_valid() && (object.index() as usize) < ast.expr_count() {
         let oe = ast.expr(object);
         match oe.kind {
@@ -2998,6 +3750,12 @@ fn emit_call(
               }
             }
           }
+          Field { object, field } => {
+            let c_res = try_emit_c_type_static_call(e, ast, interner, diags, object, field, method_field, args);
+            if c_res.ty != TY_INVALID {
+              return c_res;
+            }
+          }
           _ => {}
         }
       }
@@ -3007,6 +3765,33 @@ fn emit_call(
         return val_undef(TY_VOID);
       }
       let rinfo = e.ty_info(raddr.ty);
+      if rinfo.kind == TyKind.CStr {
+        let sv = emit_load_ptr(e, raddr.reg, TY_C_STR);
+        if sym_eq_str(&interner, field, "is_null") {
+          let r = e.fresh_reg();
+          e.body.push_slice("  %v");
+          e.body.push_u64(r as u64);
+          e.body.push_slice(" = icmp eq ptr ");
+          emit_val_body(e, sv);
+          e.body.push_slice(", null\n");
+          return val_reg(TY_BOOL, r);
+        }
+        if sym_eq_str(&interner, field, "as_ptr") {
+          let base = interner.intern("ConstPtr");
+          var didx = TY_INVALID;
+          let td = lookup_type_decl(&e, base);
+          if td >= 0 { didx = e.type_decls.get(td as usize).decl_idx; }
+          let cptr_u8 = instantiate_ptr_type(e, interner, base, didx, TY_U8, true);
+          return emit_coerce(e, sv, cptr_u8);
+        }
+        if sym_eq_str(&interner, field, "to_raw") {
+          return emit_coerce(e, sv, TY_CONSTRAWPTR);
+        }
+        if sym_eq_str(&interner, field, "eq") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+          let rv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_C_STR);
+          return emit_eq_values(e, ast, interner, sv, rv, false);
+        }
+      }
       if sym_eq_str(&interner, field, "eq") &&
          (rinfo.kind == TyKind.Bool || rinfo.kind == TyKind.Int || rinfo.kind == TyKind.EnumTag) &&
          args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
@@ -3553,6 +4338,19 @@ fn emit_expr(
       return val_const(TY_BOOL, 0);
     }
     StrLit { bytes } => {
+      if expected_ty == TY_C_STR {
+        var off: usize = 0;
+        with ar = &ast {
+          off = e.add_cstr_global(ar.string_slice(bytes));
+        }
+        let r = e.fresh_reg();
+        e.body.push_slice("  %v");
+        e.body.push_u64(r as u64);
+        e.body.push_slice(" = getelementptr inbounds i8, ptr @.strpool, i64 ");
+        e.body.push_u64(off as u64);
+        e.body.push('\n');
+        return val_reg(TY_C_STR, r);
+      }
       var off: usize = 0;
       var blen: u64 = 0;
       with ar = &ast {
@@ -3642,6 +4440,14 @@ fn emit_expr(
           return val_reg(TY_BOOL, r);
         }
         Neg => {
+          if e.ty_info(v.ty).kind == TyKind.Float {
+            e.body.push_slice(" = fneg ");
+            emit_ty_body(e, v.ty);
+            e.body.push(' ');
+            emit_val_body(e, v);
+            e.body.push('\n');
+            return val_reg(v.ty, r);
+          }
           e.body.push_slice(" = sub ");
           emit_ty_body(e, v.ty);
           e.body.push_slice(" 0, ");
@@ -3677,7 +4483,68 @@ fn emit_expr(
         match oe.kind {
           Ident { name } => {
             if lookup_local(&e, name) < 0 && sym_eq_str(&interner, name, "C") {
-              // A constant or variable from a C header, which is not read.
+              let cidx = e.c_env.lookup_const(field);
+              if cidx >= 0 {
+                let cc = e.c_env.const_at(cidx as usize);
+                match cc.kind {
+                  Int => {
+                    var ty = untyped_default_ty(cc.int_val);
+                    if expected_ty != TY_INVALID && e.ty_info(expected_ty).kind == TyKind.Int {
+                      ty = expected_ty;
+                    }
+                    return val_untyped(ty, cc.int_val);
+                  }
+                  Str => {
+                    var sbuf = ByteBuffer.new();
+                    with ce = &e.c_env {
+                      sbuf.push_slice(ce.str_slice(cc.str_range));
+                    }
+                    var off: usize = 0;
+                    with sb = &sbuf {
+                      off = e.add_cstr_global(sb.as_slice());
+                    }
+                    ByteBuffer.free(sbuf);
+                    let r = e.fresh_reg();
+                    e.body.push_slice("  %v");
+                    e.body.push_u64(r as u64);
+                    e.body.push_slice(" = getelementptr inbounds i8, ptr @.strpool, i64 ");
+                    e.body.push_u64(off as u64);
+                    e.body.push('\n');
+                    return val_reg(TY_C_STR, r);
+                  }
+                  Float => {
+                    var fbuf = ByteBuffer.new();
+                    with ce = &e.c_env {
+                      fbuf.push_slice(ce.str_slice(cc.str_range));
+                    }
+                    let r = e.fresh_reg();
+                    e.body.push_slice("  %v");
+                    e.body.push_u64(r as u64);
+                    e.body.push_slice(" = fadd double -0.0, ");
+                    with fb = &fbuf {
+                      e.body.push_slice(fb.as_slice());
+                    }
+                    e.body.push('\n');
+                    ByteBuffer.free(fbuf);
+                    return val_reg(TY_C_DOUBLE, r);
+                  }
+                }
+              }
+              let vidx = e.c_env.lookup_var(field);
+              if vidx >= 0 {
+                let raw_vty = e.c_env.var_at(vidx as usize).ty;
+                e.mark_c_var(vidx as usize);
+                let vty = lower_c_type(e, interner, raw_vty, 0);
+                let r = e.fresh_reg();
+                e.body.push_slice("  %v");
+                e.body.push_u64(r as u64);
+                e.body.push_slice(" = load ");
+                emit_ty_body(e, vty);
+                e.body.push_slice(", ptr @");
+                push_sym(&!e.body, &interner, field);
+                e.body.push('\n');
+                return val_reg(vty, r);
+              }
               error_named(diags, &interner, Span.new(0, 0), "unsupported C name ", field);
               return val_undef(TY_I32);
             }
@@ -3701,6 +4568,55 @@ fn emit_expr(
       return emit_struct_lit(e, ast, interner, diags, type_name, fields, expected_ty);
     }
     EnumCtor { enum_name, variant, fields, .. } => {
+      if lookup_local(&e, enum_name) < 0 && sym_eq_str(&interner, enum_name, "C") {
+        let sty = resolve_c_type_name(e, interner, variant, 0);
+        if sty != TY_INVALID {
+          let info = e.ty_info(sty);
+          let slot = emit_alloca_slot(e, sty);
+          e.body.push_slice("  store ");
+          emit_ty_body(e, sty);
+          e.body.push_slice(" zeroinitializer, ptr %slot.");
+          e.body.push_u64(slot as u64);
+          e.body.push('\n');
+          var i: u32 = 0;
+          while i < fields.len()
+          {
+            if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+              let fi = ast_field_init(ast, fields, i);
+              let fidx = lookup_struct_field(&e, sty, fi.name);
+              if fidx >= 0 {
+                let pool_idx = (info.fields_start as usize) + (fidx as usize);
+                if pool_idx < e.ty_fields.len() {
+                  let fty = e.ty_fields.get(pool_idx).ty;
+                  let raw_fv = emit_expr(e, ast, interner, diags, fi.value, fty);
+                  let fv = emit_coerce(e, raw_fv, fty);
+                  let gep = e.fresh_reg();
+                  e.body.push_slice("  %v");
+                  e.body.push_u64(gep as u64);
+                  e.body.push_slice(" = getelementptr ");
+                  emit_ty_body(e, sty);
+                  e.body.push_slice(", ptr %slot.");
+                  e.body.push_u64(slot as u64);
+                  e.body.push_slice(", i32 0, i32 ");
+                  e.body.push_u64(fidx as u64);
+                  e.body.push('\n');
+                  emit_store_ptr(e, gep, fv);
+                }
+              }
+            }
+            i = i + 1;
+          }
+          let r = e.fresh_reg();
+          e.body.push_slice("  %v");
+          e.body.push_u64(r as u64);
+          e.body.push_slice(" = load ");
+          emit_ty_body(e, sty);
+          e.body.push_slice(", ptr %slot.");
+          e.body.push_u64(slot as u64);
+          e.body.push('\n');
+          return val_reg(sty, r);
+        }
+      }
       return emit_enum_ctor(e, ast, interner, diags, enum_name, variant, fields, expected_ty);
     }
     Old { operand } => {
@@ -4769,6 +5685,8 @@ fn init_slice_u8_ty(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>) {
     bits: 0,
     is_unsigned: false,
     is_const_ptr: false,
+    is_c_union: false,
+    is_c_opaque: false,
     derives_eq: false,
     fields_start: f_start,
     fields_len: 2,
@@ -4778,6 +5696,7 @@ fn init_slice_u8_ty(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>) {
     targs_len: 0,
     size_bytes: 16,
     align_bytes: 8,
+    array_len: 0,
     payload_words: 0,
   });
   e.slice_u8_ty = ty_id;
@@ -4903,7 +5822,27 @@ fn emit_type_defs(e: Ref<Emitter>, interner: Ref<Interner>, out: Mut<ByteBuffer>
       out.push_slice("%T.");
       out.push_u64(ti as u64);
       out.push_slice(" = type { ");
-      if info.fields_len == 0 {
+      if info.is_c_union {
+        if info.align_bytes >= 8 && info.size_bytes >= 8 && (info.size_bytes % 8) == 0 {
+          out.push('[');
+          out.push_u64(info.size_bytes / 8);
+          out.push_slice(" x i64]");
+        } else if info.align_bytes >= 4 && info.size_bytes >= 4 && (info.size_bytes % 4) == 0 {
+          out.push('[');
+          out.push_u64(info.size_bytes / 4);
+          out.push_slice(" x i32]");
+        } else if info.align_bytes >= 2 && info.size_bytes >= 2 && (info.size_bytes % 2) == 0 {
+          out.push('[');
+          out.push_u64(info.size_bytes / 2);
+          out.push_slice(" x i16]");
+        } else {
+          var sz = info.size_bytes;
+          if sz == 0 { sz = 1; }
+          out.push('[');
+          out.push_u64(sz);
+          out.push_slice(" x i8]");
+        }
+      } else if info.fields_len == 0 {
         out.push_slice("i8");
       } else {
         var fi: u32 = 0;
@@ -4989,6 +5928,78 @@ fn emit_str_pool(e: Ref<Emitter>, out: Mut<ByteBuffer>) {
   }
 }
 
+fn emit_c_extern_decls(e: Mut<Emitter>, interner: Mut<Interner>, out: Mut<ByteBuffer>) {
+  var fi: usize = 0;
+  while fi < e.used_c_funcs.len()
+  {
+    let fidx = e.used_c_funcs.get(fi);
+    if fidx < e.c_env.func_count() {
+      let cf = e.c_env.func_at(fidx);
+      if !sym_eq_str(&interner, cf.name, "malloc") &&
+         !sym_eq_str(&interner, cf.name, "aligned_alloc") &&
+         !sym_eq_str(&interner, cf.name, "realloc") &&
+         !sym_eq_str(&interner, cf.name, "free") {
+        let ret_is_bool = e.c_env.type_node(cf.ret_ty).kind == CTypeKind.Bool;
+        let ret_ty = lower_c_type(e, interner, cf.ret_ty, 0);
+        let uses_sret = c_ret_uses_sret(&e, ret_ty);
+        out.push_slice("declare ");
+        if uses_sret {
+          out.push_slice("void");
+        } else {
+          push_c_abi_ty(&e.types, out, ret_ty, ret_is_bool);
+        }
+        out.push_slice(" @");
+        push_sym(out, &interner, cf.name);
+        out.push('(');
+        var first = true;
+        if uses_sret {
+          out.push_slice("ptr sret(%T.");
+          out.push_u64(ret_ty as u64);
+          out.push(')');
+          first = false;
+        }
+        var pi: u32 = 0;
+        while pi < cf.params_len
+          invariant pi <= cf.params_len
+        {
+          let p_pool = (cf.params_start as usize) + (pi as usize);
+          if p_pool < e.c_env.param_ty_count() {
+            if !first { out.push_slice(", "); }
+            first = false;
+            let p_cty = e.c_env.param_ty_at(p_pool);
+            let p_is_bool = e.c_env.type_node(p_cty).kind == CTypeKind.Bool;
+            let p_ty = lower_c_type(e, interner, p_cty, 0);
+            push_c_abi_ty(&e.types, out, p_ty, p_is_bool);
+          }
+          pi = pi + 1;
+        }
+        out.push_slice(") nounwind\n");
+      }
+    }
+    fi = fi + 1;
+  }
+
+  var vi: usize = 0;
+  while vi < e.used_c_vars.len()
+  {
+    let vidx = e.used_c_vars.get(vi);
+    if vidx < e.c_env.var_count() {
+      let vc = e.c_env.var_at(vidx);
+      let vty = lower_c_type(e, interner, vc.ty, 0);
+      out.push('@');
+      push_sym(out, &interner, vc.name);
+      out.push_slice(" = external global ");
+      push_llvm_ty(&e.types, out, vty);
+      out.push('\n');
+    }
+    vi = vi + 1;
+  }
+
+  if !e.used_c_funcs.is_empty() || !e.used_c_vars.is_empty() {
+    out.push('\n');
+  }
+}
+
 /// Emit textual LLVM IR for all reachable functions starting from `main`.
 fn emit_llvm_module(
   ast: Ref<Ast>,
@@ -5008,7 +6019,20 @@ fn emit_llvm_module_opt(
   out: Mut<ByteBuffer>,
   size_level: u32
 ) -> bool {
-  var e = Emitter.new();
+  let empty_c = CEnv.new();
+  return emit_llvm_module_with_c(ast, interner, diags, empty_c, out, size_level);
+}
+
+/// Emit textual LLVM IR using imported C declarations from `c_env`.
+fn emit_llvm_module_with_c(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  c_env: CEnv,
+  out: Mut<ByteBuffer>,
+  size_level: u32
+) -> bool {
+  var e = Emitter.new(c_env);
   e.size_level = size_level;
   init_builtin_types(&!e, interner);
   index_decls(&!e, ast, interner);
@@ -5035,6 +6059,7 @@ fn emit_llvm_module_opt(
 
   emit_runtime_decls(out);
   emit_type_defs(&e, &interner, out);
+  emit_c_extern_decls(&!e, interner, out);
   emit_str_pool(&e, out);
   with f = &e.funcs_ir {
     out.push_slice(f.as_slice());
