@@ -8,6 +8,6 @@ struct Flag {
 
 fn main() {
   // ERROR: a struct literal in the condition must be parenthesized.
-  while Flag { on: false }.on {
+  while Flag { on;: false }.on {
   }
 }

@@ -2,12 +2,12 @@
 // directory, so it is compiled through the entry module.
 // RUN: %hc -E %S/../../pass_nested.hm >/dev/null
 
-import pkg.shapes
+import pkg.shapes;
 
 export {
   rect_area,
 }
 
 fn rect_area(r: Rect) -> i32 {
-  return r.w * r.h
+  return r.w * r.h;
 }

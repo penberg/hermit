@@ -2,11 +2,11 @@
 // CHECK: effect pass
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn elapsed(since: u64) uses Clock -> u64 {
-  return Clock.now() - since
+  return Clock.now() - since;
 }
 
 struct FakeClock {
@@ -14,22 +14,22 @@ struct FakeClock {
   calls: u32,
 
   fn now(self: Mut<Self>) -> u64 {
-    self.calls = self.calls + 1
-    return self.t
+    self.calls = self.calls + 1;
+    return self.t;
   }
 }
 
 fn test_elapsed() -> bool {
-  var fake = FakeClock { t: 100, calls: 0 }
+  var fake = FakeClock { t: 100, calls: 0 };
   with fake: Clock {
-    assert(elapsed(40) == 60)
-    assert(elapsed(100) == 0)
+    assert(elapsed(40) == 60);
+    assert(elapsed(100) == 0);
   }
   // The handler is accessible again and observes the operations' changes.
-  return fake.calls == 2
+  return fake.calls == 2;
 }
 
 fn main() {
-  assert(test_elapsed())
-  print("effect pass\n")
+  assert(test_elapsed());
+  print("effect pass\n");
 }

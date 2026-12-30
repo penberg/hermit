@@ -11,16 +11,16 @@ enum Light {
 
   fn is_go(self: Ref<Self>) -> bool {
     match self {
-      Red    => { return false }
-      Yellow => { return false }
-      Green  => { return true }
+      Red    => { return false; }
+      Yellow => { return false; }
+      Green  => { return true; }
     }
   }
 }
 
 fn main() {
-  assert(!Light.Red.is_go())
-  assert(!Light.Yellow.is_go())
-  assert(Light.Green.is_go())
-  print("enum unit predicate pass\n")
+  assert(!Light.Red.is_go());
+  assert(!Light.Yellow.is_go());
+  assert(Light.Green.is_go());
+  print("enum unit predicate pass\n");
 }

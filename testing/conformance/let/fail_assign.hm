@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn main() {
-  let x = 1
-  x = 2
-  print("never reached\n")
+  let x = 1;
+  x = 2;
+  print("never reached\n");
 }

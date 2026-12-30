@@ -6,11 +6,11 @@ struct Stack<T: Free> {
   size: u32,
 
   fn empty() -> Stack<T> {
-    return Stack { size: 0 }
+    return Stack { size: 0 };
   }
 }
 
 fn main() {
   // ERROR: the call has no argument and no expected type to give T.
-  let s = Stack.empty()
+  let s = Stack.empty();
 }

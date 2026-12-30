@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn main() {
-  let b: u8 = 256
+  let b: u8 = 256;
 }

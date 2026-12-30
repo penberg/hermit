@@ -2,9 +2,9 @@
 // CHECK: C operations require 'import C'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let p = unsafe C.malloc(16)
-  unsafe C.free(p)
+  let p = unsafe C.malloc(16);
+  unsafe C.free(p);
 }

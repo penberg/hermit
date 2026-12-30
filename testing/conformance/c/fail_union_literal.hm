@@ -2,8 +2,8 @@
 // CHECK: cannot construct C union 'C.Mock_Event' with a struct literal; use 'C.Mock_Event.zeroed()'
 // CHECK: exit=1
 
-import C "sdl_mock.h"
+import C "sdl_mock.h";
 
 fn main() {
-  let ev = C.Mock_Event { type: 1 }
+  let ev = C.Mock_Event { type: 1 };
 }

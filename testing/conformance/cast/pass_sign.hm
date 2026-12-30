@@ -5,31 +5,31 @@
 // wider signed type. Casting it to an unsigned type wraps.
 
 fn widen(n: i8) -> i64 {
-  return n as i64
+  return n as i64;
 }
 
 fn reinterpret(n: i32) -> u32 {
-  return n as u32
+  return n as u32;
 }
 
 fn back(n: u32) -> i32 {
-  return n as i32
+  return n as i32;
 }
 
 fn main() {
-  let neg: i8 = -5
-  assert(widen(neg) == -5)
-  assert(widen(neg) < 0)
+  let neg: i8 = -5;
+  assert(widen(neg) == -5);
+  assert(widen(neg) < 0);
 
-  let minus_one: i32 = -1
-  assert(reinterpret(minus_one) == 4294967295)
-  assert(back(reinterpret(minus_one)) == -1)
+  let minus_one: i32 = -1;
+  assert(reinterpret(minus_one) == 4294967295);
+  assert(back(reinterpret(minus_one)) == -1);
 
   // i8 -5 to u64 is 2^64 - 5.
-  let big: u64 = neg as u64
-  assert(big == 18446744073709551611)
+  let big: u64 = neg as u64;
+  assert(big == 18446744073709551611);
   // Going through u8 first gives 251.
-  let small: u64 = neg as u8 as u64
-  assert(small == 251)
-  print("cast sign pass\n")
+  let small: u64 = neg as u8 as u64;
+  assert(small == 251);
+  print("cast sign pass\n");
 }

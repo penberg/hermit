@@ -1,34 +1,34 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: unsafe bitcast pass
 
-import unsafe
+import unsafe;
 
 struct Handle : Linear {
   fd: i32,
 }
 
 fn reinterpret_bits(x: i32) -> u32 {
-  return unsafe bitcast(x)
+  return unsafe bitcast(x);
 }
 
 unsafe fn unwrap_handle(h: Handle) -> i32 {
-  return unsafe bitcast(h)
+  return unsafe bitcast(h);
 }
 
 fn main() {
   // Safe wrapper around `unsafe bitcast`.
-  let bits: u32 = reinterpret_bits(-1)
-  assert(bits == 0xffff_ffff)
+  let bits: u32 = reinterpret_bits(-1);
+  assert(bits == 0xffff_ffff);
 
   // Bitcast a Linear struct into a Free integer (consumes Linear obligation).
-  let h1 = Handle { fd: 7 }
-  let raw_fd1: i32 = unsafe bitcast(h1)
-  assert(raw_fd1 == 7)
+  let h1 = Handle { fd: 7 };
+  let raw_fd1: i32 = unsafe bitcast(h1);
+  assert(raw_fd1 == 7);
 
   // Calling an `unsafe fn` wrapper requires `unsafe` at the call site.
-  let h2 = Handle { fd: 9 }
-  let raw_fd2: i32 = unsafe unwrap_handle(h2)
-  assert(raw_fd2 == 9)
+  let h2 = Handle { fd: 9 };
+  let raw_fd2: i32 = unsafe unwrap_handle(h2);
+  assert(raw_fd2 == 9);
 
-  print("unsafe bitcast pass\n")
+  print("unsafe bitcast pass\n");
 }

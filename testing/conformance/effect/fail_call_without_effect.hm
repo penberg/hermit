@@ -3,18 +3,18 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn read() uses Clock -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 // ERROR: relay calls a function that uses Clock but does not name Clock.
 fn relay() -> u64 {
-  return read()
+  return read();
 }
 
 fn main() {
-  assert(relay() == 0)
+  assert(relay() == 0);
 }

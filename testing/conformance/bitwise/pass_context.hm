@@ -5,7 +5,7 @@
 // C-level type preservation on sub-int types (borrows and bitcasts), and
 // generic type inference.
 
-import unsafe
+import unsafe;
 
 enum Option<T> {
   None,
@@ -18,74 +18,74 @@ struct Same<T> {
 }
 
 fn take_u8_ref(x: Ref<u8>) -> u8 {
-  return x
+  return x;
 }
 
 fn take_u64(x: u64) -> u64 {
-  return x
+  return x;
 }
 
 fn ret_u64_shift() -> u64 {
-  return 1 << 40
+  return 1 << 40;
 }
 
 fn main() {
   // Shift and complement of integer literals adopt expected type (not i32).
-  let big: u64 = 1 << 40
-  assert(big == 1099511627776)
-  assert(ret_u64_shift() == 1099511627776)
-  assert(take_u64(1 << 40) == 1099511627776)
+  let big: u64 = 1 << 40;
+  assert(big == 1099511627776);
+  assert(ret_u64_shift() == 1099511627776);
+  assert(take_u64(1 << 40) == 1099511627776);
 
-  let combined: u64 = (1 << 40) | (1 << 32)
-  assert(combined == 1103806595072)
+  let combined: u64 = (1 << 40) | (1 << 32);
+  assert(combined == 1103806595072);
 
   // ~0x80000000 in u64 context complements all 64 bits, not 32.
-  let mask64: u64 = ~0x8000_0000
-  assert(mask64 == 0xffff_ffff_7fff_ffff)
-  let all64: u64 = 0xffff_ffff_ffff_ffff
-  assert((~0x8000_0000 & all64) == 0xffff_ffff_7fff_ffff)
-  assert((all64 & ~0x8000_0000) == 0xffff_ffff_7fff_ffff)
+  let mask64: u64 = ~0x8000_0000;
+  assert(mask64 == 0xffff_ffff_7fff_ffff);
+  let all64: u64 = 0xffff_ffff_ffff_ffff;
+  assert((~0x8000_0000 & all64) == 0xffff_ffff_7fff_ffff);
+  assert((all64 & ~0x8000_0000) == 0xffff_ffff_7fff_ffff);
 
   // Both operand orders in == resolve untyped bitwise/shift expressions.
-  let u8_max: u8 = 0xff
-  assert(~0 == u8_max)
-  assert(u8_max == ~0)
-  assert((1 << 40) == big)
-  assert(big == (1 << 40))
+  let u8_max: u8 = 0xff;
+  assert(~0 == u8_max);
+  assert(u8_max == ~0);
+  assert((1 << 40) == big);
+  assert(big == (1 << 40));
 
   // Assignment propagates LHS type to bitwise/shift RHS.
-  var acc: u64 = 0
-  acc = 1 << 40
-  assert(acc == 1099511627776)
+  var acc: u64 = 0;
+  acc = 1 << 40;
+  assert(acc == 1099511627776);
 
   // Sub-int bitwise/shift results keep their exact C type (not promoted to int),
   // so borrowing &u8 and unsafe bitcast work on unannotated bindings.
-  let a: u8 = 0x0f
-  let b: u8 = 0x33
-  let r_and = a & b
-  let r_or = a | b
-  let r_xor = a ^ b
-  let r_not = ~a
-  let r_shl = a << 4
-  let r_shr = b >> 2
-  assert(take_u8_ref(&r_and) == 0x03)
-  assert(take_u8_ref(&r_or) == 0x3f)
-  assert(take_u8_ref(&r_xor) == 0x3c)
-  assert(take_u8_ref(&r_not) == 0xf0)
-  assert(take_u8_ref(&r_shl) == 0xf0)
-  assert(take_u8_ref(&r_shr) == 0x0c)
+  let a: u8 = 0x0f;
+  let b: u8 = 0x33;
+  let r_and = a & b;
+  let r_or = a | b;
+  let r_xor = a ^ b;
+  let r_not = ~a;
+  let r_shl = a << 4;
+  let r_shr = b >> 2;
+  assert(take_u8_ref(&r_and) == 0x03);
+  assert(take_u8_ref(&r_or) == 0x3f);
+  assert(take_u8_ref(&r_xor) == 0x3c);
+  assert(take_u8_ref(&r_not) == 0xf0);
+  assert(take_u8_ref(&r_shl) == 0xf0);
+  assert(take_u8_ref(&r_shr) == 0x0c);
 
-  let bits: i8 = unsafe bitcast(r_not)
-  assert(bits == -16)
+  let bits: i8 = unsafe bitcast(r_not);
+  assert(bits == -16);
 
   // Generic inference from expected type and sibling operand.
-  let opt: Option<u64> = Option.Some { value: 1 << 40 }
+  let opt: Option<u64> = Option.Some { value: 1 << 40 };
   match opt {
-    None => { assert(false) }
-    Some { value } => { assert(value == 1099511627776) }
+    None => { assert(false); }
+    Some { value } => { assert(value == 1099511627776); }
   }
-  let p = Same { first: 1 << 40, second: big }
-  assert(p.first == p.second)
+  let p = Same { first: 1 << 40, second: big };
+  assert(p.first == p.second);
 
-  print("bitwise context pass\n")
+  print("bitwise context pass\n");
 }

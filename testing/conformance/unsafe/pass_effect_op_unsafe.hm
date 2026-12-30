@@ -1,38 +1,38 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: unsafe effect op pass
 
-import unsafe
+import unsafe;
 
 effect Reinterpret {
-  unsafe fn to_u32(x: i32) -> u32
+  unsafe fn to_u32(x: i32) -> u32;
 }
 
 struct BitcastHandler {
   unsafe fn to_u32(self: Ref<Self>, x: i32) -> u32 {
-    return unsafe bitcast(x)
+    return unsafe bitcast(x);
   }
 }
 
 struct SafeMockHandler {
   fn to_u32(self: Ref<Self>, x: i32) -> u32 {
-    return x as u32
+    return x as u32;
   }
 }
 
 fn convert(x: i32) uses Reinterpret -> u32 {
-  return unsafe Reinterpret.to_u32(x)
+  return unsafe Reinterpret.to_u32(x);
 }
 
 fn main() {
-  let h1 = BitcastHandler {}
+  let h1 = BitcastHandler {};
   with h1: Reinterpret {
-    assert(convert(-1) == 0xffff_ffff)
+    assert(convert(-1) == 0xffff_ffff);
   }
 
-  let h2 = SafeMockHandler {}
+  let h2 = SafeMockHandler {};
   with h2: Reinterpret {
-    assert(unsafe Reinterpret.to_u32(7) == 7)
+    assert(unsafe Reinterpret.to_u32(7) == 7);
   }
 
-  print("unsafe effect op pass\n")
+  print("unsafe effect op pass\n");
 }

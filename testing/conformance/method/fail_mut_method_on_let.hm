@@ -6,13 +6,13 @@ struct Counter {
   count: i32,
 
   fn bump(self: Mut<Self>) -> i32 {
-    self.count = self.count + 1
-    return self.count
+    self.count = self.count + 1;
+    return self.count;
   }
 }
 
 fn main() {
-  let c = Counter { count: 0 }
-  c.bump()
-  print("never reached\n")
+  let c = Counter { count: 0 };
+  c.bump();
+  print("never reached\n");
 }

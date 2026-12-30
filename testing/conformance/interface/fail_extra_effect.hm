@@ -5,23 +5,23 @@
 // A concrete method cannot require an effect not declared by the interface.
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 interface PureOp {
-  fn run(self: Ref<Self>) -> u64
+  fn run(self: Ref<Self>) -> u64;
 }
 
 struct ClockImpl {
   fn run(self: Ref<Self>) uses Clock -> u64 {
-    return Clock.now()
+    return Clock.now();
   }
 }
 
 fn go<S: Free + PureOp>(s: S) -> u64 {
-  return s.run()
+  return s.run();
 }
 
 fn main() {
-  assert(go(ClockImpl {}) == 0)
+  assert(go(ClockImpl {}) == 0);
 }

@@ -3,6 +3,6 @@
 // CHECK: exit=1
 
 fn main() {
-  let a = 1
-  let n: i32 = (a < 2) as i32
+  let a = 1;
+  let n: i32 = (a < 2) as i32;
 }

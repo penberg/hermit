@@ -7,10 +7,10 @@ enum Resource : Linear {
 }
 
 fn main() {
-  let r = Resource.File { fd: 3 }
+  let r = Resource.File { fd: 3 };
   match r {
-    File   { fd }   => { assert(fd == 3) }
-    Socket { sock } => { assert(sock == 0) }
+    File   { fd }   => { assert(fd == 3); }
+    Socket { sock } => { assert(sock == 0); }
   }
-  print("linear enum\n")
+  print("linear enum\n");
 }

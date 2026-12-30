@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 fn answer() -> i32 {
-  return 42
+  return 42;
 }
 
 fn main() {
-  let n: u8 = answer()
-  assert(n == 42)
+  let n: u8 = answer();
+  assert(n == 42);
 }

@@ -13,14 +13,14 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn take(o: Option<Handle>, n: i32) -> i32 {
   match o {
-    None           => { return n }
-    Some { value } => { return close(value) + n }
+    None           => { return n; }
+    Some { value } => { return close(value) + n; }
   }
 }
 
@@ -30,10 +30,10 @@ struct Both {
 }
 
 fn main() {
-  let h = Handle { fd: 3 }
+  let h = Handle { fd: 3 };
   // ERROR: the first field initializer moves h before the second reads it.
-  let b = Both { o: Option.Some { value: h }, n: h.fd }
+  let b = Both { o: Option.Some { value: h }, n: h.fd };
   match b {
-    Both { o, n } => { assert(take(o, n) == 6) }
+    Both { o, n } => { assert(take(o, n) == 6); }
   }
 }

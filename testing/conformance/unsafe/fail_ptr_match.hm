@@ -2,10 +2,10 @@
 // CHECK: cannot match on opaque intrinsic type 'Ptr<i32>'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let p: Ptr<i32> = Ptr.null()
+  let p: Ptr<i32> = Ptr.null();
   match p {
     Ptr {} => {}
   }

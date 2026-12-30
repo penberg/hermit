@@ -6,7 +6,7 @@ struct Handle : Linear {
 }
 
 fn use_after_move() -> i32 {
-  let h = Handle { fd: 1 }
-  let g = h
-  return h.fd
+  let h = Handle { fd: 1 };
+  let g = h;
+  return h.fd;
 }

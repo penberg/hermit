@@ -14,9 +14,9 @@ struct Owner {
 }
 
 fn main() {
-  let o = Owner { h: Handle { fd: 3 } }
+  let o = Owner { h: Handle { fd: 3 } };
   match o {
     // ERROR: h is bound but never consumed.
-    Owner { h } => { assert(h.fd == 3) }
+    Owner { h } => { assert(h.fd == 3); }
   }
 }

@@ -10,7 +10,7 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
@@ -21,12 +21,12 @@ struct Connection {
 
 fn shutdown(c: Connection) -> i32 {
   match c {
-    Connection { h, port } => { return close(h) + port }
+    Connection { h, port } => { return close(h) + port; }
   }
 }
 
 fn main() {
-  let c = Connection { h: Handle { fd: 3 }, port: 80 }
-  assert(shutdown(c) == 83)
-  print("nested ok\n")
+  let c = Connection { h: Handle { fd: 3 }, port: 80 };
+  assert(shutdown(c) == 83);
+  print("nested ok\n");
 }

@@ -9,13 +9,13 @@ enum Option<T> {
 
 fn unwrap_or<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
-    None           => { return fallback }
-    Some { value } => { return value }
+    None           => { return fallback; }
+    Some { value } => { return value; }
   }
 }
 
 fn main() {
-  let k: u8 = 200
+  let k: u8 = 200;
   // ERROR: the generic operand makes T a u8, which the literal must fit.
-  let v = unwrap_or(Option.Some { value: k }, 300)
+  let v = unwrap_or(Option.Some { value: k }, 300);
 }

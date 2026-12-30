@@ -11,15 +11,15 @@ enum Token {
 
 fn value(t: Token) -> i32 {
   match t {
-    Number { value } => { return value }
-    _ => { return -1 }
+    Number { value } => { return value; }
+    _ => { return -1; }
   }
 }
 
 fn main() {
-  assert(value(Token.Number { value: 7 }) == 7)
-  assert(value(Token.Name { id: 3 }) == -1)
-  assert(value(Token.Plus) == -1)
-  assert(value(Token.Eof) == -1)
-  print("ok\n")
+  assert(value(Token.Number { value: 7 }) == 7);
+  assert(value(Token.Name { id: 3 }) == -1);
+  assert(value(Token.Plus) == -1);
+  assert(value(Token.Eof) == -1);
+  print("ok\n");
 }

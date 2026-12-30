@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn helper() uses Allocator -> bool {
-  return false
+  return false;
 }
 
 fn main() {

@@ -3,8 +3,8 @@
 // CHECK: exit=1
 
 fn main() {
-  var x = 1
-  let x = 100    // let shadows the var
-  x = 200        // the current binding is the let — assignment is rejected
-  print("never reached\n")
+  var x = 1;
+  let x = 100;    // let shadows the var
+  x = 200;        // the current binding is the let — assignment is rejected
+  print("never reached\n");
 }

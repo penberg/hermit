@@ -2,8 +2,8 @@
 // CHECK: function 'secret_add' is not exported from its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn main() {
-  assert(secret_add(1, 2) == 3)
+  assert(secret_add(1, 2) == 3);
 }

@@ -16,43 +16,43 @@ struct Pair<A, B> {
 
 fn unwrap_or<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
-    None           => { return fallback }
-    Some { value } => { return value }
+    None           => { return fallback; }
+    Some { value } => { return value; }
   }
 }
 
 fn or_unwrap<T: Free>(fallback: T, o: Option<T>) -> T {
-  return unwrap_or(o, fallback)
+  return unwrap_or(o, fallback);
 }
 
 fn id<T>(x: T) -> T {
-  return x
+  return x;
 }
 
 fn pick<T: Free>(a: T, b: T) -> T {
-  return a
+  return a;
 }
 
 fn main() {
-  let k: u8 = 200
+  let k: u8 = 200;
 
   // The generic operand determines T; the literal is a u8.
-  assert(unwrap_or(Option.Some { value: k }, 0) == 200)
-  assert(or_unwrap(0, Option.Some { value: k }) == 200)
-  let a: u8 = pick(id(k), 255)
-  assert(a == 200)
+  assert(unwrap_or(Option.Some { value: k }, 0) == 200);
+  assert(or_unwrap(0, Option.Some { value: k }) == 200);
+  let a: u8 = pick(id(k), 255);
+  assert(a == 200);
 
   // The same in a struct literal.
-  let p = Pair { first: 1, second: Pair { first: k, second: 2 } }
-  let q: Pair<i32, Pair<u8, i32>> = p
-  assert(q.second.first == 200)
+  let p = Pair { first: 1, second: Pair { first: k, second: 2 } };
+  let q: Pair<i32, Pair<u8, i32>> = p;
+  assert(q.second.first == 200);
 
   // Nothing but literals: the type parameter is an i32.
-  let b: i32 = unwrap_or(Option.None, 2)
-  assert(b == 2)
-  let c: i32 = unwrap_or(Option.Some { value: 3 }, 4)
-  assert(c == 3)
-  let d: i32 = pick(id(5), 6)
-  assert(d == 5)
-  print("literal with generic operand pass\n")
+  let b: i32 = unwrap_or(Option.None, 2);
+  assert(b == 2);
+  let c: i32 = unwrap_or(Option.Some { value: 3 }, 4);
+  assert(c == 3);
+  let d: i32 = pick(id(5), 6);
+  assert(d == 5);
+  print("literal with generic operand pass\n");
 }

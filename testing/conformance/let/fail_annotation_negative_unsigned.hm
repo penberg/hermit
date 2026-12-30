@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn main() {
-  let c: u8 = -1
+  let c: u8 = -1;
 }

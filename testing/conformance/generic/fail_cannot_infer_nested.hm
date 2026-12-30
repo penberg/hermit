@@ -14,12 +14,12 @@ struct Pair<A, B> {
 
 fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
   match p {
-    Pair { first, second } => { return Pair { first: second, second: first } }
+    Pair { first, second } => { return Pair { first: second, second: first }; }
   }
 }
 
 fn main() {
   // ERROR: the expected type of the argument still has an undetermined
   // type parameter, so it determines nothing for the inner 'Option.None'.
-  let q = swap(Pair { first: 1, second: Option.None })
+  let q = swap(Pair { first: 1, second: Option.None });
 }

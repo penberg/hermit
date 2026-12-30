@@ -41,18 +41,18 @@ struct Handle : Linear {
   fd: i32,
 
   fn open(fd: i32) -> Handle {
-    return Handle { fd: fd }
+    return Handle { fd: fd };
   }
 
   fn close(h: Handle) -> i32 {
     match h {
-      Handle { fd } => { return fd }
+      Handle { fd } => { return fd; }
     }
   }
 
   // Not exported: private helper method.
   fn raw_fd(self: Ref<Self>) -> i32 {
-    return self.fd
+    return self.fd;
   }
 }
 
@@ -60,21 +60,21 @@ struct Counter {
   n: i32,
 
   fn new(n: i32) -> Counter {
-    return Counter { n: n }
+    return Counter { n: n };
   }
 
   fn get(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 
   // Not exported: private helper method.
   fn bump(self: Mut<Self>) {
-    self.n = self.n + 1
+    self.n = self.n + 1;
   }
 }
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 // Type exported, but handler method `now` is NOT exported.
@@ -82,16 +82,16 @@ struct HiddenHandler {
   t: u64,
 
   fn new(t: u64) -> HiddenHandler {
-    return HiddenHandler { t: t }
+    return HiddenHandler { t: t };
   }
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
 interface Measurable {
-  fn len(self: Ref<Self>) -> i32
+  fn len(self: Ref<Self>) -> i32;
 }
 
 // Type exported, but interface method `len` is NOT exported.
@@ -99,21 +99,21 @@ struct PartialImpl {
   n: i32,
 
   fn new(n: i32) -> PartialImpl {
-    return PartialImpl { n: n }
+    return PartialImpl { n: n };
   }
 
   fn len(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 }
 
 fn public_add(a: i32, b: i32) -> i32 {
-  return secret_add(a, b)
+  return secret_add(a, b);
 }
 
 // Private declarations (not in `export`).
 fn secret_add(a: i32, b: i32) -> i32 {
-  return a + b
+  return a + b;
 }
 
 struct SecretPoint {
@@ -126,9 +126,9 @@ enum SecretEnum {
 }
 
 effect SecretEffect {
-  fn ping() -> i32
+  fn ping() -> i32;
 }
 
 interface SecretIface {
-  fn val(self: Ref<Self>) -> i32
+  fn val(self: Ref<Self>) -> i32;
 }

@@ -13,23 +13,23 @@ struct Handle : Linear {
 
 fn take(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn run(cond: bool, alt: bool) -> i32 {
-  let h = Handle { fd: 1 }
+  let h = Handle { fd: 1 };
   if cond {
   } else {
-    let _ = take(h)
-    if alt { return 7 } else { return 9 }
+    let _ = take(h);
+    if alt { return 7; } else { return 9; }
   }
-  return take(h)
+  return take(h);
 }
 
 fn main() {
-  assert(run(true, false) == 1)
-  assert(run(false, true) == 7)
-  assert(run(false, false) == 9)
-  print("nested term ok\n")
+  assert(run(true, false) == 1);
+  assert(run(false, true) == 7);
+  assert(run(false, false) == 9);
+  print("nested term ok\n");
 }

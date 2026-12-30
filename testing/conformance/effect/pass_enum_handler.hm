@@ -2,7 +2,7 @@
 // CHECK: effect enum handler pass
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 enum Source {
@@ -11,24 +11,24 @@ enum Source {
 
   fn now(self: Ref<Self>) -> u64 {
     match self {
-      Fixed { t } => { return t }
-      Zero => { return 0 }
+      Fixed { t } => { return t; }
+      Zero => { return 0; }
     }
   }
 }
 
 fn read() uses Clock -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 fn main() {
-  let fixed = Source.Fixed { t: 9 }
-  let zero = Source.Zero
+  let fixed = Source.Fixed { t: 9 };
+  let zero = Source.Zero;
   with fixed: Clock {
-    assert(read() == 9)
+    assert(read() == 9);
   }
   with zero: Clock {
-    assert(read() == 0)
+    assert(read() == 0);
   }
-  print("effect enum handler pass\n")
+  print("effect enum handler pass\n");
 }

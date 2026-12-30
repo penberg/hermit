@@ -5,7 +5,7 @@
 // new binding may shadow the name. Other bindings stay accessible.
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FakeClock {
@@ -13,23 +13,23 @@ struct FakeClock {
   calls: u32,
 
   fn now(self: Mut<Self>) -> u64 {
-    self.calls = self.calls + 1
-    return self.t
+    self.calls = self.calls + 1;
+    return self.t;
   }
 }
 
 fn read() uses Clock -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 fn main() {
-  var fake = FakeClock { t: 8, calls: 0 }
-  var seen: u64 = 0
+  var fake = FakeClock { t: 8, calls: 0 };
+  var seen: u64 = 0;
   with fake: Clock {
-    let fake: u64 = 1
-    seen = read() + fake
+    let fake: u64 = 1;
+    seen = read() + fake;
   }
-  assert(seen == 9)
-  assert(fake.calls == 1)
-  print("effect shadow handler pass\n")
+  assert(seen == 9);
+  assert(fake.calls == 1);
+  print("effect shadow handler pass\n");
 }

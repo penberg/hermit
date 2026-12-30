@@ -10,21 +10,21 @@ struct Cell : Linear {
   v: i32,
 
   fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
-    return View { val: self.v }
+    return View { val: self.v };
   }
 
   fn close(c: Cell) -> i32 {
     match c {
-      Cell { v } => { return v }
+      Cell { v } => { return v; }
     }
   }
 }
 
 fn main() {
-  let c = Cell { v: 1 }
-  var escaped: View<i32, Static> = View { val: 0 }
+  let c = Cell { v: 1 };
+  var escaped: View<i32, Static> = View { val: 0 };
   with r = &c {
-    escaped = r.view()
+    escaped = r.view();
   }
-  let _ = Cell.close(c)
+  let _ = Cell.close(c);
 }

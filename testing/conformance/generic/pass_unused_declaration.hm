@@ -11,8 +11,8 @@ enum Option<T> {
 
 fn never_called<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
-    None           => { return fallback }
-    Some { value } => { return value }
+    None           => { return fallback; }
+    Some { value } => { return value; }
   }
 }
 
@@ -20,10 +20,10 @@ struct Unused<T> {
   value: T,
 
   fn make(value: T) -> Unused<T> {
-    return Unused { value: value }
+    return Unused { value: value };
   }
 }
 
 fn main() {
-  print("unused generic declaration pass\n")
+  print("unused generic declaration pass\n");
 }

@@ -1,21 +1,21 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: interface import pass
 
-import measurable
+import measurable;
 
 struct Span {
   n: i32,
 
   fn len(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 }
 
 fn size_of<M: Free + Measurable>(m: M) -> i32 {
-  return m.len()
+  return m.len();
 }
 
 fn main() {
-  assert(size_of(Span { n: 17 }) == 17)
-  print("interface import pass\n")
+  assert(size_of(Span { n: 17 }) == 17);
+  print("interface import pass\n");
 }

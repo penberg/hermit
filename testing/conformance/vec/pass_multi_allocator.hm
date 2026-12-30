@@ -5,8 +5,8 @@
 // simultaneously; each grows and frees exclusively through its own allocator,
 // with ZERO `unsafe`.
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 struct QuotaAllocator : Linear + Allocator {
   inner: SystemAllocator,
@@ -20,40 +20,40 @@ struct QuotaAllocator : Linear + Allocator {
       max_bytes: max_bytes,
       live_allocs: 0,
       live_bytes: 0,
-    }
+    };
   }
 
   fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
-    let old_size = mem.size()
+    let old_size = mem.size();
     if self.live_bytes - old_size + new_size > self.max_bytes {
-      return false
+      return false;
     }
     if !self.inner.resize(mem, new_size, align) {
-      return false
+      return false;
     }
     if old_size == 0 && mem.size() > 0 {
-      self.live_allocs = self.live_allocs + 1
+      self.live_allocs = self.live_allocs + 1;
     } else if old_size > 0 && mem.size() == 0 {
-      self.live_allocs = self.live_allocs - 1
+      self.live_allocs = self.live_allocs - 1;
     }
-    self.live_bytes = self.live_bytes - old_size + mem.size()
-    return true
+    self.live_bytes = self.live_bytes - old_size + mem.size();
+    return true;
   }
 
   fn free(self: Mut<Self>, mem: Memory) {
-    let sz = mem.size()
+    let sz = mem.size();
     if sz > 0 {
-      self.live_allocs = self.live_allocs - 1
-      self.live_bytes = self.live_bytes - sz
+      self.live_allocs = self.live_allocs - 1;
+      self.live_bytes = self.live_bytes - sz;
     }
-    self.inner.free(mem)
+    self.inner.free(mem);
   }
 
   fn destroy(a: QuotaAllocator) {
     match a {
       QuotaAllocator { live_allocs, live_bytes, .. } => {
-        assert(live_allocs == 0)
-        assert(live_bytes == 0)
+        assert(live_allocs == 0);
+        assert(live_bytes == 0);
       }
     }
   }
@@ -62,36 +62,36 @@ struct QuotaAllocator : Linear + Allocator {
 fn main() {
   // Tenant A has a 16-byte quota (4 x i32); Tenant B has a 64-byte quota;
   // sys_vec uses SystemAllocator. All three coexist simultaneously.
-  var tenant_a: Vec<i32, QuotaAllocator> = Vec.new(QuotaAllocator.new(16))
-  var tenant_b: Vec<i32, QuotaAllocator> = Vec.new(QuotaAllocator.new(64))
-  var sys_vec: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var tenant_a: Vec<i32, QuotaAllocator> = Vec.new(QuotaAllocator.new(16));
+  var tenant_b: Vec<i32, QuotaAllocator> = Vec.new(QuotaAllocator.new(64));
+  var sys_vec: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
 
-  var i: i32 = 0
+  var i: i32 = 0;
   while i < 4 {
-    assert(tenant_a.push(i + 1))
-    assert(tenant_b.push((i + 1) * 10))
-    assert(sys_vec.push((i + 1) * 100))
-    i = i + 1
+    assert(tenant_a.push(i + 1));
+    assert(tenant_b.push((i + 1) * 10));
+    assert(sys_vec.push((i + 1) * 100));
+    i = i + 1;
   }
 
   // Tenant A hits its quota; Tenant B and sys_vec keep growing unaffected.
-  assert(!tenant_a.push(5))
-  assert(tenant_b.push(50))
-  assert(sys_vec.push(500))
+  assert(!tenant_a.push(5));
+  assert(tenant_b.push(50));
+  assert(sys_vec.push(500));
 
-  assert(tenant_a.len() == 4)
-  assert(tenant_b.len() == 5)
-  assert(sys_vec.len() == 5)
-  assert(tenant_a.get(3) == 4)
-  assert(tenant_b.get(4) == 50)
-  assert(sys_vec.get(4) == 500)
+  assert(tenant_a.len() == 4);
+  assert(tenant_b.len() == 5);
+  assert(sys_vec.len() == 5);
+  assert(tenant_a.get(3) == 4);
+  assert(tenant_b.get(4) == 50);
+  assert(sys_vec.get(4) == 500);
 
-  let qa = Vec.free(tenant_a)
-  let qb = Vec.free(tenant_b)
-  Vec.free(sys_vec)
+  let qa = Vec.free(tenant_a);
+  let qb = Vec.free(tenant_b);
+  Vec.free(sys_vec);
 
-  QuotaAllocator.destroy(qa)
-  QuotaAllocator.destroy(qb)
+  QuotaAllocator.destroy(qa);
+  QuotaAllocator.destroy(qb);
 
-  print("vec multi allocator pass\n")
+  print("vec multi allocator pass\n");
 }

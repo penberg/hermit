@@ -7,14 +7,14 @@ struct Cell : Linear {
 
   fn close(c: Cell) -> i32 {
     match c {
-      Cell { v } => { return v }
+      Cell { v } => { return v; }
     }
   }
 }
 
 fn main() {
-  let c = Cell { v: 1 }
+  let c = Cell { v: 1 };
   with r = &c {
-    let _ = Cell.close(c)
+    let _ = Cell.close(c);
   }
 }

@@ -45,12 +45,12 @@ fn clamp(x: i32, lo: i32, hi: i32) -> r: i32
   ensures r >= lo && r <= hi
 {
   if x < lo {
-    return lo
+    return lo;
   }
   if x > hi {
-    return hi
+    return hi;
   }
-  return x
+  return x;
 }
 """)
         self.assertEqual(len(results), 1)
@@ -64,9 +64,9 @@ fn clamp_bug(x: i32, lo: i32, hi: i32) -> r: i32
   ensures r >= lo && r <= hi
 {
   if x < lo {
-    return lo
+    return lo;
   }
-  return x
+  return x;
 }
 """)
         self.assertEqual(results[0].status, "failed")
@@ -83,21 +83,21 @@ fn clamp_bug(x: i32, lo: i32, hi: i32) -> r: i32
 fn safe_div(a: i32, b: i32) -> i32
   requires b != 0
 {
-  return a / b
+  return a / b;
 }
 
 fn caller(x: i32) -> i32 {
   if x != 0 {
-    return safe_div(100, x)
+    return safe_div(100, x);
   }
-  return 0
+  return 0;
 }
 """)
         self.assertTrue(all(r.status == "proved" for r in ok))
 
         bad = self._verify_source("""
 fn unsafe_div(a: i32, b: i32) -> i32 {
-  return a / b
+  return a / b;
 }
 """)
         self.assertEqual(bad[0].status, "failed")
@@ -110,15 +110,15 @@ struct Counter {
   value: i32,
   max: i32,
 
-  invariant self.value >= 0
-  invariant self.value <= self.max
+  invariant self.value >= 0;
+  invariant self.value <= self.max;
 
   fn new(max: i32) -> c: Counter
     requires max >= 0
     ensures c.value == 0
     ensures c.max == max
   {
-    return Counter { value: 0, max: max }
+    return Counter { value: 0, max: max };
   }
 
   fn inc(self: Mut<Self>)
@@ -126,15 +126,15 @@ struct Counter {
     ensures self.value == old(self.value) + 1
     ensures self.max == old(self.max)
   {
-    self.value = self.value + 1
+    self.value = self.value + 1;
   }
 }
 
 fn use_counter() {
-  var c = Counter.new(3)
-  c.inc()
-  c.inc()
-  assert(c.value == 2)
+  var c = Counter.new(3);
+  c.inc();
+  c.inc();
+  assert(c.value == 2);
 }
 """)
         self.assertTrue(all(r.status == "proved" for r in ok))
@@ -144,11 +144,11 @@ struct Counter {
   value: i32,
   max: i32,
 
-  invariant self.value >= 0
-  invariant self.value <= self.max
+  invariant self.value >= 0;
+  invariant self.value <= self.max;
 
   fn inc_unchecked(self: Mut<Self>) {
-    self.value = self.value + 1
+    self.value = self.value + 1;
   }
 }
 """)
@@ -164,18 +164,18 @@ fn count_up(n: i32) -> r: i32
   requires n >= 0
   ensures r == n
 {
-  var i: i32 = 0
+  var i: i32 = 0;
   while i < n
     invariant i >= 0
     invariant i <= n
   {
-    i = i + 1
+    i = i + 1;
     if i == n {
-      break
+      break;
     }
-    continue
+    continue;
   }
-  return i
+  return i;
 }
 """)
         self.assertEqual(ok[0].status, "proved")
@@ -185,11 +185,11 @@ fn bad_loop(n: i32) -> r: i32
   requires n >= 0
   ensures r == n
 {
-  var i: i32 = 0
+  var i: i32 = 0;
   while i < n {
-    i = i + 1
+    i = i + 1;
   }
-  return i
+  return i;
 }
 """)
         self.assertEqual(bad[0].status, "failed")
@@ -205,12 +205,12 @@ fn unwrap_nonneg(m: MaybePos) -> r: i32
   ensures r >= 0
 {
   match m {
-    None => { return 0 }
+    None => { return 0; }
     Pos { value } => {
       if value >= 0 {
-        return value
+        return value;
       }
-      return 0
+      return 0;
     }
   }
 }
@@ -229,15 +229,15 @@ fn unwrap_nonneg(m: MaybePos) -> r: i32
 
     def test_const_bitwise_and_with_borrow(self):
         ok = self._verify_source("""
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
-const LIMIT: i32 = 16
+const LIMIT: i32 = 16;
 
 fn mask_low(x: u32) -> r: u32
   ensures r <= 15
 {
-  return x & 15
+  return x & 15;
 }
 
 fn bounded(x: i32) -> r: i32
@@ -245,69 +245,69 @@ fn bounded(x: i32) -> r: i32
   ensures r <= LIMIT
 {
   if x > LIMIT {
-    return LIMIT
+    return LIMIT;
   }
-  return x
+  return x;
 }
 
 fn slice_from_vec(xs: Vec<i32, SystemAllocator>) -> n: usize
   ensures n == xs.len()
 {
-  var res: usize = 0
+  var res: usize = 0;
   with r = &xs {
-    let s = r.as_slice()
+    let s = r.as_slice();
     if !s.is_empty() {
-      let _ = s.get(0)
+      let _ = s.get(0);
     }
-    res = s.len()
+    res = s.len();
   }
-  let _ = Vec.free(xs)
-  return res
+  let _ = Vec.free(xs);
+  return res;
 }
 """)
         self.assertTrue(all(r.status == "proved" for r in ok), ok)
 
     def test_vec_caller_proved_and_oob_rejected(self):
         ok = self._verify_source("""
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 fn safe_sum(xs: Ref<Vec<i32, SystemAllocator>>) -> i32 {
-  var total: i32 = 0
-  var i: usize = 0
+  var total: i32 = 0;
+  var i: usize = 0;
   while i < xs.len()
     invariant i <= xs.len()
   {
-    total = total + xs.get(i)
-    i = i + 1
+    total = total + xs.get(i);
+    i = i + 1;
   }
-  return total
+  return total;
 }
 
 fn push_and_read() {
-  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
   if xs.push(42) {
-    let v = xs.get(0)
-    let _ = v
-    let popped = xs.pop()
-    let _ = popped
-    assert(xs.is_empty())
+    let v = xs.get(0);
+    let _ = v;
+    let popped = xs.pop();
+    let _ = popped;
+    assert(xs.is_empty());
   }
-  Vec.free(xs)
+  Vec.free(xs);
 }
 """)
         self.assertTrue(all(r.status == "proved" for r in ok), ok)
 
         bad = self._verify_source("""
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 fn oob_read() {
-  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
   if xs.push(42) {
-    let _ = xs.get(1)
+    let _ = xs.get(1);
   }
-  Vec.free(xs)
+  Vec.free(xs);
 }
 """)
         self.assertEqual(bad[0].status, "failed")
@@ -326,11 +326,11 @@ struct B { v: i32 }
 fn f() -> r: i32
   ensures r == %d
 {
-  var b = B { v: 0 }
+  var b = B { v: 0 };
   with m = &!b {
-    m.v = 5
+    m.v = 5;
   }
-  return b.v
+  return b.v;
 }
 """
         self.assertEqual(self._statuses(src % 0)["f"], "failed")
@@ -343,7 +343,7 @@ struct B { v: i32 }
 fn set(b: Mut<B>)
   ensures b.v == 5
 {
-  b.v = 5
+  b.v = 5;
 }
 """
         ret = prelude + """
@@ -351,8 +351,8 @@ fn g(b: Mut<B>)
   ensures b.v == %s
 {
   with m = &!b {
-    set(m)
-    return
+    set(m);
+    return;
   }
 }
 """
@@ -363,14 +363,14 @@ fn g(b: Mut<B>)
 fn f() -> r: i32
   ensures r == %d
 {
-  var b = B { v: 0 }
+  var b = B { v: 0 };
   while true {
     with m = &!b {
-      set(m)
-      break
+      set(m);
+      break;
     }
   }
-  return b.v
+  return b.v;
 }
 """
         self.assertEqual(self._statuses(brk % 0)["f"], "failed")
@@ -380,15 +380,15 @@ fn f() -> r: i32
 struct B { v: i32 }
 
 fn f() {
-  var b = B { v: 0 }
-  var i = 0
+  var b = B { v: 0 };
+  var i = 0;
   while i < 1
     invariant b.v == 0
   {
-    i = i + 1
+    i = i + 1;
     with m = &!b {
-      m.v = 5
-      continue
+      m.v = 5;
+      continue;
     }
   }
 }
@@ -400,7 +400,7 @@ fn f() {
     def test_handler_havoced_when_break_leaves_with(self):
         res = self._statuses("""
 effect Log {
-  fn put(x: i32)
+  fn put(x: i32);
 }
 
 struct H {
@@ -409,23 +409,23 @@ struct H {
   fn put(self: Mut<Self>, x: i32)
     ensures self.n == x
   {
-    self.n = x
+    self.n = x;
   }
 }
 
 fn f() -> r: i32
   ensures r == 0
 {
-  var h = H { n: 0 }
+  var h = H { n: 0 };
   while true
     invariant h.n == 0
   {
     with h: Log {
-      Log.put(5)
-      break
+      Log.put(5);
+      break;
     }
   }
-  return h.n
+  return h.n;
 }
 """)
         self.assertEqual(res["f"], "failed")
@@ -438,57 +438,57 @@ struct P { x: i32 }
 fn same(x: i32) -> r: i32
   ensures r == x
 {
-  let x = 5
-  return 5
+  let x = 5;
+  return 5;
 }
 
 fn bump(p: P) -> r: i32
   ensures r == p.x
 {
-  var p = p
-  p.x = 7
-  return p.x
+  var p = p;
+  p.x = 7;
+  return p.x;
 }
 
 fn bump_ok(p: P) -> r: i32
   ensures r == 7
 {
-  var p = p
-  p.x = 7
-  return p.x
+  var p = p;
+  p.x = 7;
+  return p.x;
 }
 
 fn brk() -> r: i32
   ensures r == 5
 {
-  var x = 0
+  var x = 0;
   while true {
-    let x = 5
-    break
+    let x = 5;
+    break;
   }
-  return x
+  return x;
 }
 
 fn brk_ok() -> r: i32
   ensures r == 0
 {
-  var x = 0
+  var x = 0;
   while true {
-    let x = 5
-    break
+    let x = 5;
+    break;
   }
-  return x
+  return x;
 }
 
 fn cont(n: i32) {
-  var x = 0
-  var i = 0
+  var x = 0;
+  var i = 0;
   while i < n
     invariant x == 5
   {
-    i = i + 1
-    let x = 5
-    continue
+    i = i + 1;
+    let x = 5;
+    continue;
   }
 }
 """)
@@ -508,41 +508,41 @@ fn f(p: P) -> r: i32
   requires p.x == 7
   ensures r == 7
 {
-  let x = 1
+  let x = 1;
   match p {
     P { x, y } => { }
   }
-  return x
+  return x;
 }
 
 fn f_ok(p: P) -> r: i32
   requires p.x == 7
   ensures r == 1
 {
-  let x = 1
+  let x = 1;
   match p {
     P { x, y } => { }
   }
-  return x
+  return x;
 }
 
 fn g(e: E) -> r: i32
   ensures r == 1
 {
-  let x = 1
+  let x = 1;
   match e {
     A { x } => { }
     B => { }
   }
-  return x
+  return x;
 }
 
 fn h(e: E, x: i32) -> r: i32
   ensures r == x
 {
   match e {
-    A { x } => { return x }
-    B => { return x }
+    A { x } => { return x; }
+    B => { return x; }
   }
 }
 """)
@@ -560,19 +560,19 @@ fn bump(c: Mut<Cnt>) -> r: i32
   ensures c.n == old(c.n) + 1
   ensures r == c.n
 {
-  c.n = c.n + 1
-  return c.n
+  c.n = c.n + 1;
+  return c.n;
 }
 
 fn f() -> r: i32
   ensures r == %d
 {
-  var c = Cnt { n: 0 }
+  var c = Cnt { n: 0 };
   while bump(&!c) < 3
     invariant c.n >= 0 && c.n < 3
   {
   }
-  return c.n
+  return c.n;
 }
 """
         self.assertEqual(self._statuses(src % 12345)["f"], "failed")
@@ -581,7 +581,7 @@ fn f() -> r: i32
 
     def test_mut_call_in_pointer_method_argument(self):
         src = """
-import unsafe
+import unsafe;
 
 struct Cnt { n: i32 }
 
@@ -589,16 +589,16 @@ fn bump(c: Mut<Cnt>) -> r: i32
   ensures c.n == 7
   ensures r == 1
 {
-  c.n = 7
-  return 1
+  c.n = 7;
+  return 1;
 }
 
 fn f(p: Ptr<i32>) -> r: i32
   ensures r == %d
 {
-  var c = Cnt { n: 0 }
-  unsafe p.write(0, bump(&!c))
-  return c.n
+  var c = Cnt { n: 0 };
+  unsafe p.write(0, bump(&!c));
+  return c.n;
 }
 """
         self.assertEqual(self._statuses(src % 0)["f"], "failed")
@@ -609,75 +609,75 @@ fn f(p: Ptr<i32>) -> r: i32
 fn inc(x: i32) -> r: i32
   ensures r > x
 {
-  return x + 1
+  return x + 1;
 }
 
 fn inc_ok(x: i32) -> r: i32
   requires x < 2147483647
   ensures r > x
 {
-  return x + 1
+  return x + 1;
 }
 
 fn inc_max() -> r: i32
   ensures r == -2147483647 - 1
 {
-  let x: i32 = 2147483647
-  return x + 1
+  let x: i32 = 2147483647;
+  return x + 1;
 }
 
 fn add_u8(x: u8, y: u8) -> r: u8
   ensures r >= x
 {
-  return x + y
+  return x + y;
 }
 
 fn add_u8_wrapped() -> r: u8
   ensures r == 44
 {
-  let x: u8 = 200
-  let y: u8 = 100
-  return x + y
+  let x: u8 = 200;
+  let y: u8 = 100;
+  return x + y;
 }
 
 fn mul(x: u32) -> r: u32
   ensures r >= x
 {
-  return x * 3
+  return x * 3;
 }
 
 fn mul_wrapped() -> r: u32
   ensures r == 1410065408
 {
-  let x: u32 = 100000
-  return x * x
+  let x: u32 = 100000;
+  return x * x;
 }
 
 fn sub_min(x: i32) -> r: i32
   ensures r < x
 {
-  return x - 1
+  return x - 1;
 }
 
 fn neg_unsigned(x: u32) -> r: bool
   ensures r == false
 {
-  return -x > 0
+  return -x > 0;
 }
 
 fn neg_min() -> r: i32
   ensures r == -2147483647 - 1
 {
-  let x: i32 = -2147483647 - 1
-  return -x
+  let x: i32 = -2147483647 - 1;
+  return -x;
 }
 
 fn div_min() -> r: i32
   ensures r == -2147483647 - 1
 {
-  let x: i32 = -2147483647 - 1
-  let y: i32 = -1
-  return x / y
+  let x: i32 = -2147483647 - 1;
+  let y: i32 = -1;
+  return x / y;
 }
 
 fn div_pos(x: i32, y: i32) -> r: i32
@@ -685,15 +685,15 @@ fn div_pos(x: i32, y: i32) -> r: i32
   requires x < -10
   ensures r > 10
 {
-  return x / y
+  return x / y;
 }
 
 fn mod_min() -> r: i32
   ensures r == 0
 {
-  let x: i32 = -2147483647 - 1
-  let y: i32 = -1
-  return x % y
+  let x: i32 = -2147483647 - 1;
+  let y: i32 = -1;
+  return x % y;
 }
 """)
         self.assertEqual(res, {
@@ -715,13 +715,13 @@ fn mod_min() -> r: i32
     def test_check_overflow_still_rejects_wrapping(self):
         src = """
 fn inc(x: i32) -> r: i32 {
-  return x + 1
+  return x + 1;
 }
 
 fn div(x: i32, y: i32) -> r: i32
   requires y != 0
 {
-  return x / y
+  return x / y;
 }
 """
         self.assertEqual(self._statuses(src), {"inc": "proved", "div": "proved"})
@@ -735,35 +735,35 @@ fn shl_wide(x: u8, n: u64) -> r: u8
   requires n == 256
   ensures r == x
 {
-  return x << n
+  return x << n;
 }
 
 fn shl_wide_ok(x: u8, n: u64) -> r: u8
   requires n >= 8
   ensures r == 0
 {
-  return x << n
+  return x << n;
 }
 
 fn shr_neg_count(x: i32, n: i64) -> r: i32
   requires n < 0 || n >= 32
   ensures (x < 0 && r == -1) || (x >= 0 && r == 0)
 {
-  return x >> n
+  return x >> n;
 }
 
 fn shr_unsigned(x: u16, n: i8) -> r: u16
   requires n < 0
   ensures r == 0
 {
-  return x >> n
+  return x >> n;
 }
 
 fn shl_in_range(x: u8) -> r: u8
   requires x < 64
   ensures r == x * 4
 {
-  return x << 2
+  return x << 2;
 }
 """)
         self.assertEqual(res, {
@@ -780,7 +780,7 @@ struct Never : Eq {
   x: i32,
 
   fn eq(self: Ref<Self>, other: Ref<Never>) -> bool {
-    return false
+    return false;
   }
 }
 
@@ -793,31 +793,31 @@ enum Color : Eq { Red, Green }
 fn user_eq(a: Never) -> r: bool
   ensures r == true
 {
-  return a == a
+  return a == a;
 }
 
 fn user_eq_ok(a: Never) -> r: bool
   ensures r == true
 {
-  return a != a
+  return a != a;
 }
 
 fn derived_over_user_eq(a: Wrap) -> r: bool
   ensures r == true
 {
-  return a == a
+  return a == a;
 }
 
 fn derived(a: Plain, c: Color) -> r: bool
   ensures r == true
 {
-  return a == a && c == c && a.eq(&a)
+  return a == a && c == c && a.eq(&a);
 }
 
 fn generic<T: Eq>(a: Ref<T>) -> r: bool
   ensures r == true
 {
-  return a == a
+  return a == a;
 }
 """)
         self.assertEqual(res, {
@@ -835,7 +835,7 @@ fn pos(x: i32) -> r: i32
   requires x > 0
   ensures r > 0
 {
-  return x
+  return x;
 }
 
 fn half(x: i32) -> r: i32
@@ -843,28 +843,28 @@ fn half(x: i32) -> r: i32
   ensures r >= 0
   ensures r <= x
 {
-  var y = x
-  y = y / 2
-  return y
+  var y = x;
+  y = y / 2;
+  return y;
 }
 
 fn in_ensures() -> r: i32
   ensures pos(r) > 0
   ensures r == 1000
 {
-  return -5
+  return -5;
 }
 
 fn in_loop_invariant() -> r: i32
   ensures r == 7
 {
-  var i = -5
+  var i = -5;
   while i < 0
     invariant pos(i) > 0
   {
-    i = i + 1
+    i = i + 1;
   }
-  return i
+  return i;
 }
 
 fn precondition_holds(x: i32) -> r: i32
@@ -872,13 +872,13 @@ fn precondition_holds(x: i32) -> r: i32
   ensures half(x) >= 0
   ensures r <= x
 {
-  return half(x)
+  return half(x);
 }
 
 fn precondition_unknown(x: i32) -> r: i32
   ensures half(x) >= 0
 {
-  return 0
+  return 0;
 }
 """)
         self.assertEqual(res, {
@@ -895,88 +895,88 @@ fn precondition_unknown(x: i32) -> r: i32
 struct Counter {
   value: i32,
   other: i32,
-  invariant self.value >= 0
+  invariant self.value >= 0;
 
   fn get(self: Ref<Self>) -> r: i32
     ensures r >= 0
   {
-    return self.value
+    return self.value;
   }
 
   fn broken_during_call(self: Mut<Self>) -> r: i32
     ensures r >= 0
   {
-    self.value = -1
-    let g = self.get()
-    self.value = 0
-    return g
+    self.value = -1;
+    let g = self.get();
+    self.value = 0;
+    return g;
   }
 
   fn set_other(self: Mut<Self>, x: i32)
     ensures self.value == old(self.value)
   {
-    self.other = x
+    self.other = x;
   }
 
   fn set_value(self: Mut<Self>, x: i32)
     requires x >= 0
   {
-    self.value = x
+    self.value = x;
   }
 }
 
 struct Outer {
   c: Counter,
   limit: i32,
-  invariant self.c.value <= self.limit
+  invariant self.c.value <= self.limit;
 }
 
 fn from_outside() -> r: i32
   ensures r >= 0
 {
-  var c = Counter { value: 0, other: 0 }
-  c.value = -1
-  return c.get()
+  var c = Counter { value: 0, other: 0 };
+  c.value = -1;
+  return c.get();
 }
 
 fn returned_broken() -> Counter {
-  var c = Counter { value: 0, other: 0 }
-  c.value = -1
-  return c
+  var c = Counter { value: 0, other: 0 };
+  c.value = -1;
+  return c;
 }
 
 fn through_param(c: Mut<Counter>) {
-  c.value = -5
+  c.value = -5;
 }
 
 fn through_borrow(c: Mut<Counter>) {
   with m = &!c.value {
-    m = -5
+    m = -5;
   }
 }
 
 fn nested_ok(o: Mut<Outer>)
   requires o.limit >= 3
 {
-  o.c.value = 3
+  o.c.value = 3;
 }
 
 fn nested_inner(o: Mut<Outer>) {
-  o.c.value = -1
+  o.c.value = -1;
 }
 
 fn nested_outer(o: Mut<Outer>)
   requires o.limit == 3
 {
-  o.c.value = 4
+  o.c.value = 4;
 }
 
 fn nested_call(o: Mut<Outer>) {
-  o.c.set_value(1000)
+  o.c.set_value(1000);
 }
 
 fn nested_call_ok(o: Mut<Outer>) {
-  o.c.set_other(1000)
+  o.c.set_other(1000);
 }
 """)
         statuses = {r.name: r.status for r in res}
@@ -1005,7 +1005,7 @@ fn nested_call_ok(o: Mut<Outer>) {
 interface Bounded {
   fn limit(self: Ref<Self>, floor: i32) -> n: i32
     requires floor >= 0
-    ensures n >= floor
+    ensures n >= floor;
 }
 
 struct Good {
@@ -1015,15 +1015,15 @@ struct Good {
     ensures r >= lo
   {
     if self.n < lo {
-      return lo
+      return lo;
     }
-    return self.n
+    return self.n;
   }
 }
 
 struct WeakEnsures {
   fn limit(self: Ref<Self>, lo: i32) -> r: i32 {
-    return -1
+    return -1;
   }
 }
 
@@ -1032,21 +1032,21 @@ struct StrongRequires {
     requires lo > 0
     ensures r >= lo
   {
-    assert(lo > 0)
-    return lo
+    assert(lo > 0);
+    return lo;
   }
 }
 
 struct Unrelated {
   fn limit(self: Ref<Self>) -> r: i32 {
-    return -1
+    return -1;
   }
 }
 
 fn read_bound<T: Bounded>(b: Ref<T>) -> r: i32
   ensures r >= 0
 {
-  return b.limit(0)
+  return b.limit(0);
 }
 """)
         self.assertEqual(res, {
@@ -1065,28 +1065,28 @@ fn read_bound<T: Bounded>(b: Ref<T>) -> r: i32
 effect Store {
   fn get(idx: i32) -> v: i32
     requires idx >= 0
-    ensures v >= 0
+    ensures v >= 0;
 }
 
 struct Good {
   n: i32,
-  invariant self.n >= 0
+  invariant self.n >= 0;
 
   fn get(self: Ref<Self>, i: i32) -> r: i32 {
-    return self.n
+    return self.n;
   }
 }
 
 struct Bad {
   fn get(self: Ref<Self>, idx: i32) -> v: i32 {
-    return -1
+    return -1;
   }
 }
 
 fn query() uses Store -> r: i32
   ensures r >= 0
 {
-  return Store.get(0)
+  return Store.get(0);
 }
 """)
         self.assertEqual(res, {
@@ -1099,17 +1099,17 @@ fn query() uses Store -> r: i32
 
     def test_allocator_implementations_checked_against_interface(self):
         res = self._statuses("""
-import std.alloc
+import std.alloc;
 
 struct BadAlloc {
   inner: SystemAllocator,
 
   fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
-    return true
+    return true;
   }
 
   fn free(self: Mut<Self>, mem: Memory) {
-    self.inner.free(mem)
+    self.inner.free(mem);
   }
 }
 """)
@@ -1118,41 +1118,41 @@ struct BadAlloc {
 
     def test_function_reading_through_pointer_is_not_pure(self):
         res = self._statuses("""
-import unsafe
+import unsafe;
 
 interface Reader {
-  fn read(self: Ref<Self>) -> i32
+  fn read(self: Ref<Self>) -> i32;
 }
 
 fn get(p: Ptr<i32>) -> i32 {
-  let v = unsafe p.read(0)
-  return v
+  let v = unsafe p.read(0);
+  return v;
 }
 
 fn twice(x: i32) -> i32 {
-  let y = x
-  return y
+  let y = x;
+  return y;
 }
 
 fn reread(p: Ptr<i32>) -> r: bool
   ensures r == true
 {
-  let a = get(p)
-  unsafe p.write(0, a + 1)
-  let b = get(p)
-  return a == b
+  let a = get(p);
+  unsafe p.write(0, a + 1);
+  let b = get(p);
+  return a == b;
 }
 
 fn reread_generic<T: Reader>(x: Ref<T>) -> r: bool
   ensures r == true
 {
-  return x.read() == x.read()
+  return x.read() == x.read();
 }
 
 fn pure_call(x: i32) -> r: bool
   ensures r == true
 {
-  return twice(x) == twice(x)
+  return twice(x) == twice(x);
 }
 """)
         self.assertEqual(res["reread"], "failed")
@@ -1169,9 +1169,9 @@ fn abs_val(x: i32) -> r: i32
   ensures r >= 0
 {
   if x < 0 {
-    return -x
+    return -x;
   }
-  return x
+  return x;
 }
 """, encoding="utf-8")
             proc = subprocess.run(
@@ -1197,7 +1197,7 @@ struct Acc {
   fn bump(self: Mut<Self>)
     ensures self.n == old(self.n) + 1
   {
-    self.n = self.n + 1
+    self.n = self.n + 1;
   }
 }
 
@@ -1218,21 +1218,21 @@ fn bump_ten(w: Mut<Wide>, c: bool)
   requires w.a.n >= 0 && w.a.n < 100
   ensures w.a.n == old(w.a.n) + 10
 {
-  w.a.bump()
-  w.a.bump()
-  w.a.bump()
-  w.a.bump()
-  w.a.bump()
-  w.a.bump()
-  w.a.bump()
-  w.a.bump()
-  w.a.bump()
-  w.a.bump()
-  if c { w.f1 = 1 }
-  if c { w.f2 = 2 }
-  if c { w.f3 = 3 }
-  if c { w.f4 = 4 }
-  if c { w.f5 = 5 }
+  w.a.bump();
+  w.a.bump();
+  w.a.bump();
+  w.a.bump();
+  w.a.bump();
+  w.a.bump();
+  w.a.bump();
+  w.a.bump();
+  w.a.bump();
+  w.a.bump();
+  if c { w.f1 = 1; }
+  if c { w.f2 = 2; }
+  if c { w.f3 = 3; }
+  if c { w.f4 = 4; }
+  if c { w.f5 = 5; }
 }
 """, encoding="utf-8")
             proc = subprocess.run(
@@ -1252,15 +1252,15 @@ fn bump_ten(w: Mut<Wide>, c: bool)
 fn check_str(arg: Slice<u8, Static>) -> r: bool
   ensures r == true
 {
-  let empty: Slice<u8, Static> = ""
-  let hi: Slice<u8, Static> = "hello"
+  let empty: Slice<u8, Static> = "";
+  let hi: Slice<u8, Static> = "hello";
   if slice_eq(arg, "-o") {
-    return hi.len() == 5 && empty.len() == 0
+    return hi.len() == 5 && empty.len() == 0;
   }
   if arg.len() > 0 && arg.get(0) == '-' {
-    return hi.len() == 5
+    return hi.len() == 5;
   }
-  return hi.len() == 5
+  return hi.len() == 5;
 }
 """)
         self.assertEqual(res["check_str"], "proved")

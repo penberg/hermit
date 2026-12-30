@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn id<T>(x: T) -> T {
-  return x
+  return x;
 }
 
 fn main() {

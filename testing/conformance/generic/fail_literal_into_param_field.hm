@@ -8,7 +8,7 @@ enum Option<T> {
 }
 
 fn some_zero<T: Free>(like: T) -> Option<T> {
-  return Option.Some { value: 0 }
+  return Option.Some { value: 0 };
 }
 
 fn main() {

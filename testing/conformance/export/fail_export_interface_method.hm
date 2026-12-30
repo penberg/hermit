@@ -8,7 +8,7 @@ export {
 }
 
 interface I {
-  fn m(self: Ref<Self>) -> i32
+  fn m(self: Ref<Self>) -> i32;
 }
 
 fn main() {

@@ -8,16 +8,16 @@ struct Buffer : Linear {
 
 fn take(b: Buffer) -> i32 {
   match b {
-    Buffer { len } => { return len }
+    Buffer { len } => { return len; }
   }
 }
 
 fn main() {
-  let b = Buffer { len: 1 }
-  var i = 0
+  let b = Buffer { len: 1 };
+  var i = 0;
   while i < 3 {
     // ERROR: the second iteration would consume b again.
-    take(b)
-    i = i + 1
+    take(b);
+    i = i + 1;
   }
 }

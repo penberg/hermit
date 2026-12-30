@@ -2,11 +2,11 @@
 // CHECK: cannot destructure struct 'Handle' outside its defining module because it has methods and its fields are private
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn main() {
-  let h = Handle.open(5)
+  let h = Handle.open(5);
   match h {
-    Handle { fd } => { assert(fd == 5) }
+    Handle { fd } => { assert(fd == 5); }
   }
 }

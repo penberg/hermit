@@ -2,10 +2,10 @@
 // CHECK: cannot pass let binding 'x' as mutable borrow parameter 'value' of 'of'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let x: i32 = 1
-  let p = Ptr.of(&!x)
-  assert(!p.is_null())
+  let x: i32 = 1;
+  let p = Ptr.of(&!x);
+  assert(!p.is_null());
 }

@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 fn bad(x: Ref<i32>) {
-  x = 5
+  x = 5;
 }
 
 fn main() {
-  let a = 1
-  bad(a)
+  let a = 1;
+  bad(a);
 }

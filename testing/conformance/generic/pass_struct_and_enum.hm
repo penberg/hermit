@@ -14,24 +14,24 @@ struct Pair<A, B> {
 }
 
 fn main() {
-  let p: Pair<i32, bool> = Pair { first: 1, second: true }
-  assert(p.first == 1)
-  assert(p.second)
+  let p: Pair<i32, bool> = Pair { first: 1, second: true };
+  assert(p.first == 1);
+  assert(p.second);
 
   // Different type arguments give different types of the same shape.
-  let q: Pair<u8, u64> = Pair { first: 255, second: 5000000000 }
-  assert(q.first == 255)
-  assert(q.second == 5000000000)
+  let q: Pair<u8, u64> = Pair { first: 255, second: 5000000000 };
+  assert(q.first == 255);
+  assert(q.second == 5000000000);
 
-  let some: Option<i32> = Option.Some { value: 3 }
+  let some: Option<i32> = Option.Some { value: 3 };
   match some {
-    None           => { assert(false) }
-    Some { value } => { assert(value == 3) }
+    None           => { assert(false); }
+    Some { value } => { assert(value == 3); }
   }
-  let none: Option<bool> = Option.None
+  let none: Option<bool> = Option.None;
   match none {
     None       => { }
-    Some { .. } => { assert(false) }
+    Some { .. } => { assert(false); }
   }
-  print("generic struct and enum pass\n")
+  print("generic struct and enum pass\n");
 }

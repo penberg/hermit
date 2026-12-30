@@ -1,10 +1,10 @@
 // RUN: ! %hc %s -o %t 2>&1
 // CHECK: cannot perform 'unsafe'
 
-import unsafe
+import unsafe;
 
 unsafe fn peek(p: RawPtr) -> bool {
-  return p.is_null()
+  return p.is_null();
 }
 
 fn check(p: RawPtr)

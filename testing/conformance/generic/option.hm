@@ -12,7 +12,7 @@ enum Option<T> {
 
 fn or_else<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
-    None           => { return fallback }
-    Some { value } => { return value }
+    None           => { return fallback; }
+    Some { value } => { return value; }
   }
 }

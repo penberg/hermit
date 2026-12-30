@@ -5,6 +5,6 @@
 // Arithmetic applies to numeric types.
 
 fn main() {
-  let a = true
-  let b = a + a
+  let a = true;
+  let b = a + a;
 }

@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FakeClock {
@@ -11,15 +11,15 @@ struct FakeClock {
   calls: u32,
 
   fn now(self: Mut<Self>) -> u64 {
-    self.calls = self.calls + 1
-    return self.t
+    self.calls = self.calls + 1;
+    return self.t;
   }
 }
 
 fn main() {
   // ERROR: FakeClock.now takes '&!self', so the handler must be a var.
-  let fake = FakeClock { t: 1, calls: 0 }
+  let fake = FakeClock { t: 1, calls: 0 };
   with fake: Clock {
-    assert(Clock.now() == 1)
+    assert(Clock.now() == 1);
   }
 }

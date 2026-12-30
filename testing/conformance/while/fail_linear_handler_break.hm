@@ -3,23 +3,23 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct OwnedClock : Linear {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
 fn main() {
   while true {
-    let owned = OwnedClock { t: 1 }
+    let owned = OwnedClock { t: 1 };
     with owned: Clock {
       // ERROR: the handler stays live in the block, and break leaves it.
-      break
+      break;
     }
   }
 }

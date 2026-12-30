@@ -16,11 +16,11 @@ fn close(h: Handle) {
 }
 
 fn main() {
-  let h = Handle { fd: 5, flags: 0 }
-  let n = h.fd
-  let m = h.flags
-  assert(n == 5)
-  assert(m == 0)
-  close(h)
-  print("free field ok\n")
+  let h = Handle { fd: 5, flags: 0 };
+  let n = h.fd;
+  let m = h.flags;
+  assert(n == 5);
+  assert(m == 0);
+  close(h);
+  print("free field ok\n");
 }

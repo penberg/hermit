@@ -2,12 +2,12 @@
 // CHECK: cannot pass const 'X' as mutable borrow parameter 'v' of 'bump'
 // CHECK: exit=1
 
-const X: i32 = 1
+const X: i32 = 1;
 
 fn bump(v: Mut<i32>) {
-  v = v + 1
+  v = v + 1;
 }
 
 fn main() {
-  bump(&!X)
+  bump(&!X);
 }

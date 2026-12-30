@@ -7,6 +7,6 @@ fn nothing() {
 
 fn main() {
   if nothing() {
-    print("never reached\n")
+    print("never reached\n");
   }
 }

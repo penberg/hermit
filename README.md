@@ -60,7 +60,7 @@ Write a program in `hello.hm`:
 ```console
 cat > hello.hm <<'EOF'
 fn main() {
-    print("Hello, world!\n")
+    print("Hello, world!\n");
 }
 EOF
 ```
@@ -83,30 +83,30 @@ Hello, world (a source file is `name.hm`; a function that returns nothing declar
 
 ```
 fn main() {
-    print("Hello, world!\n")
+    print("Hello, world!\n");
 }
 ```
 
 Bindings — `let` is immutable, `var` is mutable:
 
 ```
-let x = 1
-var y = 2
-y = y + x
+let x = 1;
+var y = 2;
+y = y + x;
 ```
 
 A binding can state its type; an integer literal takes it:
 
 ```
-let limit: u64 = 5000000000
-var count: u8 = 0
+let limit: u64 = 5000000000;
+var count: u8 = 0;
 ```
 
 Integer types never convert on their own; `as` casts, and wraps when the value doesn't fit:
 
 ```
-let wide: u64 = count as u64
-let low: u8 = limit as u8
+let wide: u64 = count as u64;
+let low: u8 = limit as u8;
 ```
 
 A byte literal such as `'a'` is an integer literal with the byte's value, so
@@ -116,25 +116,25 @@ Control flow:
 
 ```
 if y > 5 {
-    print("big\n")
+    print("big\n");
 } else if y > 2 {
-    print("medium\n")
+    print("medium\n");
 } else {
-    print("small\n")
+    print("small\n");
 }
 ```
 
 `while` loops, with `break` and `continue`:
 
 ```
-var i = 0
+var i = 0;
 while i < 10 {
-    i = i + 1
+    i = i + 1;
     if i % 2 == 0 {
-        continue
+        continue;
     }
     if i > 7 {
-        break
+        break;
     }
 }
 ```
@@ -147,11 +147,11 @@ struct Point {
     y: i32,
 
     fn origin() -> Point {
-        return Point { x: 0, y: 0 }
+        return Point { x: 0, y: 0 };
     }
 
     fn shift(self: Mut<Self>, dx: i32) {
-        self.x = self.x + dx
+        self.x = self.x + dx;
     }
 }
 ```
@@ -170,8 +170,8 @@ enum Shape {
 ```
 fn area(s: Shape) -> i32 {
     match s {
-        Circle    { radius }        => { return 3 * radius * radius }
-        Rectangle { width, height } => { return width * height }
+        Circle    { radius }        => { return 3 * radius * radius; }
+        Rectangle { width, height } => { return width * height; }
     }
 }
 ```
@@ -192,7 +192,7 @@ enum Color : Eq {
 }
 
 fn is_red(c: Color) -> bool {
-    return c == Color.Red
+    return c == Color.Red;
 }
 ```
 
@@ -209,14 +209,14 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
     match h {
-        Handle { fd } => { return fd }
+        Handle { fd } => { return fd; }
     }
 }
 
 fn main() {
-    let h = Handle { fd: 3 }
-    let g = h     // h moves into g; the name h is now dead
-    close(g)      // g moves into close, which destructures it
+    let h = Handle { fd: 3 };
+    let g = h;     // h moves into g; the name h is now dead
+    close(g);      // g moves into close, which destructures it
 }
 ```
 
@@ -230,25 +230,25 @@ handler — any struct or enum with matching methods — for a block:
 
 ```
 effect Clock {
-    fn now() -> u64
+    fn now() -> u64;
 }
 
 fn elapsed(since: u64) uses Clock -> u64 {
-    return Clock.now() - since
+    return Clock.now() - since;
 }
 
 struct FakeClock : Clock {
     t: u64,
 
     fn now(self: Ref<Self>) -> u64 {
-        return self.t
+        return self.t;
     }
 }
 
 fn main() {
-    let fake = FakeClock { t: 100 }
+    let fake = FakeClock { t: 100 };
     with fake: Clock {
-        assert(elapsed(40) == 60)
+        assert(elapsed(40) == 60);
     }
 }
 ```
@@ -266,15 +266,15 @@ enum Option<T> {
 
 fn unwrap_or<T: Free>(o: Option<T>, fallback: T) -> T {
     match o {
-        None           => { return fallback }
-        Some { value } => { return value }
+        None           => { return fallback; }
+        Some { value } => { return value; }
     }
 }
 
 fn main() {
-    let none: Option<u8> = Option.None
-    assert(unwrap_or(none, 7) == 7)
-    assert(unwrap_or(Option.Some { value: 3 }, 0) == 3)
+    let none: Option<u8> = Option.None;
+    assert(unwrap_or(none, 7) == 7);
+    assert(unwrap_or(Option.Some { value: 3 }, 0) == 3);
 }
 ```
 
@@ -284,16 +284,16 @@ directory of the file being compiled. Standard library modules live under
 `std.*`, including `std.alloc`, `std.vec`, `std.fs`, and `std.process`:
 
 ```
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 fn main() {
-    var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(xs.push(1))
-    assert(xs.push(2))
-    xs.set(0, 40)
-    assert(xs.get(0) + xs.get(1) == 42)
-    Vec.free(xs)
+    var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(xs.push(1));
+    assert(xs.push(2));
+    xs.set(0, 40);
+    assert(xs.get(0) + xs.get(1) == 42);
+    Vec.free(xs);
 }
 ```
 
@@ -311,36 +311,36 @@ mutably while the owner is locked. String literals have type
 `Slice<u8, Static>`, and top-level function signatures can elide regions:
 
 ```
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 fn sum(s: Slice<i32>) -> i32 {
-    var total = 0
-    var i: usize = 0
+    var total = 0;
+    var i: usize = 0;
     while i < s.len() {
-        total = total + s.get(i)
-        i = i + 1
+        total = total + s.get(i);
+        i = i + 1;
     }
-    return total
+    return total;
 }
 
 fn main() {
-    var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(xs.push(10))
-    assert(xs.push(20))
+    var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(xs.push(10));
+    assert(xs.push(20));
 
     with m = &!xs {
-        var view = m.as_mut_slice()   // MutSlice<i32, m>; xs is locked until `}`
-        view.set(1, 32)
-        MutSlice.release(view)
+        var view = m.as_mut_slice();   // MutSlice<i32, m>; xs is locked until `}`
+        view.set(1, 32);
+        MutSlice.release(view);
     }
 
     with r = &xs {
-        let view = r.as_slice()       // Slice<i32, r>; cannot escape this block
-        assert(sum(view) == 42)
+        let view = r.as_slice();       // Slice<i32, r>; cannot escape this block
+        assert(sum(view) == 42);
     }
 
-    Vec.free(xs)
+    Vec.free(xs);
 }
 ```
 
@@ -358,14 +358,14 @@ struct Counter {
     value: i32,
     max: i32,
 
-    invariant self.value >= 0
-    invariant self.value <= self.max
+    invariant self.value >= 0;
+    invariant self.value <= self.max;
 
     fn inc(self: Mut<Self>)
         requires self.value < self.max
         ensures self.value == old(self.value) + 1
     {
-        self.value = self.value + 1
+        self.value = self.value + 1;
     }
 }
 ```
@@ -374,33 +374,33 @@ Host I/O uses handleable effects in `std.fs` and `std.process`, with an opaque
 `Linear` `File` handle that must be closed on every path:
 
 ```
-import std.alloc
-import std.vec
-import std.fs
-import std.process
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
 
 fn copy<R1: Region, R2: Region>(from: Slice<u8, R1>, to: Slice<u8, R2>) uses Fs -> bool {
-    var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var ok = read_file(from, &!buf)
+    var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var ok = read_file(from, &!buf);
     if ok {
         with v = &buf {
-            ok = write_file(to, v.as_slice())
+            ok = write_file(to, v.as_slice());
         }
     }
-    Vec.free(buf)
-    return ok
+    Vec.free(buf);
+    return ok;
 }
 
 fn main() {
-    let fs = SystemFs.new()
-    let proc = SystemProcess.new()
+    let fs = SystemFs.new();
+    let proc = SystemProcess.new();
     with fs: Fs, proc: Process {
         if Process.arg_count() != 3 {
-            print("usage: copy <from> <to>\n")
-            Process.exit(2)
+            print("usage: copy <from> <to>\n");
+            Process.exit(2);
         }
         if !copy(Process.arg(1), Process.arg(2)) {
-            Process.exit(1)
+            Process.exit(1);
         }
     }
 }

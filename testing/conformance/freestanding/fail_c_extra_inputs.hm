@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn kmain() -> u64 {
-  return 0
+  return 0;
 }

@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn f<T>(x: T<i32>) -> T<i32> {
-  return x
+  return x;
 }
 
 fn main() {

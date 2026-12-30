@@ -2,8 +2,8 @@
 // CHECK: cannot call const 'X': it is a constant, not a function
 // CHECK: exit=1
 
-const X: i32 = 1
+const X: i32 = 1;
 
 fn main() {
-  X()
+  X();
 }

@@ -2,25 +2,25 @@
 // CHECK: ok
 
 fn is_digit(ch: u8) -> bool {
-  return ch >= '0' && ch <= '9'
+  return ch >= '0' && ch <= '9';
 }
 
 fn is_space(ch: u8) -> bool {
-  return ch == ' ' || ch == '\t' || ch == '\n'
+  return ch == ' ' || ch == '\t' || ch == '\n';
 }
 
 fn digit_value(ch: u8) -> u8 {
-  return ch - '0'
+  return ch - '0';
 }
 
 fn main() {
-  assert(is_digit('7'))
-  assert(!is_digit('x'))
-  assert(is_space(' '))
-  assert(is_space('\n'))
-  assert(!is_space('_'))
-  assert(digit_value('7') == 7)
-  let upper: u8 = 'q' - 'a' + 'A'
-  assert(upper == 'Q')
-  print("ok\n")
+  assert(is_digit('7'));
+  assert(!is_digit('x'));
+  assert(is_space(' '));
+  assert(is_space('\n'));
+  assert(!is_space('_'));
+  assert(digit_value('7') == 7);
+  let upper: u8 = 'q' - 'a' + 'A';
+  assert(upper == 'Q');
+  print("ok\n");
 }

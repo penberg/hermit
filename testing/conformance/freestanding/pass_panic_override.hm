@@ -5,9 +5,9 @@
 // CHECK: panic2=division by zero
 
 fn fail_assert() {
-  assert(false)
+  assert(false);
 }
 
 fn fail_div(a: i32, b: i32) -> i32 {
-  return a / b
+  return a / b;
 }

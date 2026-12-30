@@ -3,19 +3,19 @@
 // CHECK: exit=1
 
 interface Adder {
-  fn add(self: Ref<Self>, n: i32) -> i32
+  fn add(self: Ref<Self>, n: i32) -> i32;
 }
 
 struct Wrong {
   fn add(self: Ref<Self>, n: u64) -> u64 {
-    return n
+    return n;
   }
 }
 
 fn run<A: Free + Adder>(a: A) -> i32 {
-  return a.add(1)
+  return a.add(1);
 }
 
 fn main() {
-  assert(run(Wrong {}) == 1)
+  assert(run(Wrong {}) == 1);
 }

@@ -5,23 +5,23 @@
 // Concrete implementations may use a strict subset of effects (including none)
 // and a safe `fn` satisfies an `unsafe fn` interface method.
 
-import unsafe
+import unsafe;
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 interface Source {
-  fn read(self: Mut<Self>) uses Clock -> u64
+  fn read(self: Mut<Self>) uses Clock -> u64;
 }
 
 interface RawOp {
-  unsafe fn peek(self: Ref<Self>, addr: usize) -> usize
+  unsafe fn peek(self: Ref<Self>, addr: usize) -> usize;
 }
 
 struct LiveClock {
   fn now(self: Ref<Self>) -> u64 {
-    return 100
+    return 100;
   }
 }
 
@@ -29,9 +29,9 @@ struct ClockSource {
   offset: u64,
 
   fn read(self: Mut<Self>) uses Clock -> u64 {
-    let t = Clock.now() + self.offset
-    self.offset = self.offset + 1
-    return t
+    let t = Clock.now() + self.offset;
+    self.offset = self.offset + 1;
+    return t;
   }
 }
 
@@ -40,40 +40,40 @@ struct ConstSource {
   v: u64,
 
   fn read(self: Ref<Self>) -> u64 {
-    return self.v
+    return self.v;
   }
 }
 
 struct RealRaw {
   unsafe fn peek(self: Ref<Self>, addr: usize) -> usize {
-    let p = unsafe RawPtr.from_addr(addr)
-    return p.addr()
+    let p = unsafe RawPtr.from_addr(addr);
+    return p.addr();
   }
 }
 
 struct PureRaw {
   fn peek(self: Ref<Self>, addr: usize) -> usize {
-    return addr + 1
+    return addr + 1;
   }
 }
 
 fn sample<S: Free + Source>(s: S) uses Clock -> u64 {
-  var src = s
-  return src.read() + src.read()
+  var src = s;
+  return src.read() + src.read();
 }
 
 fn safe_peek<R: Free + RawOp>(r: R, a: usize) -> usize {
-  return unsafe r.peek(a)
+  return unsafe r.peek(a);
 }
 
 fn main() {
-  let clk = LiveClock {}
+  let clk = LiveClock {};
   with clk: Clock {
-    assert(sample(ClockSource { offset: 5 }) == 211)
-    assert(sample(ConstSource { v: 7 }) == 14)
+    assert(sample(ClockSource { offset: 5 }) == 211);
+    assert(sample(ConstSource { v: 7 }) == 14);
   }
 
-  assert(safe_peek(RealRaw {}, 64) == 64)
-  assert(safe_peek(PureRaw {}, 64) == 65)
-  print("interface effects pass\n")
+  assert(safe_peek(RealRaw {}, 64) == 64);
+  assert(safe_peek(PureRaw {}, 64) == 65);
+  print("interface effects pass\n");
 }

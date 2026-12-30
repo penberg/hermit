@@ -5,7 +5,7 @@ struct View<T: Free, R: Region> : Free {
   val: T,
 
   fn get(self: Ref<Self>) -> T {
-    return self.val
+    return self.val;
   }
 }
 
@@ -13,39 +13,39 @@ struct Holder : Linear {
   val: i32,
 
   fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
-    return View { val: self.val }
+    return View { val: self.val };
   }
 
   fn close(h: Holder) -> i32 {
     match h {
-      Holder { val } => { return val }
+      Holder { val } => { return val; }
     }
   }
 }
 
 fn read_view(v: View<i32>) -> i32 {
-  return v.get()
+  return v.get();
 }
 
 fn same_view(a: View<i32>, b: View<i32>) -> bool {
-  return a.get() == b.get()
+  return a.get() == b.get();
 }
 
 fn id_view(v: View<i32>) -> View<i32> {
-  return v
+  return v;
 }
 
 fn main() {
-  let sv: View<i32, Static> = View { val: 7 }
-  assert(read_view(sv) == 7)
-  assert(read_view(id_view(sv)) == 7)
+  let sv: View<i32, Static> = View { val: 7 };
+  assert(read_view(sv) == 7);
+  assert(read_view(id_view(sv)) == 7);
 
-  let h = Holder { val: 7 }
+  let h = Holder { val: 7 };
   with r = &h {
-    let rv = id_view(r.view())
-    assert(read_view(rv) == 7)
-    assert(same_view(rv, sv))
+    let rv = id_view(r.view());
+    assert(read_view(rv) == 7);
+    assert(same_view(rv, sv));
   }
-  assert(Holder.close(h) == 7)
-  print("region elision pass\n")
+  assert(Holder.close(h) == 7);
+  print("region elision pass\n");
 }

@@ -13,23 +13,23 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn take(o: Option<Handle>, n: i32) -> i32 {
   match o {
-    None           => { return n }
-    Some { value } => { return close(value) + n }
+    None           => { return n; }
+    Some { value } => { return close(value) + n; }
   }
 }
 
 fn both(o: Option<Handle>, h: Handle) -> i32 {
-  return take(o, close(h))
+  return take(o, close(h));
 }
 
 fn main() {
-  let h = Handle { fd: 3 }
+  let h = Handle { fd: 3 };
   // ERROR: both arguments move h.
-  assert(both(Option.Some { value: h }, h) == 6)
+  assert(both(Option.Some { value: h }, h) == 6);
 }

@@ -5,8 +5,8 @@ struct Counter {
   n: i32,
 
   fn bump(self: Mut<Self>) -> bool {
-    self.n = self.n + 1
-    return true
+    self.n = self.n + 1;
+    return true;
   }
 
   fn bad(self: Mut<Self>)

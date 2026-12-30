@@ -4,6 +4,6 @@
 
 fn main() {
   if false {
-    print("a\n")
+    print("a\n");
   } else print("b\n")
 }

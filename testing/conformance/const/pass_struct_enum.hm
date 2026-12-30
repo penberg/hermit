@@ -11,7 +11,7 @@ struct Point : Eq {
   y: i32,
 
   fn squared_length(self: Ref<Self>) -> i32 {
-    return self.x * self.x + self.y * self.y
+    return self.x * self.x + self.y * self.y;
   }
 }
 
@@ -38,75 +38,75 @@ enum Option<T: Eq> : Eq {
   Some { value: T },
 }
 
-const EMPTY: Empty = Empty {}
-const ORIGIN: Point = Point { x: 3, y: 4 }
-const ORIGIN_X: i32 = ORIGIN.x
-const INLINE_Y: i32 = (Point { x: 10, y: 20 }).y
-const UNIT_RECT: Rect = Rect { origin: ORIGIN, width: ORIGIN_X * 2, height: INLINE_Y }
+const EMPTY: Empty = Empty {};
+const ORIGIN: Point = Point { x: 3, y: 4 };
+const ORIGIN_X: i32 = ORIGIN.x;
+const INLINE_Y: i32 = (Point { x: 10, y: 20 }).y;
+const UNIT_RECT: Rect = Rect { origin: ORIGIN, width: ORIGIN_X * 2, height: INLINE_Y };
 
-const PRIMARY: Color = Color.Red
-const CUSTOM: Color = Color.Rgb { r: 10, g: 20, b: 30 }
+const PRIMARY: Color = Color.Red;
+const CUSTOM: Color = Color.Rgb { r: 10, g: 20, b: 30 };
 
-const PAIR: Pair<u8, bool> = Pair { first: 7, second: true }
-const NONE_I32: Option<i32> = Option.None
-const SOME_PT: Option<Point> = Option.Some { value: ORIGIN }
+const PAIR: Pair<u8, bool> = Pair { first: 7, second: true };
+const NONE_I32: Option<i32> = Option.None;
+const SOME_PT: Option<Point> = Option.Some { value: ORIGIN };
 
 fn sum_borrowed(p: Ref<Point>) -> i32 {
-  return p.x + p.y
+  return p.x + p.y;
 }
 
 fn with_origin_x<T: Free + Eq>(x: T) -> Pair<T, i32> {
-  return Pair { first: x, second: ORIGIN.x }
+  return Pair { first: x, second: ORIGIN.x };
 }
 
 fn main() {
-  assert(EMPTY == Empty {})
-  assert(ORIGIN.x == 3)
-  assert(ORIGIN.y == 4)
-  assert(ORIGIN_X == 3)
-  assert(INLINE_Y == 20)
-  assert(ORIGIN.squared_length() == 25)
-  assert(sum_borrowed(&ORIGIN) == 7)
-  assert(ORIGIN == Point { x: 3, y: 4 })
-  assert(ORIGIN != Point { x: 0, y: 0 })
+  assert(EMPTY == Empty {});
+  assert(ORIGIN.x == 3);
+  assert(ORIGIN.y == 4);
+  assert(ORIGIN_X == 3);
+  assert(INLINE_Y == 20);
+  assert(ORIGIN.squared_length() == 25);
+  assert(sum_borrowed(&ORIGIN) == 7);
+  assert(ORIGIN == Point { x: 3, y: 4 });
+  assert(ORIGIN != Point { x: 0, y: 0 });
 
-  assert(UNIT_RECT.origin == ORIGIN)
-  assert(UNIT_RECT.width == 6)
-  assert(UNIT_RECT.height == 20)
+  assert(UNIT_RECT.origin == ORIGIN);
+  assert(UNIT_RECT.width == 6);
+  assert(UNIT_RECT.height == 20);
 
-  assert(PRIMARY == Color.Red)
-  assert(CUSTOM == Color.Rgb { r: 10, g: 20, b: 30 })
-  assert(PRIMARY != CUSTOM)
+  assert(PRIMARY == Color.Red);
+  assert(CUSTOM == Color.Rgb { r: 10, g: 20, b: 30 });
+  assert(PRIMARY != CUSTOM);
 
-  assert(PAIR.first == 7)
-  assert(PAIR.second)
-  assert(NONE_I32 == Option.None)
-  assert(SOME_PT == Option.Some { value: Point { x: 3, y: 4 } })
+  assert(PAIR.first == 7);
+  assert(PAIR.second);
+  assert(NONE_I32 == Option.None);
+  assert(SOME_PT == Option.Some { value: Point { x: 3, y: 4 } });
 
   // Matching struct and enum constants.
   match ORIGIN {
     Point { x, y } => {
-      assert(x == 3)
-      assert(y == 4)
+      assert(x == 3);
+      assert(y == 4);
     }
   }
   match CUSTOM {
     Rgb { r, g, b } => {
-      assert(r == 10)
-      assert(g == 20)
-      assert(b == 30)
+      assert(r == 10);
+      assert(g == 20);
+      assert(b == 30);
     }
     _ => {
-      assert(false)
+      assert(false);
     }
   }
 
   // Mutable copy of a struct const.
-  var p = ORIGIN
-  p.x = 99
-  assert(p.x == 99)
-  assert(ORIGIN.x == 3)
+  var p = ORIGIN;
+  p.x = 99;
+  assert(p.x == 99);
+  assert(ORIGIN.x == 3);
 
-  assert(with_origin_x(true) == Pair { first: true, second: 3 })
-  print("const struct enum pass\n")
+  assert(with_origin_x(true) == Pair { first: true, second: 3 });
+  print("const struct enum pass\n");
 }

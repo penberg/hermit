@@ -4,8 +4,8 @@
 // Demonstrates safe owned allocation: a Linear heap buffer owns its
 // `A: Allocator` and `Memory` handle, with zero `unsafe` in `TrackingAllocator`.
 
-import unsafe
-import std.alloc
+import unsafe;
+import std.alloc;
 
 struct TrackingAllocator : Linear + Allocator {
   inner: SystemAllocator,
@@ -17,37 +17,37 @@ struct TrackingAllocator : Linear + Allocator {
       inner: SystemAllocator.new(),
       live_allocs: 0,
       live_bytes: 0,
-    }
+    };
   }
 
   fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
-    let old_size = mem.size()
+    let old_size = mem.size();
     if !self.inner.resize(mem, new_size, align) {
-      return false
+      return false;
     }
     if old_size == 0 && mem.size() > 0 {
-      self.live_allocs = self.live_allocs + 1
+      self.live_allocs = self.live_allocs + 1;
     } else if old_size > 0 && mem.size() == 0 {
-      self.live_allocs = self.live_allocs - 1
+      self.live_allocs = self.live_allocs - 1;
     }
-    self.live_bytes = self.live_bytes - old_size + mem.size()
-    return true
+    self.live_bytes = self.live_bytes - old_size + mem.size();
+    return true;
   }
 
   fn free(self: Mut<Self>, mem: Memory) {
-    let sz = mem.size()
+    let sz = mem.size();
     if sz > 0 {
-      self.live_allocs = self.live_allocs - 1
-      self.live_bytes = self.live_bytes - sz
+      self.live_allocs = self.live_allocs - 1;
+      self.live_bytes = self.live_bytes - sz;
     }
-    self.inner.free(mem)
+    self.inner.free(mem);
   }
 
   fn destroy(a: TrackingAllocator) {
     match a {
       TrackingAllocator { live_allocs, live_bytes, .. } => {
-        assert(live_allocs == 0)
-        assert(live_bytes == 0)
+        assert(live_allocs == 0);
+        assert(live_bytes == 0);
       }
     }
   }
@@ -58,34 +58,34 @@ struct HeapBuf<A: Allocator> : Linear {
   mem: Memory,
 
   fn new(alloc: A, len: usize) -> HeapBuf<A> {
-    var a = alloc
-    var m = Memory.nil()
-    assert(a.resize(&!m, len, 8))
-    return HeapBuf { alloc: a, mem: m }
+    var a = alloc;
+    var m = Memory.nil();
+    assert(a.resize(&!m, len, 8));
+    return HeapBuf { alloc: a, mem: m };
   }
 
   fn write(self: Mut<Self>, idx: usize, val: u8) {
-    assert(idx < self.mem.size())
-    let p = unsafe self.mem.as_raw()
-    unsafe p.write_u8(idx, val)
+    assert(idx < self.mem.size());
+    let p = unsafe self.mem.as_raw();
+    unsafe p.write_u8(idx, val);
   }
 
   fn read(self: Ref<Self>, idx: usize) -> u8 {
-    assert(idx < self.mem.size())
-    let p = unsafe self.mem.as_raw()
-    return unsafe p.read_u8(idx)
+    assert(idx < self.mem.size());
+    let p = unsafe self.mem.as_raw();
+    return unsafe p.read_u8(idx);
   }
 
   fn grow(self: Mut<Self>, new_len: usize) -> bool {
-    return self.alloc.resize(&!self.mem, new_len, 8)
+    return self.alloc.resize(&!self.mem, new_len, 8);
   }
 
   fn release(buf: HeapBuf<A>) -> A {
     match buf {
       HeapBuf { alloc, mem } => {
-        var a = alloc
-        a.free(mem)
-        return a
+        var a = alloc;
+        a.free(mem);
+        return a;
       }
     }
   }
@@ -93,27 +93,27 @@ struct HeapBuf<A: Allocator> : Linear {
 
 fn main() {
   // Two buffers backed by distinct allocators live simultaneously.
-  var sys_buf = HeapBuf.new(SystemAllocator.new(), 8)
-  var trk_buf = HeapBuf.new(TrackingAllocator.new(), 16)
+  var sys_buf = HeapBuf.new(SystemAllocator.new(), 8);
+  var trk_buf = HeapBuf.new(TrackingAllocator.new(), 16);
 
-  sys_buf.write(0, 11)
-  trk_buf.write(0, 22)
-  assert(sys_buf.read(0) == 11)
-  assert(trk_buf.read(0) == 22)
+  sys_buf.write(0, 11);
+  trk_buf.write(0, 22);
+  assert(sys_buf.read(0) == 11);
+  assert(trk_buf.read(0) == 22);
 
-  assert(sys_buf.grow(32))
-  assert(trk_buf.grow(64))
-  assert(sys_buf.read(0) == 11)
-  assert(trk_buf.read(0) == 22)
-  sys_buf.write(31, 77)
-  trk_buf.write(63, 88)
-  assert(sys_buf.read(31) == 77)
-  assert(trk_buf.read(63) == 88)
+  assert(sys_buf.grow(32));
+  assert(trk_buf.grow(64));
+  assert(sys_buf.read(0) == 11);
+  assert(trk_buf.read(0) == 22);
+  sys_buf.write(31, 77);
+  trk_buf.write(63, 88);
+  assert(sys_buf.read(31) == 77);
+  assert(trk_buf.read(63) == 88);
 
   // Each buffer releases its memory to the exact allocator it owns.
-  let _sys = HeapBuf.release(sys_buf)
-  let trk = HeapBuf.release(trk_buf)
-  TrackingAllocator.destroy(trk)
+  let _sys = HeapBuf.release(sys_buf);
+  let trk = HeapBuf.release(trk_buf);
+  TrackingAllocator.destroy(trk);
 
-  print("allocator owned buffer pass\n")
+  print("allocator owned buffer pass\n");
 }

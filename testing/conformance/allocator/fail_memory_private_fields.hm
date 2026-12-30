@@ -2,14 +2,14 @@
 // CHECK: cannot construct struct 'Memory' outside its defining module because it has methods and its fields are private
 // CHECK: exit=1
 
-import unsafe
-import std.alloc
+import unsafe;
+import std.alloc;
 
 fn main() {
-  let a = SystemAllocator.new()
+  let a = SystemAllocator.new();
   let m = Memory {
     ptr: RawPtr.null(),
     size: 0,
-  }
-  a.free(m)
+  };
+  a.free(m);
 }

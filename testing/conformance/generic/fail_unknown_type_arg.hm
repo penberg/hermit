@@ -8,7 +8,7 @@ enum Option<T> {
 }
 
 fn is_none(o: Option<Nope>) -> bool {
-  return false
+  return false;
 }
 
 fn main() {

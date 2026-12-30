@@ -1,0 +1,63 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+const LIMIT: i32 = 10;
+
+effect Tick {
+  fn step() -> i32;
+}
+
+interface Resettable {
+  fn reset(self: Mut<Self>);
+}
+
+struct Counter : Resettable {
+  value: i32,
+
+  invariant self.value >= 0;
+
+  fn reset(self: Mut<Self>) {
+    self.value = 0;
+  }
+}
+
+struct OneTick : Tick {
+  fn step(self: Ref<Self>) -> i32 {
+    return 1;
+  }
+}
+
+fn compute(n: i32) uses Tick -> i32 {
+  let limit = n;
+  var acc = 0;
+  var i = 0;
+  while i < limit
+    invariant i >= 0
+  {
+    i = i + Tick.step();
+    if i == 2 {
+      continue;
+    }
+    acc = acc + i;
+    if i == 4 {
+      break;
+    }
+  }
+  return acc;
+}
+
+fn finish() {
+  print("ok\n");
+  return;
+}
+
+fn main() {
+  let tick = OneTick {};
+  with tick: Tick {
+    assert(compute(LIMIT) == 8);
+  }
+  var c = Counter { value: 3 };
+  c.reset();
+  assert(c.value == 0);
+  finish();
+}

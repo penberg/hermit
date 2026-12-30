@@ -2,9 +2,9 @@
 // CHECK: method 'Counter.bump' is not exported from its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn main() {
-  var c = Counter.new(1)
-  c.bump()
+  var c = Counter.new(1);
+  c.bump();
 }

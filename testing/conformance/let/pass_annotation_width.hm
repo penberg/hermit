@@ -6,24 +6,24 @@
 // wraps at 256.
 
 fn sum_to(n: u64) -> u64 {
-  var total: u64 = 0
-  var i: u64 = 1
+  var total: u64 = 0;
+  var i: u64 = 1;
   while i <= n {
-    total = total + i
-    i = i + 1
+    total = total + i;
+    i = i + 1;
   }
-  return total
+  return total;
 }
 
 fn main() {
-  assert(sum_to(100000) == 5000050000)
+  assert(sum_to(100000) == 5000050000);
 
-  var small: u8 = 250
-  var steps: i32 = 0
+  var small: u8 = 250;
+  var steps: i32 = 0;
   while small != 4 {
-    small = small + 1
-    steps = steps + 1
+    small = small + 1;
+    steps = steps + 1;
   }
-  assert(steps == 10)
-  print("let annotation width pass\n")
+  assert(steps == 10);
+  print("let annotation width pass\n");
 }

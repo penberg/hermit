@@ -10,14 +10,14 @@
 // with.
 
 effect Io {
-  fn switch(register: i32) -> i32
+  fn switch(register: i32) -> i32;
 }
 
 struct Handler {
   errno: i32,
 
   fn switch(self: Ref<Self>, register: i32) -> i32 {
-    return register + self.errno
+    return register + self.errno;
   }
 }
 
@@ -38,11 +38,11 @@ enum Kind {
 }
 
 fn div(double: i32, float: i32) -> i32 {
-  return double / float
+  return double / float;
 }
 
 fn malloc(size: i32) -> i32 {
-  return size
+  return size;
 }
 
 fn exit(status: i32) {
@@ -50,30 +50,30 @@ fn exit(status: i32) {
 
 fn printf(k: Kind) -> i32 {
   match k {
-    union { long } => { return long }
-    static => { return 0 }
+    union { long } => { return long; }
+    static => { return 0; }
   }
 }
 
 fn use_effect() uses Io -> i32 {
-  return Io.switch(40)
+  return Io.switch(40);
 }
 
 fn main() {
-  let r = Record { int: 1, default: 2, stdout: 3, NULL: 4 }
-  assert(r.int + r.default + r.stdout + r.NULL == 10)
-  assert(div(84, 2) == 42)
-  assert(malloc(7) == 7)
-  assert(printf(Kind.union { long: 5 }) == 5)
-  assert(printf(Kind.static) == 0)
-  let h = Handler { errno: 2 }
+  let r = Record { int: 1, default: 2, stdout: 3, NULL: 4 };
+  assert(r.int + r.default + r.stdout + r.NULL == 10);
+  assert(div(84, 2) == 42);
+  assert(malloc(7) == 7);
+  assert(printf(Kind.union { long: 5 }) == 5);
+  assert(printf(Kind.static) == 0);
+  let h = Handler { errno: 2 };
   with h: Io {
-    assert(use_effect() == 42)
+    assert(use_effect() == 42);
   }
-  let d = double { x: 3 }
-  assert(d.x == 3)
-  exit(0)
-  print("c names pass\n")
-  assert(false)
-  print("never reached\n")
+  let d = double { x: 3 };
+  assert(d.x == 3);
+  exit(0);
+  print("c names pass\n");
+  assert(false);
+  print("never reached\n");
 }

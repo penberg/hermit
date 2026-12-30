@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 fn main() {
-  let a: u64 = 3
-  let b: u64 = 200
+  let a: u64 = 3;
+  let b: u64 = 200;
   // ERROR: this is a * (b as u8), whose operands differ; the result is
   // not narrowed. Write (a * b) as u8.
-  let narrow: u8 = b as u8
-  let product: u8 = a * narrow as u64
+  let narrow: u8 = b as u8;
+  let product: u8 = a * narrow as u64;
 }

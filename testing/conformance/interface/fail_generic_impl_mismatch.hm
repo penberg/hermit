@@ -6,22 +6,22 @@
 // substituted method signatures match.
 
 interface IntGetter {
-  fn get(self: Ref<Self>) -> i32
+  fn get(self: Ref<Self>) -> i32;
 }
 
 struct Box<T: Free> {
   v: T,
 
   fn get(self: Ref<Self>) -> T {
-    return self.v
+    return self.v;
   }
 }
 
 fn read_int<G: Free + IntGetter>(g: G) -> i32 {
-  return g.get()
+  return g.get();
 }
 
 fn main() {
-  let b = Box { v: true }
-  assert(read_int(b) == 0)
+  let b = Box { v: true };
+  assert(read_int(b) == 0);
 }

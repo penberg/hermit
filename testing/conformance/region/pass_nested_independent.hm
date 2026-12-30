@@ -10,7 +10,7 @@ struct View<T: Free, R: Region> : Free {
   val: T,
 
   fn get(self: Ref<Self>) -> T {
-    return self.val
+    return self.val;
   }
 }
 
@@ -18,12 +18,12 @@ struct Boxed : Linear {
   val: i32,
 
   fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
-    return View { val: self.val }
+    return View { val: self.val };
   }
 
   fn close(b: Boxed) -> i32 {
     match b {
-      Boxed { val } => { return val }
+      Boxed { val } => { return val; }
     }
   }
 }
@@ -34,29 +34,29 @@ fn pick_if_gt<H: Region, N: Region>(
   needle: View<i32, N>
 ) -> Option<View<i32, H>> {
   if hay.get() > needle.get() {
-    return Option.Some { value: hay }
+    return Option.Some { value: hay };
   }
-  return Option.None
+  return Option.None;
 }
 
 fn main() {
-  let hay = Boxed { val: 50 }
-  let needle = Boxed { val: 10 }
+  let hay = Boxed { val: 50 };
+  let needle = Boxed { val: 10 };
 
   with h = &hay {
-    var chosen: Option<View<i32, h>> = Option.None
+    var chosen: Option<View<i32, h>> = Option.None;
     with p = &needle {
-      chosen = pick_if_gt(h.view(), p.view())
+      chosen = pick_if_gt(h.view(), p.view());
     }
     // `p` is dead; `needle` is unlocked and can be freed while `chosen` lives in `h`!
-    assert(Boxed.close(needle) == 10)
+    assert(Boxed.close(needle) == 10);
 
     match chosen {
-      Some { value as v } => { assert(v.get() == 50) }
-      None                => { assert(false) }
+      Some { value as v } => { assert(v.get() == 50); }
+      None                => { assert(false); }
     }
   }
 
-  assert(Boxed.close(hay) == 50)
-  print("region nested pass\n")
+  assert(Boxed.close(hay) == 50);
+  print("region nested pass\n");
 }

@@ -2,10 +2,10 @@
 // CHECK: unknown C operation 'strlen'
 // CHECK: exit=1
 
-import C
-import unsafe
+import C;
+import unsafe;
 
 fn main() {
-  let n = unsafe C.strlen("abc")
-  assert(n == 3)
+  let n = unsafe C.strlen("abc");
+  assert(n == 3);
 }

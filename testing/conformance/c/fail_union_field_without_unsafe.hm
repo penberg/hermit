@@ -2,10 +2,10 @@
 // CHECK: accessing field 'type' of C union 'C.Mock_Event' requires 'import unsafe'
 // CHECK: exit=1
 
-import C "sdl_mock.h"
+import C "sdl_mock.h";
 
 fn main() {
-  let ev = C.Mock_Event.zeroed()
-  let t = ev.type
-  assert(t == 0)
+  let ev = C.Mock_Event.zeroed();
+  let t = ev.type;
+  assert(t == 0);
 }

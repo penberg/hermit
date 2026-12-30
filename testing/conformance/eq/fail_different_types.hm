@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn main() {
-  let a: u8 = 1
-  let b: i32 = 1
-  assert(a == b)
+  let a: u8 = 1;
+  let b: i32 = 1;
+  assert(a == b);
 }

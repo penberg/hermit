@@ -3,20 +3,20 @@
 // CHECK: exit=1
 
 interface PairOps {
-  fn first(self: Ref<Self>) -> i32
-  fn second(self: Ref<Self>) -> i32
+  fn first(self: Ref<Self>) -> i32;
+  fn second(self: Ref<Self>) -> i32;
 }
 
 struct Half {
   fn first(self: Ref<Self>) -> i32 {
-    return 1
+    return 1;
   }
 }
 
 fn sum<T: Free + PairOps>(x: T) -> i32 {
-  return x.first() + x.second()
+  return x.first() + x.second();
 }
 
 fn main() {
-  assert(sum(Half {}) == 1)
+  assert(sum(Half {}) == 1);
 }

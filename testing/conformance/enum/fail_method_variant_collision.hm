@@ -11,7 +11,7 @@ enum Color {
   Green,
 
   fn Red() -> i32 {
-    return 0
+    return 0;
   }
 }
 

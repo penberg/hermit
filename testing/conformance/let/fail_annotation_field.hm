@@ -7,7 +7,7 @@ struct Point {
 }
 
 fn main() {
-  let p = Point { x: 1 }
-  let x: u64 = p.x
-  assert(x == 1)
+  let p = Point { x: 1 };
+  let x: u64 = p.x;
+  assert(x == 1);
 }

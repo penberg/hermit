@@ -15,42 +15,42 @@ enum Shape {
 }
 
 effect Canvas {
-  fn plot(p: Point, weight: i32) -> Point
-  fn area(s: Shape) -> i32
-  fn origin() -> Point
+  fn plot(p: Point, weight: i32) -> Point;
+  fn area(s: Shape) -> i32;
+  fn origin() -> Point;
 }
 
 struct Recorder {
   plots: i32,
 
   fn plot(self: Mut<Self>, p: Point, weight: i32) -> Point {
-    self.plots = self.plots + 1
-    return Point { x: p.x * weight, y: p.y * weight }
+    self.plots = self.plots + 1;
+    return Point { x: p.x * weight, y: p.y * weight };
   }
 
   fn area(self: Ref<Self>, s: Shape) -> i32 {
     match s {
-      Circle { radius } => { return 3 * radius * radius }
-      Square { side } => { return side * side }
+      Circle { radius } => { return 3 * radius * radius; }
+      Square { side } => { return side * side; }
     }
   }
 
   fn origin(self: Ref<Self>) -> Point {
-    return Point { x: 0, y: 0 }
+    return Point { x: 0, y: 0 };
   }
 }
 
 fn draw() uses Canvas -> i32 {
-  let p = Canvas.plot(Point { x: 2, y: 3 }, 10)
-  let o = Canvas.origin()
-  return p.x + p.y + o.x + Canvas.area(Shape.Square { side: 4 }) + Canvas.area(Shape.Circle { radius: 1 })
+  let p = Canvas.plot(Point { x: 2, y: 3 }, 10);
+  let o = Canvas.origin();
+  return p.x + p.y + o.x + Canvas.area(Shape.Square { side: 4 }) + Canvas.area(Shape.Circle { radius: 1 });
 }
 
 fn main() {
-  var rec = Recorder { plots: 0 }
+  var rec = Recorder { plots: 0 };
   with rec: Canvas {
-    assert(draw() == 69)
+    assert(draw() == 69);
   }
-  assert(rec.plots == 1)
-  print("effect operation args pass\n")
+  assert(rec.plots == 1);
+  print("effect operation args pass\n");
 }

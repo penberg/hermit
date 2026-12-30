@@ -1,13 +1,13 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: export pass
 
-import lib
+import lib;
 
 struct LocalClock {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
@@ -15,58 +15,58 @@ struct LocalSpan {
   n: i32,
 
   fn len(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 }
 
 fn read_clock() uses Clock -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 fn measure<M: Free + Measurable>(m: M) -> i32 {
-  return m.len()
+  return m.len();
 }
 
 fn main() {
   // Methodless exported struct: literal, field read/write, and match all work.
-  var p = Point { x: 3, y: 4 }
-  assert(p.x == 3 && p.y == 4)
-  p.x = 10
+  var p = Point { x: 3, y: 4 };
+  assert(p.x == 3 && p.y == 4);
+  p.x = 10;
   match p {
-    Point { x, y } => { assert(x == 10 && y == 4) }
+    Point { x, y } => { assert(x == 10 && y == 4); }
   }
 
   // Generic methodless struct holding an opaque Linear struct.
-  let pair = Pair { first: Handle.open(7), second: 99 }
+  let pair = Pair { first: Handle.open(7), second: 99 };
   match pair {
     Pair { first, second } => {
-      assert(second == 99)
-      assert(Handle.close(first) == 7)
+      assert(second == 99);
+      assert(Handle.close(first) == 7);
     }
   }
 
   // Exported enum: variants are public.
-  let s = Shape.Square { side: 6 }
+  let s = Shape.Square { side: 6 };
   match s {
-    Circle { radius } => { assert(radius == 0) }
-    Square { side } => { assert(side == 6) }
+    Circle { radius } => { assert(radius == 0); }
+    Square { side } => { assert(side == 6); }
   }
 
   // Exported struct with methods: exported methods work.
-  let c = Counter.new(41)
-  assert(c.get() == 41)
+  let c = Counter.new(41);
+  assert(c.get() == 41);
 
   // Exported function.
-  assert(public_add(20, 22) == 42)
+  assert(public_add(20, 22) == 42);
 
   // Exported effect with local handler.
-  let clk = LocalClock { t: 123 }
+  let clk = LocalClock { t: 123 };
   with clk: Clock {
-    assert(read_clock() == 123)
+    assert(read_clock() == 123);
   }
 
   // Exported interface with local type.
-  assert(measure(LocalSpan { n: 17 }) == 17)
+  assert(measure(LocalSpan { n: 17 }) == 17);
 
-  print("export pass\n")
+  print("export pass\n");
 }

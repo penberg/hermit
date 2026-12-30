@@ -3,11 +3,11 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn main() {
   with missing: Clock {
-    assert(Clock.now() == 0)
+    assert(Clock.now() == 0);
   }
 }

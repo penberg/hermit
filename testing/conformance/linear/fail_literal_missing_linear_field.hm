@@ -13,11 +13,11 @@ struct Wrapper {
 }
 
 fn main() {
-  let w = Wrapper { }
+  let w = Wrapper { };
   match w {
     Wrapper { h } => {
       match h {
-        Handle { fd } => { assert(fd == 0) }
+        Handle { fd } => { assert(fd == 0); }
       }
     }
   }

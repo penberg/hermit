@@ -4,13 +4,13 @@ struct Boxed<T: Free> {
   value: T,
   tag: i32,
 
-  invariant self.tag >= 0
+  invariant self.tag >= 0;
 
   fn make(value: T, tag: i32) -> b: Boxed<T>
     requires tag >= 0
     ensures b.tag == tag
   {
-    return Boxed { value: value, tag: tag }
+    return Boxed { value: value, tag: tag };
   }
 }
 
@@ -18,11 +18,11 @@ fn id_positive(x: i32) -> r: i32
   requires x > 0
   ensures r == x
 {
-  return x
+  return x;
 }
 
 fn main() {
-  let b = Boxed.make(42, 1)
-  assert(b.tag == 1)
-  assert(id_positive(5) == 5)
+  let b = Boxed.make(42, 1);
+  assert(b.tag == 1);
+  assert(id_positive(5) == 5);
 }

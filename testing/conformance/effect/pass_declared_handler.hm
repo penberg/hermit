@@ -5,15 +5,15 @@
 // in their ':' conformance clause, combined with universes and interfaces.
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 effect Fs {
-  fn read(block: u64) -> u64
+  fn read(block: u64) -> u64;
 }
 
 effect Net {
-  fn send(value: u64) -> u64
+  fn send(value: u64) -> u64;
 }
 
 struct FakeClock : Linear + Clock + Eq {
@@ -21,13 +21,13 @@ struct FakeClock : Linear + Clock + Eq {
   calls: u32,
 
   fn now(self: Mut<Self>) -> u64 {
-    self.calls = self.calls + 1
-    return self.t
+    self.calls = self.calls + 1;
+    return self.t;
   }
 
   fn finish(c: FakeClock) -> u32 {
     match c {
-      FakeClock { t, calls } => { return calls }
+      FakeClock { t, calls } => { return calls; }
     }
   }
 }
@@ -38,8 +38,8 @@ enum ClockMode : Clock {
 
   fn now(self: Ref<Self>) -> u64 {
     match self {
-      Zero => { return 0 }
-      Fixed { t } => { return t }
+      Zero => { return 0; }
+      Fixed { t } => { return t; }
     }
   }
 }
@@ -49,13 +49,13 @@ struct Host : Fs + Net {
   sent: u64,
 
   fn read(self: Mut<Self>, block: u64) -> u64 {
-    self.reads = self.reads + 1
-    return block * 2
+    self.reads = self.reads + 1;
+    return block * 2;
   }
 
   fn send(self: Mut<Self>, value: u64) -> u64 {
-    self.sent = self.sent + value
-    return self.sent
+    self.sent = self.sent + value;
+    return self.sent;
   }
 }
 
@@ -64,46 +64,46 @@ struct TaggedClock<T: Free> : Clock {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
 fn elapsed(since: u64) uses Clock -> u64 {
-  return Clock.now() - since
+  return Clock.now() - since;
 }
 
 fn sync(block: u64) uses Fs, Net -> u64 {
-  return Net.send(Fs.read(block))
+  return Net.send(Fs.read(block));
 }
 
 fn main() {
-  var fake = FakeClock { t: 100, calls: 0 }
-  let same = FakeClock { t: 100, calls: 0 }
-  assert(fake == same)
-  assert(FakeClock.finish(same) == 0)
+  var fake = FakeClock { t: 100, calls: 0 };
+  let same = FakeClock { t: 100, calls: 0 };
+  assert(fake == same);
+  assert(FakeClock.finish(same) == 0);
 
   with fake: Clock {
-    assert(elapsed(40) == 60)
+    assert(elapsed(40) == 60);
   }
-  assert(FakeClock.finish(fake) == 1)
+  assert(FakeClock.finish(fake) == 1);
 
-  let mode = ClockMode.Fixed { t: 42 }
+  let mode = ClockMode.Fixed { t: 42 };
   with mode: Clock {
-    assert(Clock.now() == 42)
+    assert(Clock.now() == 42);
   }
 
-  var host = Host { reads: 0, sent: 0 }
+  var host = Host { reads: 0, sent: 0 };
   with host: Fs + Net {
-    assert(sync(3) == 6)
-    assert(sync(4) == 14)
+    assert(sync(3) == 6);
+    assert(sync(4) == 14);
   }
-  assert(host.reads == 2)
-  assert(host.sent == 14)
+  assert(host.reads == 2);
+  assert(host.sent == 14);
 
-  let tagged: TaggedClock<bool> = TaggedClock { tag: true, t: 77 }
+  let tagged: TaggedClock<bool> = TaggedClock { tag: true, t: 77 };
   with tagged: Clock {
-    assert(Clock.now() == 77)
+    assert(Clock.now() == 77);
   }
 
-  print("declared effect handler pass\n")
+  print("declared effect handler pass\n");
 }

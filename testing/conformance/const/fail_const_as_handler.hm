@@ -3,21 +3,21 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FakeClock {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
-const CLOCK: FakeClock = FakeClock { t: 100 }
+const CLOCK: FakeClock = FakeClock { t: 100 };
 
 fn main() {
   with CLOCK: Clock {
-    assert(Clock.now() == 100)
+    assert(Clock.now() == 100);
   }
 }

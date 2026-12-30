@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 // A generic type declaring ': Clock' must satisfy Clock for every T.
@@ -11,7 +11,7 @@ struct Bad<T: Free> : Clock {
   at: T,
 
   fn now(self: Ref<Self>) -> T {
-    return self.at
+    return self.at;
   }
 }
 

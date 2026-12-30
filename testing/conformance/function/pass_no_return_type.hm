@@ -10,50 +10,50 @@ struct Counter {
   n: i32,
 
   fn reset(self: Mut<Self>) {
-    self.n = 0
+    self.n = 0;
   }
 
   fn add(self: Mut<Self>, by: i32) {
     if by == 0 {
-      return
+      return;
     }
-    self.n = self.n + by
+    self.n = self.n + by;
   }
 
   fn announce() {
-    print("two\n")
+    print("two\n");
   }
 }
 
 fn say() {
-  print("one\n")
+  print("one\n");
 }
 
 // Recursion and loops need no value either.
 fn count_down(c: Counter, from: i32) -> i32 {
-  var c = c
-  var i = from
+  var c = c;
+  var i = from;
   while i > 0 {
-    c.add(i)
-    i = i - 1
+    c.add(i);
+    i = i - 1;
   }
-  return c.n
+  return c.n;
 }
 
 fn nothing() {
 }
 
 fn main() {
-  say()
-  Counter.announce()
-  nothing()
-  var c = Counter { n: 5 }
-  c.add(0)
-  assert(c.n == 5)
-  c.add(3)
-  assert(c.n == 8)
-  c.reset()
-  assert(c.n == 0)
-  assert(count_down(Counter { n: 0 }, 4) == 10)
-  print("no return type pass\n")
+  say();
+  Counter.announce();
+  nothing();
+  var c = Counter { n: 5 };
+  c.add(0);
+  assert(c.n == 5);
+  c.add(3);
+  assert(c.n == 8);
+  c.reset();
+  assert(c.n == 0);
+  assert(count_down(Counter { n: 0 }, 4) == 10);
+  print("no return type pass\n");
 }

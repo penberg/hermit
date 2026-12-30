@@ -24,14 +24,14 @@ enum Resource : Linear + Eq {
 
 fn close_handle(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn close_resource(r: Resource) -> i32 {
   match r {
-    Empty => { return 0 }
-    Open { handle } => { return close_handle(handle) }
+    Empty => { return 0; }
+    Open { handle } => { return close_handle(handle); }
   }
 }
 
@@ -39,38 +39,38 @@ struct Pixel : Eq {
   color: Color,
 
   fn is(self: Ref<Self>, c: Color) -> bool {
-    return self.color == c
+    return self.color == c;
   }
 }
 
 fn main() {
-  let c = Color.Green
-  assert(c == Color.Green)
-  assert(c != Color.Red)
-  assert(!(c == Color.Blue))
-  assert(Color.Red == Color.Red)
+  let c = Color.Green;
+  assert(c == Color.Green);
+  assert(c != Color.Red);
+  assert(!(c == Color.Blue));
+  assert(Color.Red == Color.Red);
 
-  let p = Pixel { color: Color.Blue }
-  assert(p.is(Color.Blue))
-  assert(!p.is(Color.Red))
-  assert(p == Pixel { color: Color.Blue })
-  assert(p != Pixel { color: Color.Red })
+  let p = Pixel { color: Color.Blue };
+  assert(p.is(Color.Blue));
+  assert(!p.is(Color.Red));
+  assert(p == Pixel { color: Color.Blue });
+  assert(p != Pixel { color: Color.Red });
 
-  let s1 = Shape.Circle { radius: 5 }
-  let s2 = Shape.Circle { radius: 5 }
-  let s3 = Shape.Circle { radius: 6 }
-  let d = Shape.Dot
-  assert(s1 == s2)
-  assert(s1 != s3)
-  assert(s1 != d)
-  assert(d == Shape.Dot)
+  let s1 = Shape.Circle { radius: 5 };
+  let s2 = Shape.Circle { radius: 5 };
+  let s3 = Shape.Circle { radius: 6 };
+  let d = Shape.Dot;
+  assert(s1 == s2);
+  assert(s1 != s3);
+  assert(s1 != d);
+  assert(d == Shape.Dot);
 
-  let r1 = Resource.Open { handle: Handle { fd: 3 } }
-  let r2 = Resource.Open { handle: Handle { fd: 3 } }
-  let r3 = Resource.Empty
-  assert(r1 == r2)
-  assert(r1 != r3)
-  assert(close_resource(r1) + close_resource(r2) + close_resource(r3) == 6)
+  let r1 = Resource.Open { handle: Handle { fd: 3 } };
+  let r2 = Resource.Open { handle: Handle { fd: 3 } };
+  let r3 = Resource.Empty;
+  assert(r1 == r2);
+  assert(r1 != r3);
+  assert(close_resource(r1) + close_resource(r2) + close_resource(r3) == 6);
 
-  print("eq synthesized enum pass\n")
+  print("eq synthesized enum pass\n");
 }

@@ -1,86 +1,86 @@
 // RUN: %hc %s -o %t && rm -f %T/data.txt && (cd %T && %t)
 // CHECK: ok
 
-import std.alloc
-import std.vec
-import std.fs
+import std.alloc;
+import std.vec;
+import std.fs;
 
 fn main() {
-  let fs = SystemFs.new()
-  let path = "data.txt"
+  let fs = SystemFs.new();
+  let path = "data.txt";
 
   with fs: Fs {
-    assert(!Fs.exists(path))
+    assert(!Fs.exists(path));
 
-    let payload = "line one\nline two\n"
-    assert(write_file(path, payload))
-    assert(Fs.exists(path))
+    let payload = "line one\nline two\n";
+    assert(write_file(path, payload));
+    assert(Fs.exists(path));
 
-    var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(read_file(path, &!buf))
+    var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(read_file(path, &!buf));
     with v = &buf {
-      assert(slice_eq(v.as_slice(), payload))
+      assert(slice_eq(v.as_slice(), payload));
     }
 
     // Writing replaces existing contents.
-    assert(write_file(path, "x"))
-    buf.clear()
-    assert(read_file(path, &!buf))
+    assert(write_file(path, "x"));
+    buf.clear();
+    assert(read_file(path, &!buf));
     with v = &buf {
-      assert(slice_eq(v.as_slice(), "x"))
+      assert(slice_eq(v.as_slice(), "x"));
     }
 
     // Subslice paths work without trailing NUL.
-    let padded = "data.txtXXX"
-    let sub = padded.slice(0, 8)
-    assert(Fs.exists(sub))
-    assert(write_file(sub, payload))
-    buf.clear()
-    assert(read_file(sub, &!buf))
+    let padded = "data.txtXXX";
+    let sub = padded.slice(0, 8);
+    assert(Fs.exists(sub));
+    assert(write_file(sub, payload));
+    buf.clear();
+    assert(read_file(sub, &!buf));
     with v = &buf {
-      assert(slice_eq(v.as_slice(), payload))
+      assert(slice_eq(v.as_slice(), payload));
     }
-    Vec.free(buf)
+    Vec.free(buf);
 
     // Missing file returns NotFound.
     match Fs.open("missing.txt", OpenMode.Read) {
       Ok { file } => {
-        Fs.close(file)
-        assert(false)
+        Fs.close(file);
+        assert(false);
       }
       Err { err } => {
-        assert(err == IoError.NotFound)
+        assert(err == IoError.NotFound);
       }
     }
 
     // Empty path and embedded NUL return InvalidInput.
     match Fs.open("", OpenMode.Read) {
       Ok { file } => {
-        Fs.close(file)
-        assert(false)
+        Fs.close(file);
+        assert(false);
       }
       Err { err } => {
-        assert(err == IoError.InvalidInput)
+        assert(err == IoError.InvalidInput);
       }
     }
 
-    var bad_path: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(bad_path.push('a'))
-    assert(bad_path.push(0))
-    assert(bad_path.push('b'))
+    var bad_path: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(bad_path.push('a'));
+    assert(bad_path.push(0));
+    assert(bad_path.push('b'));
     with bp = &bad_path {
       match Fs.open(bp.as_slice(), OpenMode.Read) {
         Ok { file } => {
-          Fs.close(file)
-          assert(false)
+          Fs.close(file);
+          assert(false);
         }
         Err { err } => {
-          assert(err == IoError.InvalidInput)
+          assert(err == IoError.InvalidInput);
         }
       }
-      assert(!Fs.exists(bp.as_slice()))
+      assert(!Fs.exists(bp.as_slice()));
     }
-    Vec.free(bad_path)
+    Vec.free(bad_path);
   }
-  print("ok\n")
+  print("ok\n");
 }

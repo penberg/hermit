@@ -20,23 +20,23 @@ fn pick(o: Outer, i: Inner) -> i32 {
   match o {
     A { x } => {
       match i {
-        L => { return x }
-        R => { return x + 1 }
+        L => { return x; }
+        R => { return x + 1; }
       }
     }
     B { y } => {
       match i {
-        L => { return y * 10 }
-        R => { return y * 10 + 1 }
+        L => { return y * 10; }
+        R => { return y * 10 + 1; }
       }
     }
   }
 }
 
 fn main() {
-  assert(pick(Outer.A { x: 5 }, Inner.L) == 5)
-  assert(pick(Outer.A { x: 5 }, Inner.R) == 6)
-  assert(pick(Outer.B { y: 7 }, Inner.L) == 70)
-  assert(pick(Outer.B { y: 7 }, Inner.R) == 71)
-  print("nested match pass\n")
+  assert(pick(Outer.A { x: 5 }, Inner.L) == 5);
+  assert(pick(Outer.A { x: 5 }, Inner.R) == 6);
+  assert(pick(Outer.B { y: 7 }, Inner.L) == 70);
+  assert(pick(Outer.B { y: 7 }, Inner.R) == 71);
+  print("nested match pass\n");
 }

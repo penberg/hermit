@@ -9,9 +9,9 @@ struct Pair<A, B> {
 
 // ERROR: an unbounded T may not be copied.
 fn both<T>(x: T) -> Pair<T, T> {
-  return Pair { first: x, second: x }
+  return Pair { first: x, second: x };
 }
 
 fn main() {
-  let p = both(1)
+  let p = both(1);
 }

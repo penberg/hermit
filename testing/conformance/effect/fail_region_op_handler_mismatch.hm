@@ -1,20 +1,20 @@
 // RUN: ! %hc %s -o %t 2>&1 | grep -q "not a handler"
 
 effect Reader {
-  fn measure<R: Region>(data: Slice<u8, R>) -> usize
+  fn measure<R: Region>(data: Slice<u8, R>) -> usize;
 }
 
 // Only accepts Static, not any region R.
 struct StaticOnly {
   fn measure(self: Ref<Self>, data: Slice<u8, Static>) -> usize {
-    return data.len()
+    return data.len();
   }
 }
 
 fn main() {
-  let r = StaticOnly {}
+  let r = StaticOnly {};
   with r: Reader {
-    let n = Reader.measure("abc")
-    assert(n == 3)
+    let n = Reader.measure("abc");
+    assert(n == 3);
   }
 }

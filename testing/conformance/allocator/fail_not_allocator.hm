@@ -4,17 +4,17 @@
 
 struct IncompleteAllocator {
   fn resize(self: Ref<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
-    return false
+    return false;
   }
 }
 
 fn probe<A: Free + Allocator>(alloc: A) {
-  var a = alloc
-  var m = Memory.nil()
-  a.resize(&!m, 16, 8)
-  a.free(m)
+  var a = alloc;
+  var m = Memory.nil();
+  a.resize(&!m, 16, 8);
+  a.free(m);
 }
 
 fn main() {
-  probe(IncompleteAllocator {})
+  probe(IncompleteAllocator {});
 }

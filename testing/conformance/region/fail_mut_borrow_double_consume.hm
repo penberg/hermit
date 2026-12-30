@@ -10,14 +10,14 @@ struct Cell {
   v: i32,
 
   fn mut_view<R: Region>(self: Mut<Self, R>) -> MutView<i32, R> {
-    return MutView { val: self.v }
+    return MutView { val: self.v };
   }
 }
 
 fn main() {
-  var c = Cell { v: 1 }
+  var c = Cell { v: 1 };
   with m = &!c {
-    let v1 = m.mut_view()
-    let v2 = m.mut_view()
+    let v1 = m.mut_view();
+    let v2 = m.mut_view();
   }
 }

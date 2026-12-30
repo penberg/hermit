@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn x_of<T: Free>(p: T) -> i32 {
-  return p.x
+  return p.x;
 }
 
 fn main() {

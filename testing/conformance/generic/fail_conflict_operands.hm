@@ -3,11 +3,11 @@
 // CHECK: exit=1
 
 fn same<T: Free>(a: T, b: T) -> T {
-  return a
+  return a;
 }
 
 fn main() {
-  let small: u8 = 1
+  let small: u8 = 1;
   // ERROR: two operands determine T differently; nothing is converted.
-  let x = same(small, true)
+  let x = same(small, true);
 }

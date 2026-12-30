@@ -5,8 +5,8 @@
 // A move error inside an imported file must be reported against that
 // file's path, not the root file's path.
 
-import imported_linear_helper
+import imported_linear_helper;
 
 fn main() {
-  print("never\n")
+  print("never\n");
 }

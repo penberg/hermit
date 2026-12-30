@@ -1,5 +1,5 @@
-import C "<stdlib.h>"
-import unsafe
+import C "<stdlib.h>";
+import unsafe;
 
 export {
   SystemAllocator,
@@ -17,22 +17,22 @@ struct SystemAllocator : Allocator {
     ensures !b || n > 0
   {
     if n == 0 {
-      return false
+      return false;
     }
-    var v = n
+    var v = n;
     while v > 1
       invariant v >= 1
     {
       if v % 2 != 0 {
-        return false
+        return false;
       }
-      v = v / 2
+      v = v / 2;
     }
-    return true
+    return true;
   }
 
   fn new() -> SystemAllocator {
-    return SystemAllocator {}
+    return SystemAllocator {};
   }
 
   fn resize(self: Ref<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> ok: bool
@@ -40,67 +40,67 @@ struct SystemAllocator : Allocator {
     ensures ok || mem.size() == old(mem.size())
   {
     if !SystemAllocator.is_power_of_two(align) {
-      return false
+      return false;
     }
-    let old_ptr = unsafe mem.as_raw()
-    let old_size = mem.size()
+    let old_ptr = unsafe mem.as_raw();
+    let old_size = mem.size();
 
     if new_size == 0 {
       if !old_ptr.is_null() {
-        unsafe C.free(old_ptr)
+        unsafe C.free(old_ptr);
       }
-      unsafe mem.replace_raw(RawPtr.null(), 0)
-      return true
+      unsafe mem.replace_raw(RawPtr.null(), 0);
+      return true;
     }
 
     // `align` is a power of two here, so this is `align <= 8`. Naming the
     // values lets the verifier see that each divides the 8-byte alignment
     // of `malloc` and `realloc`.
     if align == 1 || align == 2 || align == 4 || align == 8 {
-      var next = RawPtr.null()
+      var next = RawPtr.null();
       if old_ptr.is_null() {
-        next = unsafe C.malloc(new_size as C.SizeT)
+        next = unsafe C.malloc(new_size as C.SizeT);
       } else {
-        next = unsafe C.realloc(old_ptr, new_size as C.SizeT)
+        next = unsafe C.realloc(old_ptr, new_size as C.SizeT);
       }
       if next.is_null() {
-        return false
+        return false;
       }
-      unsafe mem.replace_raw(next, new_size)
-      return true
+      unsafe mem.replace_raw(next, new_size);
+      return true;
     }
 
     // C17 aligned_alloc requires size to be a multiple of align.
-    var eff_size = new_size
-    let rem = eff_size % align
+    var eff_size = new_size;
+    let rem = eff_size % align;
     if rem != 0 {
-      let pad = align - rem
-      let max_usize: usize = -1 as usize
+      let pad = align - rem;
+      let max_usize: usize = -1 as usize;
       if eff_size > max_usize - pad {
-        return false
+        return false;
       }
-      eff_size = eff_size + pad
+      eff_size = eff_size + pad;
     }
-    let next = unsafe C.aligned_alloc(align as C.SizeT, eff_size as C.SizeT)
+    let next = unsafe C.aligned_alloc(align as C.SizeT, eff_size as C.SizeT);
     if next.is_null() {
-      return false
+      return false;
     }
     if !old_ptr.is_null() {
-      var copy_len = old_size
+      var copy_len = old_size;
       if new_size < copy_len {
-        copy_len = new_size
+        copy_len = new_size;
       }
-      unsafe RawPtr.copy(next, old_ptr, copy_len)
-      unsafe C.free(old_ptr)
+      unsafe RawPtr.copy(next, old_ptr, copy_len);
+      unsafe C.free(old_ptr);
     }
-    unsafe mem.replace_raw(next, new_size)
-    return true
+    unsafe mem.replace_raw(next, new_size);
+    return true;
   }
 
   fn free(self: Ref<Self>, mem: Memory) {
-    let ptr = unsafe Memory.into_raw(mem)
+    let ptr = unsafe Memory.into_raw(mem);
     if !ptr.is_null() {
-      unsafe C.free(ptr)
+      unsafe C.free(ptr);
     }
   }
 }

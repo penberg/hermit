@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 interface Counter {
-  fn get(self: Ref<Self>) -> i32
+  fn get(self: Ref<Self>) -> i32;
 }
 
 fn main() {
-  let c = Counter {}
-  let _c = c
+  let c = Counter {};
+  let _c = c;
 }

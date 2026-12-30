@@ -10,5 +10,5 @@
 // The Darwin linker has no linker scripts (`-T`).
 
 fn kmain(seed: u64) -> u64 {
-  return seed * 2 + 1
+  return seed * 2 + 1;
 }

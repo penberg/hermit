@@ -7,9 +7,9 @@ struct Cell {
 }
 
 fn main() {
-  var c = Cell { v: 1 }
+  var c = Cell { v: 1 };
   with m = &!c {
-    let x = c.v
-    assert(x == 1)
+    let x = c.v;
+    assert(x == 1);
   }
 }

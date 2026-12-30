@@ -2,13 +2,13 @@
 // CHECK: call to 'forget' is unsafe; call it with 'unsafe'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 struct Handle : Linear {
   fd: i32,
 }
 
 fn main() {
-  let h = Handle { fd: 3 }
-  forget(h)
+  let h = Handle { fd: 3 };
+  forget(h);
 }

@@ -9,5 +9,5 @@ fn any<T>() -> T {
 }
 
 fn main() {
-  let n: i32 = any()
+  let n: i32 = any();
 }

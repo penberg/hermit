@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn narrow<T: Free>(x: u64, like: T) -> T {
-  return x as T
+  return x as T;
 }
 
 fn main() {

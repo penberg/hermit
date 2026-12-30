@@ -4,7 +4,7 @@
 
 fn open<T>(x: T) -> i32 {
   match x {
-    Thing { .. } => { return 1 }
+    Thing { .. } => { return 1; }
   }
 }
 

@@ -10,26 +10,26 @@ struct Pair<A, B> {
 
 fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
   match p {
-    Pair { first, second } => { return Pair { first: second, second: first } }
+    Pair { first, second } => { return Pair { first: second, second: first }; }
   }
 }
 
 fn id<T>(x: T) -> T {
-  return x
+  return x;
 }
 
 fn main() {
-  let p: Pair<i32, bool> = Pair { first: 1, second: true }
-  let q = swap(p)
-  assert(q.first)
-  assert(q.second == 1)
+  let p: Pair<i32, bool> = Pair { first: 1, second: true };
+  let q = swap(p);
+  assert(q.first);
+  assert(q.second == 1);
 
-  let r = swap(swap(q))
-  assert(r.second == 1)
+  let r = swap(swap(q));
+  assert(r.second == 1);
 
-  assert(id(7) == 7)
-  assert(id(true))
-  let wide: u64 = 5000000000
-  assert(id(wide) == 5000000000)
-  print("generic function pass\n")
+  assert(id(7) == 7);
+  assert(id(true));
+  let wide: u64 = 5000000000;
+  assert(id(wide) == 5000000000);
+  print("generic function pass\n");
 }

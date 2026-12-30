@@ -2,19 +2,19 @@
 // CHECK: effect multiple pass
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 effect Counter {
-  fn bump(by: u64) -> u64
-  fn total() -> u64
+  fn bump(by: u64) -> u64;
+  fn total() -> u64;
 }
 
 struct FixedClock {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
@@ -22,41 +22,41 @@ struct Tally {
   sum: u64,
 
   fn bump(self: Mut<Self>, by: u64) -> u64 {
-    self.sum = self.sum + by
-    return self.sum
+    self.sum = self.sum + by;
+    return self.sum;
   }
 
   fn total(self: Ref<Self>) -> u64 {
-    return self.sum
+    return self.sum;
   }
 }
 
 fn stamp() uses Clock, Counter -> u64 {
-  return Counter.bump(Clock.now())
+  return Counter.bump(Clock.now());
 }
 
 // The order of an effect clause is not significant.
 fn stamp_twice() uses Counter, Clock -> u64 {
-  stamp()
-  return stamp()
+  stamp();
+  return stamp();
 }
 
 fn main() {
-  let clock = FixedClock { t: 5 }
-  var tally = Tally { sum: 0 }
+  let clock = FixedClock { t: 5 };
+  var tally = Tally { sum: 0 };
   with clock: Clock, tally: Counter {
-    assert(stamp() == 5)
-    assert(stamp_twice() == 15)
-    assert(Counter.total() == 15)
+    assert(stamp() == 5);
+    assert(stamp_twice() == 15);
+    assert(Counter.total() == 15);
   }
-  assert(tally.sum == 15)
+  assert(tally.sum == 15);
 
   // The same statement nested, one effect each, and in the other order.
   with tally: Counter {
     with clock: Clock {
-      assert(stamp() == 20)
+      assert(stamp() == 20);
     }
   }
-  assert(tally.sum == 20)
-  print("effect multiple pass\n")
+  assert(tally.sum == 20);
+  print("effect multiple pass\n");
 }

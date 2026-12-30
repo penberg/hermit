@@ -5,7 +5,7 @@ struct Handle : Linear {
   fd: i32,
 
   fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
-    return self.fd == other.fd
+    return self.fd == other.fd;
   }
 }
 
@@ -15,29 +15,29 @@ struct Pair {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  let h1 = Handle { fd: 7 }
-  let h2 = Handle { fd: 7 }
-  let h3 = Handle { fd: 8 }
-  assert(h1 == h2)
-  assert(h1 != h3)
-  assert(h1 == h1)
-  assert(close(h1) + close(h2) + close(h3) == 22)
+  let h1 = Handle { fd: 7 };
+  let h2 = Handle { fd: 7 };
+  let h3 = Handle { fd: 8 };
+  assert(h1 == h2);
+  assert(h1 != h3);
+  assert(h1 == h1);
+  assert(close(h1) + close(h2) + close(h3) == 22);
 
-  let p1 = Pair { h: Handle { fd: 5 } }
-  let p2 = Pair { h: Handle { fd: 5 } }
-  assert(p1.h == p2.h)
-  assert(!(p1.h != p2.h))
+  let p1 = Pair { h: Handle { fd: 5 } };
+  let p2 = Pair { h: Handle { fd: 5 } };
+  assert(p1.h == p2.h);
+  assert(!(p1.h != p2.h));
   match p1 {
-    Pair { h } => { assert(close(h) == 5) }
+    Pair { h } => { assert(close(h) == 5); }
   }
   match p2 {
-    Pair { h } => { assert(close(h) == 5) }
+    Pair { h } => { assert(close(h) == 5); }
   }
 
-  print("eq moving pass\n")
+  print("eq moving pass\n");
 }

@@ -10,13 +10,13 @@ struct Handle : Linear {
 
 fn take(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  let h = Handle { fd: 7 }
-  let g = h
-  assert(take(g) == 7)
-  print("let move ok\n")
+  let h = Handle { fd: 7 };
+  let g = h;
+  assert(take(g) == 7);
+  print("let move ok\n");
 }

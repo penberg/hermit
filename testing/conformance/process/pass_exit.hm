@@ -2,18 +2,18 @@
 // CHECK: before
 // CHECK: exit=3
 
-import std.process
+import std.process;
 
 fn stop(code: i32) uses Process {
-  Process.exit(code)
+  Process.exit(code);
 }
 
 fn main() {
-  let proc = SystemProcess.new()
+  let proc = SystemProcess.new();
   with proc: Process {
     // Output written before Process.exit is flushed.
-    print("before\n")
-    stop(3)
-    print("after\n")
+    print("before\n");
+    stop(3);
+    print("after\n");
   }
 }

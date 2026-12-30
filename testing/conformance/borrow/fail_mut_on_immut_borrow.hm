@@ -3,14 +3,14 @@
 // CHECK: exit=1
 
 fn inc(n: Mut<i32>) {
-  n = n + 1
+  n = n + 1;
 }
 
 fn bad(x: Ref<i32>) {
-  inc(&!x)
+  inc(&!x);
 }
 
 fn main() {
-  let a = 1
-  bad(a)
+  let a = 1;
+  bad(a);
 }

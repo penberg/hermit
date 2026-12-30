@@ -3,9 +3,9 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn main() {
-  let c: Clock = 0
+  let c: Clock = 0;
 }

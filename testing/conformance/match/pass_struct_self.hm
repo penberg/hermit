@@ -10,13 +10,13 @@ struct Point {
 
   fn sum(self: Ref<Self>) -> i32 {
     match self {
-      Point { x, y } => { return x + y }
+      Point { x, y } => { return x + y; }
     }
   }
 }
 
 fn main() {
-  let p = Point { x: 3, y: 4 }
-  assert(p.sum() == 7)
-  print("struct self ok\n")
+  let p = Point { x: 3, y: 4 };
+  assert(p.sum() == 7);
+  print("struct self ok\n");
 }

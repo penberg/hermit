@@ -8,12 +8,12 @@ struct Buffer : Linear {
 
 fn take(b: Buffer) -> i32 {
   match b {
-    Buffer { len } => { return len }
+    Buffer { len } => { return len; }
   }
 }
 
 fn main() {
-  let b = Buffer { len: 1 }
+  let b = Buffer { len: 1 };
   // ERROR: the condition is evaluated before every iteration.
   while take(b) > 5 {
   }

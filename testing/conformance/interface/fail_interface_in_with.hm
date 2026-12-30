@@ -3,17 +3,17 @@
 // CHECK: exit=1
 
 interface Counter {
-  fn get(self: Ref<Self>) -> i32
+  fn get(self: Ref<Self>) -> i32;
 }
 
 struct S {
   fn get(self: Ref<Self>) -> i32 {
-    return 0
+    return 0;
   }
 }
 
 fn main() {
-  let s = S {}
+  let s = S {};
   with s: Counter {
   }
 }

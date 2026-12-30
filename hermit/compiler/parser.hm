@@ -4,22 +4,22 @@
 //! Hermit grammar into a `Linear` `Ast` arena while interning identifiers into
 //! `Interner` and recording diagnostics in `DiagBag`.
 
-import std.alloc
-import std.vec
-import compiler.span
-import compiler.buffer
-import compiler.interner
-import compiler.diag
-import compiler.token
-import compiler.lexer
-import compiler.ast
+import std.alloc;
+import std.vec;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.token;
+import compiler.lexer;
+import compiler.ast;
 
 export {
   parse_source,
 }
 
-const MAX_EXPR_DEPTH: u32 = 256
-const MAX_BLOCK_DEPTH: u32 = 128
+const MAX_EXPR_DEPTH: u32 = 256;
+const MAX_BLOCK_DEPTH: u32 = 128;
 
 struct Cursor<R1: Region, R2: Region> : Free {
   src: Slice<u8, R1>,
@@ -32,7 +32,7 @@ struct Cursor<R1: Region, R2: Region> : Free {
   expr_depth: u32,
   block_depth: u32,
 
-  invariant self.pos <= self.tokens.len()
+  invariant self.pos <= self.tokens.len();
 
   fn new(src: Slice<u8, R1>, tokens: Slice<Token, R2>) -> c: Cursor<R1, R2>
     ensures c.pos == 0
@@ -47,116 +47,116 @@ struct Cursor<R1: Region, R2: Region> : Free {
       fn_returns_value: false,
       expr_depth: 0,
       block_depth: 0,
-    }
+    };
   }
 
   fn peek_at(self: Ref<Self>, offset: usize) -> Token {
     if offset == 0 && self.has_pending {
-      let sp = self.cur_span()
-      return Token { kind: TokenKind.Punct { p: self.pending_punct }, span: sp, int_val: 0 }
+      let sp = self.cur_span();
+      return Token { kind: TokenKind.Punct { p: self.pending_punct }, span: sp, int_val: 0 };
     }
     if offset <= self.tokens.len() - self.pos && self.pos + offset < self.tokens.len() {
-      return self.tokens.get(self.pos + offset)
+      return self.tokens.get(self.pos + offset);
     }
-    let end_pos = self.src.len() as u32
-    return Token { kind: TokenKind.Eof, span: Span.empty(end_pos), int_val: 0 }
+    let end_pos = self.src.len() as u32;
+    return Token { kind: TokenKind.Eof, span: Span.empty(end_pos), int_val: 0 };
   }
 
   fn peek(self: Ref<Self>) -> Token {
-    return self.peek_at(0)
+    return self.peek_at(0);
   }
 
   fn cur_span(self: Ref<Self>) -> Span {
     if self.pos < self.tokens.len() {
-      return self.tokens.get(self.pos).span
+      return self.tokens.get(self.pos).span;
     }
-    let end_pos = self.src.len() as u32
-    return Span.empty(end_pos)
+    let end_pos = self.src.len() as u32;
+    return Span.empty(end_pos);
   }
 
   fn advance(self: Mut<Self>) -> Token {
     if self.has_pending {
-      self.has_pending = false
-      let sp = self.cur_span()
-      return Token { kind: TokenKind.Punct { p: self.pending_punct }, span: sp, int_val: 0 }
+      self.has_pending = false;
+      let sp = self.cur_span();
+      return Token { kind: TokenKind.Punct { p: self.pending_punct }, span: sp, int_val: 0 };
     }
     if self.pos < self.tokens.len() {
-      let tok = self.tokens.get(self.pos)
-      self.pos = self.pos + 1
-      return tok
+      let tok = self.tokens.get(self.pos);
+      self.pos = self.pos + 1;
+      return tok;
     }
-    let end_pos = self.src.len() as u32
-    return Token { kind: TokenKind.Eof, span: Span.empty(end_pos), int_val: 0 }
+    let end_pos = self.src.len() as u32;
+    return Token { kind: TokenKind.Eof, span: Span.empty(end_pos), int_val: 0 };
   }
 
   /// Skip to the end of input. Used when a nesting limit is exceeded: parsing
   /// on would hit the limit again at every following token.
   fn stop(self: Mut<Self>) {
-    self.has_pending = false
-    self.pos = self.tokens.len()
+    self.has_pending = false;
+    self.pos = self.tokens.len();
   }
 
   fn at_eof(self: Ref<Self>) -> bool {
-    return self.peek().kind == TokenKind.Eof
+    return self.peek().kind == TokenKind.Eof;
   }
 
   fn is_kw(self: Ref<Self>, kw: Keyword) -> bool {
-    return self.peek().kind == TokenKind.Kw { kw: kw }
+    return self.peek().kind == TokenKind.Kw { kw: kw };
   }
 
   fn is_punct(self: Ref<Self>, p: Punct) -> bool {
-    return self.peek().kind == TokenKind.Punct { p: p }
+    return self.peek().kind == TokenKind.Punct { p: p };
   }
 
   fn eat_kw(self: Mut<Self>, kw: Keyword) -> bool {
     if self.is_kw(kw) {
-      self.advance()
-      return true
+      self.advance();
+      return true;
     }
-    return false
+    return false;
   }
 
   fn eat_punct(self: Mut<Self>, p: Punct) -> bool {
     if self.is_punct(p) {
-      self.advance()
-      return true
+      self.advance();
+      return true;
     }
-    return false
+    return false;
   }
 
   /// Consume a `>` closing a type parameter or type argument list, splitting `>>` and `>=`.
   fn eat_gt(self: Mut<Self>) -> bool {
     if self.has_pending && self.pending_punct == Punct.Gt {
-      self.has_pending = false
-      return true
+      self.has_pending = false;
+      return true;
     }
-    let kind = self.peek().kind
+    let kind = self.peek().kind;
     if kind == (TokenKind.Punct { p: Punct.Gt }) {
-      self.advance()
-      return true
+      self.advance();
+      return true;
     }
     if kind == (TokenKind.Punct { p: Punct.Shr }) {
-      self.advance()
-      self.has_pending = true
-      self.pending_punct = Punct.Gt
-      return true
+      self.advance();
+      self.has_pending = true;
+      self.pending_punct = Punct.Gt;
+      return true;
     }
     if kind == (TokenKind.Punct { p: Punct.GtEq }) {
-      self.advance()
-      self.has_pending = true
-      self.pending_punct = Punct.Eq
-      return true
+      self.advance();
+      self.has_pending = true;
+      self.pending_punct = Punct.Eq;
+      return true;
     }
-    return false
+    return false;
   }
 
   fn text_of(self: Ref<Self>, span: Span) -> Slice<u8, R1> {
-    let s = span.start() as usize
-    let e = span.end() as usize
+    let s = span.start() as usize;
+    let e = span.end() as usize;
     if s <= e && e <= self.src.len() {
-      return self.src.slice(s, e)
+      return self.src.slice(s, e);
     }
-    return self.src.slice(0, 0)
+    return self.src.slice(0, 0);
   }
 }
 
@@ -169,9 +169,9 @@ fn nesting_limit_exceeded<R1: Region, R2: Region>(
   span: Span,
   msg: Slice<u8, Static>
 ) {
-  diags.error(span, msg)
-  diags.mute()
-  c.stop()
+  diags.error(span, msg);
+  diags.mute();
+  c.stop();
 }
 
 fn expect_punct<R1: Region, R2: Region, R3: Region>(
@@ -181,10 +181,10 @@ fn expect_punct<R1: Region, R2: Region, R3: Region>(
   msg: Slice<u8, R3>
 ) -> bool {
   if c.eat_punct(p) {
-    return true
+    return true;
   }
-  diags.error(c.peek().span, msg)
-  return false
+  diags.error(c.peek().span, msg);
+  return false;
 }
 
 fn expect_ident<R1: Region, R2: Region, R3: Region>(
@@ -193,13 +193,13 @@ fn expect_ident<R1: Region, R2: Region, R3: Region>(
   diags: Mut<DiagBag>,
   msg: Slice<u8, R3>
 ) -> SymId {
-  let tok = c.peek()
+  let tok = c.peek();
   if tok.kind == TokenKind.Ident {
-    c.advance()
-    return interner.intern(c.text_of(tok.span))
+    c.advance();
+    return interner.intern(c.text_of(tok.span));
   }
-  diags.error(tok.span, msg)
-  return SymId.invalid()
+  diags.error(tok.span, msg);
+  return SymId.invalid();
 }
 
 fn token_is_text<R1: Region, R2: Region, R3: Region>(
@@ -208,9 +208,9 @@ fn token_is_text<R1: Region, R2: Region, R3: Region>(
   expected: Slice<u8, R3>
 ) -> bool {
   if tok.kind != TokenKind.Ident {
-    return false
+    return false;
   }
-  return slice_eq(c.text_of(tok.span), expected)
+  return slice_eq(c.text_of(tok.span), expected);
 }
 
 fn intern_string_tok<R1: Region, R2: Region>(
@@ -218,21 +218,21 @@ fn intern_string_tok<R1: Region, R2: Region>(
   tok: Token,
   ast: Mut<Ast>
 ) -> Range {
-  var buf = ByteBuffer.new()
-  decode_string_literal(c.text_of(tok.span), &!buf)
-  var out = Range.empty()
+  var buf = ByteBuffer.new();
+  decode_string_literal(c.text_of(tok.span), &!buf);
+  var out = Range.empty();
   with r = &buf {
-    out = ast.add_string(r.as_slice())
+    out = ast.add_string(r.as_slice());
   }
-  ByteBuffer.free(buf)
-  return out
+  ByteBuffer.free(buf);
+  return out;
 }
 
 fn is_primitive_type_name<R: Region>(s: Slice<u8, R>) -> bool {
   return slice_eq(s, "bool") || slice_eq(s, "i8") || slice_eq(s, "i16") ||
          slice_eq(s, "i32") || slice_eq(s, "i64") || slice_eq(s, "isize") ||
          slice_eq(s, "u8") || slice_eq(s, "u16") || slice_eq(s, "u32") ||
-         slice_eq(s, "u64") || slice_eq(s, "usize")
+         slice_eq(s, "u64") || slice_eq(s, "usize");
 }
 
 // =========================================================================
@@ -245,75 +245,75 @@ fn parse_type_ref<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> TypeRefId {
-  let tok = c.peek()
+  let tok = c.peek();
   if c.is_kw(Keyword.SelfType) {
-    c.advance()
+    c.advance();
     return ast.add_type_ref(TypeRef {
       kind: TypeRefKind.SelfType,
       span: tok.span,
-    })
+    });
   }
   if tok.kind != TokenKind.Ident {
-    diags.error(tok.span, "expected type name")
-    return TypeRefId.invalid()
+    diags.error(tok.span, "expected type name");
+    return TypeRefId.invalid();
   }
-  c.advance()
-  let text = c.text_of(tok.span)
+  c.advance();
+  let text = c.text_of(tok.span);
 
   // C.<Name>
   if slice_eq(text, "C") && c.eat_punct(Punct.Dot) {
-    let member_tok = c.peek()
-    let member = expect_ident(c, interner, diags, "expected C type name after 'C.'")
-    let span = tok.span.merge(member_tok.span)
+    let member_tok = c.peek();
+    let member = expect_ident(c, interner, diags, "expected C type name after 'C.'");
+    let span = tok.span.merge(member_tok.span);
     return ast.add_type_ref(TypeRef {
       kind: TypeRefKind.CAbi { name: member },
       span: span,
-    })
+    });
   }
 
-  let name = interner.intern(text)
-  var end_span = tok.span
-  var args = Range.empty()
+  let name = interner.intern(text);
+  var end_span = tok.span;
+  var args = Range.empty();
 
   if !is_primitive_type_name(text) && c.eat_punct(Punct.Lt) {
-    var arg_list: Vec<TypeRefId, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var arg_list: Vec<TypeRefId, SystemAllocator> = Vec.new(SystemAllocator.new());
     while !c.at_eof() {
       if c.eat_gt() {
-        end_span = c.cur_span()
-        break
+        end_span = c.cur_span();
+        break;
       }
       // Type arguments nest by recursion, so they count against the
       // expression nesting limit.
       if c.expr_depth >= MAX_EXPR_DEPTH {
-        nesting_limit_exceeded(c, diags, c.peek().span, "type nesting limit exceeded")
-        break
+        nesting_limit_exceeded(c, diags, c.peek().span, "type nesting limit exceeded");
+        break;
       }
-      c.expr_depth = c.expr_depth + 1
-      let arg = parse_type_ref(c, ast, interner, diags)
-      c.expr_depth = c.expr_depth - 1
+      c.expr_depth = c.expr_depth + 1;
+      let arg = parse_type_ref(c, ast, interner, diags);
+      c.expr_depth = c.expr_depth - 1;
       if !arg.is_valid() {
-        break
+        break;
       }
-      arg_list.push(arg)
+      arg_list.push(arg);
       if !c.eat_punct(Punct.Comma) {
         if c.eat_gt() {
-          end_span = c.cur_span()
+          end_span = c.cur_span();
         } else {
-          diags.error(c.peek().span, "expected ',' or '>' in type arguments")
+          diags.error(c.peek().span, "expected ',' or '>' in type arguments");
         }
-        break
+        break;
       }
     }
     with r = &arg_list {
-      args = ast_push_type_ids(ast, r.as_slice())
+      args = ast_push_type_ids(ast, r.as_slice());
     }
-    Vec.free(arg_list)
+    Vec.free(arg_list);
   }
 
   return ast.add_type_ref(TypeRef {
     kind: TypeRefKind.Named { name: name, args: args },
     span: tok.span.merge(end_span),
-  })
+  });
 }
 
 fn parse_type_params<R1: Region, R2: Region>(
@@ -323,55 +323,55 @@ fn parse_type_params<R1: Region, R2: Region>(
   diags: Mut<DiagBag>
 ) -> Range {
   if !c.eat_punct(Punct.Lt) {
-    return Range.empty()
+    return Range.empty();
   }
-  var list: Vec<TypeParam, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var list: Vec<TypeParam, SystemAllocator> = Vec.new(SystemAllocator.new());
   while !c.at_eof() {
     if c.eat_gt() {
-      break
+      break;
     }
-    let start_span = c.peek().span
-    let name = expect_ident(c, interner, diags, "expected type parameter name")
+    let start_span = c.peek().span;
+    let name = expect_ident(c, interner, diags, "expected type parameter name");
     if !name.is_valid() {
-      break
+      break;
     }
-    var bounds = Range.empty()
+    var bounds = Range.empty();
     if c.eat_punct(Punct.Colon) {
-      var blist: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var blist: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
       while !c.at_eof() {
-        let b = expect_ident(c, interner, diags, "expected bound name")
+        let b = expect_ident(c, interner, diags, "expected bound name");
         if !b.is_valid() {
-          break
+          break;
         }
-        blist.push(b)
+        blist.push(b);
         if !c.eat_punct(Punct.Plus) {
-          break
+          break;
         }
       }
       with br = &blist {
-        bounds = ast_push_sym_ids(ast, br.as_slice())
+        bounds = ast_push_sym_ids(ast, br.as_slice());
       }
-      Vec.free(blist)
+      Vec.free(blist);
     }
     let tp = TypeParam {
       name: name,
       bounds: bounds,
       span: start_span.merge(c.cur_span()),
-    }
-    list.push(tp)
+    };
+    list.push(tp);
     if !c.eat_punct(Punct.Comma) {
       if !c.eat_gt() {
-        diags.error(c.peek().span, "expected ',' or '>' in type parameters")
+        diags.error(c.peek().span, "expected ',' or '>' in type parameters");
       }
-      break
+      break;
     }
   }
-  var out = Range.empty()
+  var out = Range.empty();
   with r = &list {
-    out = ast_push_type_params(ast, r.as_slice())
+    out = ast_push_type_params(ast, r.as_slice());
   }
-  Vec.free(list)
-  return out
+  Vec.free(list);
+  return out;
 }
 
 // =========================================================================
@@ -382,51 +382,51 @@ fn binary_prec(kind: TokenKind) -> i32 {
   match kind {
     Punct { p } => {
       match p {
-        PipePipe => { return 1 }
-        AmpAmp   => { return 2 }
-        EqEq     => { return 3 }
-        BangEq   => { return 3 }
-        Lt       => { return 3 }
-        LtEq     => { return 3 }
-        Gt       => { return 3 }
-        GtEq     => { return 3 }
-        Pipe     => { return 4 }
-        Caret    => { return 5 }
-        Amp      => { return 6 }
-        Shl      => { return 7 }
-        Shr      => { return 7 }
-        Plus     => { return 8 }
-        Minus    => { return 8 }
-        Star     => { return 9 }
-        Slash    => { return 9 }
-        Percent  => { return 9 }
-        _        => { return 0 }
+        PipePipe => { return 1; }
+        AmpAmp   => { return 2; }
+        EqEq     => { return 3; }
+        BangEq   => { return 3; }
+        Lt       => { return 3; }
+        LtEq     => { return 3; }
+        Gt       => { return 3; }
+        GtEq     => { return 3; }
+        Pipe     => { return 4; }
+        Caret    => { return 5; }
+        Amp      => { return 6; }
+        Shl      => { return 7; }
+        Shr      => { return 7; }
+        Plus     => { return 8; }
+        Minus    => { return 8; }
+        Star     => { return 9; }
+        Slash    => { return 9; }
+        Percent  => { return 9; }
+        _        => { return 0; }
       }
     }
-    _ => { return 0 }
+    _ => { return 0; }
   }
 }
 
 fn punct_to_binop(p: Punct) -> BinaryOp {
   match p {
-    PipePipe => { return BinaryOp.Or }
-    AmpAmp   => { return BinaryOp.And }
-    EqEq     => { return BinaryOp.Eq }
-    BangEq   => { return BinaryOp.Ne }
-    Lt       => { return BinaryOp.Lt }
-    LtEq     => { return BinaryOp.Le }
-    Gt       => { return BinaryOp.Gt }
-    GtEq     => { return BinaryOp.Ge }
-    Pipe     => { return BinaryOp.BitOr }
-    Caret    => { return BinaryOp.BitXor }
-    Amp      => { return BinaryOp.BitAnd }
-    Shl      => { return BinaryOp.Shl }
-    Shr      => { return BinaryOp.Shr }
-    Plus     => { return BinaryOp.Add }
-    Minus    => { return BinaryOp.Sub }
-    Star     => { return BinaryOp.Mul }
-    Slash    => { return BinaryOp.Div }
-    _        => { return BinaryOp.Mod }
+    PipePipe => { return BinaryOp.Or; }
+    AmpAmp   => { return BinaryOp.And; }
+    EqEq     => { return BinaryOp.Eq; }
+    BangEq   => { return BinaryOp.Ne; }
+    Lt       => { return BinaryOp.Lt; }
+    LtEq     => { return BinaryOp.Le; }
+    Gt       => { return BinaryOp.Gt; }
+    GtEq     => { return BinaryOp.Ge; }
+    Pipe     => { return BinaryOp.BitOr; }
+    Caret    => { return BinaryOp.BitXor; }
+    Amp      => { return BinaryOp.BitAnd; }
+    Shl      => { return BinaryOp.Shl; }
+    Shr      => { return BinaryOp.Shr; }
+    Plus     => { return BinaryOp.Add; }
+    Minus    => { return BinaryOp.Sub; }
+    Star     => { return BinaryOp.Mul; }
+    Slash    => { return BinaryOp.Div; }
+    _        => { return BinaryOp.Mod; }
   }
 }
 
@@ -436,33 +436,33 @@ fn parse_field_inits<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> Range {
-  var inits: Vec<FieldInit, SystemAllocator> = Vec.new(SystemAllocator.new())
-  let saved_no_struct = c.no_struct_lit
-  c.no_struct_lit = false
+  var inits: Vec<FieldInit, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let saved_no_struct = c.no_struct_lit;
+  c.no_struct_lit = false;
   while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-    let ftok = c.peek()
-    let fname = expect_ident(c, interner, diags, "expected field name in literal")
+    let ftok = c.peek();
+    let fname = expect_ident(c, interner, diags, "expected field name in literal");
     if !fname.is_valid() {
-      break
+      break;
     }
     if !expect_punct(c, diags, Punct.Colon, "expected ':' after field name") {
-      break
+      break;
     }
-    let val = parse_expr(c, ast, interner, diags)
-    let span = ftok.span.merge(c.cur_span())
-    inits.push(FieldInit { name: fname, value: val, span: span })
+    let val = parse_expr(c, ast, interner, diags);
+    let span = ftok.span.merge(c.cur_span());
+    inits.push(FieldInit { name: fname, value: val, span: span });
     if !c.eat_punct(Punct.Comma) {
-      break
+      break;
     }
   }
-  c.no_struct_lit = saved_no_struct
-  expect_punct(c, diags, Punct.RBrace, "expected '}' after field initializers")
-  var out = Range.empty()
+  c.no_struct_lit = saved_no_struct;
+  expect_punct(c, diags, Punct.RBrace, "expected '}' after field initializers");
+  var out = Range.empty();
   with r = &inits {
-    out = ast_push_field_inits(ast, r.as_slice())
+    out = ast_push_field_inits(ast, r.as_slice());
   }
-  Vec.free(inits)
-  return out
+  Vec.free(inits);
+  return out;
 }
 
 fn parse_primary<R1: Region, R2: Region>(
@@ -471,95 +471,95 @@ fn parse_primary<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> ExprId {
-  let tok = c.peek()
+  let tok = c.peek();
   match tok.kind {
     IntLit => {
-      c.advance()
+      c.advance();
       return ast.add_expr(Expr {
         kind: ExprKind.IntLit { value: tok.int_val },
         span: tok.span,
-      })
+      });
     }
     ByteLit => {
-      c.advance()
+      c.advance();
       return ast.add_expr(Expr {
         kind: ExprKind.ByteLit { value: tok.int_val },
         span: tok.span,
-      })
+      });
     }
     StrLit => {
-      c.advance()
-      let bytes = intern_string_tok(&c, tok, ast)
+      c.advance();
+      let bytes = intern_string_tok(&c, tok, ast);
       return ast.add_expr(Expr {
         kind: ExprKind.StrLit { bytes: bytes },
         span: tok.span,
-      })
+      });
     }
     Kw { kw } => {
       if kw == Keyword.True {
-        c.advance()
+        c.advance();
         return ast.add_expr(Expr {
           kind: ExprKind.BoolLit { value: true },
           span: tok.span,
-        })
+        });
       }
       if kw == Keyword.False {
-        c.advance()
+        c.advance();
         return ast.add_expr(Expr {
           kind: ExprKind.BoolLit { value: false },
           span: tok.span,
-        })
+        });
       }
-      diags.error(tok.span, "expected expression")
-      return ExprId.invalid()
+      diags.error(tok.span, "expected expression");
+      return ExprId.invalid();
     }
     Punct { p } => {
       if p == Punct.LParen {
-        c.advance()
-        let saved = c.no_struct_lit
-        c.no_struct_lit = false
-        let inner = parse_expr(c, ast, interner, diags)
-        c.no_struct_lit = saved
-        expect_punct(c, diags, Punct.RParen, "expected ')' after expression")
-        return inner
+        c.advance();
+        let saved = c.no_struct_lit;
+        c.no_struct_lit = false;
+        let inner = parse_expr(c, ast, interner, diags);
+        c.no_struct_lit = saved;
+        expect_punct(c, diags, Punct.RParen, "expected ')' after expression");
+        return inner;
       }
-      diags.error(tok.span, "expected expression")
-      return ExprId.invalid()
+      diags.error(tok.span, "expected expression");
+      return ExprId.invalid();
     }
     Ident => {
-      c.advance()
-      let text = c.text_of(tok.span)
+      c.advance();
+      let text = c.text_of(tok.span);
       // `old(expr)` in ensures clauses
       if slice_eq(text, "old") && c.is_punct(Punct.LParen) {
-        c.advance()
-        let saved = c.no_struct_lit
-        c.no_struct_lit = false
-        let inner = parse_expr(c, ast, interner, diags)
-        c.no_struct_lit = saved
-        let end_span = c.peek().span
-        expect_punct(c, diags, Punct.RParen, "expected ')' after old(...) operand")
+        c.advance();
+        let saved = c.no_struct_lit;
+        c.no_struct_lit = false;
+        let inner = parse_expr(c, ast, interner, diags);
+        c.no_struct_lit = saved;
+        let end_span = c.peek().span;
+        expect_punct(c, diags, Punct.RParen, "expected ')' after old(...) operand");
         return ast.add_expr(Expr {
           kind: ExprKind.Old { operand: inner },
           span: tok.span.merge(end_span),
-        })
+        });
       }
-      let name = interner.intern(text)
+      let name = interner.intern(text);
       // Struct literal: `Name { field: val, ... }`
       if !c.no_struct_lit && c.eat_punct(Punct.LBrace) {
-        let fields = parse_field_inits(c, ast, interner, diags)
+        let fields = parse_field_inits(c, ast, interner, diags);
         return ast.add_expr(Expr {
           kind: ExprKind.StructLit { type_name: name, fields: fields },
           span: tok.span.merge(c.cur_span()),
-        })
+        });
       }
       return ast.add_expr(Expr {
         kind: ExprKind.Ident { name: name },
         span: tok.span,
-      })
+      });
     }
     _ => {
-      diags.error(tok.span, "expected expression")
-      return ExprId.invalid()
+      diags.error(tok.span, "expected expression");
+      return ExprId.invalid();
     }
   }
 }
@@ -571,25 +571,25 @@ fn parse_postfix<R1: Region, R2: Region>(
   diags: Mut<DiagBag>,
   is_unsafe_call: bool
 ) -> ExprId {
-  var expr = parse_primary(c, ast, interner, diags)
+  var expr = parse_primary(c, ast, interner, diags);
   if !expr.is_valid() {
-    return expr
+    return expr;
   }
-  var consumed_unsafe = false
+  var consumed_unsafe = false;
   while !c.at_eof() {
     if c.eat_punct(Punct.Dot) {
-      let ftok = c.peek()
-      let field = expect_ident(c, interner, diags, "expected field or member name after '.'")
+      let ftok = c.peek();
+      let field = expect_ident(c, interner, diags, "expected field or member name after '.'");
       if !field.is_valid() || (expr.index() as usize) >= ast.expr_count() {
-        return expr
+        return expr;
       }
-      let lhs_node = ast.expr(expr)
+      let lhs_node = ast.expr(expr);
       // Enum constructor with record payload: `Enum.Variant { ... }`
       if !c.no_struct_lit && c.is_punct(Punct.LBrace) {
         match lhs_node.kind {
           Ident { name } => {
-            c.advance()
-            let fields = parse_field_inits(c, ast, interner, diags)
+            c.advance();
+            let fields = parse_field_inits(c, ast, interner, diags);
             expr = ast.add_expr(Expr {
               kind: ExprKind.EnumCtor {
                 enum_name: name,
@@ -598,8 +598,8 @@ fn parse_postfix<R1: Region, R2: Region>(
                 has_fields: true,
               },
               span: lhs_node.span.merge(c.cur_span()),
-            })
-            continue
+            });
+            continue;
           }
           _ => {}
         }
@@ -607,37 +607,37 @@ fn parse_postfix<R1: Region, R2: Region>(
       expr = ast.add_expr(Expr {
         kind: ExprKind.Field { object: expr, field: field },
         span: lhs_node.span.merge(ftok.span),
-      })
-      continue
+      });
+      continue;
     }
     if c.eat_punct(Punct.LParen) {
-      var args: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new())
-      let saved = c.no_struct_lit
-      c.no_struct_lit = false
+      var args: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
+      let saved = c.no_struct_lit;
+      c.no_struct_lit = false;
       while !c.at_eof() && !c.is_punct(Punct.RParen) {
-        let a = parse_expr(c, ast, interner, diags)
+        let a = parse_expr(c, ast, interner, diags);
         if !a.is_valid() {
-          break
+          break;
         }
-        args.push(a)
+        args.push(a);
         if !c.eat_punct(Punct.Comma) {
-          break
+          break;
         }
       }
-      c.no_struct_lit = saved
-      let end_span = c.peek().span
-      expect_punct(c, diags, Punct.RParen, "expected ')' after arguments")
-      var arg_range = Range.empty()
+      c.no_struct_lit = saved;
+      let end_span = c.peek().span;
+      expect_punct(c, diags, Punct.RParen, "expected ')' after arguments");
+      var arg_range = Range.empty();
       with r = &args {
-        arg_range = ast_push_expr_ids(ast, r.as_slice())
+        arg_range = ast_push_expr_ids(ast, r.as_slice());
       }
-      Vec.free(args)
+      Vec.free(args);
       if (expr.index() as usize) >= ast.expr_count() {
-        return expr
+        return expr;
       }
-      let callee_span = ast.expr(expr).span
-      let mark_unsafe = is_unsafe_call && !consumed_unsafe
-      consumed_unsafe = true
+      let callee_span = ast.expr(expr).span;
+      let mark_unsafe = is_unsafe_call && !consumed_unsafe;
+      consumed_unsafe = true;
       expr = ast.add_expr(Expr {
         kind: ExprKind.Call {
           callee: expr,
@@ -645,12 +645,12 @@ fn parse_postfix<R1: Region, R2: Region>(
           is_unsafe: mark_unsafe,
         },
         span: callee_span.merge(end_span),
-      })
-      continue
+      });
+      continue;
     }
-    break
+    break;
   }
-  return expr
+  return expr;
 }
 
 fn parse_unary<R1: Region, R2: Region>(
@@ -659,43 +659,43 @@ fn parse_unary<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> ExprId {
-  let tok = c.peek()
+  let tok = c.peek();
   if c.is_kw(Keyword.Unsafe) {
-    c.advance()
-    return parse_postfix(c, ast, interner, diags, true)
+    c.advance();
+    return parse_postfix(c, ast, interner, diags, true);
   }
   if c.is_punct(Punct.Amp) {
     if c.expr_depth >= MAX_EXPR_DEPTH {
-      nesting_limit_exceeded(c, diags, tok.span, "expression nesting limit exceeded")
-      return ExprId.invalid()
+      nesting_limit_exceeded(c, diags, tok.span, "expression nesting limit exceeded");
+      return ExprId.invalid();
     }
-    c.advance()
-    let is_mut = c.eat_punct(Punct.Bang)
-    c.expr_depth = c.expr_depth + 1
-    let operand = parse_unary(c, ast, interner, diags)
-    c.expr_depth = c.expr_depth - 1
+    c.advance();
+    let is_mut = c.eat_punct(Punct.Bang);
+    c.expr_depth = c.expr_depth + 1;
+    let operand = parse_unary(c, ast, interner, diags);
+    c.expr_depth = c.expr_depth - 1;
     if !operand.is_valid() || (operand.index() as usize) >= ast.expr_count() {
-      return operand
+      return operand;
     }
-    let op_span = ast.expr(operand).span
+    let op_span = ast.expr(operand).span;
     return ast.add_expr(Expr {
       kind: ExprKind.Borrow { is_mut: is_mut, operand: operand },
       span: tok.span.merge(op_span),
-    })
+    });
   }
-  var has_op = false
-  var op = UnaryOp.Not
+  var has_op = false;
+  var op = UnaryOp.Not;
   match tok.kind {
     Punct { p } => {
       match p {
-        Bang  => { has_op = true
-                   op = UnaryOp.Not }
-        Plus  => { has_op = true
-                   op = UnaryOp.Plus }
-        Minus => { has_op = true
-                   op = UnaryOp.Neg }
-        Tilde => { has_op = true
-                   op = UnaryOp.BitNot }
+        Bang  => { has_op = true;
+                   op = UnaryOp.Not; }
+        Plus  => { has_op = true;
+                   op = UnaryOp.Plus; }
+        Minus => { has_op = true;
+                   op = UnaryOp.Neg; }
+        Tilde => { has_op = true;
+                   op = UnaryOp.BitNot; }
         _     => {}
       }
     }
@@ -705,23 +705,23 @@ fn parse_unary<R1: Region, R2: Region>(
     // A chain of unary operators recurses once per operator, so it counts
     // against the expression nesting limit like any other nesting.
     if c.expr_depth >= MAX_EXPR_DEPTH {
-      nesting_limit_exceeded(c, diags, tok.span, "expression nesting limit exceeded")
-      return ExprId.invalid()
+      nesting_limit_exceeded(c, diags, tok.span, "expression nesting limit exceeded");
+      return ExprId.invalid();
     }
-    c.advance()
-    c.expr_depth = c.expr_depth + 1
-    let operand = parse_unary(c, ast, interner, diags)
-    c.expr_depth = c.expr_depth - 1
+    c.advance();
+    c.expr_depth = c.expr_depth + 1;
+    let operand = parse_unary(c, ast, interner, diags);
+    c.expr_depth = c.expr_depth - 1;
     if !operand.is_valid() || (operand.index() as usize) >= ast.expr_count() {
-      return operand
+      return operand;
     }
-    let op_span = ast.expr(operand).span
+    let op_span = ast.expr(operand).span;
     return ast.add_expr(Expr {
       kind: ExprKind.Unary { op: op, operand: operand },
       span: tok.span.merge(op_span),
-    })
+    });
   }
-  return parse_postfix(c, ast, interner, diags, false)
+  return parse_postfix(c, ast, interner, diags, false);
 }
 
 fn parse_cast<R1: Region, R2: Region>(
@@ -730,23 +730,23 @@ fn parse_cast<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> ExprId {
-  var expr = parse_unary(c, ast, interner, diags)
+  var expr = parse_unary(c, ast, interner, diags);
   if !expr.is_valid() {
-    return expr
+    return expr;
   }
   while c.eat_kw(Keyword.As) {
-    let target = parse_type_ref(c, ast, interner, diags)
+    let target = parse_type_ref(c, ast, interner, diags);
     if !target.is_valid() || (expr.index() as usize) >= ast.expr_count() || (target.index() as usize) >= ast.type_ref_count() {
-      return expr
+      return expr;
     }
-    let lhs_span = ast.expr(expr).span
-    let ty_span = ast.type_ref(target).span
+    let lhs_span = ast.expr(expr).span;
+    let ty_span = ast.type_ref(target).span;
     expr = ast.add_expr(Expr {
       kind: ExprKind.Cast { operand: expr, target: target },
       span: lhs_span.merge(ty_span),
-    })
+    });
   }
-  return expr
+  return expr;
 }
 
 fn parse_expr_prec<R1: Region, R2: Region>(
@@ -757,36 +757,36 @@ fn parse_expr_prec<R1: Region, R2: Region>(
   min_prec: i32
 ) -> ExprId {
   if c.expr_depth >= MAX_EXPR_DEPTH {
-    nesting_limit_exceeded(c, diags, c.peek().span, "expression nesting limit exceeded")
-    return ExprId.invalid()
+    nesting_limit_exceeded(c, diags, c.peek().span, "expression nesting limit exceeded");
+    return ExprId.invalid();
   }
-  c.expr_depth = c.expr_depth + 1
-  var lhs = parse_cast(c, ast, interner, diags)
+  c.expr_depth = c.expr_depth + 1;
+  var lhs = parse_cast(c, ast, interner, diags);
   while lhs.is_valid() {
-    let tok = c.peek()
-    let prec = binary_prec(tok.kind)
+    let tok = c.peek();
+    let prec = binary_prec(tok.kind);
     if prec == 0 || prec < min_prec {
-      break
+      break;
     }
-    c.advance()
-    var binop = BinaryOp.Add
+    c.advance();
+    var binop = BinaryOp.Add;
     match tok.kind {
-      Punct { p } => { binop = punct_to_binop(p) }
+      Punct { p } => { binop = punct_to_binop(p); }
       _ => {}
     }
-    let rhs = parse_expr_prec(c, ast, interner, diags, prec + 1)
+    let rhs = parse_expr_prec(c, ast, interner, diags, prec + 1);
     if !rhs.is_valid() || (lhs.index() as usize) >= ast.expr_count() || (rhs.index() as usize) >= ast.expr_count() {
-      break
+      break;
     }
-    let lspan = ast.expr(lhs).span
-    let rspan = ast.expr(rhs).span
+    let lspan = ast.expr(lhs).span;
+    let rspan = ast.expr(rhs).span;
     lhs = ast.add_expr(Expr {
       kind: ExprKind.Binary { op: binop, left: lhs, right: rhs },
       span: lspan.merge(rspan),
-    })
+    });
   }
-  c.expr_depth = c.expr_depth - 1
-  return lhs
+  c.expr_depth = c.expr_depth - 1;
+  return lhs;
 }
 
 fn parse_expr<R1: Region, R2: Region>(
@@ -795,7 +795,7 @@ fn parse_expr<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> ExprId {
-  return parse_expr_prec(c, ast, interner, diags, 1)
+  return parse_expr_prec(c, ast, interner, diags, 1);
 }
 
 fn parse_cond_expr<R1: Region, R2: Region>(
@@ -804,11 +804,11 @@ fn parse_cond_expr<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> ExprId {
-  let saved = c.no_struct_lit
-  c.no_struct_lit = true
-  let expr = parse_expr(c, ast, interner, diags)
-  c.no_struct_lit = saved
-  return expr
+  let saved = c.no_struct_lit;
+  c.no_struct_lit = true;
+  let expr = parse_expr(c, ast, interner, diags);
+  c.no_struct_lit = saved;
+  return expr;
 }
 
 // =========================================================================
@@ -822,33 +822,32 @@ fn parse_block<R1: Region, R2: Region>(
   diags: Mut<DiagBag>
 ) -> Range {
   if !expect_punct(c, diags, Punct.LBrace, "expected '{'") {
-    return Range.empty()
+    return Range.empty();
   }
   if c.block_depth >= MAX_BLOCK_DEPTH {
-    nesting_limit_exceeded(c, diags, c.peek().span, "block nesting limit exceeded")
-    return Range.empty()
+    nesting_limit_exceeded(c, diags, c.peek().span, "block nesting limit exceeded");
+    return Range.empty();
   }
-  c.block_depth = c.block_depth + 1
-  var stmts: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  c.block_depth = c.block_depth + 1;
+  var stmts: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new());
   while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-    let before = c.pos
-    let st = parse_stmt(c, ast, interner, diags)
+    let before = c.pos;
+    let st = parse_stmt(c, ast, interner, diags);
     if st.is_valid() {
-      stmts.push(st)
+      stmts.push(st);
     }
-    c.eat_punct(Punct.Semi)
     if c.pos == before {
-      c.advance()
+      c.advance();
     }
   }
-  expect_punct(c, diags, Punct.RBrace, "expected '}'")
-  c.block_depth = c.block_depth - 1
-  var out = Range.empty()
+  expect_punct(c, diags, Punct.RBrace, "expected '}'");
+  c.block_depth = c.block_depth - 1;
+  var out = Range.empty();
   with r = &stmts {
-    out = ast_push_stmt_ids(ast, r.as_slice())
+    out = ast_push_stmt_ids(ast, r.as_slice());
   }
-  Vec.free(stmts)
-  return out
+  Vec.free(stmts);
+  return out;
 }
 
 fn parse_if_stmt<R1: Region, R2: Region>(
@@ -857,37 +856,37 @@ fn parse_if_stmt<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> StmtId {
-  let start_span = c.advance().span
-  let cond = parse_cond_expr(c, ast, interner, diags)
-  let then_stmts = parse_block(c, ast, interner, diags)
-  var else_stmts = Range.empty()
+  let start_span = c.advance().span;
+  let cond = parse_cond_expr(c, ast, interner, diags);
+  let then_stmts = parse_block(c, ast, interner, diags);
+  var else_stmts = Range.empty();
   if c.eat_kw(Keyword.Else) {
     if c.is_kw(Keyword.If) {
       // `else if` nests the next `if` inside this one, in the parser and in
       // every later pass, so a chain counts against the block nesting limit.
       if c.block_depth >= MAX_BLOCK_DEPTH {
-        nesting_limit_exceeded(c, diags, c.peek().span, "block nesting limit exceeded")
-        return StmtId.invalid()
+        nesting_limit_exceeded(c, diags, c.peek().span, "block nesting limit exceeded");
+        return StmtId.invalid();
       }
-      c.block_depth = c.block_depth + 1
-      let nested = parse_if_stmt(c, ast, interner, diags)
-      c.block_depth = c.block_depth - 1
-      var one: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new())
+      c.block_depth = c.block_depth + 1;
+      let nested = parse_if_stmt(c, ast, interner, diags);
+      c.block_depth = c.block_depth - 1;
+      var one: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new());
       if nested.is_valid() {
-        one.push(nested)
+        one.push(nested);
       }
       with r = &one {
-        else_stmts = ast_push_stmt_ids(ast, r.as_slice())
+        else_stmts = ast_push_stmt_ids(ast, r.as_slice());
       }
-      Vec.free(one)
+      Vec.free(one);
     } else {
-      else_stmts = parse_block(c, ast, interner, diags)
+      else_stmts = parse_block(c, ast, interner, diags);
     }
   }
   return ast.add_stmt(Stmt {
     kind: StmtKind.If { cond: cond, then_stmts: then_stmts, else_stmts: else_stmts },
     span: start_span.merge(c.cur_span()),
-  })
+  });
 }
 
 fn parse_while_stmt<R1: Region, R2: Region>(
@@ -896,25 +895,25 @@ fn parse_while_stmt<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> StmtId {
-  let start_span = c.advance().span
-  let cond = parse_cond_expr(c, ast, interner, diags)
-  var invs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  let start_span = c.advance().span;
+  let cond = parse_cond_expr(c, ast, interner, diags);
+  var invs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
   while c.eat_kw(Keyword.Invariant) {
-    let inv = parse_cond_expr(c, ast, interner, diags)
+    let inv = parse_cond_expr(c, ast, interner, diags);
     if inv.is_valid() {
-      invs.push(inv)
+      invs.push(inv);
     }
   }
-  var inv_range = Range.empty()
+  var inv_range = Range.empty();
   with r = &invs {
-    inv_range = ast_push_expr_ids(ast, r.as_slice())
+    inv_range = ast_push_expr_ids(ast, r.as_slice());
   }
-  Vec.free(invs)
-  let body = parse_block(c, ast, interner, diags)
+  Vec.free(invs);
+  let body = parse_block(c, ast, interner, diags);
   return ast.add_stmt(Stmt {
     kind: StmtKind.While { cond: cond, invariants: inv_range, body: body },
     span: start_span.merge(c.cur_span()),
-  })
+  });
 }
 
 fn parse_match_stmt<R1: Region, R2: Region>(
@@ -923,56 +922,56 @@ fn parse_match_stmt<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> StmtId {
-  let start_span = c.advance().span
-  let subject = parse_cond_expr(c, ast, interner, diags)
-  expect_punct(c, diags, Punct.LBrace, "expected '{' after match subject")
-  var arms: Vec<MatchArm, SystemAllocator> = Vec.new(SystemAllocator.new())
+  let start_span = c.advance().span;
+  let subject = parse_cond_expr(c, ast, interner, diags);
+  expect_punct(c, diags, Punct.LBrace, "expected '{' after match subject");
+  var arms: Vec<MatchArm, SystemAllocator> = Vec.new(SystemAllocator.new());
   while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-    let before = c.pos
-    let arm_start = c.peek().span
-    var variant = SymId.invalid()
-    var is_wildcard = false
-    var has_bindings = false
-    var has_rest = false
-    var bindings = Range.empty()
+    let before = c.pos;
+    let arm_start = c.peek().span;
+    var variant = SymId.invalid();
+    var is_wildcard = false;
+    var has_bindings = false;
+    var has_rest = false;
+    var bindings = Range.empty();
 
     if token_is_text(&c, c.peek(), "_") {
-      c.advance()
-      is_wildcard = true
+      c.advance();
+      is_wildcard = true;
     } else {
-      variant = expect_ident(c, interner, diags, "expected variant name or '_' in match arm")
+      variant = expect_ident(c, interner, diags, "expected variant name or '_' in match arm");
       if c.eat_punct(Punct.LBrace) {
-        has_bindings = true
-        var blist: Vec<FieldBinding, SystemAllocator> = Vec.new(SystemAllocator.new())
+        has_bindings = true;
+        var blist: Vec<FieldBinding, SystemAllocator> = Vec.new(SystemAllocator.new());
         while !c.at_eof() && !c.is_punct(Punct.RBrace) {
           if c.eat_punct(Punct.DotDot) {
-            has_rest = true
-            c.eat_punct(Punct.Comma)
-            break
+            has_rest = true;
+            c.eat_punct(Punct.Comma);
+            break;
           }
-          let fspan = c.peek().span
-          let fname = expect_ident(c, interner, diags, "expected field name in pattern")
+          let fspan = c.peek().span;
+          let fname = expect_ident(c, interner, diags, "expected field name in pattern");
           if !fname.is_valid() {
-            break
+            break;
           }
-          var bname = fname
+          var bname = fname;
           if c.eat_kw(Keyword.As) {
-            bname = expect_ident(c, interner, diags, "expected binding name after 'as'")
+            bname = expect_ident(c, interner, diags, "expected binding name after 'as'");
           }
-          blist.push(FieldBinding { field: fname, binding: bname, span: fspan })
+          blist.push(FieldBinding { field: fname, binding: bname, span: fspan });
           if !c.eat_punct(Punct.Comma) {
-            break
+            break;
           }
         }
-        expect_punct(c, diags, Punct.RBrace, "expected '}' in match pattern")
+        expect_punct(c, diags, Punct.RBrace, "expected '}' in match pattern");
         with br = &blist {
-          bindings = ast_push_field_bindings(ast, br.as_slice())
+          bindings = ast_push_field_bindings(ast, br.as_slice());
         }
-        Vec.free(blist)
+        Vec.free(blist);
       }
     }
-    expect_punct(c, diags, Punct.FatArrow, "expected '=>' in match arm")
-    let body = parse_block(c, ast, interner, diags)
+    expect_punct(c, diags, Punct.FatArrow, "expected '=>' in match arm");
+    let body = parse_block(c, ast, interner, diags);
     arms.push(MatchArm {
       variant: variant,
       is_wildcard: is_wildcard,
@@ -981,22 +980,22 @@ fn parse_match_stmt<R1: Region, R2: Region>(
       bindings: bindings,
       body: body,
       span: arm_start.merge(c.cur_span()),
-    })
-    c.eat_punct(Punct.Comma)
+    });
+    c.eat_punct(Punct.Comma);
     if c.pos == before {
-      c.advance()
+      c.advance();
     }
   }
-  expect_punct(c, diags, Punct.RBrace, "expected '}' after match arms")
-  var arm_range = Range.empty()
+  expect_punct(c, diags, Punct.RBrace, "expected '}' after match arms");
+  var arm_range = Range.empty();
   with ar = &arms {
-    arm_range = ast_push_match_arms(ast, ar.as_slice())
+    arm_range = ast_push_match_arms(ast, ar.as_slice());
   }
-  Vec.free(arms)
+  Vec.free(arms);
   return ast.add_stmt(Stmt {
     kind: StmtKind.Match { subject: subject, arms: arm_range },
     span: start_span.merge(c.cur_span()),
-  })
+  });
 }
 
 fn parse_with_stmt<R1: Region, R2: Region>(
@@ -1005,74 +1004,74 @@ fn parse_with_stmt<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> StmtId {
-  let start_span = c.advance().span
-  var handlers: Vec<HandlerBinding, SystemAllocator> = Vec.new(SystemAllocator.new())
-  var borrows: Vec<BorrowBinding, SystemAllocator> = Vec.new(SystemAllocator.new())
+  let start_span = c.advance().span;
+  var handlers: Vec<HandlerBinding, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var borrows: Vec<BorrowBinding, SystemAllocator> = Vec.new(SystemAllocator.new());
 
   while !c.at_eof() && !c.is_punct(Punct.LBrace) {
-    let item_span = c.peek().span
-    let name = expect_ident(c, interner, diags, "expected binding name in 'with' clause")
+    let item_span = c.peek().span;
+    let name = expect_ident(c, interner, diags, "expected binding name in 'with' clause");
     if !name.is_valid() {
-      break
+      break;
     }
     if c.eat_punct(Punct.Colon) {
-      var effs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+      var effs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
       while !c.at_eof() {
-        let e = expect_ident(c, interner, diags, "expected effect name in 'with' handler")
+        let e = expect_ident(c, interner, diags, "expected effect name in 'with' handler");
         if !e.is_valid() {
-          break
+          break;
         }
-        effs.push(e)
+        effs.push(e);
         if !c.eat_punct(Punct.Plus) {
-          break
+          break;
         }
       }
-      var eff_range = Range.empty()
+      var eff_range = Range.empty();
       with er = &effs {
-        eff_range = ast_push_sym_ids(ast, er.as_slice())
+        eff_range = ast_push_sym_ids(ast, er.as_slice());
       }
-      Vec.free(effs)
+      Vec.free(effs);
       handlers.push(HandlerBinding {
         binding: name,
         effects: eff_range,
         span: item_span.merge(c.cur_span()),
-      })
+      });
     } else if c.eat_punct(Punct.Eq) {
-      expect_punct(c, diags, Punct.Amp, "expected '&' in 'with' borrow")
-      let is_mut = c.eat_punct(Punct.Bang)
-      let target = parse_cond_expr(c, ast, interner, diags)
+      expect_punct(c, diags, Punct.Amp, "expected '&' in 'with' borrow");
+      let is_mut = c.eat_punct(Punct.Bang);
+      let target = parse_cond_expr(c, ast, interner, diags);
       borrows.push(BorrowBinding {
         name: name,
         is_mut: is_mut,
         target: target,
         span: item_span.merge(c.cur_span()),
-      })
+      });
     } else {
-      diags.error(c.peek().span, "expected ':' or '=' in 'with' clause")
-      break
+      diags.error(c.peek().span, "expected ':' or '=' in 'with' clause");
+      break;
     }
     if !c.eat_punct(Punct.Comma) {
-      break
+      break;
     }
   }
 
-  var h_range = Range.empty()
+  var h_range = Range.empty();
   with hr = &handlers {
-    h_range = ast_push_handlers(ast, hr.as_slice())
+    h_range = ast_push_handlers(ast, hr.as_slice());
   }
-  Vec.free(handlers)
+  Vec.free(handlers);
 
-  var b_range = Range.empty()
+  var b_range = Range.empty();
   with br = &borrows {
-    b_range = ast_push_borrows(ast, br.as_slice())
+    b_range = ast_push_borrows(ast, br.as_slice());
   }
-  Vec.free(borrows)
+  Vec.free(borrows);
 
-  let body = parse_block(c, ast, interner, diags)
+  let body = parse_block(c, ast, interner, diags);
   return ast.add_stmt(Stmt {
     kind: StmtKind.With { handlers: h_range, borrows: b_range, body: body },
     span: start_span.merge(c.cur_span()),
-  })
+  });
 }
 
 fn parse_stmt<R1: Region, R2: Region>(
@@ -1081,93 +1080,103 @@ fn parse_stmt<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> StmtId {
-  let tok = c.peek()
+  let tok = c.peek();
   if c.is_kw(Keyword.Let) || c.is_kw(Keyword.Var) {
-    let is_var = c.is_kw(Keyword.Var)
-    c.advance()
-    let name = expect_ident(c, interner, diags, "expected variable name")
-    var ty = TypeRefId.invalid()
+    let is_var = c.is_kw(Keyword.Var);
+    c.advance();
+    let name = expect_ident(c, interner, diags, "expected variable name");
+    var ty = TypeRefId.invalid();
     if c.eat_punct(Punct.Colon) {
-      ty = parse_type_ref(c, ast, interner, diags)
+      ty = parse_type_ref(c, ast, interner, diags);
     }
-    expect_punct(c, diags, Punct.Eq, "expected '=' in binding")
-    let init = parse_expr(c, ast, interner, diags)
-    let span = tok.span.merge(c.cur_span())
+    expect_punct(c, diags, Punct.Eq, "expected '=' in binding");
+    let init = parse_expr(c, ast, interner, diags);
+    expect_punct(c, diags, Punct.Semi, "expected ';' after binding declaration");
+    let span = tok.span.merge(c.cur_span());
     if is_var {
       return ast.add_stmt(Stmt {
         kind: StmtKind.Var { name: name, ty: ty, init: init },
         span: span,
-      })
+      });
     }
     return ast.add_stmt(Stmt {
       kind: StmtKind.Let { name: name, ty: ty, init: init },
       span: span,
-    })
+    });
   }
   if c.is_kw(Keyword.If) {
-    return parse_if_stmt(c, ast, interner, diags)
+    return parse_if_stmt(c, ast, interner, diags);
   }
   if c.is_kw(Keyword.While) {
-    return parse_while_stmt(c, ast, interner, diags)
+    return parse_while_stmt(c, ast, interner, diags);
   }
   if c.is_kw(Keyword.Break) {
-    c.advance()
-    return ast.add_stmt(Stmt { kind: StmtKind.Break, span: tok.span })
+    c.advance();
+    expect_punct(c, diags, Punct.Semi, "expected ';' after 'break'");
+    return ast.add_stmt(Stmt { kind: StmtKind.Break, span: tok.span.merge(c.cur_span()) });
   }
   if c.is_kw(Keyword.Continue) {
-    c.advance()
-    return ast.add_stmt(Stmt { kind: StmtKind.Continue, span: tok.span })
+    c.advance();
+    expect_punct(c, diags, Punct.Semi, "expected ';' after 'continue'");
+    return ast.add_stmt(Stmt { kind: StmtKind.Continue, span: tok.span.merge(c.cur_span()) });
   }
   if c.is_kw(Keyword.Match) {
-    return parse_match_stmt(c, ast, interner, diags)
+    return parse_match_stmt(c, ast, interner, diags);
   }
   if c.is_kw(Keyword.With) {
-    return parse_with_stmt(c, ast, interner, diags)
+    return parse_with_stmt(c, ast, interner, diags);
   }
   if c.is_kw(Keyword.Return) {
-    c.advance()
+    c.advance();
     if !c.fn_returns_value {
-      c.eat_punct(Punct.Semi)
-      if !c.is_punct(Punct.RBrace) {
-        diags.error(c.peek().span, "expected '}' after 'return': a function without a return type returns no value, and 'return' must end its block")
+      if !c.eat_punct(Punct.Semi) {
+        if c.is_punct(Punct.RBrace) || c.at_eof() {
+          diags.error(c.peek().span, "expected ';' after 'return'");
+        } else {
+          diags.error(c.peek().span, "expected ';' after 'return': a function without a return type returns no value");
+        }
       }
       return ast.add_stmt(Stmt {
         kind: StmtKind.Return { value: ExprId.invalid() },
         span: tok.span.merge(c.cur_span()),
-      })
+      });
     }
     if c.is_punct(Punct.RBrace) || c.is_punct(Punct.Semi) {
-      diags.error(c.peek().span, "'return' needs a value: the function declares a return type")
+      diags.error(c.peek().span, "'return' needs a value: the function declares a return type");
+      c.eat_punct(Punct.Semi);
       return ast.add_stmt(Stmt {
         kind: StmtKind.Return { value: ExprId.invalid() },
         span: tok.span.merge(c.cur_span()),
-      })
+      });
     }
-    let val = parse_expr(c, ast, interner, diags)
+    let val = parse_expr(c, ast, interner, diags);
+    expect_punct(c, diags, Punct.Semi, "expected ';' after return statement");
     return ast.add_stmt(Stmt {
       kind: StmtKind.Return { value: val },
       span: tok.span.merge(c.cur_span()),
-    })
+    });
   }
 
-  let expr = parse_expr(c, ast, interner, diags)
+  let expr = parse_expr(c, ast, interner, diags);
   if !expr.is_valid() {
-    return StmtId.invalid()
+    return StmtId.invalid();
   }
   if c.eat_punct(Punct.Eq) {
-    let rhs = parse_expr(c, ast, interner, diags)
+    let rhs = parse_expr(c, ast, interner, diags);
+    expect_punct(c, diags, Punct.Semi, "expected ';' after assignment");
     return ast.add_stmt(Stmt {
       kind: StmtKind.Assign { lhs: expr, rhs: rhs },
       span: tok.span.merge(c.cur_span()),
-    })
+    });
   }
+  expect_punct(c, diags, Punct.Semi, "expected ';' after expression");
   if (expr.index() as usize) >= ast.expr_count() {
-    return StmtId.invalid()
+    return StmtId.invalid();
   }
   return ast.add_stmt(Stmt {
     kind: StmtKind.Expr { expr: expr },
     span: ast.expr(expr).span,
-  })
+  });
 }
 
 // =========================================================================
@@ -1182,73 +1191,73 @@ fn parse_fn_decl<R1: Region, R2: Region>(
   allow_self: bool,
   require_body: bool
 ) -> u32 {
-  let start_span = c.peek().span
-  let is_unsafe = c.eat_kw(Keyword.Unsafe)
+  let start_span = c.peek().span;
+  let is_unsafe = c.eat_kw(Keyword.Unsafe);
   if !c.eat_kw(Keyword.Fn) {
-    diags.error(c.peek().span, "expected 'fn'")
-    return 4294967295
+    diags.error(c.peek().span, "expected 'fn'");
+    return 4294967295;
   }
-  let name = expect_ident(c, interner, diags, "expected function name")
-  let type_params = parse_type_params(c, ast, interner, diags)
-  expect_punct(c, diags, Punct.LParen, "expected '(' after function name")
+  let name = expect_ident(c, interner, diags, "expected function name");
+  let type_params = parse_type_params(c, ast, interner, diags);
+  expect_punct(c, diags, Punct.LParen, "expected '(' after function name");
 
-  var has_self = false
-  var self_mut = false
-  var self_region = SymId.invalid()
-  var params: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var has_self = false;
+  var self_mut = false;
+  var self_region = SymId.invalid();
+  var params: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new());
 
   if allow_self && token_is_text(&c, c.peek(), "self") {
-    c.advance()
-    expect_punct(c, diags, Punct.Colon, "expected ':' after 'self'")
-    let btok = c.peek()
+    c.advance();
+    expect_punct(c, diags, Punct.Colon, "expected ':' after 'self'");
+    let btok = c.peek();
     if token_is_text(&c, btok, "Ref") {
-      c.advance()
+      c.advance();
     } else if token_is_text(&c, btok, "Mut") {
-      c.advance()
-      self_mut = true
+      c.advance();
+      self_mut = true;
     } else {
-      diags.error(btok.span, "expected 'Ref<Self>' or 'Mut<Self>' for 'self' receiver")
+      diags.error(btok.span, "expected 'Ref<Self>' or 'Mut<Self>' for 'self' receiver");
     }
-    expect_punct(c, diags, Punct.Lt, "expected '<' after borrow type")
+    expect_punct(c, diags, Punct.Lt, "expected '<' after borrow type");
     if !c.eat_kw(Keyword.SelfType) {
-      diags.error(c.peek().span, "expected 'Self' in receiver type")
+      diags.error(c.peek().span, "expected 'Self' in receiver type");
     }
     if c.eat_punct(Punct.Comma) {
-      self_region = expect_ident(c, interner, diags, "expected region name in receiver type")
+      self_region = expect_ident(c, interner, diags, "expected region name in receiver type");
     }
     if !c.eat_gt() {
-      diags.error(c.peek().span, "expected '>' in receiver type")
+      diags.error(c.peek().span, "expected '>' in receiver type");
     }
-    has_self = true
-    c.eat_punct(Punct.Comma)
+    has_self = true;
+    c.eat_punct(Punct.Comma);
   }
 
   while !c.at_eof() && !c.is_punct(Punct.RParen) {
-    let pspan = c.peek().span
-    let pname = expect_ident(c, interner, diags, "expected parameter name")
+    let pspan = c.peek().span;
+    let pname = expect_ident(c, interner, diags, "expected parameter name");
     if !pname.is_valid() {
-      break
+      break;
     }
-    expect_punct(c, diags, Punct.Colon, "expected ':' after parameter name")
-    var is_borrow = false
-    var is_mut = false
-    var region = SymId.invalid()
-    var pty = TypeRefId.invalid()
-    let btok = c.peek()
+    expect_punct(c, diags, Punct.Colon, "expected ':' after parameter name");
+    var is_borrow = false;
+    var is_mut = false;
+    var region = SymId.invalid();
+    var pty = TypeRefId.invalid();
+    let btok = c.peek();
     if token_is_text(&c, btok, "Ref") || token_is_text(&c, btok, "Mut") {
-      is_borrow = true
-      is_mut = token_is_text(&c, btok, "Mut")
-      c.advance()
-      expect_punct(c, diags, Punct.Lt, "expected '<' after borrow type")
-      pty = parse_type_ref(c, ast, interner, diags)
+      is_borrow = true;
+      is_mut = token_is_text(&c, btok, "Mut");
+      c.advance();
+      expect_punct(c, diags, Punct.Lt, "expected '<' after borrow type");
+      pty = parse_type_ref(c, ast, interner, diags);
       if c.eat_punct(Punct.Comma) {
-        region = expect_ident(c, interner, diags, "expected region name in borrow type")
+        region = expect_ident(c, interner, diags, "expected region name in borrow type");
       }
       if !c.eat_gt() {
-        diags.error(c.peek().span, "expected '>' in borrow type")
+        diags.error(c.peek().span, "expected '>' in borrow type");
       }
     } else {
-      pty = parse_type_ref(c, ast, interner, diags)
+      pty = parse_type_ref(c, ast, interner, diags);
     }
     params.push(Param {
       name: pname,
@@ -1257,102 +1266,108 @@ fn parse_fn_decl<R1: Region, R2: Region>(
       is_mut: is_mut,
       region: region,
       span: pspan.merge(c.cur_span()),
-    })
+    });
     if !c.eat_punct(Punct.Comma) {
-      break
+      break;
     }
   }
-  expect_punct(c, diags, Punct.RParen, "expected ')' after parameters")
+  expect_punct(c, diags, Punct.RParen, "expected ')' after parameters");
 
-  var param_range = Range.empty()
+  var param_range = Range.empty();
   with pr = &params {
-    param_range = ast_push_params(ast, pr.as_slice())
+    param_range = ast_push_params(ast, pr.as_slice());
   }
-  Vec.free(params)
+  Vec.free(params);
 
-  var effects = Range.empty()
+  var effects = Range.empty();
   if c.eat_kw(Keyword.Uses) {
-    var effs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var effs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
     while !c.at_eof() {
-      let e = expect_ident(c, interner, diags, "expected effect name after 'uses'")
+      let e = expect_ident(c, interner, diags, "expected effect name after 'uses'");
       if !e.is_valid() {
-        break
+        break;
       }
-      effs.push(e)
+      effs.push(e);
       if !c.eat_punct(Punct.Comma) {
-        break
+        break;
       }
     }
     with er = &effs {
-      effects = ast_push_sym_ids(ast, er.as_slice())
+      effects = ast_push_sym_ids(ast, er.as_slice());
     }
-    Vec.free(effs)
+    Vec.free(effs);
   }
 
-  var ret_name = SymId.invalid()
-  var ret_type = TypeRefId.invalid()
+  var ret_name = SymId.invalid();
+  var ret_type = TypeRefId.invalid();
   if c.eat_punct(Punct.Arrow) {
     if c.peek().kind == TokenKind.Ident && c.peek_at(1).kind == (TokenKind.Punct { p: Punct.Colon }) {
-      ret_name = expect_ident(c, interner, diags, "expected return name")
-      c.advance()
+      ret_name = expect_ident(c, interner, diags, "expected return name");
+      c.advance();
     }
-    ret_type = parse_type_ref(c, ast, interner, diags)
+    ret_type = parse_type_ref(c, ast, interner, diags);
   }
 
-  var reqs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new())
-  var enss: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var reqs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var enss: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
   while c.is_kw(Keyword.Requires) || c.is_kw(Keyword.Ensures) {
     if c.eat_kw(Keyword.Requires) {
-      let e = parse_cond_expr(c, ast, interner, diags)
+      let e = parse_cond_expr(c, ast, interner, diags);
       if e.is_valid() {
-        reqs.push(e)
+        reqs.push(e);
       }
     } else if c.eat_kw(Keyword.Ensures) {
-      let e = parse_cond_expr(c, ast, interner, diags)
+      let e = parse_cond_expr(c, ast, interner, diags);
       if e.is_valid() {
-        enss.push(e)
+        enss.push(e);
       }
     }
   }
-  var req_range = Range.empty()
+  var req_range = Range.empty();
   with rr = &reqs {
-    req_range = ast_push_expr_ids(ast, rr.as_slice())
+    req_range = ast_push_expr_ids(ast, rr.as_slice());
   }
-  Vec.free(reqs)
-  var ens_range = Range.empty()
+  Vec.free(reqs);
+  var ens_range = Range.empty();
   with enr = &enss {
-    ens_range = ast_push_expr_ids(ast, enr.as_slice())
+    ens_range = ast_push_expr_ids(ast, enr.as_slice());
   }
-  Vec.free(enss)
+  Vec.free(enss);
 
-  var intrinsic = Range.empty()
-  var body = Range.empty()
-  var has_body = false
+  var intrinsic = Range.empty();
+  var body = Range.empty();
+  var has_body = false;
 
   if c.eat_punct(Punct.Eq) {
     // Prelude intrinsic: `= intrinsic("name")`
     if token_is_text(&c, c.peek(), "intrinsic") {
-      c.advance()
-      expect_punct(c, diags, Punct.LParen, "expected '(' after 'intrinsic'")
-      let stok = c.peek()
+      c.advance();
+      expect_punct(c, diags, Punct.LParen, "expected '(' after 'intrinsic'");
+      let stok = c.peek();
       if stok.kind == TokenKind.StrLit {
-        c.advance()
-        intrinsic = intern_string_tok(&c, stok, ast)
+        c.advance();
+        intrinsic = intern_string_tok(&c, stok, ast);
       } else {
-        diags.error(stok.span, "expected string literal in intrinsic(...)")
+        diags.error(stok.span, "expected string literal in intrinsic(...)");
       }
-      expect_punct(c, diags, Punct.RParen, "expected ')' after intrinsic name")
+      expect_punct(c, diags, Punct.RParen, "expected ')' after intrinsic name");
     } else {
-      diags.error(c.peek().span, "expected 'intrinsic' after '='")
+      diags.error(c.peek().span, "expected 'intrinsic' after '='");
     }
+    expect_punct(c, diags, Punct.Semi, "expected ';' after intrinsic declaration");
   } else if c.is_punct(Punct.LBrace) {
-    let saved_ret = c.fn_returns_value
-    c.fn_returns_value = ret_type.is_valid()
-    body = parse_block(c, ast, interner, diags)
-    c.fn_returns_value = saved_ret
-    has_body = true
+    if !require_body {
+      diags.error(c.peek().span, "declaration cannot have a body");
+    }
+    let saved_ret = c.fn_returns_value;
+    c.fn_returns_value = ret_type.is_valid();
+    body = parse_block(c, ast, interner, diags);
+    c.fn_returns_value = saved_ret;
+    has_body = true;
   } else if require_body {
-    diags.error(c.peek().span, "expected '{' for function body")
+    diags.error(c.peek().span, "expected '{' for function body");
+  } else {
+    expect_punct(c, diags, Punct.Semi, "expected ';' after signature");
   }
 
   return ast.add_fn(FnDecl {
@@ -1372,7 +1387,7 @@ fn parse_fn_decl<R1: Region, R2: Region>(
     self_region: self_region,
     intrinsic: intrinsic,
     span: start_span.merge(c.cur_span()),
-  })
+  });
 }
 
 fn parse_conformances<R1: Region, R2: Region>(
@@ -1382,25 +1397,25 @@ fn parse_conformances<R1: Region, R2: Region>(
   diags: Mut<DiagBag>
 ) -> Range {
   if !c.eat_punct(Punct.Colon) {
-    return Range.empty()
+    return Range.empty();
   }
-  var list: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var list: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
   while !c.at_eof() {
-    let item = expect_ident(c, interner, diags, "expected universe or interface name")
+    let item = expect_ident(c, interner, diags, "expected universe or interface name");
     if !item.is_valid() {
-      break
+      break;
     }
-    list.push(item)
+    list.push(item);
     if !c.eat_punct(Punct.Plus) {
-      break
+      break;
     }
   }
-  var out = Range.empty()
+  var out = Range.empty();
   with r = &list {
-    out = ast_push_sym_ids(ast, r.as_slice())
+    out = ast_push_sym_ids(ast, r.as_slice());
   }
-  Vec.free(list)
-  return out
+  Vec.free(list);
+  return out;
 }
 
 fn parse_struct_decl<R1: Region, R2: Region>(
@@ -1409,75 +1424,76 @@ fn parse_struct_decl<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> DeclId {
-  let start_span = c.advance().span
-  let name = expect_ident(c, interner, diags, "expected struct name")
-  let type_params = parse_type_params(c, ast, interner, diags)
-  let conformances = parse_conformances(c, ast, interner, diags)
+  let start_span = c.advance().span;
+  let name = expect_ident(c, interner, diags, "expected struct name");
+  let type_params = parse_type_params(c, ast, interner, diags);
+  let conformances = parse_conformances(c, ast, interner, diags);
 
-  var intrinsic = Range.empty()
+  var intrinsic = Range.empty();
   if c.eat_punct(Punct.Eq) {
     if token_is_text(&c, c.peek(), "intrinsic") {
-      c.advance()
-      expect_punct(c, diags, Punct.LParen, "expected '(' after 'intrinsic'")
-      let stok = c.peek()
+      c.advance();
+      expect_punct(c, diags, Punct.LParen, "expected '(' after 'intrinsic'");
+      let stok = c.peek();
       if stok.kind == TokenKind.StrLit {
-        c.advance()
-        intrinsic = intern_string_tok(&c, stok, ast)
+        c.advance();
+        intrinsic = intern_string_tok(&c, stok, ast);
       }
-      expect_punct(c, diags, Punct.RParen, "expected ')' after intrinsic name")
+      expect_punct(c, diags, Punct.RParen, "expected ')' after intrinsic name");
     }
   }
 
-  expect_punct(c, diags, Punct.LBrace, "expected '{' in struct declaration")
-  var fields: Vec<FieldDecl, SystemAllocator> = Vec.new(SystemAllocator.new())
-  var invs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new())
-  var methods: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  expect_punct(c, diags, Punct.LBrace, "expected '{' in struct declaration");
+  var fields: Vec<FieldDecl, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var invs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var methods: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
 
   while !c.at_eof() && !c.is_punct(Punct.RBrace) {
     if c.is_kw(Keyword.Invariant) || c.is_kw(Keyword.Fn) || c.is_kw(Keyword.Unsafe) {
-      break
+      break;
     }
-    let fspan = c.peek().span
-    let fname = expect_ident(c, interner, diags, "expected field name")
+    let fspan = c.peek().span;
+    let fname = expect_ident(c, interner, diags, "expected field name");
     if !fname.is_valid() {
-      break
+      break;
     }
-    expect_punct(c, diags, Punct.Colon, "expected ':' after field name")
-    let fty = parse_type_ref(c, ast, interner, diags)
-    fields.push(FieldDecl { name: fname, ty: fty, span: fspan.merge(c.cur_span()) })
+    expect_punct(c, diags, Punct.Colon, "expected ':' after field name");
+    let fty = parse_type_ref(c, ast, interner, diags);
+    fields.push(FieldDecl { name: fname, ty: fty, span: fspan.merge(c.cur_span()) });
     if !c.eat_punct(Punct.Comma) {
-      break
+      break;
     }
   }
 
   while c.eat_kw(Keyword.Invariant) {
-    let inv = parse_cond_expr(c, ast, interner, diags)
+    let inv = parse_cond_expr(c, ast, interner, diags);
+    expect_punct(c, diags, Punct.Semi, "expected ';' after invariant declaration");
     if inv.is_valid() {
-      invs.push(inv)
+      invs.push(inv);
     }
   }
 
   while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-    let before = c.pos
-    let fn_idx = parse_fn_decl(c, ast, interner, diags, true, true)
+    let before = c.pos;
+    let fn_idx = parse_fn_decl(c, ast, interner, diags, true, true);
     if fn_idx != 4294967295 {
-      methods.push(fn_idx)
+      methods.push(fn_idx);
     }
     if c.pos == before {
-      c.advance()
+      c.advance();
     }
   }
-  expect_punct(c, diags, Punct.RBrace, "expected '}' after struct body")
+  expect_punct(c, diags, Punct.RBrace, "expected '}' after struct body");
 
-  var f_range = Range.empty()
-  with fr = &fields { f_range = ast_push_fields(ast, fr.as_slice()) }
-  Vec.free(fields)
-  var i_range = Range.empty()
-  with ir = &invs { i_range = ast_push_expr_ids(ast, ir.as_slice()) }
-  Vec.free(invs)
-  var m_range = Range.empty()
-  with mr = &methods { m_range = ast_push_u32_ids(ast, mr.as_slice()) }
-  Vec.free(methods)
+  var f_range = Range.empty();
+  with fr = &fields { f_range = ast_push_fields(ast, fr.as_slice()); }
+  Vec.free(fields);
+  var i_range = Range.empty();
+  with ir = &invs { i_range = ast_push_expr_ids(ast, ir.as_slice()); }
+  Vec.free(invs);
+  var m_range = Range.empty();
+  with mr = &methods { m_range = ast_push_u32_ids(ast, mr.as_slice()); }
+  Vec.free(methods);
 
   return ast.add_decl(Decl {
     kind: DeclKind.Struct {
@@ -1490,7 +1506,7 @@ fn parse_struct_decl<R1: Region, R2: Region>(
       intrinsic: intrinsic,
     },
     span: start_span.merge(c.cur_span()),
-  })
+  });
 }
 
 fn parse_enum_decl<R1: Region, R2: Region>(
@@ -1499,75 +1515,75 @@ fn parse_enum_decl<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> DeclId {
-  let start_span = c.advance().span
-  let name = expect_ident(c, interner, diags, "expected enum name")
-  let type_params = parse_type_params(c, ast, interner, diags)
-  let conformances = parse_conformances(c, ast, interner, diags)
+  let start_span = c.advance().span;
+  let name = expect_ident(c, interner, diags, "expected enum name");
+  let type_params = parse_type_params(c, ast, interner, diags);
+  let conformances = parse_conformances(c, ast, interner, diags);
 
-  expect_punct(c, diags, Punct.LBrace, "expected '{' in enum declaration")
-  var variants: Vec<VariantDecl, SystemAllocator> = Vec.new(SystemAllocator.new())
-  var methods: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+  expect_punct(c, diags, Punct.LBrace, "expected '{' in enum declaration");
+  var variants: Vec<VariantDecl, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var methods: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
 
   while !c.at_eof() && !c.is_punct(Punct.RBrace) {
     if c.is_kw(Keyword.Fn) || c.is_kw(Keyword.Unsafe) {
-      break
+      break;
     }
-    let vspan = c.peek().span
-    let vname = expect_ident(c, interner, diags, "expected variant name")
+    let vspan = c.peek().span;
+    let vname = expect_ident(c, interner, diags, "expected variant name");
     if !vname.is_valid() {
-      break
+      break;
     }
-    var has_payload = false
-    var vfields = Range.empty()
+    var has_payload = false;
+    var vfields = Range.empty();
     if c.eat_punct(Punct.LBrace) {
-      has_payload = true
-      var flist: Vec<FieldDecl, SystemAllocator> = Vec.new(SystemAllocator.new())
+      has_payload = true;
+      var flist: Vec<FieldDecl, SystemAllocator> = Vec.new(SystemAllocator.new());
       while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-        let fspan = c.peek().span
-        let fname = expect_ident(c, interner, diags, "expected variant field name")
+        let fspan = c.peek().span;
+        let fname = expect_ident(c, interner, diags, "expected variant field name");
         if !fname.is_valid() {
-          break
+          break;
         }
-        expect_punct(c, diags, Punct.Colon, "expected ':' after variant field name")
-        let fty = parse_type_ref(c, ast, interner, diags)
-        flist.push(FieldDecl { name: fname, ty: fty, span: fspan.merge(c.cur_span()) })
+        expect_punct(c, diags, Punct.Colon, "expected ':' after variant field name");
+        let fty = parse_type_ref(c, ast, interner, diags);
+        flist.push(FieldDecl { name: fname, ty: fty, span: fspan.merge(c.cur_span()) });
         if !c.eat_punct(Punct.Comma) {
-          break
+          break;
         }
       }
-      expect_punct(c, diags, Punct.RBrace, "expected '}' after variant fields")
-      with fr = &flist { vfields = ast_push_fields(ast, fr.as_slice()) }
-      Vec.free(flist)
+      expect_punct(c, diags, Punct.RBrace, "expected '}' after variant fields");
+      with fr = &flist { vfields = ast_push_fields(ast, fr.as_slice()); }
+      Vec.free(flist);
     }
     variants.push(VariantDecl {
       name: vname,
       has_payload: has_payload,
       fields: vfields,
       span: vspan.merge(c.cur_span()),
-    })
+    });
     if !c.eat_punct(Punct.Comma) {
-      break
+      break;
     }
   }
 
   while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-    let before = c.pos
-    let fn_idx = parse_fn_decl(c, ast, interner, diags, true, true)
+    let before = c.pos;
+    let fn_idx = parse_fn_decl(c, ast, interner, diags, true, true);
     if fn_idx != 4294967295 {
-      methods.push(fn_idx)
+      methods.push(fn_idx);
     }
     if c.pos == before {
-      c.advance()
+      c.advance();
     }
   }
-  expect_punct(c, diags, Punct.RBrace, "expected '}' after enum body")
+  expect_punct(c, diags, Punct.RBrace, "expected '}' after enum body");
 
-  var v_range = Range.empty()
-  with vr = &variants { v_range = ast_push_variants(ast, vr.as_slice()) }
-  Vec.free(variants)
-  var m_range = Range.empty()
-  with mr = &methods { m_range = ast_push_u32_ids(ast, mr.as_slice()) }
-  Vec.free(methods)
+  var v_range = Range.empty();
+  with vr = &variants { v_range = ast_push_variants(ast, vr.as_slice()); }
+  Vec.free(variants);
+  var m_range = Range.empty();
+  with mr = &methods { m_range = ast_push_u32_ids(ast, mr.as_slice()); }
+  Vec.free(methods);
 
   return ast.add_decl(Decl {
     kind: DeclKind.Enum {
@@ -1578,7 +1594,7 @@ fn parse_enum_decl<R1: Region, R2: Region>(
       methods: m_range,
     },
     span: start_span.merge(c.cur_span()),
-  })
+  });
 }
 
 fn parse_decl<R1: Region, R2: Region>(
@@ -1587,10 +1603,11 @@ fn parse_decl<R1: Region, R2: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> DeclId {
-  let tok = c.peek()
+  let tok = c.peek();
   if c.is_kw(Keyword.Import) {
-    c.advance()
+    c.advance();
     if c.eat_kw(Keyword.Unsafe) {
+      expect_punct(c, diags, Punct.Semi, "expected ';' after import declaration");
       return ast.add_decl(Decl {
         kind: DeclKind.Import {
           path: Range.empty(),
@@ -1599,15 +1616,16 @@ fn parse_decl<R1: Region, R2: Region>(
           c_header: Range.empty(),
         },
         span: tok.span.merge(c.cur_span()),
-      })
+      });
     }
     if token_is_text(&c, c.peek(), "C") {
-      c.advance()
-      var hdr = Range.empty()
+      c.advance();
+      var hdr = Range.empty();
       if c.peek().kind == TokenKind.StrLit {
-        let htok = c.advance()
-        hdr = intern_string_tok(&c, htok, ast)
+        let htok = c.advance();
+        hdr = intern_string_tok(&c, htok, ast);
       }
+      expect_punct(c, diags, Punct.Semi, "expected ';' after import declaration");
       return ast.add_decl(Decl {
         kind: DeclKind.Import {
           path: Range.empty(),
@@ -1616,23 +1634,24 @@ fn parse_decl<R1: Region, R2: Region>(
           c_header: hdr,
         },
         span: tok.span.merge(c.cur_span()),
-      })
+      });
     }
-    var parts: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new())
-    let first = expect_ident(c, interner, diags, "expected module path after 'import'")
+    var parts: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let first = expect_ident(c, interner, diags, "expected module path after 'import'");
     if first.is_valid() {
-      parts.push(first)
+      parts.push(first);
       while c.eat_punct(Punct.Dot) {
-        let part = expect_ident(c, interner, diags, "expected module segment after '.'")
+        let part = expect_ident(c, interner, diags, "expected module segment after '.'");
         if !part.is_valid() {
-          break
+          break;
         }
-        parts.push(part)
+        parts.push(part);
       }
     }
-    var p_range = Range.empty()
-    with pr = &parts { p_range = ast_push_sym_ids(ast, pr.as_slice()) }
-    Vec.free(parts)
+    expect_punct(c, diags, Punct.Semi, "expected ';' after import declaration");
+    var p_range = Range.empty();
+    with pr = &parts { p_range = ast_push_sym_ids(ast, pr.as_slice()); }
+    Vec.free(parts);
     return ast.add_decl(Decl {
       kind: DeclKind.Import {
         path: p_range,
@@ -1641,120 +1660,121 @@ fn parse_decl<R1: Region, R2: Region>(
         c_header: Range.empty(),
       },
       span: tok.span.merge(c.cur_span()),
-    })
+    });
   }
 
   if c.is_kw(Keyword.Export) {
-    c.advance()
-    expect_punct(c, diags, Punct.LBrace, "expected '{' after 'export'")
-    var items: Vec<ExportItem, SystemAllocator> = Vec.new(SystemAllocator.new())
+    c.advance();
+    expect_punct(c, diags, Punct.LBrace, "expected '{' after 'export'");
+    var items: Vec<ExportItem, SystemAllocator> = Vec.new(SystemAllocator.new());
     while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-      let ispan = c.peek().span
-      let name = expect_ident(c, interner, diags, "expected export name")
+      let ispan = c.peek().span;
+      let name = expect_ident(c, interner, diags, "expected export name");
       if !name.is_valid() {
-        break
+        break;
       }
-      var member = SymId.invalid()
+      var member = SymId.invalid();
       if c.eat_punct(Punct.Dot) {
-        member = expect_ident(c, interner, diags, "expected member name after '.'")
+        member = expect_ident(c, interner, diags, "expected member name after '.'");
       }
-      items.push(ExportItem { name: name, member: member, span: ispan.merge(c.cur_span()) })
+      items.push(ExportItem { name: name, member: member, span: ispan.merge(c.cur_span()) });
       if !c.eat_punct(Punct.Comma) {
-        break
+        break;
       }
     }
-    expect_punct(c, diags, Punct.RBrace, "expected '}' after export list")
-    var e_range = Range.empty()
-    with er = &items { e_range = ast_push_exports(ast, er.as_slice()) }
-    Vec.free(items)
+    expect_punct(c, diags, Punct.RBrace, "expected '}' after export list");
+    var e_range = Range.empty();
+    with er = &items { e_range = ast_push_exports(ast, er.as_slice()); }
+    Vec.free(items);
     return ast.add_decl(Decl {
       kind: DeclKind.Export { items: e_range },
       span: tok.span.merge(c.cur_span()),
-    })
+    });
   }
 
   if c.is_kw(Keyword.Const) {
-    c.advance()
-    let name = expect_ident(c, interner, diags, "expected constant name")
-    expect_punct(c, diags, Punct.Colon, "expected ':' after constant name")
-    let ty = parse_type_ref(c, ast, interner, diags)
-    expect_punct(c, diags, Punct.Eq, "expected '=' in constant declaration")
-    let init = parse_expr(c, ast, interner, diags)
+    c.advance();
+    let name = expect_ident(c, interner, diags, "expected constant name");
+    expect_punct(c, diags, Punct.Colon, "expected ':' after constant name");
+    let ty = parse_type_ref(c, ast, interner, diags);
+    expect_punct(c, diags, Punct.Eq, "expected '=' in constant declaration");
+    let init = parse_expr(c, ast, interner, diags);
+    expect_punct(c, diags, Punct.Semi, "expected ';' after const declaration");
     return ast.add_decl(Decl {
       kind: DeclKind.Const { name: name, ty: ty, init: init },
       span: tok.span.merge(c.cur_span()),
-    })
+    });
   }
 
   if c.is_kw(Keyword.Fn) || c.is_kw(Keyword.Unsafe) {
-    let fn_idx = parse_fn_decl(c, ast, interner, diags, false, true)
+    let fn_idx = parse_fn_decl(c, ast, interner, diags, false, true);
     return ast.add_decl(Decl {
       kind: DeclKind.Fn { fn_idx: fn_idx },
       span: tok.span.merge(c.cur_span()),
-    })
+    });
   }
 
   if c.is_kw(Keyword.Struct) {
-    return parse_struct_decl(c, ast, interner, diags)
+    return parse_struct_decl(c, ast, interner, diags);
   }
 
   if c.is_kw(Keyword.Enum) {
-    return parse_enum_decl(c, ast, interner, diags)
+    return parse_enum_decl(c, ast, interner, diags);
   }
 
   if c.is_kw(Keyword.Effect) {
-    c.advance()
-    let name = expect_ident(c, interner, diags, "expected effect name")
-    expect_punct(c, diags, Punct.LBrace, "expected '{' in effect declaration")
-    var ops: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    c.advance();
+    let name = expect_ident(c, interner, diags, "expected effect name");
+    expect_punct(c, diags, Punct.LBrace, "expected '{' in effect declaration");
+    var ops: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
     while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-      let before = c.pos
-      let fn_idx = parse_fn_decl(c, ast, interner, diags, false, false)
+      let before = c.pos;
+      let fn_idx = parse_fn_decl(c, ast, interner, diags, false, false);
       if fn_idx != 4294967295 {
-        ops.push(fn_idx)
+        ops.push(fn_idx);
       }
       if c.pos == before {
-        c.advance()
+        c.advance();
       }
     }
-    expect_punct(c, diags, Punct.RBrace, "expected '}' after effect operations")
-    var o_range = Range.empty()
-    with or = &ops { o_range = ast_push_u32_ids(ast, or.as_slice()) }
-    Vec.free(ops)
+    expect_punct(c, diags, Punct.RBrace, "expected '}' after effect operations");
+    var o_range = Range.empty();
+    with or = &ops { o_range = ast_push_u32_ids(ast, or.as_slice()); }
+    Vec.free(ops);
     return ast.add_decl(Decl {
       kind: DeclKind.Effect { name: name, ops: o_range },
       span: tok.span.merge(c.cur_span()),
-    })
+    });
   }
 
   if c.is_kw(Keyword.Interface) {
-    c.advance()
-    let name = expect_ident(c, interner, diags, "expected interface name")
-    expect_punct(c, diags, Punct.LBrace, "expected '{' in interface declaration")
-    var methods: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    c.advance();
+    let name = expect_ident(c, interner, diags, "expected interface name");
+    expect_punct(c, diags, Punct.LBrace, "expected '{' in interface declaration");
+    var methods: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
     while !c.at_eof() && !c.is_punct(Punct.RBrace) {
-      let before = c.pos
-      let fn_idx = parse_fn_decl(c, ast, interner, diags, true, false)
+      let before = c.pos;
+      let fn_idx = parse_fn_decl(c, ast, interner, diags, true, false);
       if fn_idx != 4294967295 {
-        methods.push(fn_idx)
+        methods.push(fn_idx);
       }
       if c.pos == before {
-        c.advance()
+        c.advance();
       }
     }
-    expect_punct(c, diags, Punct.RBrace, "expected '}' after interface methods")
-    var m_range = Range.empty()
-    with mr = &methods { m_range = ast_push_u32_ids(ast, mr.as_slice()) }
-    Vec.free(methods)
+    expect_punct(c, diags, Punct.RBrace, "expected '}' after interface methods");
+    var m_range = Range.empty();
+    with mr = &methods { m_range = ast_push_u32_ids(ast, mr.as_slice()); }
+    Vec.free(methods);
     return ast.add_decl(Decl {
       kind: DeclKind.Interface { name: name, methods: m_range },
       span: tok.span.merge(c.cur_span()),
-    })
+    });
   }
 
-  diags.error(tok.span, "expected top-level declaration")
-  c.advance()
-  return DeclId.invalid()
+  diags.error(tok.span, "expected top-level declaration");
+  c.advance();
+  return DeclId.invalid();
 }
 
 /// Lex and parse a complete Hermit source buffer into `ast`.
@@ -1764,33 +1784,33 @@ fn parse_source<R: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> bool {
-  var tokens: Vec<Token, SystemAllocator> = Vec.new(SystemAllocator.new())
-  var lexer = Lexer.new(src)
+  var tokens: Vec<Token, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var lexer = Lexer.new(src);
   while true {
-    let tok = lexer.next(diags)
-    let is_eof = tok.kind == TokenKind.Eof
+    let tok = lexer.next(diags);
+    let is_eof = tok.kind == TokenKind.Eof;
     if !tokens.push(tok) {
-      Vec.free(tokens)
-      return false
+      Vec.free(tokens);
+      return false;
     }
     if is_eof {
-      break
+      break;
     }
   }
 
   with tr = &tokens {
-    var cursor = Cursor.new(src, tr.as_slice())
+    var cursor = Cursor.new(src, tr.as_slice());
     while !cursor.at_eof() {
-      let before = cursor.pos
-      parse_decl(&!cursor, ast, interner, diags)
+      let before = cursor.pos;
+      parse_decl(&!cursor, ast, interner, diags);
       if cursor.pos == before {
-        cursor.advance()
+        cursor.advance();
       }
     }
   }
   // A nesting limit error mutes the diagnostics that follow it.
-  diags.unmute()
+  diags.unmute();
 
-  Vec.free(tokens)
-  return !diags.has_errors()
+  Vec.free(tokens);
+  return !diags.has_errors();
 }

@@ -7,7 +7,7 @@ struct Bad : Eq {
   x: i32,
 
   fn eq(self: Ref<Self>, other: Self) -> bool {
-    return self.x == other.x
+    return self.x == other.x;
   }
 }
 

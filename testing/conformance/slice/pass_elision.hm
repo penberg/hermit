@@ -1,43 +1,43 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: slice elision pass
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 fn trim_spaces(s: Slice<u8>) -> Slice<u8> {
-  var start: usize = 0
-  var end = s.len()
+  var start: usize = 0;
+  var end = s.len();
   while start < end && s.get(start) == ' ' {
-    start = start + 1
+    start = start + 1;
   }
   while end > start && s.get(end - 1) == ' ' {
-    end = end - 1
+    end = end - 1;
   }
-  return s.slice(start, end)
+  return s.slice(start, end);
 }
 
 fn starts_with(hay: Slice<u8>, pre: Slice<u8>) -> bool {
   if hay.len() < pre.len() {
-    return false
+    return false;
   }
-  return slice_eq(hay.slice(0, pre.len()), pre)
+  return slice_eq(hay.slice(0, pre.len()), pre);
 }
 
 fn main() {
-  assert(slice_eq(trim_spaces("  hi  "), "hi"))
-  assert(starts_with("hermit", "her"))
+  assert(slice_eq(trim_spaces("  hi  "), "hi"));
+  assert(starts_with("hermit", "her"));
 
-  var v: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(v.push(' '))
-  assert(v.push('o'))
-  assert(v.push('k'))
-  assert(v.push(' '))
+  var v: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(v.push(' '));
+  assert(v.push('o'));
+  assert(v.push('k'));
+  assert(v.push(' '));
 
   with r = &v {
-    let clean = trim_spaces(r.as_slice())
-    assert(starts_with(clean, "ok"))
+    let clean = trim_spaces(r.as_slice());
+    assert(starts_with(clean, "ok"));
   }
 
-  let _ = Vec.free(v)
-  print("slice elision pass\n")
+  let _ = Vec.free(v);
+  print("slice elision pass\n");
 }

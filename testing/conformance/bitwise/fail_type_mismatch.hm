@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn main() {
-  let a: u8 = 0x0f
-  let b: u32 = 0xff
-  let c = a & b
+  let a: u8 = 0x0f;
+  let b: u32 = 0xff;
+  let c = a & b;
 }

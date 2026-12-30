@@ -7,9 +7,9 @@ fn nothing() {
 
 fn relay() -> i32 {
   // ERROR: there is no value to return.
-  return nothing()
+  return nothing();
 }
 
 fn main() {
-  relay()
+  relay();
 }

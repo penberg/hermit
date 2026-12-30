@@ -3,14 +3,14 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn read() uses Clock -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 // ERROR: effects are not available in main without a handler.
 fn main() {
-  assert(read() == 0)
+  assert(read() == 0);
 }

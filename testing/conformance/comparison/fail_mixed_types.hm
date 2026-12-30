@@ -6,9 +6,9 @@
 // negative 'i32' with a 'u32' would convert it to a large unsigned value.
 
 fn main() {
-  let a: i32 = -1
-  let b: u32 = 1
+  let a: i32 = -1;
+  let b: u32 = 1;
   if a < b {
-    print("less\n")
+    print("less\n");
   }
 }

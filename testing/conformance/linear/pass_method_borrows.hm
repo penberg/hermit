@@ -9,21 +9,21 @@ struct Counter : Linear {
   n: i32,
 
   fn get(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 
   fn bump(self: Mut<Self>) -> i32 {
-    self.n = self.n + 1
-    return self.n
+    self.n = self.n + 1;
+    return self.n;
   }
 }
 
 fn main() {
-  var c = Counter { n: 1 }
-  assert(c.get() == 1)
-  assert(c.bump() == 2)
+  var c = Counter { n: 1 };
+  assert(c.get() == 1);
+  assert(c.bump() == 2);
   match c {
-    Counter { n } => { assert(n == 2) }
+    Counter { n } => { assert(n == 2); }
   }
-  print("borrow ok\n")
+  print("borrow ok\n");
 }

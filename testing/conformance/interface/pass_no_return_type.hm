@@ -2,31 +2,31 @@
 // CHECK: interface void method pass
 
 interface Sink {
-  fn push(self: Mut<Self>, x: i32)
-  fn total(self: Ref<Self>) -> i32
+  fn push(self: Mut<Self>, x: i32);
+  fn total(self: Ref<Self>) -> i32;
 }
 
 struct Sum {
   acc: i32,
 
   fn push(self: Mut<Self>, x: i32) {
-    self.acc = self.acc + x
+    self.acc = self.acc + x;
   }
 
   fn total(self: Ref<Self>) -> i32 {
-    return self.acc
+    return self.acc;
   }
 }
 
 fn feed<S: Free + Sink>(s: S) -> i32 {
-  var sink = s
-  sink.push(10)
-  sink.push(20)
-  sink.push(12)
-  return sink.total()
+  var sink = s;
+  sink.push(10);
+  sink.push(20);
+  sink.push(12);
+  return sink.total();
 }
 
 fn main() {
-  assert(feed(Sum { acc: 0 }) == 42)
-  print("interface void method pass\n")
+  assert(feed(Sum { acc: 0 }) == 42);
+  print("interface void method pass\n");
 }

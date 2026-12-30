@@ -1,10 +1,10 @@
 // RUN: %hc %s -o %t && ! %t 2>/dev/null
 
-import std.process
+import std.process;
 
 fn main() {
-  let proc = SystemProcess.new()
+  let proc = SystemProcess.new();
   with proc: Process {
-    let _a = Process.arg(99)
+    let _a = Process.arg(99);
   }
 }

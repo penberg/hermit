@@ -10,11 +10,11 @@ enum Option<T> {
 // ERROR: each call needs an instantiation at a larger type than the last.
 fn grow<T: Free>(x: T, n: i32) -> i32 {
   if n == 0 {
-    return 0
+    return 0;
   }
-  return grow(Option.Some { value: x }, n - 1)
+  return grow(Option.Some { value: x }, n - 1);
 }
 
 fn main() {
-  assert(grow(1, 3) == 0)
+  assert(grow(1, 3) == 0);
 }

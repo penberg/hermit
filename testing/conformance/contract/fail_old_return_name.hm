@@ -4,7 +4,7 @@
 fn bad(x: i32) -> r: i32
   ensures r == old(r)
 {
-  return x
+  return x;
 }
 
 fn main() {}

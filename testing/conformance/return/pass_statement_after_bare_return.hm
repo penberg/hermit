@@ -1,0 +1,14 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: before
+// CHECK: done
+
+fn early() {
+  print("before\n");
+  return;
+  assert(false);
+}
+
+fn main() {
+  early();
+  print("done\n");
+}

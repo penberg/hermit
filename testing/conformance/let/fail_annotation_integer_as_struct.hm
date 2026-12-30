@@ -7,5 +7,5 @@ struct Point {
 }
 
 fn main() {
-  let p: Point = 0
+  let p: Point = 0;
 }

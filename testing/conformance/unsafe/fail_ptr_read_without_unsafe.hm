@@ -2,10 +2,10 @@
 // CHECK: call to 'Ptr<i32>.read' is unsafe; call it with 'unsafe'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let p: Ptr<i32> = Ptr.null()
-  let x = p.read(0)
-  assert(x == 0)
+  let p: Ptr<i32> = Ptr.null();
+  let x = p.read(0);
+  assert(x == 0);
 }

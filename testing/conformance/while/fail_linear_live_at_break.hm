@@ -8,17 +8,17 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
   while true {
-    let h = Handle { fd: 1 }
+    let h = Handle { fd: 1 };
     if true {
       // ERROR: break leaves the block with h unconsumed.
-      break
+      break;
     }
-    close(h)
+    close(h);
   }
 }

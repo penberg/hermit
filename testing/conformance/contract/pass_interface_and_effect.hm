@@ -3,46 +3,46 @@
 effect Store {
   fn get(idx: i32) -> v: i32
     requires idx >= 0
-    ensures v >= 0
+    ensures v >= 0;
 }
 
 interface Bounded {
   fn limit(self: Ref<Self>) -> n: i32
-    ensures n >= 0
+    ensures n >= 0;
 }
 
 struct Fixed : Bounded {
   n: i32,
-  invariant self.n >= 0
+  invariant self.n >= 0;
 
   fn limit(self: Ref<Self>) -> r: i32
     ensures r >= 0
   {
-    return self.n
+    return self.n;
   }
 
   fn get(self: Ref<Self>, idx: i32) -> v: i32
     requires idx >= 0
     ensures v >= 0
   {
-    return self.n
+    return self.n;
   }
 }
 
 fn read_bound<T: Bounded>(b: Ref<T>) -> r: i32
   ensures r >= 0
 {
-  return b.limit()
+  return b.limit();
 }
 
 fn query() uses Store -> i32 {
-  return Store.get(0)
+  return Store.get(0);
 }
 
 fn main() {
-  let f = Fixed { n: 7 }
-  assert(read_bound(&f) == 7)
+  let f = Fixed { n: 7 };
+  assert(read_bound(&f) == 7);
   with f: Store {
-    assert(query() == 7)
+    assert(query() == 7);
   }
 }

@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct StaticClock {
@@ -11,13 +11,13 @@ struct StaticClock {
 
   // An operation is implemented by an instance method, not a type method.
   fn now() -> u64 {
-    return 0
+    return 0;
   }
 }
 
 fn main() {
-  let s = StaticClock { t: 0 }
+  let s = StaticClock { t: 0 };
   with s: Clock {
-    assert(Clock.now() == 0)
+    assert(Clock.now() == 0);
   }
 }

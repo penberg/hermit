@@ -3,9 +3,9 @@
 // CHECK: exit=1
 
 fn bad<T: Free>(a: T, b: T) -> T {
-  return a & b
+  return a & b;
 }
 
 fn main() {
-  let x = bad(1, 2)
+  let x = bad(1, 2);
 }

@@ -3,12 +3,12 @@
 // CHECK: exit=1
 
 fn swap(a: Mut<i32>, b: Mut<i32>) {
-  let tmp = a
-  a = b
-  b = tmp
+  let tmp = a;
+  a = b;
+  b = tmp;
 }
 
 fn main() {
-  var x = 1
-  swap(&!x, &!x)
+  var x = 1;
+  swap(&!x, &!x);
 }

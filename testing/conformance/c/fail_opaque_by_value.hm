@@ -2,7 +2,7 @@
 // CHECK: opaque C type 'C.Mock_Window' cannot be used as a parameter type
 // CHECK: exit=1
 
-import C "sdl_mock.h"
+import C "sdl_mock.h";
 
 fn bad(w: C.Mock_Window) {
 }

@@ -10,13 +10,13 @@ struct Handle : Linear {
 
   fn escape(self: Ref<Self>) -> Handle {
     // ERROR: cannot return a borrowed self.
-    return self
+    return self;
   }
 }
 
 fn main() {
-  let h = Handle { fd: 1 }
-  let g = h.escape()
+  let h = Handle { fd: 1 };
+  let g = h.escape();
   match h {
     Handle { .. } => {}
   }

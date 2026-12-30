@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FakeClock {
@@ -11,18 +11,18 @@ struct FakeClock {
   calls: u32,
 
   fn now(self: Mut<Self>) -> u64 {
-    self.calls = self.calls + 1
-    return self.t
+    self.calls = self.calls + 1;
+    return self.t;
   }
 }
 
 // ERROR: a value parameter is not mutable.
 fn run(fake: FakeClock) -> u64 {
   with fake: Clock {
-    return Clock.now()
+    return Clock.now();
   }
 }
 
 fn main() {
-  assert(run(FakeClock { t: 1, calls: 0 }) == 1)
+  assert(run(FakeClock { t: 1, calls: 0 }) == 1);
 }

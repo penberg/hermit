@@ -8,11 +8,11 @@ struct Counter : Linear {
   n: i32,
 
   fn get(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 
   fn inc(self: Mut<Self>, d: i32) {
-    self.n = self.n + d
+    self.n = self.n + d;
   }
 }
 
@@ -20,11 +20,11 @@ struct Holder {
   counter: Counter,
 
   fn read(self: Ref<Self>) -> i32 {
-    return self.counter.get()
+    return self.counter.get();
   }
 
   fn bump(self: Mut<Self>, d: i32) {
-    self.counter.inc(d)
+    self.counter.inc(d);
   }
 }
 
@@ -32,18 +32,18 @@ fn close(h: Holder) -> i32 {
   match h {
     Holder { counter } => {
       match counter {
-        Counter { n } => { return n }
+        Counter { n } => { return n; }
       }
     }
   }
 }
 
 fn main() {
-  var h = Holder { counter: Counter { n: 10 } }
-  assert(h.read() == 10)
-  h.bump(5)
-  assert(h.counter.get() == 15)
-  h.counter.inc(7)
-  assert(close(h) == 22)
-  print("borrow moving field pass\n")
+  var h = Holder { counter: Counter { n: 10 } };
+  assert(h.read() == 10);
+  h.bump(5);
+  assert(h.counter.get() == 15);
+  h.counter.inc(7);
+  assert(close(h) == 22);
+  print("borrow moving field pass\n");
 }

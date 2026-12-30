@@ -3,22 +3,22 @@
 // CHECK: exit=1
 
 interface Counter {
-  fn get(self: Ref<Self>) -> i32
+  fn get(self: Ref<Self>) -> i32;
 }
 
 struct LinCounter : Linear {
   n: i32,
 
   fn get(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 }
 
 fn consume<T: Free + Counter>(c: T) -> i32 {
-  return c.get()
+  return c.get();
 }
 
 fn main() {
-  let c = LinCounter { n: 5 }
-  assert(consume(c) == 5)
+  let c = LinCounter { n: 5 };
+  assert(consume(c) == 5);
 }

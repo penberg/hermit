@@ -3,8 +3,8 @@
 // CHECK: exit=1
 
 fn main() {
-  let x: u8 = 1
-  let s: u32 = 2
+  let x: u8 = 1;
+  let s: u32 = 2;
   // Shift result has the type of its left operand (u8), not its right operand (u32).
-  let y: u32 = x << s
+  let y: u32 = x << s;
 }

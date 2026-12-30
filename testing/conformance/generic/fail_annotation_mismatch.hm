@@ -8,7 +8,7 @@ enum Option<T> {
 }
 
 fn main() {
-  let a: Option<i32> = Option.Some { value: 1 }
+  let a: Option<i32> = Option.Some { value: 1 };
   // ERROR: Option<i32> and Option<u32> are different types.
-  let b: Option<u32> = a
+  let b: Option<u32> = a;
 }

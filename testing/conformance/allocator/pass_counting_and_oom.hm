@@ -5,7 +5,7 @@
 // with ZERO `unsafe`, counting live allocations and bytes, and injecting
 // OutOfMemory once a configured allocation budget is reached.
 
-import std.alloc
+import std.alloc;
 
 struct CountingAllocator : Allocator {
   inner: SystemAllocator,
@@ -21,36 +21,36 @@ struct CountingAllocator : Allocator {
       total_allocs: 0,
       live_allocs: 0,
       live_bytes: 0,
-    }
+    };
   }
 
   fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
-    let old_size = mem.size()
+    let old_size = mem.size();
     if new_size > 0 && self.total_allocs >= self.limit {
-      return false
+      return false;
     }
     if !self.inner.resize(mem, new_size, align) {
-      return false
+      return false;
     }
     if new_size > 0 {
-      self.total_allocs = self.total_allocs + 1
+      self.total_allocs = self.total_allocs + 1;
     }
     if old_size == 0 && mem.size() > 0 {
-      self.live_allocs = self.live_allocs + 1
+      self.live_allocs = self.live_allocs + 1;
     } else if old_size > 0 && mem.size() == 0 {
-      self.live_allocs = self.live_allocs - 1
+      self.live_allocs = self.live_allocs - 1;
     }
-    self.live_bytes = self.live_bytes - old_size + mem.size()
-    return true
+    self.live_bytes = self.live_bytes - old_size + mem.size();
+    return true;
   }
 
   fn free(self: Mut<Self>, mem: Memory) {
-    let sz = mem.size()
+    let sz = mem.size();
     if sz > 0 {
-      self.live_allocs = self.live_allocs - 1
-      self.live_bytes = self.live_bytes - sz
+      self.live_allocs = self.live_allocs - 1;
+      self.live_bytes = self.live_bytes - sz;
     }
-    self.inner.free(mem)
+    self.inner.free(mem);
   }
 }
 
@@ -59,49 +59,49 @@ struct PairRunner<A: Allocator> {
 
   // 100% safe: `Allocator` and `Memory` require zero `unsafe`.
   fn allocate_pair(self: Mut<Self>) -> bool {
-    var m1 = Memory.nil()
+    var m1 = Memory.nil();
     if !self.alloc.resize(&!m1, 16, 8) {
-      self.alloc.free(m1)
-      return false
+      self.alloc.free(m1);
+      return false;
     }
-    assert(m1.size() == 16)
+    assert(m1.size() == 16);
 
-    var m2 = Memory.nil()
+    var m2 = Memory.nil();
     if !self.alloc.resize(&!m2, 32, 8) {
       // Linear `m1` and `m2` must both be freed on OOM so nothing leaks!
-      self.alloc.free(m2)
-      self.alloc.free(m1)
-      return false
+      self.alloc.free(m2);
+      self.alloc.free(m1);
+      return false;
     }
-    assert(m2.size() == 32)
-    self.alloc.free(m2)
-    self.alloc.free(m1)
-    return true
+    assert(m2.size() == 32);
+    self.alloc.free(m2);
+    self.alloc.free(m1);
+    return true;
   }
 
   fn into_allocator(r: PairRunner<A>) -> A {
     match r {
-      PairRunner { alloc } => { return alloc }
+      PairRunner { alloc } => { return alloc; }
     }
   }
 }
 
 fn main() {
   // Budget = 1: first alloc succeeds, second fails with OOM, m1 is cleaned up.
-  var r1 = PairRunner { alloc: CountingAllocator.new(1) }
-  assert(!r1.allocate_pair())
-  let tight = PairRunner.into_allocator(r1)
-  assert(tight.total_allocs == 1)
-  assert(tight.live_allocs == 0)
-  assert(tight.live_bytes == 0)
+  var r1 = PairRunner { alloc: CountingAllocator.new(1) };
+  assert(!r1.allocate_pair());
+  let tight = PairRunner.into_allocator(r1);
+  assert(tight.total_allocs == 1);
+  assert(tight.live_allocs == 0);
+  assert(tight.live_bytes == 0);
 
   // Budget = 2: both allocations succeed and are freed cleanly.
-  var r2 = PairRunner { alloc: CountingAllocator.new(2) }
-  assert(r2.allocate_pair())
-  let ok = PairRunner.into_allocator(r2)
-  assert(ok.total_allocs == 2)
-  assert(ok.live_allocs == 0)
-  assert(ok.live_bytes == 0)
+  var r2 = PairRunner { alloc: CountingAllocator.new(2) };
+  assert(r2.allocate_pair());
+  let ok = PairRunner.into_allocator(r2);
+  assert(ok.total_allocs == 2);
+  assert(ok.live_allocs == 0);
+  assert(ok.live_bytes == 0);
 
-  print("allocator counting and oom pass\n")
+  print("allocator counting and oom pass\n");
 }

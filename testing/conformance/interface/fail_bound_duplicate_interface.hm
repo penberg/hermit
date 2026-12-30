@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 interface Foo {
-  fn a(self: Ref<Self>) -> i32
+  fn a(self: Ref<Self>) -> i32;
 }
 
 fn bad<T: Foo + Foo>(x: T) -> T {

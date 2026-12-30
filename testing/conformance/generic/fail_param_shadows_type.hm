@@ -7,7 +7,7 @@ struct Point {
 }
 
 fn id<Point>(p: Point) -> Point {
-  return p
+  return p;
 }
 
 fn main() {

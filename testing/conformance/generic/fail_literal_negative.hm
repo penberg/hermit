@@ -8,5 +8,5 @@ enum Option<T> {
 }
 
 fn main() {
-  let b: Option<u8> = Option.Some { value: -1 }
+  let b: Option<u8> = Option.Some { value: -1 };
 }

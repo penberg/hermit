@@ -2,10 +2,10 @@
 // CHECK: cannot call 'read' on pointer to opaque C type 'C.Mock_Window'
 // CHECK: exit=1
 
-import C "sdl_mock.h"
-import unsafe
+import C "sdl_mock.h";
+import unsafe;
 
 fn main() {
-  let p: Ptr<C.Mock_Window> = Ptr.null()
-  let _ = unsafe p.read(0)
+  let p: Ptr<C.Mock_Window> = Ptr.null();
+  let _ = unsafe p.read(0);
 }

@@ -8,15 +8,15 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  var i = 0
+  var i = 0;
   while i < 3 {
     // ERROR: h is released at the end of every iteration, unconsumed.
-    let h = Handle { fd: i }
-    i = i + 1
+    let h = Handle { fd: i };
+    i = i + 1;
   }
 }

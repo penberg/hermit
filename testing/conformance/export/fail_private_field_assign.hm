@@ -2,9 +2,9 @@
 // CHECK: field 'n' of struct 'Counter' is private to its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn main() {
-  var c = Counter.new(1)
-  c.n = 99
+  var c = Counter.new(1);
+  c.n = 99;
 }

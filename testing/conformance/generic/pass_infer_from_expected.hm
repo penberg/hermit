@@ -19,46 +19,46 @@ struct Wrapper {
 }
 
 fn none<T>() -> Option<T> {
-  return Option.None
+  return Option.None;
 }
 
 fn get<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
-    None           => { return fallback }
-    Some { value } => { return value }
+    None           => { return fallback; }
+    Some { value } => { return value; }
   }
 }
 
 fn make() -> Option<u16> {
   // The declared return type gives T.
-  return Option.Some { value: 7 }
+  return Option.Some { value: 7 };
 }
 
 fn main() {
   // Annotation.
-  let a: Option<u8> = Option.None
-  assert(get(a, 1) == 1)
+  let a: Option<u8> = Option.None;
+  assert(get(a, 1) == 1);
   // The literal takes the annotated type argument.
-  let b: Option<u8> = Option.Some { value: 255 }
-  assert(get(b, 0) == 255)
+  let b: Option<u8> = Option.Some { value: 255 };
+  assert(get(b, 0) == 255);
   // Annotation, through a call.
-  let c: Option<bool> = none()
-  assert(get(c, true))
+  let c: Option<bool> = none();
+  assert(get(c, true));
   // Field type.
-  let w = Wrapper { o: Option.None }
-  assert(get(w.o, 4) == 4)
+  let w = Wrapper { o: Option.None };
+  assert(get(w.o, 4) == 4);
   // Assignment target.
-  var v: Option<i64> = Option.None
-  v = Option.Some { value: 5 }
-  assert(get(v, 0) == 5)
+  var v: Option<i64> = Option.None;
+  v = Option.Some { value: 5 };
+  assert(get(v, 0) == 5);
   // Parameter type, determined by another argument.
-  let wide: u64 = 9
-  assert(get(Option.None, wide) == 9)
+  let wide: u64 = 9;
+  assert(get(Option.None, wide) == 9);
   // Parameter type, where only a literal has type T: an i32.
-  assert(get(Option.None, 6) == 6)
-  assert(get(make(), 0) == 7)
+  assert(get(Option.None, 6) == 6);
+  assert(get(make(), 0) == 7);
   // Nested expected type.
-  let n: Pair<Option<u8>, Option<Option<bool>>> = Pair { first: Option.None, second: Option.Some { value: Option.None } }
-  assert(get(n.first, 3) == 3)
-  print("infer from expected type pass\n")
+  let n: Pair<Option<u8>, Option<Option<bool>>> = Pair { first: Option.None, second: Option.Some { value: Option.None } };
+  assert(get(n.first, 3) == 3);
+  print("infer from expected type pass\n");
 }

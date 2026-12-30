@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn main() {
-  var b: i8 = 128
+  var b: i8 = 128;
 }

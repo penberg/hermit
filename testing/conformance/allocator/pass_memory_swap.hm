@@ -4,18 +4,18 @@
 // 'Memory.swap' exchanges two allocations in safe code. Each handle still
 // owns one allocation of the size it reports.
 
-import std.alloc
+import std.alloc;
 
 fn main() {
-  var alloc = SystemAllocator.new()
-  var a = Memory.nil()
-  var b = Memory.nil()
-  assert(alloc.resize(&!a, 16, 8))
-  assert(alloc.resize(&!b, 64, 8))
-  a.swap(&!b)
-  assert(a.size() == 64)
-  assert(b.size() == 16)
-  alloc.free(a)
-  alloc.free(b)
-  print("memory swap pass\n")
+  var alloc = SystemAllocator.new();
+  var a = Memory.nil();
+  var b = Memory.nil();
+  assert(alloc.resize(&!a, 16, 8));
+  assert(alloc.resize(&!b, 64, 8));
+  a.swap(&!b);
+  assert(a.size() == 64);
+  assert(b.size() == 16);
+  alloc.free(a);
+  alloc.free(b);
+  print("memory swap pass\n");
 }

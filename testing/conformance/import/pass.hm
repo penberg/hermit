@@ -1,11 +1,11 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: import pass
 
-import math
+import math;
 
 fn main() {
-  let x = add(20, 22)
-  assert(!(x - 42))
-  print("import pass\n")
+  let x = add(20, 22);
+  assert(!(x - 42));
+  print("import pass\n");
 }
 

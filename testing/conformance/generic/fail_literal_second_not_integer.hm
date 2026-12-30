@@ -3,11 +3,11 @@
 // CHECK: exit=1
 
 fn pick<T: Free>(a: T, b: T) -> T {
-  return a
+  return a;
 }
 
 fn main() {
-  let flag = true
+  let flag = true;
   // ERROR: T is bool, so the second argument cannot be an integer literal.
-  let y: bool = pick(flag, 2)
+  let y: bool = pick(flag, 2);
 }

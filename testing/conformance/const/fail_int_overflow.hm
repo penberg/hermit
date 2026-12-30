@@ -2,7 +2,7 @@
 // CHECK: constant value 300 does not fit 'u8'
 // CHECK: exit=1
 
-const X: u8 = 200 + 100
+const X: u8 = 200 + 100;
 
 fn main() {
 }

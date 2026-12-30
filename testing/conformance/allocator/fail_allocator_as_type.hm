@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn helper(a: Allocator) {
-  let _a = a
+  let _a = a;
 }
 
 fn main() {

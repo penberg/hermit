@@ -1,52 +1,52 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: mut slice pass
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 fn fill<R: Region>(dst: Mut<MutSlice<u8, R>>, byte: u8) {
-  var i: usize = 0
+  var i: usize = 0;
   while i < dst.len() {
-    dst.set(i, byte)
-    i = i + 1
+    dst.set(i, byte);
+    i = i + 1;
   }
 }
 
 fn main() {
-  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  var i: usize = 0
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var i: usize = 0;
   while i < 6 {
-    assert(buf.push('x'))
-    i = i + 1
+    assert(buf.push('x'));
+    i = i + 1;
   }
 
   // Split into two disjoint mutable halves and fill each independently.
   with m = &!buf {
-    let whole: MutSlice<u8, m> = m.as_mut_slice()
+    let whole: MutSlice<u8, m> = m.as_mut_slice();
     match MutSlice.split_at(whole, 2) {
       SplitMut { left, right } => {
-        var l = left
-        var r = right
-        fill(&!l, 'A')
-        fill(&!r, 'B')
-        MutSlice.release(l)
-        MutSlice.release(r)
+        var l = left;
+        var r = right;
+        fill(&!l, 'A');
+        fill(&!r, 'B');
+        MutSlice.release(l);
+        MutSlice.release(r);
       }
     }
   }
 
   // Narrow a mutable slice with `MutSlice.slice`, then downgrade via `into_slice`.
   with m = &!buf {
-    var sub = MutSlice.slice(m.as_mut_slice(), 1, 4)
-    sub.set(0, 'C')
-    let ro = MutSlice.into_slice(sub)
-    assert(slice_eq(ro, "CBB"))
+    var sub = MutSlice.slice(m.as_mut_slice(), 1, 4);
+    sub.set(0, 'C');
+    let ro = MutSlice.into_slice(sub);
+    assert(slice_eq(ro, "CBB"));
   }
 
   with r = &buf {
-    assert(slice_eq(r.as_slice(), "ACBBBB"))
+    assert(slice_eq(r.as_slice(), "ACBBBB"));
   }
 
-  let _ = Vec.free(buf)
-  print("mut slice pass\n")
+  let _ = Vec.free(buf);
+  print("mut slice pass\n");
 }

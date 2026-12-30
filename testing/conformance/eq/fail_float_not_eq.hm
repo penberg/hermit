@@ -2,10 +2,10 @@
 // CHECK: type 'C.Double' does not implement interface 'Eq' and cannot be compared with '=='
 // CHECK: exit=1
 
-import C
+import C;
 
 fn check(a: C.Double, b: C.Double) -> bool {
-  return a == b
+  return a == b;
 }
 
 fn main() {

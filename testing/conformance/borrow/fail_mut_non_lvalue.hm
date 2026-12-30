@@ -3,9 +3,9 @@
 // CHECK: exit=1
 
 fn inc(n: Mut<i32>) {
-  n = n + 1
+  n = n + 1;
 }
 
 fn main() {
-  inc(&!1)
+  inc(&!1);
 }

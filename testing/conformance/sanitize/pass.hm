@@ -3,5 +3,5 @@
 // RUN: %hc --check %s -fsanitize=thread
 
 fn main() {
-  print("sanitize flag pass\n")
+  print("sanitize flag pass\n");
 }

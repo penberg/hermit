@@ -7,9 +7,9 @@ struct Point : Eq {
   y: i32,
 }
 
-const P1: Point = Point { x: 1, y: 2 }
-const P2: Point = Point { x: 1, y: 2 }
-const SAME: bool = P1 == P2
+const P1: Point = Point { x: 1, y: 2 };
+const P2: Point = Point { x: 1, y: 2 };
+const SAME: bool = P1 == P2;
 
 fn main() {
 }

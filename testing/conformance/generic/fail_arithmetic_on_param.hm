@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn add<T: Free>(a: T, b: T) -> T {
-  return a + b
+  return a + b;
 }
 
 fn main() {

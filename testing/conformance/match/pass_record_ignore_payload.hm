@@ -12,15 +12,15 @@ enum Shape {
 
 fn is_circle(s: Shape) -> bool {
   match s {
-    Circle    { .. } => { return true }
-    Square    { .. } => { return false }
-    Rectangle { .. } => { return false }
+    Circle    { .. } => { return true; }
+    Square    { .. } => { return false; }
+    Rectangle { .. } => { return false; }
   }
 }
 
 fn main() {
-  assert(is_circle(Shape.Circle { radius: 1 }))
-  assert(!is_circle(Shape.Square { side: 2 }))
-  assert(!is_circle(Shape.Rectangle { width: 3, height: 4 }))
-  print("ignore payload pass\n")
+  assert(is_circle(Shape.Circle { radius: 1 }));
+  assert(!is_circle(Shape.Square { side: 2 }));
+  assert(!is_circle(Shape.Rectangle { width: 3, height: 4 }));
+  print("ignore payload pass\n");
 }

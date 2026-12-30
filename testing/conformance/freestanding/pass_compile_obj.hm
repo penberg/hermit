@@ -7,8 +7,8 @@
 // `memcpy` to copy a struct even with -ffreestanding, so `nm -u` is not
 // empty. gcc copies it inline.
 
-import unsafe
-import std.vec
+import unsafe;
+import std.vec;
 
 // Simple bump allocator over a caller-provided static arena (no libc).
 struct BumpAllocator : Allocator {
@@ -21,86 +21,86 @@ struct BumpAllocator : Allocator {
       base: base,
       cap: cap,
       used: 0,
-    }
+    };
   }
 
   fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
     if align == 0 || (align & (align - 1)) != 0 {
-      return false
+      return false;
     }
     if new_size == 0 {
-      unsafe mem.replace_raw(RawPtr.null(), 0)
-      return true
+      unsafe mem.replace_raw(RawPtr.null(), 0);
+      return true;
     }
-    let addr = self.base.addr() + self.used
-    let rem = addr % align
-    var pad: usize = 0
+    let addr = self.base.addr() + self.used;
+    let rem = addr % align;
+    var pad: usize = 0;
     if rem != 0 {
-      pad = align - rem
+      pad = align - rem;
     }
     if self.used + pad + new_size > self.cap {
-      return false
+      return false;
     }
-    let next = unsafe self.base.add(self.used + pad)
-    let old_ptr = unsafe mem.as_raw()
-    let old_size = mem.size()
+    let next = unsafe self.base.add(self.used + pad);
+    let old_ptr = unsafe mem.as_raw();
+    let old_size = mem.size();
     if !old_ptr.is_null() && old_size > 0 {
-      var copy_len = old_size
+      var copy_len = old_size;
       if new_size < copy_len {
-        copy_len = new_size
+        copy_len = new_size;
       }
-      unsafe RawPtr.copy(next, old_ptr, copy_len)
+      unsafe RawPtr.copy(next, old_ptr, copy_len);
     }
-    self.used = self.used + pad + new_size
-    unsafe mem.replace_raw(next, new_size)
-    return true
+    self.used = self.used + pad + new_size;
+    unsafe mem.replace_raw(next, new_size);
+    return true;
   }
 
   fn free(self: Mut<Self>, mem: Memory) {
-    let _ = unsafe Memory.into_raw(mem)
+    let _ = unsafe Memory.into_raw(mem);
   }
 }
 
 effect Console {
-  fn write<R: Region>(s: Slice<u8, R>)
+  fn write<R: Region>(s: Slice<u8, R>);
 }
 
 // Freestanding code may define its own `print` function without conflicting
 // with the hosted built-in.
 fn print<R: Region>(s: Slice<u8, R>) uses Console {
-  Console.write(s)
+  Console.write(s);
 }
 
 struct ByteCounter : Console {
   count: usize,
 
   fn write<R: Region>(self: Mut<Self>, s: Slice<u8, R>) {
-    self.count = self.count + s.len()
+    self.count = self.count + s.len();
   }
 }
 
 fn kcompute(arena: RawPtr, arena_len: usize) -> u64 {
-  let alloc = BumpAllocator.new(arena, arena_len)
-  var xs: Vec<u64, BumpAllocator> = Vec.new(alloc)
-  var i: u64 = 1
+  let alloc = BumpAllocator.new(arena, arena_len);
+  var xs: Vec<u64, BumpAllocator> = Vec.new(alloc);
+  var i: u64 = 1;
   while i <= 10 {
-    assert(xs.push(i * i))
-    i = i + 1
+    assert(xs.push(i * i));
+    i = i + 1;
   }
-  var sum: u64 = 0
+  var sum: u64 = 0;
   with r = &xs {
-    let s = r.as_slice()
-    var j: usize = 0
+    let s = r.as_slice();
+    var j: usize = 0;
     while j < s.len() {
-      sum = sum + s.get(j)
-      j = j + 1
+      sum = sum + s.get(j);
+      j = j + 1;
     }
   }
-  let _ = Vec.free(xs)
+  let _ = Vec.free(xs);
 
-  var con = ByteCounter { count: 0 }
+  var con = ByteCounter { count: 0 };
   with con: Console {
-    print("boot")
+    print("boot");
   }
-  return sum + (con.count as u64)
+  return sum + (con.count as u64);
 }

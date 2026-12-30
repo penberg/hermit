@@ -10,5 +10,5 @@ struct Point {
 }
 
 fn main() {
-  let p = Point { x: nothing() }
+  let p = Point { x: nothing() };
 }

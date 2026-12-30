@@ -7,7 +7,7 @@ struct Point {
 }
 
 fn bad<T: Point>(x: T) -> T {
-  return x
+  return x;
 }
 
 fn main() {

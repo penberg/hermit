@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Log {
-  fn write(code: i32)
+  fn write(code: i32);
 }
 
 struct Counting {
@@ -11,14 +11,14 @@ struct Counting {
 
   // The operation returns no value; this method returns one.
   fn write(self: Mut<Self>, code: i32) -> i32 {
-    self.n = self.n + 1
-    return self.n
+    self.n = self.n + 1;
+    return self.n;
   }
 }
 
 fn main() {
-  var c = Counting { n: 0 }
+  var c = Counting { n: 0 };
   with c: Log {
-    Log.write(1)
+    Log.write(1);
   }
 }

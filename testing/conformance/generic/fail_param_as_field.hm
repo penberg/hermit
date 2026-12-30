@@ -9,7 +9,7 @@ struct Point {
 
 // ERROR: the field is an i32, and a value of type parameter T is not.
 fn point<T: Free>(v: T) -> Point {
-  return Point { x: v, y: 0 }
+  return Point { x: v, y: 0 };
 }
 
 fn main() {

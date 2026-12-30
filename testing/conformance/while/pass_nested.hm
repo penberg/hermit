@@ -4,28 +4,28 @@
 // 'break' and 'continue' apply to the innermost enclosing loop only.
 
 fn pairs(n: i32) -> i32 {
-  var count = 0
-  var i = 0
+  var count = 0;
+  var i = 0;
   while i < n {
-    var j = 0
+    var j = 0;
     while j < n {
-      j = j + 1
+      j = j + 1;
       if j > i {
-        break
+        break;
       }
       if j % 2 == 0 {
-        continue
+        continue;
       }
-      count = count + 1
+      count = count + 1;
     }
-    i = i + 1
+    i = i + 1;
   }
-  return count
+  return count;
 }
 
 fn main() {
   // i = 0: none; 1: j=1; 2: j=1; 3: j=1,3; 4: j=1,3
-  assert(pairs(5) == 6)
-  assert(pairs(0) == 0)
-  print("while nested pass\n")
+  assert(pairs(5) == 6);
+  assert(pairs(0) == 0);
+  print("while nested pass\n");
 }

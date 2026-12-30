@@ -7,9 +7,9 @@ struct Clock {
 }
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn main() {
-  print("never reached\n")
+  print("never reached\n");
 }

@@ -11,11 +11,11 @@ enum Shape {
 
 fn area(s: Shape) -> i32 {
   match s {
-    Circle {} => { return 0 }
+    Circle {} => { return 0; }
   }
 }
 
 fn main() {
-  assert(area(Shape.Circle { radius: 5 }) == 0)
-  print("never reached\n")
+  assert(area(Shape.Circle { radius: 5 }) == 0);
+  print("never reached\n");
 }

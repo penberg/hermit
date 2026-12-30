@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn main() {
-  assert(false && true || false)
+  assert(false && true || false);
 }

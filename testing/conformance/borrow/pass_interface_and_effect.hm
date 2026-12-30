@@ -7,12 +7,12 @@ struct Box : Linear {
 
 fn unbox(b: Box) -> i32 {
   match b {
-    Box { v } => { return v }
+    Box { v } => { return v; }
   }
 }
 
 interface Sink {
-  fn absorb(self: Mut<Self>, b: Mut<Box>) -> i32
+  fn absorb(self: Mut<Self>, b: Mut<Box>) -> i32;
 }
 
 struct ReaderSink {
@@ -20,48 +20,48 @@ struct ReaderSink {
 
   // Immutable `&Box` satisfies `&!Box` in interface conformance.
   fn absorb(self: Mut<Self>, b: Ref<Box>) -> i32 {
-    self.total = self.total + b.v
-    return self.total
+    self.total = self.total + b.v;
+    return self.total;
   }
 }
 
 struct MutSink {
   fn absorb(self: Mut<Self>, b: Mut<Box>) -> i32 {
-    b.v = b.v + 1
-    return b.v
+    b.v = b.v + 1;
+    return b.v;
   }
 }
 
 fn feed<S: Free + Sink>(s: S, b: Mut<Box>) -> i32 {
-  var sink = s
-  return sink.absorb(b)
+  var sink = s;
+  return sink.absorb(b);
 }
 
 effect Inspector {
-  fn observe(b: Ref<Box>) -> i32
+  fn observe(b: Ref<Box>) -> i32;
 }
 
 struct SimpleInspector {
   fn observe(self: Ref<Self>, b: Ref<Box>) -> i32 {
-    return b.v * 2
+    return b.v * 2;
   }
 }
 
 fn check_box(b: Ref<Box>) uses Inspector -> i32 {
-  return Inspector.observe(b)
+  return Inspector.observe(b);
 }
 
 fn main() {
-  var b = Box { v: 10 }
-  assert(feed(ReaderSink { total: 5 }, &!b) == 15)
-  assert(feed(MutSink {}, &!b) == 11)
-  assert(b.v == 11)
+  var b = Box { v: 10 };
+  assert(feed(ReaderSink { total: 5 }, &!b) == 15);
+  assert(feed(MutSink {}, &!b) == 11);
+  assert(b.v == 11);
 
-  let insp = SimpleInspector {}
+  let insp = SimpleInspector {};
   with insp: Inspector {
-    assert(check_box(&b) == 22)
+    assert(check_box(&b) == 22);
   }
 
-  assert(unbox(b) == 11)
-  print("borrow interface and effect pass\n")
+  assert(unbox(b) == 11);
+  print("borrow interface and effect pass\n");
 }

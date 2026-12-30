@@ -2,7 +2,7 @@
 // CHECK: failed to import C header(s)
 // CHECK: exit=1
 
-import C "<hermit_nonexistent_header_xyz.h>"
+import C "<hermit_nonexistent_header_xyz.h>";
 
 fn main() {
 }

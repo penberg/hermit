@@ -11,11 +11,11 @@ enum Shape {
 
 fn w(s: Shape) -> i32 {
   match s {
-    Rectangle { width } => { return width }
+    Rectangle { width } => { return width; }
   }
 }
 
 fn main() {
-  assert(w(Shape.Rectangle { width: 5, height: 10 }) == 5)
-  print("never reached\n")
+  assert(w(Shape.Rectangle { width: 5, height: 10 }) == 5);
+  print("never reached\n");
 }

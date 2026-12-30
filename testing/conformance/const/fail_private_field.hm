@@ -2,9 +2,9 @@
 // CHECK: field 'inner' of struct 'Secret' is private to its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn main() {
-  let x = PUB_SECRET.inner
-  assert(x == 77)
+  let x = PUB_SECRET.inner;
+  assert(x == 77);
 }

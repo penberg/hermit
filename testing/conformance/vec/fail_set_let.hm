@@ -2,13 +2,13 @@
 // CHECK: cannot call mutating method
 // CHECK: exit=1
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 fn main() {
-  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(xs.push(1))
-  let frozen = xs
-  frozen.set(0, 2)
-  Vec.free(frozen)
+  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(xs.push(1));
+  let frozen = xs;
+  frozen.set(0, 2);
+  Vec.free(frozen);
 }

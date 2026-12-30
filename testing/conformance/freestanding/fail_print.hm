@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn kmain() {
-  print("hello\n")
+  print("hello\n");
 }

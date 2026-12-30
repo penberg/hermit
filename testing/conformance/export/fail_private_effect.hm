@@ -2,10 +2,10 @@
 // CHECK: effect 'SecretEffect' is not exported from its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn use_secret() uses SecretEffect -> i32 {
-  return SecretEffect.ping()
+  return SecretEffect.ping();
 }
 
 fn main() {

@@ -10,14 +10,14 @@ enum Light {
 
 fn go(l: Light) -> bool {
   match l {
-    Red    => { return false }
-    Yellow => { return false }
-    Green  => { return true }
-    Blue   => { return false }
+    Red    => { return false; }
+    Yellow => { return false; }
+    Green  => { return true; }
+    Blue   => { return false; }
   }
 }
 
 fn main() {
-  assert(go(Light.Green))
-  print("never reached\n")
+  assert(go(Light.Green));
+  print("never reached\n");
 }

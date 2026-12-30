@@ -10,8 +10,8 @@ enum Option<T: Free> {
 
   fn get_or(self: Ref<Self>, fallback: T) -> T {
     match self {
-      None           => { return fallback }
-      Some { value } => { return value }
+      None           => { return fallback; }
+      Some { value } => { return value; }
     }
   }
 }
@@ -21,24 +21,24 @@ struct Stack<T: Free> {
   size: u32,
 
   fn empty() -> Stack<T> {
-    return Stack { top: Option.None, size: 0 }
+    return Stack { top: Option.None, size: 0 };
   }
 
   fn of(x: T) -> Stack<T> {
-    return Stack { top: Option.Some { value: x }, size: 1 }
+    return Stack { top: Option.Some { value: x }, size: 1 };
   }
 
   fn count(self: Ref<Self>) -> u32 {
-    return self.size
+    return self.size;
   }
 
   fn push(self: Mut<Self>, x: T) {
-    self.top = Option.Some { value: x }
-    self.size = self.size + 1
+    self.top = Option.Some { value: x };
+    self.size = self.size + 1;
   }
 
   fn peek_or(self: Ref<Self>, fallback: T) -> T {
-    return self.top.get_or(fallback)
+    return self.top.get_or(fallback);
   }
 }
 
@@ -48,29 +48,29 @@ enum Maybe<T: Free> {
 
   fn get_or(self: Ref<Self>, fallback: T) -> T {
     match self {
-      Nothing        => { return fallback }
-      Just { value } => { return value }
+      Nothing        => { return fallback; }
+      Just { value } => { return value; }
     }
   }
 }
 
 fn main() {
   // The annotation determines T for a type method that takes no T.
-  var s: Stack<u8> = Stack.empty()
-  assert(s.peek_or(9) == 9)
-  s.push(4)
-  s.push(5)
-  assert(s.count() == 2)
-  assert(s.peek_or(9) == 5)
+  var s: Stack<u8> = Stack.empty();
+  assert(s.peek_or(9) == 9);
+  s.push(4);
+  s.push(5);
+  assert(s.count() == 2);
+  assert(s.peek_or(9) == 5);
 
   // The argument determines T.
-  let t = Stack.of(true)
-  assert(t.count() == 1)
-  assert(t.peek_or(false))
+  let t = Stack.of(true);
+  assert(t.count() == 1);
+  assert(t.peek_or(false));
 
-  let m: Maybe<i64> = Maybe.Nothing
-  assert(m.get_or(5) == 5)
-  let j = Maybe.Just { value: 9 }
-  assert(j.get_or(5) == 9)
-  print("generic methods pass\n")
+  let m: Maybe<i64> = Maybe.Nothing;
+  assert(m.get_or(5) == 5);
+  let j = Maybe.Just { value: 9 };
+  assert(j.get_or(5) == 9);
+  print("generic methods pass\n");
 }

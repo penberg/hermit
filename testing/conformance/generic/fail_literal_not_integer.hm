@@ -9,5 +9,5 @@ enum Option<T> {
 
 fn main() {
   // ERROR: T is bool, so the field cannot hold an integer literal.
-  let b: Option<bool> = Option.Some { value: 1 }
+  let b: Option<bool> = Option.Some { value: 1 };
 }

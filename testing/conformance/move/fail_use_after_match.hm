@@ -15,16 +15,16 @@ enum Resource : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  let r = Resource.Local { h: Handle { fd: 1 } }
+  let r = Resource.Local { h: Handle { fd: 1 } };
   match r {
-    Local { h } => { assert(close(h) == 1) }
+    Local { h } => { assert(close(h) == 1); }
   }
   // ERROR: r was consumed by the match.
-  let again = r
-  assert(again.h.fd == 1)
+  let again = r;
+  assert(again.h.fd == 1);
 }

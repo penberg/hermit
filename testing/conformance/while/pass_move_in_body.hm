@@ -10,40 +10,40 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn run(n: i32) -> i32 {
-  var total = 0
-  var i = 0
+  var total = 0;
+  var i = 0;
   while i < n {
-    let h = Handle { fd: i + 1 }
-    total = total + close(h)
-    i = i + 1
+    let h = Handle { fd: i + 1 };
+    total = total + close(h);
+    i = i + 1;
   }
-  return total
+  return total;
 }
 
 // A Linear binding must be consumed before 'break' or 'continue'.
 fn consumed(n: i32) -> i32 {
-  var total = 0
-  var i = 0
+  var total = 0;
+  var i = 0;
   while true {
-    let h = Handle { fd: i }
-    i = i + 1
+    let h = Handle { fd: i };
+    i = i + 1;
     if i < n {
-      total = total + close(h)
-      continue
+      total = total + close(h);
+      continue;
     }
-    total = total + close(h)
-    break
+    total = total + close(h);
+    break;
   }
-  return total
+  return total;
 }
 
 fn main() {
-  assert(run(4) == 10)
-  assert(consumed(4) == 6)
-  print("while move in body pass\n")
+  assert(run(4) == 10);
+  assert(consumed(4) == 6);
+  print("while move in body pass\n");
 }

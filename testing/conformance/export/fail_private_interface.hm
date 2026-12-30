@@ -2,10 +2,10 @@
 // CHECK: interface 'SecretIface' is not exported from its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn read_val<T: Free + SecretIface>(x: T) -> i32 {
-  return x.val()
+  return x.val();
 }
 
 fn main() {

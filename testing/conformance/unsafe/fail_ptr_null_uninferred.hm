@@ -2,9 +2,9 @@
 // CHECK: cannot infer
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let p = Ptr.null()
-  assert(p.is_null())
+  let p = Ptr.null();
+  assert(p.is_null());
 }

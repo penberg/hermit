@@ -8,6 +8,6 @@ struct Point {
 }
 
 fn main() {
-  Point { x: 1, y: 2 }.x = 99
-  print("never reached\n")
+  Point { x: 1, y: 2 }.x = 99;
+  print("never reached\n");
 }

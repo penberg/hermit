@@ -2,8 +2,8 @@
 // CHECK: host = example.com
 // CHECK: http parser pass
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 enum Option<T> {
   None,
@@ -26,40 +26,40 @@ enum ParseResult<R: Region> {
 }
 
 fn lowercase_ascii<R: Region>(buf: Mut<MutSlice<u8, R>>) {
-  var i: usize = 0
+  var i: usize = 0;
   while i < buf.len() {
-    let b = buf.get(i)
+    let b = buf.get(i);
     if b >= 'A' && b <= 'Z' {
-      buf.set(i, b + 32)
+      buf.set(i, b + 32);
     }
-    i = i + 1
+    i = i + 1;
   }
 }
 
 fn parse_header<R: Region>(line: Slice<u8, R>) -> ParseResult<R> {
-  var colon: usize = 0
-  var found = false
+  var colon: usize = 0;
+  var found = false;
   while colon < line.len() {
     if line.get(colon) == ':' {
-      found = true
-      break
+      found = true;
+      break;
     }
-    colon = colon + 1
+    colon = colon + 1;
   }
   if !found {
     return ParseResult.Err {
       err: ParseError { msg: "missing colon", offset: line.len() },
-    }
+    };
   }
-  let name = line.slice(0, colon)
-  var val_start = colon + 1
+  let name = line.slice(0, colon);
+  var val_start = colon + 1;
   while val_start < line.len() && line.get(val_start) == ' ' {
-    val_start = val_start + 1
+    val_start = val_start + 1;
   }
-  let value = line.slice(val_start, line.len())
+  let value = line.slice(val_start, line.len());
   return ParseResult.Ok {
     header: Header { name: name, value: value },
-  }
+  };
 }
 
 fn strip_prefix<H: Region, N: Region>(
@@ -67,74 +67,74 @@ fn strip_prefix<H: Region, N: Region>(
   pre: Slice<u8, N>
 ) -> Option<Slice<u8, H>> {
   if hay.len() < pre.len() {
-    return Option.None
+    return Option.None;
   }
   if !slice_eq(hay.slice(0, pre.len()), pre) {
-    return Option.None
+    return Option.None;
   }
-  return Option.Some { value: hay.slice(pre.len(), hay.len()) }
+  return Option.Some { value: hay.slice(pre.len(), hay.len()) };
 }
 
 fn push_bytes<A: Allocator, R: Region>(dst: Mut<Vec<u8, A>>, src: Slice<u8, R>) -> bool {
-  var i: usize = 0
+  var i: usize = 0;
   while i < src.len() {
     if !dst.push(src.get(i)) {
-      return false
+      return false;
     }
-    i = i + 1
+    i = i + 1;
   }
-  return true
+  return true;
 }
 
 fn main() {
-  var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(push_bytes(&!raw, "Host: example.com"))
+  var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(push_bytes(&!raw, "Host: example.com"));
 
   // 1. Normalize in place via MutSlice.
   with m = &!raw {
-    var ms = m.as_mut_slice()
-    lowercase_ascii(&!ms)
-    MutSlice.release(ms)
+    var ms = m.as_mut_slice();
+    lowercase_ascii(&!ms);
+    MutSlice.release(ms);
   }
 
   // 2. Parse zero-copy headers into a Vec<Header<r>, SystemAllocator>.
   with r = &raw {
-    var headers: Vec<Header<r>, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var headers: Vec<Header<r>, SystemAllocator> = Vec.new(SystemAllocator.new());
     match parse_header(r.as_slice()) {
       Ok { header } => {
-        assert(headers.push(header))
+        assert(headers.push(header));
       }
       Err { err } => {
-        print(err.msg)
-        assert(false)
+        print(err.msg);
+        assert(false);
       }
     }
 
-    let h = headers.get(0)
-    assert(slice_eq(h.name, "host"))
-    assert(slice_eq(h.value, "example.com"))
+    let h = headers.get(0);
+    assert(slice_eq(h.name, "host"));
+    assert(slice_eq(h.value, "example.com"));
 
     // Nested region: strip a dynamic prefix, free prefix immediately, keep tail in `r`.
-    var pre: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(push_bytes(&!pre, "example."))
-    var tld: Option<Slice<u8, r>> = Option.None
+    var pre: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(push_bytes(&!pre, "example."));
+    var tld: Option<Slice<u8, r>> = Option.None;
     with p = &pre {
-      tld = strip_prefix(h.value, p.as_slice())
+      tld = strip_prefix(h.value, p.as_slice());
     }
-    let _ = Vec.free(pre)
+    let _ = Vec.free(pre);
     match tld {
-      Some { value as ext } => { assert(slice_eq(ext, "com")) }
-      None                  => { assert(false) }
+      Some { value as ext } => { assert(slice_eq(ext, "com")); }
+      None                  => { assert(false); }
     }
 
-    print(h.name)
-    print(" = ")
-    print(h.value)
-    print("\n")
+    print(h.name);
+    print(" = ");
+    print(h.value);
+    print("\n");
 
-    let _ = Vec.free(headers)
+    let _ = Vec.free(headers);
   }
 
-  let _ = Vec.free(raw)
-  print("http parser pass\n")
+  let _ = Vec.free(raw);
+  print("http parser pass\n");
 }

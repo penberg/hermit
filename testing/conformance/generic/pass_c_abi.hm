@@ -3,7 +3,7 @@
 //
 // A C ABI type is a type argument like any other.
 
-import C
+import C;
 
 enum Option<T> {
   None,
@@ -16,12 +16,12 @@ struct Pair<A, B> {
 }
 
 fn main() {
-  let o: Option<C.Int> = Option.Some { value: 3 }
-  let p: Pair<C.Long, Option<C.UChar>> = Pair { first: 1, second: Option.None }
-  assert(p.first == 1)
+  let o: Option<C.Int> = Option.Some { value: 3 };
+  let p: Pair<C.Long, Option<C.UChar>> = Pair { first: 1, second: Option.None };
+  assert(p.first == 1);
   match o {
-    None           => { assert(false) }
-    Some { value } => { assert(value == 3) }
+    None           => { assert(false); }
+    Some { value } => { assert(value == 3); }
   }
-  print("C ABI type arguments pass\n")
+  print("C ABI type arguments pass\n");
 }

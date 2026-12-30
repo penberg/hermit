@@ -26,12 +26,12 @@ fn id_of(w: Wrapper) -> i32 {
   match w {
     Wrapper { m } => {
       match m {
-        Nothing => { return 0 }
+        Nothing => { return 0; }
         Just { value } => {
           match value {
             Inner { t } => {
               match t {
-                Token { id } => { return id }
+                Token { id } => { return id; }
               }
             }
           }
@@ -42,7 +42,7 @@ fn id_of(w: Wrapper) -> i32 {
 }
 
 fn main() {
-  let w = Wrapper { m: Maybe.Just { value: Inner { t: Token { id: 7 } } } }
-  assert(id_of(w) == 7)
-  print("bound declared later pass\n")
+  let w = Wrapper { m: Maybe.Just { value: Inner { t: Token { id: 7 } } } };
+  assert(id_of(w) == 7);
+  print("bound declared later pass\n");
 }

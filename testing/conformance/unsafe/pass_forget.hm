@@ -1,21 +1,21 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: unsafe forget pass
 
-import unsafe
+import unsafe;
 
 struct Handle : Linear {
   fd: i32,
 }
 
 unsafe fn leak_handle(h: Handle) {
-  unsafe forget(h)
+  unsafe forget(h);
 }
 
 fn main() {
-  let h1 = Handle { fd: 7 }
-  let h2 = Handle { fd: 9 }
-  unsafe leak_handle(h1)
-  unsafe forget(h2)
+  let h1 = Handle { fd: 7 };
+  let h2 = Handle { fd: 9 };
+  unsafe leak_handle(h1);
+  unsafe forget(h2);
 
-  print("unsafe forget pass\n")
+  print("unsafe forget pass\n");
 }

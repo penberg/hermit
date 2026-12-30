@@ -5,52 +5,52 @@
 // and instance methods alike.
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FixedClock {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
 fn leaf() uses Clock -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 fn middle(n: u64) uses Clock -> u64 {
-  return leaf() + n
+  return leaf() + n;
 }
 
 struct Timer {
   start: u64,
 
   fn fresh() uses Clock -> Timer {
-    return Timer { start: Clock.now() }
+    return Timer { start: Clock.now() };
   }
 
   fn elapsed(self: Ref<Self>) uses Clock -> u64 {
-    return middle(0) - self.start
+    return middle(0) - self.start;
   }
 
   fn restart(self: Mut<Self>, bias: u64) uses Clock -> u64 {
-    self.start = Clock.now() + bias
-    return self.start
+    self.start = Clock.now() + bias;
+    return self.start;
   }
 }
 
 fn main() {
-  let clock = FixedClock { t: 7 }
+  let clock = FixedClock { t: 7 };
   with clock: Clock {
-    assert(leaf() == 7)
-    assert(middle(3) == 10)
-    var timer = Timer.fresh()
-    assert(timer.start == 7)
-    assert(timer.elapsed() == 0)
-    assert(timer.restart(5) == 12)
-    assert(timer.start == 12)
+    assert(leaf() == 7);
+    assert(middle(3) == 10);
+    var timer = Timer.fresh();
+    assert(timer.start == 7);
+    assert(timer.elapsed() == 0);
+    assert(timer.restart(5) == 12);
+    assert(timer.start == 12);
   }
-  print("effect propagate pass\n")
+  print("effect propagate pass\n");
 }

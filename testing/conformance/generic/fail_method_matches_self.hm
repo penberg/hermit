@@ -10,8 +10,8 @@ enum Opt<T> {
   // not be matched. Bound T by Free, or use a function that takes the value.
   fn is_yes(self: Ref<Self>) -> bool {
     match self {
-      No         => { return false }
-      Yes { .. } => { return true }
+      No         => { return false; }
+      Yes { .. } => { return true; }
     }
   }
 }

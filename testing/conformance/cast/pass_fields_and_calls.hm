@@ -1,31 +1,31 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: cast fields and calls pass
 
-import C
+import C;
 
 struct Span {
   start: u32,
   len: u16,
 
   fn end(self: Ref<Self>) -> u64 {
-    return self.start as u64 + self.len as u64
+    return self.start as u64 + self.len as u64;
   }
 }
 
 fn length() -> usize {
-  return 12
+  return 12;
 }
 
 fn main() {
-  let s = Span { start: 4000000000, len: 65535 }
-  assert(s.end() == 4000065535)
-  let n: i32 = length() as i32
-  assert(n == 12)
-  let field: u8 = s.len as u8
-  assert(field == 255)
+  let s = Span { start: 4000000000, len: 65535 };
+  assert(s.end() == 4000065535);
+  let n: i32 = length() as i32;
+  assert(n == 12);
+  let field: u8 = s.len as u8;
+  assert(field == 255);
   // C ABI integer types cast like the primitive ones.
-  let ci: C.Int = n as C.Int
-  let back: i64 = ci as i64
-  assert(back == 12)
-  print("cast fields and calls pass\n")
+  let ci: C.Int = n as C.Int;
+  let back: i64 = ci as i64;
+  assert(back == 12);
+  print("cast fields and calls pass\n");
 }

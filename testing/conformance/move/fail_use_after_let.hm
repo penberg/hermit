@@ -9,9 +9,9 @@ struct Handle : Linear {
 }
 
 fn main() {
-  let h = Handle { fd: 7 }
-  let g = h
+  let h = Handle { fd: 7 };
+  let g = h;
   // ERROR: h was moved into g.
-  assert(h.fd == 7)
-  assert(g.fd == 7)
+  assert(h.fd == 7);
+  assert(g.fd == 7);
 }

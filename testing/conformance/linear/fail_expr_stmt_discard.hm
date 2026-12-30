@@ -10,11 +10,11 @@ struct Handle : Linear {
 }
 
 fn make() -> Handle {
-  return Handle { fd: 0 }
+  return Handle { fd: 0 };
 }
 
 fn main() {
   // ERROR: discarding a Linear result.
-  make()
-  print("never\n")
+  make();
+  print("never\n");
 }

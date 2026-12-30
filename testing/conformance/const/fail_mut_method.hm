@@ -7,12 +7,12 @@ struct Point {
   y: i32,
 
   fn shift(self: Mut<Self>, dx: i32) {
-    self.x = self.x + dx
+    self.x = self.x + dx;
   }
 }
 
-const ORIGIN: Point = Point { x: 0, y: 0 }
+const ORIGIN: Point = Point { x: 0, y: 0 };
 
 fn main() {
-  ORIGIN.shift(1)
+  ORIGIN.shift(1);
 }

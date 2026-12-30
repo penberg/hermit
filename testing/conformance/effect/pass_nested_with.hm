@@ -5,40 +5,40 @@
 // of the nested block, including for a function that received the outer one.
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FixedClock {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
 fn read() uses Clock -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 fn read_overridden(inner: FixedClock) uses Clock -> u64 {
-  let before = Clock.now()
-  var during: u64 = 0
+  let before = Clock.now();
+  var during: u64 = 0;
   with inner: Clock {
-    during = read() + Clock.now()
+    during = read() + Clock.now();
   }
-  return before + during + read()
+  return before + during + read();
 }
 
 fn main() {
-  let outer = FixedClock { t: 1 }
-  let inner = FixedClock { t: 10 }
+  let outer = FixedClock { t: 1 };
+  let inner = FixedClock { t: 10 };
   with outer: Clock {
-    assert(read() == 1)
+    assert(read() == 1);
     with inner: Clock {
-      assert(read() == 10)
+      assert(read() == 10);
     }
-    assert(read() == 1)
-    assert(read_overridden(FixedClock { t: 100 }) == 202)
+    assert(read() == 1);
+    assert(read_overridden(FixedClock { t: 100 }) == 202);
   }
-  print("effect nested with pass\n")
+  print("effect nested with pass\n");
 }

@@ -3,6 +3,6 @@
 // CHECK: exit=1
 
 fn main() {
-  let n: i32 = true
-  assert(n == 1)
+  let n: i32 = true;
+  assert(n == 1);
 }

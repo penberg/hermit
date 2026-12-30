@@ -9,5 +9,5 @@ struct Bad : Unique {
 }
 
 fn main() {
-  print("never\n")
+  print("never\n");
 }

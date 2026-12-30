@@ -5,27 +5,27 @@
 // A buggy safe allocator returning a smaller `Memory` than requested is caught
 // by `Vec.reserve` before any typed read or write can overflow the allocation.
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 struct UndersizedAllocator : Allocator {
   inner: SystemAllocator,
 
   fn new() -> UndersizedAllocator {
-    return UndersizedAllocator { inner: SystemAllocator.new() }
+    return UndersizedAllocator { inner: SystemAllocator.new() };
   }
 
   fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
-    return self.inner.resize(mem, 1, align)
+    return self.inner.resize(mem, 1, align);
   }
 
   fn free(self: Mut<Self>, mem: Memory) {
-    self.inner.free(mem)
+    self.inner.free(mem);
   }
 }
 
 fn main() {
-  var v: Vec<i32, UndersizedAllocator> = Vec.new(UndersizedAllocator.new())
-  assert(v.push(1))
-  Vec.free(v)
+  var v: Vec<i32, UndersizedAllocator> = Vec.new(UndersizedAllocator.new());
+  assert(v.push(1));
+  Vec.free(v);
 }

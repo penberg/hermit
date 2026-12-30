@@ -3,5 +3,5 @@
 // CHECK: cli flags pass
 
 fn main() {
-  print("cli flags pass\n")
+  print("cli flags pass\n");
 }

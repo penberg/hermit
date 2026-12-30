@@ -12,24 +12,24 @@ enum Day {
 
 fn is_weekend(d: Day) -> bool {
   match d {
-    Sat => { return true }
-    Sun => { return true }
-    _ => { return false }
+    Sat => { return true; }
+    Sun => { return true; }
+    _ => { return false; }
   }
 }
 
 fn main() {
   if is_weekend(Day.Sun) {
-    print("weekend\n")
+    print("weekend\n");
   }
   if !is_weekend(Day.Tue) {
-    print("weekday\n")
+    print("weekday\n");
   }
   // A wildcard may be the only arm.
-  var n = 0
+  var n = 0;
   match Day.Mon {
-    _ => { n = 1 }
+    _ => { n = 1; }
   }
-  assert(n == 1)
-  print("ok\n")
+  assert(n == 1);
+  print("ok\n");
 }

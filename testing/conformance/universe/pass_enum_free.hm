@@ -9,11 +9,11 @@ enum Direction : Free {
 }
 
 fn main() {
-  let d = Direction.North
+  let d = Direction.North;
   match d {
-    North => { print("free enum\n") }
-    South => { print("nope\n") }
-    East  => { print("nope\n") }
-    West  => { print("nope\n") }
+    North => { print("free enum\n"); }
+    South => { print("nope\n"); }
+    East  => { print("nope\n"); }
+    West  => { print("nope\n"); }
   }
 }

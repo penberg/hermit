@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn main() {
-  let b: i8 = -129
+  let b: i8 = -129;
 }
