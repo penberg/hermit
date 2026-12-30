@@ -31,6 +31,7 @@ fn print_verify_usage() {
   print("  <path> may be a .hm module file, a _spec.hm file, or a directory.\n");
   print("\n");
   print("options:\n");
+  print("  -v, --verbose      Show per-function counts and every property\n");
   print("  --z3 <path>        Path to z3 binary (default: z3)\n");
   print("  --timeout <ms>     Z3 timeout per check in ms (default: 5000)\n");
   print("  --fn <name>        Verify only this function or Type.method\n");
@@ -39,7 +40,7 @@ fn print_verify_usage() {
   print("  --runs <n>         Number of PBT runs per property (default: 200)\n");
   print("  --all              Also verify imported modules and their specs\n");
   print("  --no-z3            Skip Z3 contract and property proving\n");
-  print("  --no-pbt           Skip PBT (report unproved properties as UNCHECKED)\n");
+  print("  --no-pbt           Skip PBT (report unproved properties as unchecked)\n");
   print("  --runtime <rt.c>   Path to hermit_rt.c for PBT compilation\n");
   print("  --check-overflow   Assert no integer overflow on +, -, *, /\n");
   print("  --dump-smt <dir>   Write .smt2 queries to directory\n");
@@ -436,7 +437,225 @@ fn collect_props<R: Region>(
   }
 }
 
-fn finish_props_for_file(
+struct VerifyTotals : Free {
+  modules: u64,
+  fns: u64,
+  ob_proved: u64,
+  ob_failed: u64,
+  ob_unknown: u64,
+  props_proved: u64,
+  props_tested: u64,
+  props_failed: u64,
+  props_unchecked: u64,
+  pbt_err: bool,
+}
+
+fn empty_verify_totals() -> VerifyTotals {
+  return VerifyTotals {
+    modules: 0,
+    fns: 0,
+    ob_proved: 0,
+    ob_failed: 0,
+    ob_unknown: 0,
+    props_proved: 0,
+    props_tested: 0,
+    props_failed: 0,
+    props_unchecked: 0,
+    pbt_err: false,
+  };
+}
+
+fn generate_random_seed() uses Fs -> u64 {
+  var seed: u64 = 0;
+  match Fs.open("/dev/urandom", OpenMode.Read) {
+    Ok { file } => {
+      var f = file;
+      var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+      if buf.resize(8, 0) {
+        var got: usize = 0;
+        with m = &!buf {
+          var ms = m.as_mut_slice();
+          match f.read(&!ms) {
+            Ok { count } => { got = count; }
+            Err { .. } => {}
+          }
+          MutSlice.release(ms);
+        }
+        if got >= 8 && buf.len() >= 8 {
+          var i: usize = 0;
+          while i < 8
+            invariant i <= 8 && buf.len() >= 8
+          {
+            seed = (seed << 8) | (buf.get(i) as u64);
+            i = i + 1;
+          }
+        }
+      }
+      Vec.free(buf);
+      let _ = File.close(f);
+    }
+    Err { .. } => {}
+  }
+  if seed == 0 {
+    seed = 11400714819323198485;
+  }
+  return seed;
+}
+
+fn push_count(
+  out: Mut<ByteBuffer>,
+  n: u64,
+  singular: Slice<u8, Static>,
+  plural: Slice<u8, Static>
+) {
+  let _ = out.push_u64(n);
+  let _ = out.push(' ');
+  if n == 1 {
+    let _ = out.push_slice(singular);
+  } else {
+    let _ = out.push_slice(plural);
+  }
+}
+
+fn emit_module_row<R: Region>(
+  file_path: Slice<u8, R>,
+  mod_ok: bool,
+  show_row: bool,
+  verbose: bool,
+  check_contracts: bool,
+  mod_fns: u64,
+  mod_ob_proved: u64,
+  detail: Ref<ByteBuffer>
+) {
+  if !show_row {
+    return;
+  }
+  var out = ByteBuffer.new();
+  if mod_ok {
+    let _ = out.push_slice("ok   ");
+  } else {
+    let _ = out.push_slice("FAIL ");
+  }
+  let _ = out.push_slice(file_path);
+  let _ = out.push('\n');
+  if verbose && check_contracts {
+    let _ = out.push_slice("     ");
+    push_count(&!out, mod_fns, "fn", "fns");
+    let _ = out.push_slice(", ");
+    push_count(&!out, mod_ob_proved, "contract", "contracts");
+    let _ = out.push_slice(" proved\n");
+  }
+  with d = &detail {
+    let _ = out.push_slice(d.as_slice());
+  }
+  with r = &out {
+    print(r.as_slice());
+  }
+  ByteBuffer.free(out);
+}
+
+fn print_final_summary<R: Region>(
+  totals: VerifyTotals,
+  single_path: Slice<u8, R>,
+  single_compact: bool,
+  check_contracts: bool,
+  runs: u64,
+  seed: u64
+) {
+  let all_ok = totals.ob_failed == 0
+            && totals.ob_unknown == 0
+            && totals.props_failed == 0
+            && totals.props_unchecked == 0
+            && !totals.pbt_err;
+
+  var out = ByteBuffer.new();
+  if !single_compact || !all_ok {
+    let _ = out.push('\n');
+  }
+
+  if all_ok {
+    let _ = out.push_slice("OK   ");
+    if single_compact {
+      let _ = out.push_slice(single_path);
+      if check_contracts {
+        let _ = out.push_slice(": ");
+        push_count(&!out, totals.ob_proved, "contract", "contracts");
+        let _ = out.push_slice(" proved");
+      }
+    } else {
+      push_count(&!out, totals.modules, "module", "modules");
+      if check_contracts {
+        let _ = out.push_slice(", ");
+        push_count(&!out, totals.ob_proved, "contract", "contracts");
+        let _ = out.push_slice(" proved");
+      }
+    }
+    let _ = out.push('\n');
+  } else {
+    let _ = out.push_slice("FAIL ");
+    var sep = false;
+    if totals.ob_failed > 0 {
+      push_count(&!out, totals.ob_failed, "contract", "contracts");
+      let _ = out.push_slice(" failed");
+      sep = true;
+    }
+    if totals.ob_unknown > 0 {
+      if sep { let _ = out.push_slice(", "); }
+      push_count(&!out, totals.ob_unknown, "contract", "contracts");
+      let _ = out.push_slice(" unknown");
+      sep = true;
+    }
+    if totals.props_failed > 0 {
+      if sep { let _ = out.push_slice(", "); }
+      push_count(&!out, totals.props_failed, "prop", "props");
+      let _ = out.push_slice(" failed");
+      sep = true;
+    }
+    if totals.props_unchecked > 0 {
+      if sep { let _ = out.push_slice(", "); }
+      push_count(&!out, totals.props_unchecked, "prop", "props");
+      let _ = out.push_slice(" unchecked");
+      sep = true;
+    }
+    if totals.pbt_err && !sep {
+      let _ = out.push_slice("internal PBT error");
+      sep = true;
+    }
+    if check_contracts && totals.ob_proved > 0 {
+      if sep { let _ = out.push_slice(", "); }
+      push_count(&!out, totals.ob_proved, "contract", "contracts");
+      let _ = out.push_slice(" proved");
+    }
+    let _ = out.push('\n');
+  }
+
+  if totals.props_proved > 0 || totals.props_tested > 0 {
+    let _ = out.push_slice("     ");
+    var psep = false;
+    if totals.props_proved > 0 {
+      push_count(&!out, totals.props_proved, "prop", "props");
+      let _ = out.push_slice(" proved");
+      psep = true;
+    }
+    if totals.props_tested > 0 {
+      if psep { let _ = out.push_slice(", "); }
+      push_count(&!out, totals.props_tested, "prop", "props");
+      let _ = out.push_slice(" tested (x");
+      let _ = out.push_u64(runs);
+      let _ = out.push_slice(", seed ");
+      let _ = out.push_u64(seed);
+      let _ = out.push(')');
+    }
+    let _ = out.push('\n');
+  }
+
+  with r = &out {
+    print(r.as_slice());
+  }
+  ByteBuffer.free(out);
+}
+
+fn finish_props_for_file<R: Region>(
   ast: Mut<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
@@ -444,31 +663,44 @@ fn finish_props_for_file(
   runs: u64,
   seed: u64,
   no_pbt: bool,
-  explicit_runtime: Slice<u8, Static>
-) uses Fs, Process -> i32 {
-  var exit_code: i32 = 0;
+  verbose: bool,
+  file_path: Slice<u8, R>,
+  explicit_runtime: Slice<u8, Static>,
+  detail_out: Mut<ByteBuffer>,
+  totals: Mut<VerifyTotals>
+) uses Fs, Process -> bool {
+  var mod_ok = true;
   var pi: usize = 0;
   while pi < props.len()
     invariant pi <= props.len()
   {
     let item = props.get(pi);
     if item.z3_status == PROP_Z3_PROVED {
-      var qn = ByteBuffer.new();
-      push_prop_display_name(&!qn, &ast, &interner, item);
-      print("PROVED  ");
-      with qr = &qn { print(qr.as_slice()); }
-      print("\n");
-      ByteBuffer.free(qn);
+      totals.props_proved = totals.props_proved + 1;
+      if verbose {
+        let _ = detail_out.push_slice("     proved     ");
+        push_prop_display_name(detail_out, &ast, &interner, item);
+        let _ = detail_out.push('\n');
+      }
     } else if item.z3_status == PROP_Z3_FAILED {
-      exit_code = 1;
+      totals.props_failed = totals.props_failed + 1;
+      mod_ok = false;
     }
     pi = pi + 1;
   }
 
   if !no_pbt {
-    let pbt_rc = run_pbt_on_props(ast, interner, diags, props, runs, seed, explicit_runtime);
-    if pbt_rc != 0 {
-      exit_code = 1;
+    let pbt = run_pbt_on_props(
+      ast, interner, diags, props, runs, seed, file_path, verbose, explicit_runtime, detail_out
+    );
+    totals.props_tested = totals.props_tested + pbt.tested;
+    totals.props_failed = totals.props_failed + pbt.failed;
+    totals.props_unchecked = totals.props_unchecked + pbt.unchecked;
+    if pbt.failed > 0 || pbt.unchecked > 0 || pbt.internal_err {
+      if pbt.internal_err {
+        totals.pbt_err = true;
+      }
+      mod_ok = false;
     }
   } else {
     var ui: usize = 0;
@@ -477,18 +709,16 @@ fn finish_props_for_file(
     {
       let item = props.get(ui);
       if item.z3_status == PROP_Z3_INCONCLUSIVE {
-        var qn = ByteBuffer.new();
-        push_prop_display_name(&!qn, &ast, &interner, item);
-        print("UNCHECKED  ");
-        with qr = &qn { print(qr.as_slice()); }
-        print(" (PBT disabled)\n");
-        ByteBuffer.free(qn);
-        exit_code = 1;
+        let _ = detail_out.push_slice("     unchecked  ");
+        push_prop_display_name(detail_out, &ast, &interner, item);
+        let _ = detail_out.push_slice(" (PBT disabled)\n");
+        totals.props_unchecked = totals.props_unchecked + 1;
+        mod_ok = false;
       }
       ui = ui + 1;
     }
   }
-  return exit_code;
+  return mod_ok;
 }
 
 /// Implement `hermit verify [options] <path>...`.
@@ -502,6 +732,7 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
   var check_overflow = false;
   var dump_smt_str: Slice<u8, Static> = "";
   var as_json = false;
+  var verbose = false;
   var no_z3 = false;
   var no_pbt = false;
   var seed: u64 = 0;
@@ -516,6 +747,11 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       Vec.free(raw_inputs);
       print_verify_usage();
       return 0;
+    }
+    if slice_eq(arg, "-v") || slice_eq(arg, "--verbose") {
+      verbose = true;
+      i = i + 1;
+      continue;
     }
     if slice_eq(arg, "--z3") {
       if i + 1 >= argc {
@@ -678,10 +914,17 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     return 2;
   }
 
+  if seed == 0 {
+    seed = generate_random_seed();
+  }
+
+  let single_compact = files.len() == 1 && !verbose;
+
   // Fast path when --no-z3 is specified: skip spawning Z3 altogether and run PBT directly.
   if no_z3 {
     var interner = Interner.new();
-    var exit_code: i32 = 0;
+    var totals = empty_verify_totals();
+    var load_ok = true;
     var fi: usize = 0;
     while fi < files.len()
       invariant fi <= files.len()
@@ -698,28 +941,52 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
           );
         }
         if !ok {
-          exit_code = 2;
+          load_ok = false;
         } else {
+          totals.modules = totals.modules + 1;
           var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
           collect_props(&ast, &sources, &interner, verify_all, prop_filter_str, &!props);
+          var detail = ByteBuffer.new();
+          var mod_ok = true;
           if !props.is_empty() {
-            let prc = finish_props_for_file(
-              &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, explicit_runtime
-            );
-            if prc != 0 {
-              exit_code = 1;
+            with pit = &path_interner {
+              mod_ok = finish_props_for_file(
+                &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, verbose,
+                pit.get(fpath_sym), explicit_runtime, &!detail, &!totals
+              );
             }
           }
+          with pit = &path_interner {
+            emit_module_row(
+              pit.get(fpath_sym), mod_ok, !single_compact || !mod_ok, verbose, false, 0, 0, &detail
+            );
+          }
+          ByteBuffer.free(detail);
           Vec.free(props);
         }
         SourceMap.free(sources);
         DiagBag.free(diags);
         Ast.free(ast);
       }
-      if exit_code == 2 {
+      if !load_ok {
         break;
       }
       fi = fi + 1;
+    }
+
+    var exit_code: i32 = 2;
+    if load_ok {
+      let first_sym = files.get(0);
+      if first_sym.is_valid() && (first_sym.index() as usize) < path_interner.len() {
+        with pit = &path_interner {
+          print_final_summary(totals, pit.get(first_sym), single_compact, false, runs, seed);
+        }
+      }
+      if totals.props_failed == 0 && totals.props_unchecked == 0 && !totals.pbt_err {
+        exit_code = 0;
+      } else {
+        exit_code = 1;
+      }
     }
     Interner.free(interner);
     Vec.free(files);
@@ -741,6 +1008,7 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       var z3 = session;
       var interner = Interner.new();
       var report = VerifyReport.new();
+      var totals = empty_verify_totals();
 
       var fn_filter = SymId.invalid();
       if !fn_filter_str.is_empty() {
@@ -762,7 +1030,6 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       let load_specs = !as_json && fn_filter_str.is_empty();
       let check_contracts = prop_filter_str.is_empty();
       var load_ok = true;
-      var prop_failed = false;
       var first_fn = true;
       var fi: usize = 0;
       while fi < files.len()
@@ -782,38 +1049,76 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
           if !ok {
             load_ok = false;
           } else {
+            totals.modules = totals.modules + 1;
+            var detail = ByteBuffer.new();
+            let fn_start = report.fn_count();
+            let ob_start = report.obligation_count();
             if check_contracts {
               first_fn = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, first_fn);
             }
+            let fn_end = report.fn_count();
+            let ob_end = report.obligation_count();
+
+            var mod_fns: u64 = 0;
+            if fn_end >= fn_start {
+              mod_fns = (fn_end - fn_start) as u64;
+            }
+            var mod_ob_proved: u64 = 0;
+            var mod_ob_failed: u64 = 0;
+            var mod_ob_unknown: u64 = 0;
+            if ob_start <= report.obligation_count() {
+              var oi = ob_start;
+              while oi < ob_end && oi < report.obligation_count()
+                invariant oi <= report.obligation_count()
+              {
+                let st = report.obligation_at(oi).status;
+                if st == OB_PROVED {
+                  mod_ob_proved = mod_ob_proved + 1;
+                } else if st == OB_FAILED {
+                  mod_ob_failed = mod_ob_failed + 1;
+                } else {
+                  mod_ob_unknown = mod_ob_unknown + 1;
+                }
+                oi = oi + 1;
+              }
+            }
+            totals.fns = totals.fns + mod_fns;
+            totals.ob_proved = totals.ob_proved + mod_ob_proved;
+            totals.ob_failed = totals.ob_failed + mod_ob_failed;
+            totals.ob_unknown = totals.ob_unknown + mod_ob_unknown;
+
+            if !as_json && (mod_ob_failed > 0 || mod_ob_unknown > 0) {
+              report.format_failures_range(fn_start, fn_end, &interner, &!detail);
+            }
+
+            var props_ok = true;
             if load_specs {
               var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
               collect_props(&ast, &sources, &interner, verify_all, prop_filter_str, &!props);
               if !props.is_empty() {
-                if check_contracts && fi == 0 && files.len() == 1 {
-                  var out = ByteBuffer.new();
-                  report.format_text(&interner, &!out);
-                  with r = &out {
-                    print(r.as_slice());
-                  }
-                  ByteBuffer.free(out);
-                }
-                first_fn = verify_properties(&ast, &sources, &!interner, &!z3, opts, &!props, first_fn);
-                let prc = finish_props_for_file(
-                  &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, explicit_runtime
+                first_fn = verify_properties(
+                  &ast, &sources, &!interner, &!z3, opts, &!props, &!detail, first_fn
                 );
-                if prc != 0 {
-                  prop_failed = true;
+                with pit = &path_interner {
+                  props_ok = finish_props_for_file(
+                    &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, verbose,
+                    pit.get(fpath_sym), explicit_runtime, &!detail, &!totals
+                  );
                 }
-              } else if check_contracts && files.len() == 1 && !as_json {
-                var out = ByteBuffer.new();
-                report.format_text(&interner, &!out);
-                with r = &out {
-                  print(r.as_slice());
-                }
-                ByteBuffer.free(out);
               }
               Vec.free(props);
             }
+
+            let mod_ok = mod_ob_failed == 0 && mod_ob_unknown == 0 && props_ok;
+            if !as_json {
+              with pit = &path_interner {
+                emit_module_row(
+                  pit.get(fpath_sym), mod_ok, !single_compact || !mod_ok,
+                  verbose, check_contracts, mod_fns, mod_ob_proved, &detail
+                );
+              }
+            }
+            ByteBuffer.free(detail);
           }
           SourceMap.free(sources);
           DiagBag.free(diags);
@@ -837,15 +1142,21 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
             print(r.as_slice());
           }
           ByteBuffer.free(out);
-        } else if check_contracts && (!load_specs || files.len() > 1) {
-          var out = ByteBuffer.new();
-          report.format_text(&interner, &!out);
-          with r = &out {
-            print(r.as_slice());
+        } else {
+          let first_sym = files.get(0);
+          if first_sym.is_valid() && (first_sym.index() as usize) < path_interner.len() {
+            with pit = &path_interner {
+              print_final_summary(
+                totals, pit.get(first_sym), single_compact, check_contracts, runs, seed
+              );
+            }
           }
-          ByteBuffer.free(out);
         }
-        if report.all_proved() && !prop_failed {
+        let all_ok = report.all_proved()
+                  && totals.props_failed == 0
+                  && totals.props_unchecked == 0
+                  && !totals.pbt_err;
+        if all_ok {
           exit_code = 0;
         } else {
           exit_code = 1;

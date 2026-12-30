@@ -20,11 +20,19 @@ import compiler.llvm;
 import verify.vcgen;
 
 export {
+  PbtSummary,
   push_prop_display_name,
   prop_matches_filter,
   run_pbt_on_props,
   is_prim_type_name,
   dir_of_slice,
+}
+
+struct PbtSummary : Free {
+  tested: u64,
+  failed: u64,
+  unchecked: u64,
+  internal_err: bool,
 }
 
 fn push_sym_buf(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
@@ -951,7 +959,8 @@ fn generate_pbt_driver(
   runs: u64,
   seed: u64,
   out: Mut<ByteBuffer>,
-  unchecked_out: Mut<usize>
+  detail_out: Mut<ByteBuffer>,
+  unchecked_out: Mut<u64>
 ) -> usize {
   out.clear();
   unchecked_out = 0;
@@ -966,12 +975,9 @@ fn generate_pbt_driver(
       if can_generate_prop(ast, interner, item) {
         let _ = runnable.push(i);
       } else {
-        var qn = ByteBuffer.new();
-        push_prop_display_name(&!qn, ast, interner, item);
-        print("UNCHECKED  ");
-        with qr = &qn { print(qr.as_slice()); }
-        print(" (unsupported generator type)\n");
-        ByteBuffer.free(qn);
+        let _ = detail_out.push_slice("     unchecked  ");
+        push_prop_display_name(detail_out, ast, interner, item);
+        let _ = detail_out.push_slice(" (unsupported generator type)\n");
         unchecked_out = unchecked_out + 1;
       }
     }
@@ -1187,17 +1193,185 @@ fn invoke_clang_pbt<R1: Region, R2: Region, R3: Region, R4: Region>(
   return status;
 }
 
-fn run_binary(bin_path: Ref<ByteBuffer>) uses Process -> i32 {
+fn run_binary_capture(
+  bin_path: Ref<ByteBuffer>,
+  out_bytes: Mut<Vec<u8, SystemAllocator>>
+) uses Process -> i32 {
   var status: i32 = 1;
   with bp = &bin_path {
     var argv: Vec<Slice<u8, bp>, SystemAllocator> = Vec.new(SystemAllocator.new());
     let _ = argv.push(bp.as_slice());
     with av = &argv {
-      status = Process.run(av.as_slice(), "");
+      match Process.spawn(av.as_slice()) {
+        Ok { child } => {
+          var ch = child;
+          var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          if chunk.resize(4096, 0) {
+            while true {
+              var n: i64 = 0;
+              with m = &!chunk {
+                var ms = m.as_mut_slice();
+                n = ch.read(&!ms);
+                MutSlice.release(ms);
+              }
+              if n <= 0 {
+                break;
+              }
+              var k: usize = 0;
+              let un = n as usize;
+              while k < un && k < chunk.len()
+                invariant k <= chunk.len()
+              {
+                let _ = out_bytes.push(chunk.get(k));
+                k = k + 1;
+              }
+            }
+          }
+          Vec.free(chunk);
+          status = Child.wait(ch);
+        }
+        Err => {
+          status = 127;
+        }
+      }
     }
     Vec.free(argv);
   }
   return status;
+}
+
+fn find_byte<R: Region>(s: Slice<u8, R>, start: usize, needle: u8) -> r: usize
+  requires start <= s.len()
+  ensures start <= r && r <= s.len()
+{
+  var i = start;
+  while i < s.len()
+    invariant start <= i && i <= s.len()
+  {
+    if s.get(i) == needle {
+      return i;
+    }
+    i = i + 1;
+  }
+  return s.len();
+}
+
+fn starts_with_lit<R: Region>(s: Slice<u8, R>, prefix: Slice<u8, Static>) -> bool {
+  if s.len() < prefix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(0, prefix.len()), prefix);
+}
+
+fn parse_pbt_output<R1: Region, R2: Region>(
+  raw: Slice<u8, R1>,
+  file_path: Slice<u8, R2>,
+  seed: u64,
+  verbose: bool,
+  detail_out: Mut<ByteBuffer>,
+  summary: Mut<PbtSummary>
+) {
+  var cur_fail_name = ByteBuffer.new();
+  var in_fail = false;
+  var pos: usize = 0;
+  while pos < raw.len()
+    invariant pos <= raw.len()
+  {
+    let line_start = pos;
+    let nl = find_byte(raw, pos, '\n');
+    var line_end = nl;
+    if nl < raw.len() {
+      pos = nl + 1;
+    } else {
+      pos = raw.len();
+    }
+    if line_end > line_start && raw.get(line_end - 1) == '\r' {
+      line_end = line_end - 1;
+    }
+    let line = raw.slice(line_start, line_end);
+
+    if starts_with_lit(line, "@HERMIT_PBT_PASS\t") && line.len() >= 17 {
+      let t1 = find_byte(line, 17, '\t');
+      let name = line.slice(17, t1);
+      summary.tested = summary.tested + 1;
+      if verbose {
+        let _ = detail_out.push_slice("     tested     ");
+        let _ = detail_out.push_slice(name);
+        if t1 + 1 <= line.len() {
+          let _ = detail_out.push_slice(" (x");
+          let _ = detail_out.push_slice(line.slice(t1 + 1, line.len()));
+          let _ = detail_out.push(')');
+        }
+        let _ = detail_out.push('\n');
+      }
+    } else if starts_with_lit(line, "@HERMIT_PBT_FAIL\t") && line.len() >= 17 {
+      let t1 = find_byte(line, 17, '\t');
+      let name = line.slice(17, t1);
+      summary.failed = summary.failed + 1;
+      cur_fail_name.clear();
+      let _ = cur_fail_name.push_slice(name);
+      in_fail = true;
+
+      let _ = detail_out.push_slice("     prop ");
+      let _ = detail_out.push_slice(name);
+      if t1 + 1 <= line.len() {
+        let t2 = find_byte(line, t1 + 1, '\t');
+        let run_str = line.slice(t1 + 1, t2);
+        let _ = detail_out.push_slice(" (run ");
+        let _ = detail_out.push_slice(run_str);
+        if t2 + 1 <= line.len() {
+          let t3 = find_byte(line, t2 + 1, '\t');
+          let shrunk_str = line.slice(t2 + 1, t3);
+          if !shrunk_str.is_empty() && !slice_eq(shrunk_str, "0") {
+            let _ = detail_out.push_slice(", shrunk ");
+            let _ = detail_out.push_slice(shrunk_str);
+          }
+          let _ = detail_out.push_slice(")\n");
+          if t3 + 1 <= line.len() {
+            let _ = detail_out.push_slice("       ");
+            let _ = detail_out.push_slice(line.slice(t3 + 1, line.len()));
+            let _ = detail_out.push('\n');
+          }
+        } else {
+          let _ = detail_out.push_slice(")\n");
+        }
+      } else {
+        let _ = detail_out.push('\n');
+      }
+      let _ = detail_out.push_slice("       shrunk counterexample:\n");
+    } else if slice_eq(line, "@HERMIT_PBT_END") {
+      if in_fail {
+        let _ = detail_out.push_slice("       replay: hermit verify --prop ");
+        with cn = &cur_fail_name {
+          let _ = detail_out.push_slice(cn.as_slice());
+        }
+        let _ = detail_out.push_slice(" --seed ");
+        let _ = detail_out.push_u64(seed);
+        let _ = detail_out.push(' ');
+        let _ = detail_out.push_slice(file_path);
+        let _ = detail_out.push('\n');
+        in_fail = false;
+      }
+    } else if starts_with_lit(line, "@HERMIT_PBT_UNCHECKED\t") && line.len() >= 22 {
+      let t1 = find_byte(line, 22, '\t');
+      let name = line.slice(22, t1);
+      summary.unchecked = summary.unchecked + 1;
+      let _ = detail_out.push_slice("     unchecked  ");
+      let _ = detail_out.push_slice(name);
+      let _ = detail_out.push_slice(" (0 valid runs");
+      if t1 + 1 <= line.len() {
+        let _ = detail_out.push_slice(", ");
+        let _ = detail_out.push_slice(line.slice(t1 + 1, line.len()));
+        let _ = detail_out.push_slice(" discarded");
+      }
+      let _ = detail_out.push_slice(")\n");
+    } else if in_fail {
+      let _ = detail_out.push_slice("     ");
+      let _ = detail_out.push_slice(line);
+      let _ = detail_out.push('\n');
+    }
+  }
+  ByteBuffer.free(cur_fail_name);
 }
 
 fn run_rm_f(path: Ref<ByteBuffer>) uses Process {
@@ -1222,39 +1396,45 @@ fn run_rm_f(path: Ref<ByteBuffer>) uses Process {
 }
 
 /// Compile and execute PBT for all `PROP_Z3_INCONCLUSIVE` entries in `props`.
-/// Returns `0` if every property passed, or `1` if any property failed, could
-/// not be generated (`UNCHECKED`), or hit an internal error.
-fn run_pbt_on_props(
+/// Appends failures, unchecked diagnostics, and (when `verbose`) per-property
+/// `tested` lines into `detail_out`, and returns counts in `PbtSummary`.
+fn run_pbt_on_props<R: Region>(
   ast: Mut<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
   props: Ref<Vec<PropCheckItem, SystemAllocator>>,
   runs: u64,
   seed: u64,
-  explicit_runtime: Slice<u8, Static>
-) uses Fs, Process -> i32 {
-  var exit_code: i32 = 0;
-  var unchecked_props: usize = 0;
+  file_path: Slice<u8, R>,
+  verbose: bool,
+  explicit_runtime: Slice<u8, Static>,
+  detail_out: Mut<ByteBuffer>
+) uses Fs, Process -> PbtSummary {
+  var summary = PbtSummary {
+    tested: 0,
+    failed: 0,
+    unchecked: 0,
+    internal_err: false,
+  };
+  var unchecked_props: u64 = 0;
   var driver_src = ByteBuffer.new();
   let gen_count = generate_pbt_driver(
-    &ast, &interner, props, runs, seed, &!driver_src, &!unchecked_props
+    &ast, &interner, props, runs, seed, &!driver_src, detail_out, &!unchecked_props
   );
-  if unchecked_props > 0 {
-    exit_code = 1;
-  }
+  summary.unchecked = unchecked_props;
   if gen_count > 0 {
     var parsed_driver = false;
     with ds = &driver_src {
       parsed_driver = parse_source(ds.as_slice(), ast, interner, diags);
     }
     if !parsed_driver {
-      print("hermit verify: internal error parsing generated PBT driver\n");
-      exit_code = 1;
+      let _ = detail_out.push_slice("     error: internal error parsing generated PBT driver\n");
+      summary.internal_err = true;
     } else {
       var ir = ByteBuffer.new();
       if !emit_llvm_pbt_module(&ast, interner, diags, &!ir) {
-        print("hermit verify: internal error emitting PBT LLVM IR\n");
-        exit_code = 1;
+        let _ = detail_out.push_slice("     error: internal error emitting PBT LLVM IR\n");
+        summary.internal_err = true;
       } else {
         var rt_path = ByteBuffer.new();
         var pbt_rt_path = ByteBuffer.new();
@@ -1269,12 +1449,18 @@ fn run_pbt_on_props(
           cc_rc = invoke_clang_pbt(ir_r.as_slice(), rt_r.as_slice(), prt_r.as_slice(), bp_r.as_slice());
         }
         if cc_rc != 0 {
-          print("hermit verify: clang failed to compile PBT runner\n");
-          exit_code = 1;
+          let _ = detail_out.push_slice("     error: clang failed to compile PBT runner\n");
+          summary.internal_err = true;
         } else {
-          let run_rc = run_binary(&bin_path);
-          if run_rc != 0 {
-            exit_code = 1;
+          var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          let run_rc = run_binary_capture(&bin_path, &!raw_out);
+          with ro = &raw_out {
+            parse_pbt_output(ro.as_slice(), file_path, seed, verbose, detail_out, &!summary);
+          }
+          Vec.free(raw_out);
+          if run_rc != 0 && summary.failed == 0 && summary.unchecked == unchecked_props {
+            let _ = detail_out.push_slice("     error: PBT runner exited unexpectedly\n");
+            summary.internal_err = true;
           }
         }
         run_rm_f(&bin_path);
@@ -1286,5 +1472,5 @@ fn run_pbt_on_props(
     }
   }
   ByteBuffer.free(driver_src);
-  return exit_code;
+  return summary;
 }

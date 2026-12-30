@@ -1329,15 +1329,19 @@ fn check_str(arg: Slice<u8, Static>) -> r: bool
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
-            self.assertIn("verified 1 function(s), 1 obligation(s) proved", p_ok.stdout)
+            self.assertIn("OK   ", p_ok.stdout)
+            self.assertIn("1 contract proved", p_ok.stdout)
 
             p_bad = subprocess.run(
                 [str(HERMIT_PATH), "verify", str(ok_file), str(bad_file)],
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_bad.returncode, 1, p_bad.stdout + p_bad.stderr)
+            self.assertIn(f"ok   {ok_file}", p_bad.stdout)
+            self.assertIn(f"FAIL {bad_file}", p_bad.stdout)
             self.assertIn("cannot prove possible division by zero", p_bad.stdout)
             self.assertIn("b = 0", p_bad.stdout)
+            self.assertIn("FAIL 1 contract failed, 1 contract proved", p_bad.stdout)
 
             p_noz3 = subprocess.run(
                 [str(HERMIT_PATH), "verify", "--z3", "hermit_nonexistent_z3_xyz", str(ok_file)],
@@ -1357,33 +1361,51 @@ class TestHermitCliVerifyPbt(unittest.TestCase):
             subprocess.run(["make", "-s", "-C", str(ROOT / "hermit")], check=True)
 
     def test_span_spec_proved_and_tested(self):
+        span_path = str(ROOT / "hermit" / "compiler" / "span.hm")
         proc = subprocess.run(
-            [str(HERMIT_PATH), "verify", "--seed", "42", str(ROOT / "hermit" / "compiler" / "span.hm")],
+            [str(HERMIT_PATH), "verify", "--seed", "42", span_path],
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("PROVED  Span.merge_contains_both", proc.stdout)
-        self.assertIn("PROVED  Span.merge_commutative", proc.stdout)
-        self.assertIn("PROVED  Span.merge_idempotent", proc.stdout)
-        self.assertIn("TESTED  source_location_one_based (200 runs, seed=42)", proc.stdout)
-        self.assertIn("TESTED  source_location_monotonic (200 runs, seed=42)", proc.stdout)
-        self.assertIn("TESTED  source_location_counts_newlines (200 runs, seed=42)", proc.stdout)
-        self.assertNotIn("PROVED  source_location_one_based", proc.stdout)
+        self.assertIn("OK   ", proc.stdout)
+        self.assertIn("contracts proved", proc.stdout)
+        self.assertIn("3 props proved, 3 props tested (x200, seed 42)", proc.stdout)
+        # Default output stays quiet on individual passing properties.
+        self.assertNotIn("Span.merge_contains_both", proc.stdout)
+        self.assertNotIn("source_location_one_based", proc.stdout)
+
+        # Verbose mode prints every property with its explicit status.
+        proc_v = subprocess.run(
+            [str(HERMIT_PATH), "verify", "-v", "--seed", "42", span_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_v.returncode, 0, proc_v.stdout + proc_v.stderr)
+        self.assertIn("proved     Span.merge_contains_both", proc_v.stdout)
+        self.assertIn("proved     Span.merge_commutative", proc_v.stdout)
+        self.assertIn("proved     Span.merge_idempotent", proc_v.stdout)
+        self.assertIn("tested     source_location_one_based (x200)", proc_v.stdout)
+        self.assertIn("tested     source_location_monotonic (x200)", proc_v.stdout)
+        self.assertIn("tested     source_location_counts_newlines (x200)", proc_v.stdout)
+        self.assertNotIn("proved     source_location_one_based", proc_v.stdout)
 
     def test_interner_spec_pbt(self):
+        interner_path = str(ROOT / "hermit" / "compiler" / "interner.hm")
         proc = subprocess.run(
-            [str(HERMIT_PATH), "verify", "--seed", "42", str(ROOT / "hermit" / "compiler" / "interner.hm")],
+            [str(HERMIT_PATH), "verify", "-v", "--seed", "42", interner_path],
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("TESTED  Interner.intern_idempotent (200 runs, seed=42)", proc.stdout)
-        self.assertIn("TESTED  Interner.distinct_strings_distinct_ids (200 runs, seed=42)", proc.stdout)
-        self.assertIn("TESTED  Interner.intern_get_roundtrip (200 runs, seed=42)", proc.stdout)
-        self.assertIn("TESTED  Interner.rehash_preserves_lookup (200 runs, seed=42)", proc.stdout)
+        self.assertIn("tested     Interner.intern_idempotent (x200)", proc.stdout)
+        self.assertIn("tested     Interner.distinct_strings_distinct_ids (x200)", proc.stdout)
+        self.assertIn("tested     Interner.intern_get_roundtrip (x200)", proc.stdout)
+        self.assertIn("tested     Interner.rehash_preserves_lookup (x200)", proc.stdout)
+        self.assertIn("4 props tested (x200, seed 42)", proc.stdout)
 
     def test_shrink_seed_replay_and_unchecked(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1412,9 +1434,15 @@ prop buggy_add_matches_plus(a: i32, b: i32)
                 check=False,
             )
             self.assertEqual(proc1.returncode, 1, proc1.stdout + proc1.stderr)
-            self.assertIn("FAILED  buggy_add_matches_plus (seed=12345)", proc1.stdout)
+            self.assertIn(f"FAIL {impl}", proc1.stdout)
+            self.assertIn("prop buggy_add_matches_plus (run ", proc1.stdout)
             self.assertIn("a = 6", proc1.stdout)
             self.assertIn("b = 6", proc1.stdout)
+            self.assertIn(
+                f"replay: hermit verify --prop buggy_add_matches_plus --seed 12345 {impl}",
+                proc1.stdout,
+            )
+            self.assertIn("FAIL 1 prop failed", proc1.stdout)
 
             # Replaying the exact same seed produces identical output.
             proc2 = subprocess.run(
@@ -1425,7 +1453,7 @@ prop buggy_add_matches_plus(a: i32, b: i32)
             )
             self.assertEqual(proc1.stdout, proc2.stdout)
 
-            # Impossible precondition -> UNCHECKED (never PROVED or TESTED).
+            # Impossible precondition -> unchecked (never proved or tested).
             spec.write_text("""
 prop impossible_precond(x: i32)
   requires x > 10 && x < 5
@@ -1440,9 +1468,10 @@ prop impossible_precond(x: i32)
                 check=False,
             )
             self.assertEqual(proc3.returncode, 1, proc3.stdout + proc3.stderr)
-            self.assertIn("UNCHECKED  impossible_precond", proc3.stdout)
-            self.assertNotIn("PROVED", proc3.stdout)
-            self.assertNotIn("TESTED", proc3.stdout)
+            self.assertIn("unchecked  impossible_precond", proc3.stdout)
+            self.assertIn("FAIL 1 prop unchecked", proc3.stdout)
+            self.assertNotIn("proved", proc3.stdout)
+            self.assertNotIn("tested", proc3.stdout)
 
     def test_normal_build_erases_specs(self):
         # 1. Building `hermit` itself never includes any `*_spec.hm` props or PBT runtime decls.
@@ -1501,15 +1530,15 @@ prop double_even(x: i32) {
         # Verify submodules that use root-relative imports (`import compiler.*;`)
         # and imported struct invariants (e.g. `Span` in `diag_spec.hm`, `ast_spec.hm`).
         for rel, expected in [
-            ("hermit/compiler/buffer.hm", "TESTED  ByteBuffer.push_i64_decimal_roundtrip"),
-            ("hermit/compiler/diag.hm", "TESTED  DiagBag.format_all_preserves_path_severity_and_msg"),
-            ("hermit/compiler/ast.hm", "PROVED  ExprId.valid_iff_not_invalid"),
-            ("hermit/compiler/lexer.hm", "TESTED  lex_and_decode_string_roundtrip"),
-            ("hermit/compiler/parser.hm", "TESTED  parse_token_soup_never_crashes"),
-            ("hermit/compiler/llvm.hm", "TESTED  fold_signed_div_identity"),
+            ("hermit/compiler/buffer.hm", "tested     ByteBuffer.push_i64_decimal_roundtrip"),
+            ("hermit/compiler/diag.hm", "tested     DiagBag.format_all_preserves_path_severity_and_msg"),
+            ("hermit/compiler/ast.hm", "proved     ExprId.valid_iff_not_invalid"),
+            ("hermit/compiler/lexer.hm", "tested     lex_and_decode_string_roundtrip"),
+            ("hermit/compiler/parser.hm", "tested     parse_token_soup_never_crashes"),
+            ("hermit/compiler/llvm.hm", "tested     fold_signed_div_identity"),
         ]:
             proc = subprocess.run(
-                [str(HERMIT_PATH), "verify", "--seed", "42", "--runs", "50", str(ROOT / rel)],
+                [str(HERMIT_PATH), "verify", "-v", "--seed", "42", "--runs", "50", str(ROOT / rel)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1554,23 +1583,26 @@ prop double_even(x: i32) {
                 check=False,
             )
             self.assertEqual(p_dir.returncode, 0, p_dir.stdout + p_dir.stderr)
-            self.assertIn("PROVED  inc_gt", p_dir.stdout)
-            self.assertIn("TESTED  count_a_bounded (50 runs, seed=42)", p_dir.stdout)
-            self.assertIn("verified 2 function(s)", p_dir.stdout)
+            self.assertIn(f"ok   {Path(td) / 'math.hm'}", p_dir.stdout)
+            self.assertIn(f"ok   {sub / 'util.hm'}", p_dir.stdout)
+            self.assertIn("OK   2 modules,", p_dir.stdout)
+            self.assertIn("1 prop proved, 1 prop tested (x50, seed 42)", p_dir.stdout)
+            for line in p_dir.stdout.splitlines()[-2:]:
+                self.assertLessEqual(len(line), 80, line)
 
         # 2. `hermit verify --all hermit/main.hm` checks both contracts and all
         #    imported modules' companion specs in one pass.
         p_all = subprocess.run(
-            [str(HERMIT_PATH), "verify", "--all", "--seed", "42", "--runs", "20", str(ROOT / "hermit" / "main.hm")],
+            [str(HERMIT_PATH), "verify", "-v", "--all", "--seed", "42", "--runs", "20", str(ROOT / "hermit" / "main.hm")],
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(p_all.returncode, 0, p_all.stdout + p_all.stderr)
-        self.assertIn("PROVED  Span.merge_commutative", p_all.stdout)
-        self.assertIn("PROVED  ExprId.valid_iff_not_invalid", p_all.stdout)
-        self.assertIn("TESTED  Interner.rehash_preserves_lookup (20 runs, seed=42)", p_all.stdout)
-        self.assertIn("obligation(s) proved", p_all.stdout)
+        self.assertIn("proved     Span.merge_commutative", p_all.stdout)
+        self.assertIn("proved     ExprId.valid_iff_not_invalid", p_all.stdout)
+        self.assertIn("tested     Interner.rehash_preserves_lookup (x20)", p_all.stdout)
+        self.assertIn("contracts proved", p_all.stdout)
 
 
 if __name__ == "__main__":

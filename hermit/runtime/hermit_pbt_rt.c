@@ -299,8 +299,9 @@ static int pbt_byte_rank(uint8_t b) {
   return 200 + b;
 }
 
-static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
+static int pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
   int steps = 0;
+  int shrunk = 0;
   bool progress = true;
 
   while (progress && steps < PBT_MAX_SHRINK_STEPS) {
@@ -327,6 +328,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
         steps++;
         if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
           *best = actual;
+          shrunk++;
           progress = true;
           break;
         }
@@ -344,6 +346,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
         steps++;
         if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
           *best = actual;
+          shrunk++;
           progress = true;
           break;
         }
@@ -362,6 +365,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
         steps++;
         if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
           *best = actual;
+          shrunk++;
           progress = true;
           deleted_one = true;
           break;
@@ -386,6 +390,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
           steps++;
           if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
             *best = actual;
+            shrunk++;
             progress = true;
           }
         }
@@ -404,6 +409,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
           steps++;
           if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
             *best = actual;
+            shrunk++;
             progress = true;
             break;
           }
@@ -422,6 +428,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
           steps++;
           if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
             *best = actual;
+            shrunk++;
             progress = true;
           } else {
             while (low_ok + 1 < high_fail && steps < PBT_MAX_SHRINK_STEPS) {
@@ -432,6 +439,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
               if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
                 *best = actual;
                 high_fail = mid;
+                shrunk++;
                 progress = true;
               } else {
                 low_ok = mid;
@@ -453,6 +461,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
           steps++;
           if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
             *best = actual;
+            shrunk++;
             progress = true;
           } else {
             /* Binary search toward `target`. */
@@ -475,6 +484,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
               if (pbt_try_candidate(step_fn, &cand, &actual) == 1) {
                 *best = actual;
                 fail_side = mid;
+                shrunk++;
                 progress = true;
               } else {
                 ok_side = mid;
@@ -485,6 +495,7 @@ static void pbt_shrink(void (*step_fn)(void), pbt_tape *best) {
       }
     }
   }
+  return shrunk;
 }
 
 int32_t hermit_pbt_run(const char *name_ptr, size_t name_len,
@@ -520,33 +531,33 @@ int32_t hermit_pbt_run(const char *name_ptr, size_t name_len,
   }
 
   if (failed) {
-    pbt_shrink(step_fn, &failing_tape);
+    int shrunk_steps = pbt_shrink(step_fn, &failing_tape);
     /* Re-run once on the final shrunk tape to get its exact fail_msg. */
     pbt_try_candidate(step_fn, &failing_tape, NULL);
     saved_msg = pbt_fail_msg;
 
-    printf("FAILED  %.*s (seed=%" PRIu64 ")\n", (int)name_len, name_ptr, seed);
-    printf("  %s\n", saved_msg);
-    printf("  shrunk counterexample:\n");
+    printf("@HERMIT_PBT_FAIL\t%.*s\t%" PRIu64 "\t%d\t%s\n",
+           (int)name_len, name_ptr, passed + 1, shrunk_steps, saved_msg);
     pbt_replay_tape = failing_tape;
     pbt_replay_pos = 0;
     pbt_arena_pos = 0;
     pbt_cur_mode = PBT_MODE_REPLAY;
     pbt_in_try = 0;
     print_fn();
+    printf("@HERMIT_PBT_END\n");
     fflush(stdout);
     return 1;
   }
 
   if (passed == 0) {
-    printf("UNCHECKED  %.*s (0 valid runs, %" PRIu64 " discarded, seed=%" PRIu64 ")\n",
-           (int)name_len, name_ptr, discarded, seed);
+    printf("@HERMIT_PBT_UNCHECKED\t%.*s\t%" PRIu64 "\n",
+           (int)name_len, name_ptr, discarded);
     fflush(stdout);
     return 2;
   }
 
-  printf("TESTED  %.*s (%" PRIu64 " runs, seed=%" PRIu64 ")\n",
-         (int)name_len, name_ptr, passed, seed);
+  printf("@HERMIT_PBT_PASS\t%.*s\t%" PRIu64 "\n",
+         (int)name_len, name_ptr, passed);
   fflush(stdout);
   return 0;
 }

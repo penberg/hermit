@@ -5819,6 +5819,7 @@ fn verify_properties(
   z3: Mut<Z3Session>,
   opts: VerifyOptions,
   props: Mut<Vec<PropCheckItem, SystemAllocator>>,
+  detail_out: Mut<ByteBuffer>,
   first_fn_in: bool
 ) uses Fs, Process -> bool {
   if props.is_empty() {
@@ -5859,12 +5860,7 @@ fn verify_properties(
           item.z3_status = PROP_Z3_PROVED;
         } else if fr.status == OB_FAILED && !fr.has_unmodeled {
           item.z3_status = PROP_Z3_FAILED;
-          var err_out = ByteBuffer.new();
-          prop_report.format_prop_failure(0, &interner, &!err_out);
-          with er = &err_out {
-            print(er.as_slice());
-          }
-          ByteBuffer.free(err_out);
+          prop_report.format_prop_failure(0, &interner, detail_out);
         } else {
           item.z3_status = PROP_Z3_INCONCLUSIVE;
         }

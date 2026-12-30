@@ -1144,12 +1144,12 @@ prop source_location_one_based(src: Slice<u8>, offset: u32) {
 }
 ```
 
-Running `hermit verify <path>` (where `<path>` is a `.hm` module, a `_spec.hm` file, or a directory) checks module contracts and companion `_spec.hm` properties together, reporting each property with an explicit verification status:
+Running `hermit verify <path>` (where `<path>` is a `.hm` module, a `_spec.hm` file, or a directory) checks module contracts and companion `_spec.hm` properties together. By default it prints a concise `ok`/`FAIL` row per module (omitted for a passing single-file check) and a compact 1- or 2-line `OK`/`FAIL` summary with a single run-wide seed; passing `-v` (`--verbose`) lists per-function counts and every property with its verification status:
 
-- `PROVED`: statically proved for all inputs by Z3 (never reported if Z3 timed out or relied on unmodeled constructs).
-- `TESTED (N runs, seed=S)`: exercised by choice-tape property-based testing over `N` valid inputs satisfying `requires` and struct invariants, with a replayable `--seed S`.
-- `FAILED`: refuted by Z3 or by PBT with a shrunk counterexample and replayable seed.
-- `UNCHECKED`: neither proved nor tested (for example when `--no-pbt` is passed, no generator exists for a parameter type, or generated inputs could not satisfy `requires`).
+- `proved`: statically proved for all inputs by Z3 (never reported if Z3 timed out or relied on unmodeled constructs).
+- `tested (xN)`: exercised by choice-tape property-based testing over `N` valid inputs satisfying `requires` and struct invariants, reproducible via `--seed`.
+- `FAIL` / `prop <name>`: refuted by Z3 or by PBT with a shrunk counterexample and a copy-pasteable `replay:` command.
+- `unchecked`: neither proved nor tested (for example when `--no-pbt` is passed, no generator exists for a parameter type, or generated inputs could not satisfy `requires`); always exits non-zero.
 
 ## Block items
 
