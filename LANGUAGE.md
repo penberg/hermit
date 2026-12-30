@@ -2009,12 +2009,16 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
   - `Process.run<R1: Region, R2: Region, R3: Region>(argv: Slice<Slice<u8, R1>, R2>, input: Slice<u8, R3>) -> i32` — spawns `argv[0]` via `PATH`, writes `input` to its standard input, waits for completion, and returns its exit status (`127` if it could not be started, `-1` if terminated by a signal; aborts on empty `argv`).
   - `Process.exit(code: i32)` — flushes standard streams and exits with status `code`.
   - `target_os() -> Os` — the operating system the program is compiled for. It is fixed when the program is built, so it is a plain function that needs no `Process` handler.
+- `std.strconv` — freestanding-safe decimal integer parsing and formatting on byte slices:
+  - `enum ParseIntError : Free + Eq` (`Empty`, `InvalidDigit`, `Overflow`) and `enum ParseIntResult<T: Free + Eq> : Free + Eq` (`Ok { value: T }`, `Err { err: ParseIntError }`).
+  - `parse_u64`, `parse_u32`, `parse_usize`, `parse_i64`, `parse_i32`, and `parse_isize` — parse ASCII decimal strings (`Slice<u8, R>`) with exact overflow checking; signed parsers accept an optional leading `'-'` or `'+'`.
+  - `format_u64<A: Allocator>(value: u64, out: Mut<Vec<u8, A>>) -> bool` and `format_i64<A: Allocator>(value: i64, out: Mut<Vec<u8, A>>) -> bool` — append canonical base-10 digits in place without auxiliary allocation, restoring `out` on allocation failure.
 
 ### Freestanding mode
 
 When compiled with `--freestanding`, a program targets an environment without a hosted operating system or C standard library:
 
-- All prelude modules (`unsafe`, `allocator`, `eq`, `slice`) and `std.vec` are available.
+- All prelude modules (`unsafe`, `allocator`, `eq`, `slice`), `std.vec`, and `std.strconv` are available.
 - The built-in `print` function is unavailable (a module may define its own `fn print`), and importing the hosted standard library modules `std.alloc`, `std.fs`, or `std.process` is a compile-time error.
 - An entry `main` function is optional; top-level Hermit functions may be called directly from boot or runtime code.
 - Generated C depends only on C17 freestanding headers (`<stdbool.h>`, `<stdint.h>`, `<stddef.h>`) plus any explicitly imported C headers (parsed with `-ffreestanding`).

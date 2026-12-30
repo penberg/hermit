@@ -1,0 +1,203 @@
+//! Specification for `std.strconv`.
+//!
+//! ## Intents
+//! 1. `format_u64` and `format_i64` emit canonical base-10 representations
+//!    (no leading zeros except `"0"`, exact handling of `i64::MIN`).
+//! 2. `parse_u64`, `parse_u32`, `parse_usize`, `parse_i64`, `parse_i32`, and
+//!    `parse_isize` round-trip every value of their target type formatted in
+//!    base 10.
+//! 3. All `parse_*` functions reject empty slices with `ParseIntError.Empty`,
+//!    any slice containing a non-digit (or bare sign) with
+//!    `ParseIntError.InvalidDigit`, and out-of-range values with
+//!    `ParseIntError.Overflow`.
+
+import std.alloc;
+
+/// Formatting any `u64` and parsing with `parse_u64` returns `Ok` with the
+/// exact original value, and `format_u64` emits canonical base-10 digits.
+prop parse_u64_roundtrip(value: u64) {
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_u64(value, &!buf));
+  with r = &buf {
+    let s = r.as_slice();
+    assert(s.len() >= 1 && s.len() <= 20);
+    if value == 0 {
+      assert(s.len() == 1 && s.get(0) == '0');
+    } else {
+      assert(s.get(0) != '0');
+    }
+    match parse_u64(s) {
+      Ok { value as got } => { assert(got == value); }
+      Err { .. } => { assert(false); }
+    }
+  }
+  Vec.free(buf);
+}
+
+/// Formatting any `u32` and parsing with `parse_u32` returns the exact value.
+prop parse_u32_roundtrip(value: u32) {
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_u64(value as u64, &!buf));
+  with r = &buf {
+    match parse_u32(r.as_slice()) {
+      Ok { value as got } => { assert(got == value); }
+      Err { .. } => { assert(false); }
+    }
+  }
+  Vec.free(buf);
+}
+
+/// Formatting any `usize` and parsing with `parse_usize` returns the exact value.
+prop parse_usize_roundtrip(value: usize) {
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_u64(value as u64, &!buf));
+  with r = &buf {
+    match parse_usize(r.as_slice()) {
+      Ok { value as got } => { assert(got == value); }
+      Err { .. } => { assert(false); }
+    }
+  }
+  Vec.free(buf);
+}
+
+/// Formatting any `i64` (including `i64::MIN`) and parsing with `parse_i64`
+/// returns the exact original value.
+prop parse_i64_roundtrip(value: i64) {
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_i64(value, &!buf));
+  with r = &buf {
+    let s = r.as_slice();
+    assert(s.len() >= 1 && s.len() <= 20);
+    if value < 0 {
+      assert(s.get(0) == '-' && s.len() >= 2 && s.get(1) != '0');
+    } else if value == 0 {
+      assert(s.len() == 1 && s.get(0) == '0');
+    } else {
+      assert(s.get(0) != '0');
+    }
+    match parse_i64(s) {
+      Ok { value as got } => { assert(got == value); }
+      Err { .. } => { assert(false); }
+    }
+  }
+  Vec.free(buf);
+}
+
+/// Formatting any `i32` and parsing with `parse_i32` returns the exact value.
+prop parse_i32_roundtrip(value: i32) {
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_i64(value as i64, &!buf));
+  with r = &buf {
+    match parse_i32(r.as_slice()) {
+      Ok { value as got } => { assert(got == value); }
+      Err { .. } => { assert(false); }
+    }
+  }
+  Vec.free(buf);
+}
+
+/// Formatting any `isize` and parsing with `parse_isize` returns the exact value.
+prop parse_isize_roundtrip(value: isize) {
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_i64(value as i64, &!buf));
+  with r = &buf {
+    match parse_isize(r.as_slice()) {
+      Ok { value as got } => { assert(got == value); }
+      Err { .. } => { assert(false); }
+    }
+  }
+  Vec.free(buf);
+}
+
+/// `parse_u64` classifies every arbitrary byte slice accurately: empty slices
+/// yield `Empty`, slices with any non-digit byte yield `InvalidDigit`, and
+/// all-digit slices yield either `Ok` or `Overflow`.
+prop parse_u64_error_classification(s: Slice<u8>) {
+  var has_bad = false;
+  var i: usize = 0;
+  while i < s.len() {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      has_bad = true;
+      break;
+    }
+    i = i + 1;
+  }
+  match parse_u64(s) {
+    Ok { .. } => {
+      assert(!s.is_empty() && !has_bad);
+    }
+    Err { err } => {
+      if s.is_empty() {
+        assert(err == ParseIntError.Empty);
+      } else if has_bad {
+        assert(err == ParseIntError.InvalidDigit);
+      } else {
+        assert(err == ParseIntError.Overflow);
+      }
+    }
+  }
+}
+
+/// `parse_u32` rejects every `u64` strictly above `u32::MAX` with `Overflow`.
+prop parse_u32_rejects_overflow(value: u64)
+  requires value > 4294967295
+{
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_u64(value, &!buf));
+  with r = &buf {
+    match parse_u32(r.as_slice()) {
+      Ok { .. } => { assert(false); }
+      Err { err } => { assert(err == ParseIntError.Overflow); }
+    }
+  }
+  Vec.free(buf);
+}
+
+/// `parse_i32` rejects every `i64` outside `[i32::MIN, i32::MAX]` with `Overflow`.
+prop parse_i32_rejects_overflow(value: i64)
+  requires value < -2147483648 || value > 2147483647
+{
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_i64(value, &!buf));
+  with r = &buf {
+    match parse_i32(r.as_slice()) {
+      Ok { .. } => { assert(false); }
+      Err { err } => { assert(err == ParseIntError.Overflow); }
+    }
+  }
+  Vec.free(buf);
+}
+
+/// `parse_i64` classifies arbitrary byte slices accurately and rejects bare
+/// signs or non-digit bytes with `InvalidDigit`.
+prop parse_i64_error_classification(s: Slice<u8>) {
+  var start: usize = 0;
+  if !s.is_empty() && (s.get(0) == '-' || s.get(0) == '+') {
+    start = 1;
+  }
+  var has_bad = !s.is_empty() && start >= s.len();
+  var i = start;
+  while i < s.len() {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      has_bad = true;
+      break;
+    }
+    i = i + 1;
+  }
+  match parse_i64(s) {
+    Ok { .. } => {
+      assert(!s.is_empty() && !has_bad);
+    }
+    Err { err } => {
+      if s.is_empty() {
+        assert(err == ParseIntError.Empty);
+      } else if has_bad {
+        assert(err == ParseIntError.InvalidDigit);
+      } else {
+        assert(err == ParseIntError.Overflow);
+      }
+    }
+  }
+}

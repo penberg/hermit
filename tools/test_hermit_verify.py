@@ -275,6 +275,7 @@ fn unwrap_nonneg(m: MaybePos) -> r: i32
             "prelude/slice.hm",
             "std/alloc.hm",
             "std/vec.hm",
+            "std/strconv.hm",
         ):
             res = verify_file(str(ROOT / rel))
             self.assertTrue(all(r.status == "proved" for r in res), (rel, res))
