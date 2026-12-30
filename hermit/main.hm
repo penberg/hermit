@@ -3,12 +3,14 @@
 import std.fs;
 import std.process;
 import cmd.build;
+import cmd.verify;
 
 fn print_usage() {
   print("usage: hermit <command> [args]\n");
   print("\n");
   print("commands:\n");
   print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]\n");
+  print("  verify [--z3 <path>] [--timeout <ms>] [--fn <name>] [--all] [--check-overflow] [--dump-smt <dir>] [--json] <file.hm>...\n");
   print("  help\n");
 }
 
@@ -21,6 +23,9 @@ fn dispatch() uses Fs, Process -> i32 {
   let sub = Process.arg(1);
   if slice_eq(sub, "build") {
     return cmd_build(2);
+  }
+  if slice_eq(sub, "verify") {
+    return cmd_verify(2);
   }
   if slice_eq(sub, "help") || slice_eq(sub, "--help") || slice_eq(sub, "-h") {
     print_usage();

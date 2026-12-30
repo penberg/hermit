@@ -1,0 +1,1298 @@
+//! Program index over `Ast` + `SourceMap` for contract verification.
+//!
+//! Builds lookup tables for types, methods, functions, effects, interfaces,
+//! and constants; handles generic type substitution, region erasure, pointer /
+//! integer classification, and structural interface/effect conformance targets.
+
+import std.alloc;
+import std.vec;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.ast;
+import compiler.loader;
+import verify.result;
+
+export {
+  TypeMapEntry,
+  FieldTypeEntry,
+  TypeEntry,
+  FnEntry,
+  VEffectEntry,
+  InterfaceEntry,
+  VConstEntry,
+  ConformanceTarget,
+  ProgramIndex,
+  ProgramIndex.build,
+  ProgramIndex.normalize_type,
+  ProgramIndex.lookup_type,
+  ProgramIndex.lookup_type_idx,
+  ProgramIndex.type_at,
+  ProgramIndex.type_count,
+  ProgramIndex.fn_at,
+  ProgramIndex.fn_count,
+  ProgramIndex.effect_at,
+  ProgramIndex.effect_count,
+  ProgramIndex.interface_at,
+  ProgramIndex.interface_count,
+  ProgramIndex.const_at,
+  ProgramIndex.const_count,
+  ProgramIndex.lookup_function,
+  ProgramIndex.lookup_method,
+  ProgramIndex.lookup_effect,
+  ProgramIndex.lookup_interface,
+  ProgramIndex.lookup_const,
+  ProgramIndex.type_param_map,
+  ProgramIndex.self_type_name,
+  ProgramIndex.struct_fields,
+  ProgramIndex.enum_variant_fields,
+  ProgramIndex.is_ptr_type,
+  ProgramIndex.is_region_param,
+  ProgramIndex.conformance_count,
+  ProgramIndex.conformance_at,
+  ProgramIndex.free,
+  is_int_type_sym,
+  is_unsigned_type_sym,
+  int_bits_sym,
+  int_range_min_str,
+  int_range_max_str,
+  int_modulus_str,
+  int_half_str,
+  split_generic_type,
+  subst_type_sym,
+  unify_type_pattern,
+  format_type_ref_sym,
+  vsym_eq_str,
+}
+
+struct TypeMapEntry : Free {
+  param: SymId,
+  target: SymId,
+}
+
+struct FieldTypeEntry : Free {
+  name: SymId,
+  ty: SymId,
+}
+
+struct TypeEntry : Free {
+  name: SymId,
+  decl_idx: u32,
+  mod_idx: u32,
+  is_enum: bool,
+  has_intrinsic: bool,
+  intrinsic: SymId,
+  derives_eq: bool,
+  type_params: Range,
+  fields: Range,
+  variants: Range,
+  invariants: Range,
+  methods: Range,
+}
+
+struct FnEntry : Free {
+  name: SymId,
+  fn_idx: u32,
+  mod_idx: u32,
+}
+
+struct VEffectEntry : Free {
+  name: SymId,
+  decl_idx: u32,
+  mod_idx: u32,
+  ops: Range,
+}
+
+struct InterfaceEntry : Free {
+  name: SymId,
+  decl_idx: u32,
+  mod_idx: u32,
+  methods: Range,
+}
+
+struct VConstEntry : Free {
+  name: SymId,
+  ty: TypeRefId,
+  init: ExprId,
+  mod_idx: u32,
+}
+
+struct ConformanceTarget : Free {
+  type_idx: u32,
+  method_fn_idx: u32,
+  contract_fn_idx: u32,
+  contract_name: SymId,
+  as_handler: bool,
+}
+
+fn vsym_eq_str(interner: Ref<Interner>, sym: SymId, s: Slice<u8, Static>) -> bool {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return false;
+  }
+  var eq = false;
+  with it = &interner {
+    eq = slice_eq(it.get(sym), s);
+  }
+  return eq;
+}
+
+fn int_bits_slice<R: Region>(s: Slice<u8, R>) -> u32 {
+  if slice_eq(s, "i8") || slice_eq(s, "u8") || slice_eq(s, "C.Char") || slice_eq(s, "C.SChar") || slice_eq(s, "C.UChar") {
+    return 8;
+  }
+  if slice_eq(s, "i16") || slice_eq(s, "u16") || slice_eq(s, "C.Short") || slice_eq(s, "C.UShort") {
+    return 16;
+  }
+  if slice_eq(s, "i32") || slice_eq(s, "u32") || slice_eq(s, "C.Int") || slice_eq(s, "C.UInt") {
+    return 32;
+  }
+  if slice_eq(s, "i64") || slice_eq(s, "u64") || slice_eq(s, "isize") || slice_eq(s, "usize")
+     || slice_eq(s, "C.Long") || slice_eq(s, "C.ULong") || slice_eq(s, "C.LongLong")
+     || slice_eq(s, "C.ULongLong") || slice_eq(s, "C.SizeT") || slice_eq(s, "C.PtrDiffT") {
+    return 64;
+  }
+  return 0;
+}
+
+fn is_unsigned_slice<R: Region>(s: Slice<u8, R>) -> bool {
+  return slice_eq(s, "u8") || slice_eq(s, "u16") || slice_eq(s, "u32")
+      || slice_eq(s, "u64") || slice_eq(s, "usize") || slice_eq(s, "C.UChar")
+      || slice_eq(s, "C.UShort") || slice_eq(s, "C.UInt") || slice_eq(s, "C.ULong")
+      || slice_eq(s, "C.ULongLong") || slice_eq(s, "C.SizeT");
+}
+
+fn int_bits_sym(interner: Ref<Interner>, sym: SymId) -> u32 {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return 0;
+  }
+  var bits: u32 = 0;
+  with it = &interner {
+    bits = int_bits_slice(it.get(sym));
+  }
+  return bits;
+}
+
+fn is_int_type_sym(interner: Ref<Interner>, sym: SymId) -> bool {
+  return int_bits_sym(interner, sym) != 0;
+}
+
+fn is_unsigned_type_sym(interner: Ref<Interner>, sym: SymId) -> bool {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return false;
+  }
+  var u = false;
+  with it = &interner {
+    u = is_unsigned_slice(it.get(sym));
+  }
+  return u;
+}
+
+fn int_range_min_str(interner: Ref<Interner>, sym: SymId) -> Slice<u8, Static> {
+  if is_unsigned_type_sym(interner, sym) {
+    return "0";
+  }
+  let bits = int_bits_sym(interner, sym);
+  if bits == 8 { return "(- 128)"; }
+  if bits == 16 { return "(- 32768)"; }
+  if bits == 32 { return "(- 2147483648)"; }
+  return "(- 9223372036854775808)";
+}
+
+fn int_range_max_str(interner: Ref<Interner>, sym: SymId) -> Slice<u8, Static> {
+  let bits = int_bits_sym(interner, sym);
+  let uns = is_unsigned_type_sym(interner, sym);
+  if uns {
+    if bits == 8 { return "255"; }
+    if bits == 16 { return "65535"; }
+    if bits == 32 { return "4294967295"; }
+    return "18446744073709551615";
+  }
+  if bits == 8 { return "127"; }
+  if bits == 16 { return "32767"; }
+  if bits == 32 { return "2147483647"; }
+  return "9223372036854775807";
+}
+
+fn int_modulus_str(bits: u32) -> Slice<u8, Static> {
+  if bits == 8 { return "256"; }
+  if bits == 16 { return "65536"; }
+  if bits == 32 { return "4294967296"; }
+  return "18446744073709551616";
+}
+
+fn int_half_str(bits: u32) -> Slice<u8, Static> {
+  if bits == 8 { return "128"; }
+  if bits == 16 { return "32768"; }
+  if bits == 32 { return "2147483648"; }
+  return "9223372036854775808";
+}
+
+/// Split `Base<A,B>` into `Base` and `[A, B]`. Non-generic types return `ty` and empty args.
+fn split_generic_type(
+  interner: Mut<Interner>,
+  ty: SymId,
+  out_args: Mut<Vec<SymId, SystemAllocator>>
+) -> SymId {
+  out_args.clear();
+  if !ty.is_valid() || (ty.index() as usize) >= interner.len() {
+    return ty;
+  }
+  // Copy bytes first because interning new slices may grow interner storage.
+  var copy = ByteBuffer.new();
+  with it = &interner {
+    let _ = copy.push_slice(it.get(ty));
+  }
+  var base_sym = ty;
+  with cr = &copy {
+    let s = cr.as_slice();
+    var lt_pos: usize = s.len();
+    var i: usize = 0;
+    while i < s.len()
+      invariant i <= s.len()
+    {
+      if s.get(i) == '<' {
+        lt_pos = i;
+        break;
+      }
+      i = i + 1;
+    }
+    if s.len() >= 2 && lt_pos < s.len() - 1 && s.get(s.len() - 1) == '>' {
+      base_sym = interner.intern(s.slice(0, lt_pos));
+      let inner_start = lt_pos + 1;
+      let inner_end = s.len() - 1;
+      var depth: i32 = 0;
+      var start = inner_start;
+      var j = inner_start;
+      while j < inner_end
+        invariant inner_start <= start && start <= j && j <= inner_end && inner_end <= s.len()
+      {
+        let ch = s.get(j);
+        if ch == '<' {
+          depth = depth + 1;
+        } else if ch == '>' {
+          depth = depth - 1;
+        } else if ch == ',' && depth == 0 {
+          let arg_s = trim_spaces(s.slice(start, j));
+          let _ = out_args.push(interner.intern(arg_s));
+          start = j + 1;
+        }
+        j = j + 1;
+      }
+      if start < inner_end {
+        let arg_s = trim_spaces(s.slice(start, inner_end));
+        let _ = out_args.push(interner.intern(arg_s));
+      }
+    }
+  }
+  ByteBuffer.free(copy);
+  return base_sym;
+}
+
+fn trim_spaces<R: Region>(s: Slice<u8, R>) -> Slice<u8, R> {
+  var a: usize = 0;
+  var b: usize = s.len();
+  while a < b && (s.get(a) == ' ' || s.get(a) == '\t')
+    invariant a <= b && b <= s.len()
+  {
+    a = a + 1;
+  }
+  while b > a && (s.get(b - 1) == ' ' || s.get(b - 1) == '\t')
+    invariant a <= b && b <= s.len()
+  {
+    b = b - 1;
+  }
+  return s.slice(a, b);
+}
+
+fn lookup_type_map(mapping: Ref<Vec<TypeMapEntry, SystemAllocator>>, param: SymId) -> SymId {
+  var i: usize = 0;
+  while i < mapping.len()
+    invariant i <= mapping.len()
+  {
+    let e = mapping.get(i);
+    if e.param == param {
+      return e.target;
+    }
+    i = i + 1;
+  }
+  return SymId.invalid();
+}
+
+/// Substitute type parameter names in `ty` according to `mapping`.
+fn subst_type_sym(
+  interner: Mut<Interner>,
+  ty: SymId,
+  mapping: Ref<Vec<TypeMapEntry, SystemAllocator>>
+) -> SymId {
+  if mapping.is_empty() || !ty.is_valid() {
+    return ty;
+  }
+  var args: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let base = split_generic_type(interner, ty, &!args);
+  if args.is_empty() {
+    Vec.free(args);
+    let mapped = lookup_type_map(mapping, ty);
+    if mapped.is_valid() {
+      return mapped;
+    }
+    return ty;
+  }
+  var buf = ByteBuffer.new();
+  vpush_sym(&!buf, &interner, base);
+  let _ = buf.push('<');
+  var i: usize = 0;
+  while i < args.len()
+    invariant i <= args.len()
+  {
+    if i > 0 {
+      let _ = buf.push(',');
+    }
+    let na = subst_type_sym(interner, args.get(i), mapping);
+    vpush_sym(&!buf, &interner, na);
+    i = i + 1;
+  }
+  let _ = buf.push('>');
+  Vec.free(args);
+  var res = ty;
+  with br = &buf {
+    res = interner.intern(br.as_slice());
+  }
+  ByteBuffer.free(buf);
+  return res;
+}
+
+fn sym_vec_contains(list: Ref<Vec<SymId, SystemAllocator>>, s: SymId) -> bool {
+  var i: usize = 0;
+  while i < list.len()
+    invariant i <= list.len()
+  {
+    if list.get(i) == s {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Unify a generic pattern `pattern` against a concrete type `concrete`,
+/// recording newly inferred bindings for names in `type_params` into `mapping`.
+fn unify_type_pattern(
+  interner: Mut<Interner>,
+  pattern: SymId,
+  concrete: SymId,
+  type_params: Ref<Vec<SymId, SystemAllocator>>,
+  mapping: Mut<Vec<TypeMapEntry, SystemAllocator>>
+) {
+  if !pattern.is_valid() || !concrete.is_valid() {
+    return;
+  }
+  if vsym_eq_str(&interner, concrete, "unknown") || vsym_eq_str(&interner, concrete, "integer literal") || vsym_eq_str(&interner, concrete, "void") {
+    return;
+  }
+  if sym_vec_contains(type_params, pattern) {
+    if !lookup_type_map(&mapping, pattern).is_valid() {
+      let _ = mapping.push(TypeMapEntry { param: pattern, target: concrete });
+    }
+    return;
+  }
+  var pargs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var cargs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let pbase = split_generic_type(interner, pattern, &!pargs);
+  let cbase = split_generic_type(interner, concrete, &!cargs);
+  if pbase == cbase && pargs.len() == cargs.len() {
+    var i: usize = 0;
+    while i < pargs.len()
+      invariant i <= pargs.len()
+    {
+      unify_type_pattern(interner, pargs.get(i), cargs.get(i), type_params, mapping);
+      i = i + 1;
+    }
+  }
+  Vec.free(cargs);
+  Vec.free(pargs);
+}
+
+fn format_type_ref_with_self(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  id: TypeRefId,
+  self_ty: SymId,
+  out: Mut<ByteBuffer>
+) {
+  if !id.is_valid() || (id.index() as usize) >= ast.type_ref_count() {
+    let _ = out.push_slice("void");
+    return;
+  }
+  let tr = ast.type_ref(id);
+  match tr.kind {
+    Named { name, args } => {
+      vpush_sym(out, interner, name);
+      if args.len() > 0 {
+        let _ = out.push('<');
+        var i: u32 = 0;
+        while i < args.len()
+          invariant i <= args.len()
+        {
+          if i > 0 {
+            let _ = out.push(',');
+          }
+          if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+            format_type_ref_with_self(ast, interner, ast_type_id(ast, args, i), self_ty, out);
+          }
+          i = i + 1;
+        }
+        let _ = out.push('>');
+      }
+    }
+    CAbi { name } => {
+      let _ = out.push_slice("C.");
+      vpush_sym(out, interner, name);
+    }
+    SelfType => {
+      if self_ty.is_valid() {
+        vpush_sym(out, interner, self_ty);
+      } else {
+        let _ = out.push_slice("Self");
+      }
+    }
+    Void => {
+      let _ = out.push_slice("void");
+    }
+  }
+}
+
+fn format_type_ref_sym(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  id: TypeRefId,
+  self_ty: SymId
+) -> SymId {
+  var buf = ByteBuffer.new();
+  format_type_ref_with_self(ast, &interner, id, self_ty, &!buf);
+  var sym = SymId.invalid();
+  with br = &buf {
+    sym = interner.intern(br.as_slice());
+  }
+  ByteBuffer.free(buf);
+  return sym;
+}
+
+struct ProgramIndex : Linear {
+  types: Vec<TypeEntry, SystemAllocator>,
+  functions: Vec<FnEntry, SystemAllocator>,
+  effects: Vec<VEffectEntry, SystemAllocator>,
+  interfaces: Vec<InterfaceEntry, SystemAllocator>,
+  consts: Vec<VConstEntry, SystemAllocator>,
+  conformances: Vec<ConformanceTarget, SystemAllocator>,
+  sym_region: SymId,
+  sym_static: SymId,
+  sym_eq: SymId,
+  sym_rawptr: SymId,
+  sym_constrawptr: SymId,
+  sym_ptr: SymId,
+  sym_constptr: SymId,
+  sym_void: SymId,
+
+  fn build(ast: Ref<Ast>, sources: Ref<SourceMap>, interner: Mut<Interner>) -> ProgramIndex {
+    let sym_region = interner.intern("Region");
+    let sym_static = interner.intern("Static");
+    let sym_eq = interner.intern("Eq");
+    let sym_rawptr = interner.intern("RawPtr");
+    let sym_constrawptr = interner.intern("ConstRawPtr");
+    let sym_ptr = interner.intern("Ptr");
+    let sym_constptr = interner.intern("ConstPtr");
+    let sym_void = interner.intern("void");
+    let sym_eq_method = interner.intern("eq");
+
+    var idx = ProgramIndex {
+      types: Vec.new(SystemAllocator.new()),
+      functions: Vec.new(SystemAllocator.new()),
+      effects: Vec.new(SystemAllocator.new()),
+      interfaces: Vec.new(SystemAllocator.new()),
+      consts: Vec.new(SystemAllocator.new()),
+      conformances: Vec.new(SystemAllocator.new()),
+      sym_region: sym_region,
+      sym_static: sym_static,
+      sym_eq: sym_eq,
+      sym_rawptr: sym_rawptr,
+      sym_constrawptr: sym_constrawptr,
+      sym_ptr: sym_ptr,
+      sym_constptr: sym_constptr,
+      sym_void: sym_void,
+    };
+
+    var d: usize = 0;
+    while d < ast.decl_count()
+      invariant d <= ast.decl_count()
+    {
+      let decl = ast.decl_at(d);
+      let mod_i = sources.module_for_decl(d);
+      var mod_u: u32 = 0;
+      if mod_i >= 0 {
+        mod_u = mod_i as u32;
+      }
+      match decl.kind {
+        Fn { fn_idx } => {
+          if (fn_idx as usize) < ast.fn_count() {
+            let f = ast.fn_decl(fn_idx);
+            let _ = idx.functions.push(FnEntry {
+              name: f.name,
+              fn_idx: fn_idx,
+              mod_idx: mod_u,
+            });
+          }
+        }
+        Struct { name, type_params, conformances, fields, invariants, methods, intrinsic } => {
+          var intr_sym = SymId.invalid();
+          let has_intr = intrinsic.len() > 0;
+          if has_intr {
+            with ar = &ast {
+              intr_sym = interner.intern(ar.string_slice(intrinsic));
+            }
+          }
+          let derives_eq = has_conformance(ast, conformances, sym_eq)
+                           && !has_method_named(ast, methods, sym_eq_method);
+          let _ = idx.types.push(TypeEntry {
+            name: name,
+            decl_idx: d as u32,
+            mod_idx: mod_u,
+            is_enum: false,
+            has_intrinsic: has_intr,
+            intrinsic: intr_sym,
+            derives_eq: derives_eq,
+            type_params: type_params,
+            fields: fields,
+            variants: Range.empty(),
+            invariants: invariants,
+            methods: methods,
+          });
+        }
+        Enum { name, type_params, conformances, variants, methods } => {
+          let derives_eq = has_conformance(ast, conformances, sym_eq)
+                           && !has_method_named(ast, methods, sym_eq_method);
+          let _ = idx.types.push(TypeEntry {
+            name: name,
+            decl_idx: d as u32,
+            mod_idx: mod_u,
+            is_enum: true,
+            has_intrinsic: false,
+            intrinsic: SymId.invalid(),
+            derives_eq: derives_eq,
+            type_params: type_params,
+            fields: Range.empty(),
+            variants: variants,
+            invariants: Range.empty(),
+            methods: methods,
+          });
+        }
+        Effect { name, ops } => {
+          let _ = idx.effects.push(VEffectEntry {
+            name: name,
+            decl_idx: d as u32,
+            mod_idx: mod_u,
+            ops: ops,
+          });
+        }
+        Interface { name, methods } => {
+          let _ = idx.interfaces.push(InterfaceEntry {
+            name: name,
+            decl_idx: d as u32,
+            mod_idx: mod_u,
+            methods: methods,
+          });
+        }
+        Const { name, ty, init } => {
+          let _ = idx.consts.push(VConstEntry {
+            name: name,
+            ty: ty,
+            init: init,
+            mod_idx: mod_u,
+          });
+        }
+        _ => {}
+      }
+      d = d + 1;
+    }
+
+    var confs: Vec<ConformanceTarget, SystemAllocator> = Vec.new(SystemAllocator.new());
+    build_conformance_targets(&idx, ast, interner, &!confs);
+    var ci: usize = 0;
+    while ci < confs.len()
+      invariant ci <= confs.len()
+    {
+      let _ = idx.conformances.push(confs.get(ci));
+      ci = ci + 1;
+    }
+    Vec.free(confs);
+    return idx;
+  }
+
+  fn type_count(self: Ref<Self>) -> n: usize
+    ensures n == self.types.len()
+  {
+    return self.types.len();
+  }
+
+  fn type_at(self: Ref<Self>, i: usize) -> TypeEntry
+    requires i < self.types.len()
+  {
+    return self.types.get(i);
+  }
+
+  fn fn_count(self: Ref<Self>) -> n: usize
+    ensures n == self.functions.len()
+  {
+    return self.functions.len();
+  }
+
+  fn fn_at(self: Ref<Self>, i: usize) -> FnEntry
+    requires i < self.functions.len()
+  {
+    return self.functions.get(i);
+  }
+
+  fn effect_count(self: Ref<Self>) -> n: usize
+    ensures n == self.effects.len()
+  {
+    return self.effects.len();
+  }
+
+  fn effect_at(self: Ref<Self>, i: usize) -> VEffectEntry
+    requires i < self.effects.len()
+  {
+    return self.effects.get(i);
+  }
+
+  fn interface_count(self: Ref<Self>) -> n: usize
+    ensures n == self.interfaces.len()
+  {
+    return self.interfaces.len();
+  }
+
+  fn interface_at(self: Ref<Self>, i: usize) -> InterfaceEntry
+    requires i < self.interfaces.len()
+  {
+    return self.interfaces.get(i);
+  }
+
+  fn const_count(self: Ref<Self>) -> n: usize
+    ensures n == self.consts.len()
+  {
+    return self.consts.len();
+  }
+
+  fn const_at(self: Ref<Self>, i: usize) -> VConstEntry
+    requires i < self.consts.len()
+  {
+    return self.consts.get(i);
+  }
+
+  fn conformance_count(self: Ref<Self>) -> n: usize
+    ensures n == self.conformances.len()
+  {
+    return self.conformances.len();
+  }
+
+  fn conformance_at(self: Ref<Self>, i: usize) -> ConformanceTarget
+    requires i < self.conformances.len()
+  {
+    return self.conformances.get(i);
+  }
+
+  fn is_region_param(self: Ref<Self>, ast: Ref<Ast>, tp: TypeParam) -> bool {
+    var i: u32 = 0;
+    while i < tp.bounds.len()
+      invariant i <= tp.bounds.len()
+    {
+      if (tp.bounds.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+        if ast_sym_id(ast, tp.bounds, i) == self.sym_region {
+          return true;
+        }
+      }
+      i = i + 1;
+    }
+    return false;
+  }
+
+  fn lookup_type_idx(self: Ref<Self>, interner: Mut<Interner>, name: SymId) -> i32 {
+    if !name.is_valid() {
+      return -1;
+    }
+    var i: usize = 0;
+    while i < self.types.len()
+      invariant i <= self.types.len()
+    {
+      if self.types.get(i).name == name {
+        return i as i32;
+      }
+      i = i + 1;
+    }
+    var args: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let base = split_generic_type(interner, name, &!args);
+    let has_args = !args.is_empty();
+    Vec.free(args);
+    if has_args {
+      var j: usize = 0;
+      while j < self.types.len()
+        invariant j <= self.types.len()
+      {
+        if self.types.get(j).name == base {
+          return j as i32;
+        }
+        j = j + 1;
+      }
+    }
+    return -1;
+  }
+
+  fn lookup_type(self: Ref<Self>, interner: Mut<Interner>, name: SymId) -> i32 {
+    return self.lookup_type_idx(interner, name);
+  }
+
+  fn is_ptr_type(self: Ref<Self>, interner: Mut<Interner>, ty: SymId) -> bool {
+    if ty == self.sym_rawptr || ty == self.sym_constrawptr {
+      return true;
+    }
+    var args: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let base = split_generic_type(interner, ty, &!args);
+    Vec.free(args);
+    if base == self.sym_ptr || base == self.sym_constptr {
+      return true;
+    }
+    let tidx = self.lookup_type_idx(interner, ty);
+    if tidx >= 0 && (tidx as usize) < self.types.len() {
+      let t = self.types.get(tidx as usize);
+      if t.has_intrinsic {
+        if vsym_eq_str(&interner, t.intrinsic, "rawptr")
+           || vsym_eq_str(&interner, t.intrinsic, "constrawptr")
+           || vsym_eq_str(&interner, t.intrinsic, "ptr")
+           || vsym_eq_str(&interner, t.intrinsic, "constptr") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Erase distinct region parameter names to `Static` for SMT sort uniformity.
+  fn normalize_type(self: Ref<Self>, ast: Ref<Ast>, interner: Mut<Interner>, ty: SymId) -> SymId {
+    if !ty.is_valid() {
+      return ty;
+    }
+    var args: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let base = split_generic_type(interner, ty, &!args);
+    if args.is_empty() {
+      Vec.free(args);
+      return ty;
+    }
+    let tidx = self.lookup_type_idx(interner, base);
+    var buf = ByteBuffer.new();
+    vpush_sym(&!buf, &interner, base);
+    let _ = buf.push('<');
+    var i: usize = 0;
+    while i < args.len()
+      invariant i <= args.len()
+    {
+      if i > 0 {
+        let _ = buf.push(',');
+      }
+      var is_reg = false;
+      if tidx >= 0 && (tidx as usize) < self.types.len() {
+        let t = self.types.get(tidx as usize);
+        if i < (t.type_params.len() as usize) && (t.type_params.start() as usize) + i < ast_type_param_count(ast) {
+          let tp = ast_type_param(ast, t.type_params, i as u32);
+          is_reg = self.is_region_param(ast, tp);
+        }
+      }
+      if is_reg {
+        vpush_sym(&!buf, &interner, self.sym_static);
+      } else {
+        let na = self.normalize_type(ast, interner, args.get(i));
+        vpush_sym(&!buf, &interner, na);
+      }
+      i = i + 1;
+    }
+    let _ = buf.push('>');
+    Vec.free(args);
+    var res = ty;
+    with br = &buf {
+      res = interner.intern(br.as_slice());
+    }
+    ByteBuffer.free(buf);
+    return res;
+  }
+
+  fn self_type_name(self: Ref<Self>, ast: Ref<Ast>, interner: Mut<Interner>, type_idx: usize) -> SymId
+    requires type_idx < self.types.len()
+  {
+    let t = self.types.get(type_idx);
+    if t.type_params.len() == 0 {
+      return t.name;
+    }
+    var buf = ByteBuffer.new();
+    vpush_sym(&!buf, &interner, t.name);
+    let _ = buf.push('<');
+    var i: u32 = 0;
+    while i < t.type_params.len()
+      invariant i <= t.type_params.len()
+    {
+      if i > 0 {
+        let _ = buf.push(',');
+      }
+      if (t.type_params.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+        let tp = ast_type_param(ast, t.type_params, i);
+        vpush_sym(&!buf, &interner, tp.name);
+      }
+      i = i + 1;
+    }
+    let _ = buf.push('>');
+    var res = t.name;
+    with br = &buf {
+      res = interner.intern(br.as_slice());
+    }
+    ByteBuffer.free(buf);
+    return res;
+  }
+
+  fn type_param_map(
+    self: Ref<Self>,
+    ast: Ref<Ast>,
+    interner: Mut<Interner>,
+    concrete_ty: SymId,
+    type_idx: usize,
+    out_map: Mut<Vec<TypeMapEntry, SystemAllocator>>
+  )
+    requires type_idx < self.types.len()
+  {
+    out_map.clear();
+    let t = self.types.get(type_idx);
+    var args: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let _ = split_generic_type(interner, concrete_ty, &!args);
+    if args.len() == (t.type_params.len() as usize) && !args.is_empty() {
+      var i: usize = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if (t.type_params.start() as usize) + i < ast_type_param_count(ast) {
+          let tp = ast_type_param(ast, t.type_params, i as u32);
+          let _ = out_map.push(TypeMapEntry { param: tp.name, target: args.get(i) });
+        }
+        i = i + 1;
+      }
+    }
+    Vec.free(args);
+  }
+
+  fn struct_fields(
+    self: Ref<Self>,
+    ast: Ref<Ast>,
+    interner: Mut<Interner>,
+    type_name: SymId,
+    out_fields: Mut<Vec<FieldTypeEntry, SystemAllocator>>
+  ) {
+    out_fields.clear();
+    let tidx = self.lookup_type_idx(interner, type_name);
+    if tidx < 0 || (tidx as usize) >= self.types.len() {
+      return;
+    }
+    let t = self.types.get(tidx as usize);
+    if t.is_enum || t.has_intrinsic {
+      return;
+    }
+    var mapping: Vec<TypeMapEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+    self.type_param_map(ast, interner, type_name, tidx as usize, &!mapping);
+    let self_sym = self.self_type_name(ast, interner, tidx as usize);
+    var i: u32 = 0;
+    while i < t.fields.len()
+      invariant i <= t.fields.len()
+    {
+      if (t.fields.start() as usize) + (i as usize) < ast_field_count(ast) {
+        let fd = ast_field(ast, t.fields, i);
+        let raw_ty = format_type_ref_sym(ast, interner, fd.ty, self_sym);
+        let fty = subst_type_sym(interner, raw_ty, &mapping);
+        let _ = out_fields.push(FieldTypeEntry { name: fd.name, ty: fty });
+      }
+      i = i + 1;
+    }
+    Vec.free(mapping);
+  }
+
+  fn enum_variant_fields(
+    self: Ref<Self>,
+    ast: Ref<Ast>,
+    interner: Mut<Interner>,
+    type_name: SymId,
+    variant_name: SymId,
+    out_fields: Mut<Vec<FieldTypeEntry, SystemAllocator>>
+  ) {
+    out_fields.clear();
+    let tidx = self.lookup_type_idx(interner, type_name);
+    if tidx < 0 || (tidx as usize) >= self.types.len() {
+      return;
+    }
+    let t = self.types.get(tidx as usize);
+    if !t.is_enum {
+      return;
+    }
+    var mapping: Vec<TypeMapEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+    self.type_param_map(ast, interner, type_name, tidx as usize, &!mapping);
+    let self_sym = self.self_type_name(ast, interner, tidx as usize);
+    var vi: u32 = 0;
+    while vi < t.variants.len()
+      invariant vi <= t.variants.len()
+    {
+      if (t.variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+        let vd = ast_variant(ast, t.variants, vi);
+        if vd.name == variant_name {
+          var fi: u32 = 0;
+          while fi < vd.fields.len()
+            invariant fi <= vd.fields.len()
+          {
+            if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+              let fd = ast_field(ast, vd.fields, fi);
+              let raw_ty = format_type_ref_sym(ast, interner, fd.ty, self_sym);
+              let fty = subst_type_sym(interner, raw_ty, &mapping);
+              let _ = out_fields.push(FieldTypeEntry { name: fd.name, ty: fty });
+            }
+            fi = fi + 1;
+          }
+          break;
+        }
+      }
+      vi = vi + 1;
+    }
+    Vec.free(mapping);
+  }
+
+  fn lookup_function(self: Ref<Self>, name: SymId) -> i32 {
+    var i: usize = 0;
+    while i < self.functions.len()
+      invariant i <= self.functions.len()
+    {
+      if self.functions.get(i).name == name {
+        return self.functions.get(i).fn_idx as i32;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn lookup_method(
+    self: Ref<Self>,
+    ast: Ref<Ast>,
+    interner: Mut<Interner>,
+    type_name: SymId,
+    method_name: SymId,
+    out_map: Mut<Vec<TypeMapEntry, SystemAllocator>>
+  ) -> i32 {
+    out_map.clear();
+    let tidx = self.lookup_type_idx(interner, type_name);
+    if tidx < 0 || (tidx as usize) >= self.types.len() {
+      return -1;
+    }
+    let t = self.types.get(tidx as usize);
+    var i: u32 = 0;
+    while i < t.methods.len()
+      invariant i <= t.methods.len()
+    {
+      if (t.methods.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+        let fidx = ast_u32_id(ast, t.methods, i);
+        if (fidx as usize) < ast.fn_count() {
+          let f = ast.fn_decl(fidx);
+          if f.name == method_name {
+            self.type_param_map(ast, interner, type_name, tidx as usize, out_map);
+            return fidx as i32;
+          }
+        }
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn lookup_effect(self: Ref<Self>, name: SymId) -> i32 {
+    var i: usize = 0;
+    while i < self.effects.len()
+      invariant i <= self.effects.len()
+    {
+      if self.effects.get(i).name == name {
+        return i as i32;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn lookup_interface(self: Ref<Self>, name: SymId) -> i32 {
+    var i: usize = 0;
+    while i < self.interfaces.len()
+      invariant i <= self.interfaces.len()
+    {
+      if self.interfaces.get(i).name == name {
+        return i as i32;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn lookup_const(self: Ref<Self>, name: SymId) -> i32 {
+    var i: usize = 0;
+    while i < self.consts.len()
+      invariant i <= self.consts.len()
+    {
+      if self.consts.get(i).name == name {
+        return i as i32;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn free(idx: ProgramIndex) {
+    match idx {
+      ProgramIndex { types, functions, effects, interfaces, consts, conformances, .. } => {
+        Vec.free(types);
+        Vec.free(functions);
+        Vec.free(effects);
+        Vec.free(interfaces);
+        Vec.free(consts);
+        Vec.free(conformances);
+      }
+    }
+  }
+}
+
+fn has_conformance(ast: Ref<Ast>, conformances: Range, target: SymId) -> bool {
+  var i: u32 = 0;
+  while i < conformances.len()
+    invariant i <= conformances.len()
+  {
+    if (conformances.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      if ast_sym_id(ast, conformances, i) == target {
+        return true;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn has_method_named(ast: Ref<Ast>, methods: Range, name: SymId) -> bool {
+  var i: u32 = 0;
+  while i < methods.len()
+    invariant i <= methods.len()
+  {
+    if (methods.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, methods, i);
+      if (fidx as usize) < ast.fn_count() && ast.fn_decl(fidx).name == name {
+        return true;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn find_method_in_range(ast: Ref<Ast>, methods: Range, name: SymId) -> i32 {
+  var i: u32 = 0;
+  while i < methods.len()
+    invariant i <= methods.len()
+  {
+    if (methods.start() as usize) + (i as usize) < ast_u32_id_count(ast) {
+      let fidx = ast_u32_id(ast, methods, i);
+      if (fidx as usize) < ast.fn_count() && ast.fn_decl(fidx).name == name {
+        return fidx as i32;
+      }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn norm_sig_type(
+  idx: Ref<ProgramIndex>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  tr: TypeRefId,
+  self_ty: SymId,
+  fn_tparams: Range
+) -> SymId {
+  let raw = format_type_ref_sym(ast, interner, tr, self_ty);
+  // Map any region type parameter of this fn/method to Static so signatures match.
+  var rmap: Vec<TypeMapEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var i: u32 = 0;
+  while i < fn_tparams.len()
+    invariant i <= fn_tparams.len()
+  {
+    if (fn_tparams.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, fn_tparams, i);
+      if idx.is_region_param(ast, tp) {
+        let _ = rmap.push(TypeMapEntry { param: tp.name, target: idx.sym_static });
+      }
+    }
+    i = i + 1;
+  }
+  let sub = subst_type_sym(interner, raw, &rmap);
+  Vec.free(rmap);
+  return idx.normalize_type(ast, interner, sub);
+}
+
+fn method_implements_decl(
+  idx: Ref<ProgramIndex>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  m_idx: u32,
+  d_idx: u32,
+  self_ty: SymId,
+  as_handler: bool
+) -> bool {
+  if (m_idx as usize) >= ast.fn_count() || (d_idx as usize) >= ast.fn_count() {
+    return false;
+  }
+  let m = ast.fn_decl(m_idx);
+  let d = ast.fn_decl(d_idx);
+  if m.intrinsic.len() > 0 || !m.has_body {
+    return false;
+  }
+  var want_self = d.has_self;
+  if as_handler {
+    want_self = true;
+  }
+  if m.has_self != want_self {
+    return false;
+  }
+  if m.params.len() != d.params.len() {
+    return false;
+  }
+  var i: u32 = 0;
+  while i < m.params.len()
+    invariant i <= m.params.len()
+  {
+    if (m.params.start() as usize) + (i as usize) >= ast.param_count()
+       || (d.params.start() as usize) + (i as usize) >= ast.param_count() {
+      return false;
+    }
+    let mp = ast_param(ast, m.params, i);
+    let dp = ast_param(ast, d.params, i);
+    let mty = norm_sig_type(idx, ast, interner, mp.ty, self_ty, m.type_params);
+    let dty = norm_sig_type(idx, ast, interner, dp.ty, self_ty, d.type_params);
+    if mty != dty {
+      return false;
+    }
+    i = i + 1;
+  }
+  let mret = norm_sig_type(idx, ast, interner, m.ret_type, self_ty, m.type_params);
+  let dret = norm_sig_type(idx, ast, interner, d.ret_type, self_ty, d.type_params);
+  return mret == dret;
+}
+
+fn check_contract_group(
+  idx: Ref<ProgramIndex>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  type_idx: usize,
+  self_ty: SymId,
+  contract_name: SymId,
+  decls: Range,
+  as_handler: bool,
+  out: Mut<Vec<ConformanceTarget, SystemAllocator>>
+)
+  requires type_idx < idx.types.len()
+{
+  if decls.len() == 0 {
+    return;
+  }
+  let t = idx.types.get(type_idx);
+  var i: u32 = 0;
+  while i < decls.len()
+    invariant i <= decls.len()
+  {
+    if (decls.start() as usize) + (i as usize) >= ast_u32_id_count(ast) {
+      return;
+    }
+    let d_idx = ast_u32_id(ast, decls, i);
+    if (d_idx as usize) >= ast.fn_count() {
+      return;
+    }
+    let d = ast.fn_decl(d_idx);
+    let m_i = find_method_in_range(ast, t.methods, d.name);
+    if m_i < 0 {
+      return;
+    }
+    if !method_implements_decl(idx, ast, interner, m_i as u32, d_idx, self_ty, as_handler) {
+      return;
+    }
+    i = i + 1;
+  }
+
+  // All methods/ops match structurally: record targets that have contracts.
+  var j: u32 = 0;
+  while j < decls.len()
+    invariant j <= decls.len()
+  {
+    if (decls.start() as usize) + (j as usize) < ast_u32_id_count(ast) {
+      let d_idx = ast_u32_id(ast, decls, j);
+      if (d_idx as usize) < ast.fn_count() {
+        let d = ast.fn_decl(d_idx);
+        let m_i = find_method_in_range(ast, t.methods, d.name);
+        if m_i >= 0 && (m_i as usize) < ast.fn_count() {
+          let m = ast.fn_decl(m_i as u32);
+          if d.preconditions.len() > 0 || d.postconditions.len() > 0 || m.preconditions.len() > 0 {
+            var cname = ByteBuffer.new();
+            vpush_sym(&!cname, &interner, contract_name);
+            let _ = cname.push('.');
+            vpush_sym(&!cname, &interner, d.name);
+            var csym = SymId.invalid();
+            with cr = &cname {
+              csym = interner.intern(cr.as_slice());
+            }
+            ByteBuffer.free(cname);
+            let _ = out.push(ConformanceTarget {
+              type_idx: type_idx as u32,
+              method_fn_idx: m_i as u32,
+              contract_fn_idx: d_idx,
+              contract_name: csym,
+              as_handler: as_handler,
+            });
+          }
+        }
+      }
+    }
+    j = j + 1;
+  }
+}
+
+fn build_conformance_targets(
+  idx: Ref<ProgramIndex>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  out: Mut<Vec<ConformanceTarget, SystemAllocator>>
+) {
+  var ti: usize = 0;
+  while ti < idx.types.len()
+    invariant ti <= idx.types.len()
+  {
+    let t = idx.types.get(ti);
+    if !t.has_intrinsic {
+      let self_ty = idx.self_type_name(ast, interner, ti);
+      var ii: usize = 0;
+      while ii < idx.interfaces.len()
+        invariant ii <= idx.interfaces.len()
+      {
+        let iface = idx.interfaces.get(ii);
+        check_contract_group(idx, ast, interner, ti, self_ty, iface.name, iface.methods, false, out);
+        ii = ii + 1;
+      }
+      var ei: usize = 0;
+      while ei < idx.effects.len()
+        invariant ei <= idx.effects.len()
+      {
+        let eff = idx.effects.get(ei);
+        check_contract_group(idx, ast, interner, ti, self_ty, eff.name, eff.ops, true, out);
+        ei = ei + 1;
+      }
+    }
+    ti = ti + 1;
+  }
+}

@@ -9,12 +9,12 @@ all: hermit
 # The compiler, built with itself. This is the one installed by
 # "make install": the optimized, stripped binary that "hermit build"
 # produces.
-hermit: hermit0 main.hm cmd/build.hm compiler/*.hm
+hermit: hermit0 main.hm cmd/*.hm compiler/*.hm verify/*.hm
 	./hermit0 build main.hm -o hermit
 
 # The bootstrap compiler, built with hc. Named hermit0 so the
 # self-hosted one can take the plain "hermit" name.
-hermit0: main.hm cmd/build.hm compiler/*.hm
+hermit0: main.hm cmd/*.hm compiler/*.hm verify/*.hm
 	$(HC) $(HCFLAGS) main.hm -o hermit0
 
 test: hermit0
