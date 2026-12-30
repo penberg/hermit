@@ -1,6 +1,7 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: ok
 
+import unsafe;
 import std.alloc;
 import std.vec;
 import std.process;
@@ -34,6 +35,26 @@ struct FakeProcess {
   ) -> i32 {
     self.runs = self.runs + 1;
     return (argv.len() + input.len()) as i32;
+  }
+
+  fn spawn<R1: Region, R2: Region>(
+    self: Mut<Self>,
+    argv: Slice<Slice<u8, R1>, R2>
+  ) -> SpawnResult {
+    return SpawnResult.Err;
+  }
+
+  fn write<R: Region>(self: Mut<Self>, child: Mut<Child>, data: Slice<u8, R>) -> i64 {
+    return -1;
+  }
+
+  fn read<R: Region>(self: Mut<Self>, child: Mut<Child>, buf: Mut<MutSlice<u8, R>>) -> i64 {
+    return 0;
+  }
+
+  fn wait(self: Mut<Self>, child: Child) -> i32 {
+    unsafe forget(child);
+    return 0;
   }
 
   fn exit(self: Mut<Self>, code: i32) {

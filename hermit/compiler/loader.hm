@@ -17,8 +17,92 @@ import compiler.ast;
 import compiler.parser;
 
 export {
+  ModuleInfo,
+  SourceMap,
+  SourceMap.new,
+  SourceMap.module_count,
+  SourceMap.module_at,
+  SourceMap.module_for_decl,
+  SourceMap.location,
+  SourceMap.free,
   resolve_runtime_path,
   load_program,
+  load_program_with_sources,
+}
+
+/// Source provenance for one loaded module in an `Ast`.
+struct ModuleInfo : Free {
+  path: SymId,
+  src_start: u32,
+  src_len: u32,
+  decl_start: u32,
+  decl_end: u32,
+  is_entry: bool,
+}
+
+/// Linear map from `Ast` declarations back to their source files and spans.
+struct SourceMap : Linear {
+  sources: ByteBuffer,
+  modules: Vec<ModuleInfo, SystemAllocator>,
+
+  fn new() -> SourceMap {
+    return SourceMap {
+      sources: ByteBuffer.new(),
+      modules: Vec.new(SystemAllocator.new()),
+    };
+  }
+
+  fn module_count(self: Ref<Self>) -> n: usize
+    ensures n == self.modules.len()
+  {
+    return self.modules.len();
+  }
+
+  fn module_at(self: Ref<Self>, index: usize) -> ModuleInfo
+    requires index < self.modules.len()
+  {
+    return self.modules.get(index);
+  }
+
+  fn module_for_decl(self: Ref<Self>, decl_idx: usize) -> i32 {
+    var i: usize = 0;
+    while i < self.modules.len()
+      invariant i <= self.modules.len()
+    {
+      let m = self.modules.get(i);
+      if decl_idx >= (m.decl_start as usize) && decl_idx < (m.decl_end as usize) {
+        return i as i32;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn location(self: Ref<Self>, mod_idx: usize, span: Span) -> Location {
+    if mod_idx >= self.modules.len() {
+      return Location { line: 0, column: 0 };
+    }
+    let m = self.modules.get(mod_idx);
+    var loc = Location { line: 0, column: 0 };
+    with sr = &self.sources {
+      let all = sr.as_slice();
+      let start = m.src_start as usize;
+      let len = m.src_len as usize;
+      if start <= all.len() && len <= all.len() - start {
+        loc = source_location(all.slice(start, start + len), span.start());
+      }
+    }
+    return loc;
+  }
+
+  fn free(sm: SourceMap) {
+    match sm {
+      SourceMap { sources, modules } => {
+        ByteBuffer.free(sources);
+        Vec.free(modules);
+      }
+    }
+  }
 }
 
 fn buf_exists(buf: Ref<ByteBuffer>) uses Fs -> bool {
@@ -281,19 +365,6 @@ fn dir_of_path<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) {
   out.push_slice(".");
 }
 
-fn sym_list_contains(list: Ref<Vec<SymId, SystemAllocator>>, sym: SymId) -> bool {
-  var i: usize = 0;
-  while i < list.len()
-    invariant i <= list.len()
-  {
-    if list.get(i) == sym {
-      return true;
-    }
-    i = i + 1;
-  }
-  return false;
-}
-
 fn print_file_diags<R1: Region, R2: Region>(
   path: Slice<u8, R1>,
   src: Slice<u8, R2>,
@@ -307,6 +378,33 @@ fn print_file_diags<R1: Region, R2: Region>(
   ByteBuffer.free(buf);
 }
 
+fn strip_dot_slash<R: Region>(path: Slice<u8, R>) -> Slice<u8, R> {
+  var start: usize = 0;
+  while path.len() - start >= 2 && path.get(start) == '.' && path.get(start + 1) == '/'
+    invariant start <= path.len()
+  {
+    start = start + 2;
+  }
+  return path.slice(start, path.len());
+}
+
+fn find_loaded_module(
+  sources: Ref<SourceMap>,
+  canon_sym: SymId,
+  canon_list: Ref<Vec<SymId, SystemAllocator>>
+) -> i32 {
+  var i: usize = 0;
+  while i < canon_list.len() && i < sources.modules.len()
+    invariant i <= canon_list.len()
+  {
+    if canon_list.get(i) == canon_sym {
+      return i as i32;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
 fn load_module_file<R1: Region, R2: Region, R3: Region>(
   file_path: Slice<u8, R1>,
   entry_dir: Slice<u8, R2>,
@@ -315,33 +413,47 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
   ast: Mut<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>,
+  is_entry: bool,
   depth: u32
 ) uses Fs -> bool {
   if depth > 64 {
-    print("hermit build: import nesting too deep\n");
+    print("hermit: import nesting too deep\n");
     return false;
   }
-  let path_sym = interner.intern(file_path);
-  if sym_list_contains(&loaded, path_sym) {
+  let canon_sym = interner.intern(strip_dot_slash(file_path));
+  let existing = find_loaded_module(&sources, canon_sym, &loaded);
+  if existing >= 0 {
+    let idx = existing as usize;
+    if is_entry && idx < sources.modules.len() {
+      var m = sources.modules.get(idx);
+      m.is_entry = true;
+      m.path = interner.intern(file_path);
+      sources.modules.set(idx, m);
+    }
     return true;
   }
-  if !loaded.push(path_sym) {
+  if !loaded.push(canon_sym) {
     return false;
   }
 
   var src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
   if !read_file(file_path, &!src) {
-    print("hermit build: failed to read ");
+    print("hermit: failed to read ");
     print(file_path);
     print("\n");
     Vec.free(src);
     return false;
   }
 
+  let path_sym = interner.intern(file_path);
+  let src_start = sources.sources.len() as u32;
+  let src_len = src.len() as u32;
   let decl_start = ast.decl_count();
   var ok = false;
   with sr = &src {
     let text = sr.as_slice();
+    let _ = sources.sources.push_slice(text);
     ok = parse_source(text, ast, interner, diags);
     if !ok {
       print_file_diags(file_path, text, &diags);
@@ -353,6 +465,15 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
   }
 
   let decl_end = ast.decl_count();
+  let _ = sources.modules.push(ModuleInfo {
+    path: path_sym,
+    src_start: src_start,
+    src_len: src_len,
+    decl_start: decl_start as u32,
+    decl_end: decl_end as u32,
+    is_entry: is_entry,
+  });
+
   var d = decl_start;
   while d < decl_end && d < ast.decl_count() {
     let decl = ast.decl_at(d);
@@ -393,7 +514,7 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
           var child_ok = false;
           with mp = &mod_path {
             child_ok = load_module_file(
-              mp.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, depth + 1
+              mp.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, sources, false, depth + 1
             );
           }
           ByteBuffer.free(mod_path);
@@ -417,7 +538,8 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   loaded: Mut<Vec<SymId, SystemAllocator>>,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
-  diags: Mut<DiagBag>
+  diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>
 ) uses Fs -> bool {
   var p = ByteBuffer.new();
   p.push_slice(prelude_dir);
@@ -425,23 +547,20 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   p.push_slice(filename);
   var ok = false;
   with pr = &p {
-    ok = load_module_file(pr.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, 0);
+    ok = load_module_file(pr.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, sources, false, 0);
   }
   ByteBuffer.free(p);
   return ok;
 }
 
-/// Load prelude, `entry_path`, and all transitive imports into `ast`.
-///
-/// On failure, returns `false` after printing the reason: the diagnostics of
-/// the module that failed to parse, with that module's path and source, or
-/// the path of a module that could not be read. The caller must not print
-/// `diags` again, since its spans are offsets into that module's source.
-fn load_program<R: Region>(
+/// Load prelude, `entry_path`, and all transitive imports into `ast`,
+/// recording each module's path, source text, and declaration range in `sources`.
+fn load_program_with_sources<R: Region>(
   entry_path: Slice<u8, R>,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
-  diags: Mut<DiagBag>
+  diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>
 ) uses Fs, Process -> bool {
   var prelude_dir = ByteBuffer.new();
   var std_dir = ByteBuffer.new();
@@ -460,16 +579,34 @@ fn load_program<R: Region>(
     let ps = pr.as_slice();
     let ss = sr.as_slice();
     let es = er.as_slice();
-    if ok { ok = load_prelude_file(ps, "unsafe.hm", es, ss, &!loaded, ast, interner, diags); }
-    if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, &!loaded, ast, interner, diags); }
-    if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, &!loaded, ast, interner, diags); }
-    if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, &!loaded, ast, interner, diags); }
-    if ok { ok = load_module_file(entry_path, es, ss, &!loaded, ast, interner, diags, 0); }
+    if ok { ok = load_prelude_file(ps, "unsafe.hm", es, ss, &!loaded, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, &!loaded, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, &!loaded, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, &!loaded, ast, interner, diags, sources); }
+    if ok { ok = load_module_file(entry_path, es, ss, &!loaded, ast, interner, diags, sources, true, 0); }
   }
 
   Vec.free(loaded);
   ByteBuffer.free(entry_dir);
   ByteBuffer.free(std_dir);
   ByteBuffer.free(prelude_dir);
+  return ok;
+}
+
+/// Load prelude, `entry_path`, and all transitive imports into `ast`.
+///
+/// On failure, returns `false` after printing the reason: the diagnostics of
+/// the module that failed to parse, with that module's path and source, or
+/// the path of a module that could not be read. The caller must not print
+/// `diags` again, since its spans are offsets into that module's source.
+fn load_program<R: Region>(
+  entry_path: Slice<u8, R>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) uses Fs, Process -> bool {
+  var sources = SourceMap.new();
+  let ok = load_program_with_sources(entry_path, ast, interner, diags, &!sources);
+  SourceMap.free(sources);
   return ok;
 }

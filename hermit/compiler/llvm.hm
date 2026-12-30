@@ -4371,6 +4371,26 @@ fn emit_intrinsic_host_body<R: Region>(e: Mut<Emitter>, iname: Slice<u8, R>) -> 
     e.terminated = true;
     return true;
   }
+  if slice_eq(iname, "host_process_spawn") {
+    e.body.push_slice("  %r = call i32 @hermit_process_spawn(ptr %p0, i64 %p1, ptr %p2, ptr %p3)\n  ret i32 %r\n");
+    e.terminated = true;
+    return true;
+  }
+  if slice_eq(iname, "host_process_write") {
+    e.body.push_slice("  %r = call i64 @hermit_process_write(i32 %p0, ptr %p1, i64 %p2)\n  ret i64 %r\n");
+    e.terminated = true;
+    return true;
+  }
+  if slice_eq(iname, "host_process_read") {
+    e.body.push_slice("  %r = call i64 @hermit_process_read(i32 %p0, ptr %p1, i64 %p2)\n  ret i64 %r\n");
+    e.terminated = true;
+    return true;
+  }
+  if slice_eq(iname, "host_process_wait") {
+    e.body.push_slice("  %r = call i32 @hermit_process_wait(i32 %p0, i32 %p1, i32 %p2)\n  ret i32 %r\n");
+    e.terminated = true;
+    return true;
+  }
   if slice_eq(iname, "host_process_exit") {
     e.body.push_slice("  call void @hermit_process_exit(i32 %p0)\n  unreachable\n");
     e.terminated = true;
@@ -4846,6 +4866,10 @@ fn emit_runtime_decls(out: Mut<ByteBuffer>) {
   out.push_slice("declare ptr @hermit_process_env_ptr(ptr, i64) nounwind\n");
   out.push_slice("declare i64 @hermit_process_env_len(ptr) nounwind\n");
   out.push_slice("declare i32 @hermit_process_run(ptr, i64, ptr, i64) nounwind\n");
+  out.push_slice("declare i32 @hermit_process_spawn(ptr, i64, ptr, ptr) nounwind\n");
+  out.push_slice("declare i64 @hermit_process_write(i32, ptr, i64) nounwind\n");
+  out.push_slice("declare i64 @hermit_process_read(i32, ptr, i64) nounwind\n");
+  out.push_slice("declare i32 @hermit_process_wait(i32, i32, i32) nounwind\n");
   out.push_slice("declare void @hermit_process_exit(i32) noreturn cold nounwind\n");
   out.push_slice("declare i32 @hermit_process_os() nounwind\n\n");
 }

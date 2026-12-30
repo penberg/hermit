@@ -22,7 +22,8 @@ fuzz:
 
 verify:
 	@$(MAKE) -s -C hc
-	@./tools/hermit-verify prelude/*.hm std/*.hm
+	@$(MAKE) -s -C hermit
+	@./hermit/hermit verify prelude/*.hm std/*.hm
 	@$(MAKE) -s -C hermit verify
 
 test-tools:

@@ -1,0 +1,282 @@
+//! `hermit verify` command implementation.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.ast;
+import compiler.loader;
+import verify.z3;
+import verify.result;
+import verify.vcgen;
+
+export {
+  cmd_verify,
+}
+
+fn print_verify_usage() {
+  print("usage: hermit verify [options] <file.hm>...\n");
+  print("\n");
+  print("options:\n");
+  print("  --z3 <path>        Path to z3 binary (default: z3)\n");
+  print("  --timeout <ms>     Z3 timeout per check in ms (default: 5000)\n");
+  print("  --fn <name>        Verify only this function or Type.method\n");
+  print("  --all              Also verify imported modules\n");
+  print("  --check-overflow   Assert no integer overflow on +, -, *, /\n");
+  print("  --dump-smt <dir>   Write .smt2 queries to directory\n");
+  print("  --json             Emit JSON output\n");
+}
+
+fn parse_u32_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> u32 {
+  if s.is_empty() {
+    ok_out = false;
+    return 0;
+  }
+  var val: u64 = 0;
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      ok_out = false;
+      return 0;
+    }
+    val = val * 10 + ((b - '0') as u64);
+    if val > 4294967295 {
+      ok_out = false;
+      return 0;
+    }
+    i = i + 1;
+  }
+  ok_out = true;
+  return val as u32;
+}
+
+fn ensure_dir_exists<R: Region>(dir: Slice<u8, R>) uses Fs, Process -> bool {
+  if Fs.exists(dir) {
+    return true;
+  }
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len();
+  let _ = arg_bytes.push_slice("mkdir");
+  let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len();
+  let _ = arg_bytes.push_slice("-p");
+  let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len();
+  let _ = arg_bytes.push_slice(dir);
+  let e2 = arg_bytes.len();
+
+  var status: i32 = 1;
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      status = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+  return status == 0;
+}
+
+/// Implement `hermit verify [options] <file.hm>...`.
+fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
+  let argc = Process.arg_count();
+  var z3_path: Slice<u8, Static> = "z3";
+  var timeout_ms: u32 = 5000;
+  var fn_filter_str: Slice<u8, Static> = "";
+  var verify_all = false;
+  var check_overflow = false;
+  var dump_smt_str: Slice<u8, Static> = "";
+  var as_json = false;
+  var files: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  var i = start_idx;
+  while i < argc {
+    let arg = Process.arg(i);
+    if slice_eq(arg, "-h") || slice_eq(arg, "--help") {
+      Vec.free(files);
+      print_verify_usage();
+      return 0;
+    }
+    if slice_eq(arg, "--z3") {
+      if i + 1 >= argc {
+        Vec.free(files);
+        print("hermit verify: missing path after --z3\n");
+        return 2;
+      }
+      z3_path = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--timeout") {
+      if i + 1 >= argc {
+        Vec.free(files);
+        print("hermit verify: missing value after --timeout\n");
+        return 2;
+      }
+      var ok = false;
+      timeout_ms = parse_u32_arg(Process.arg(i + 1), &!ok);
+      if !ok {
+        Vec.free(files);
+        print("hermit verify: invalid --timeout value\n");
+        return 2;
+      }
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--fn") {
+      if i + 1 >= argc {
+        Vec.free(files);
+        print("hermit verify: missing name after --fn\n");
+        return 2;
+      }
+      fn_filter_str = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--all") {
+      verify_all = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--check-overflow") {
+      check_overflow = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--dump-smt") {
+      if i + 1 >= argc {
+        Vec.free(files);
+        print("hermit verify: missing directory after --dump-smt\n");
+        return 2;
+      }
+      dump_smt_str = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--json") {
+      as_json = true;
+      i = i + 1;
+      continue;
+    }
+    if arg.len() > 0 && arg.get(0) == '-' {
+      Vec.free(files);
+      print("hermit verify: unknown option: ");
+      print(arg);
+      print("\n");
+      return 2;
+    }
+    let _ = files.push(arg);
+    i = i + 1;
+  }
+
+  if files.is_empty() {
+    Vec.free(files);
+    print_verify_usage();
+    return 2;
+  }
+
+  let record_log = !dump_smt_str.is_empty();
+  if record_log && !ensure_dir_exists(dump_smt_str) {
+    Vec.free(files);
+    print("hermit verify: failed to create --dump-smt directory: ");
+    print(dump_smt_str);
+    print("\n");
+    return 2;
+  }
+
+  var exit_code: i32 = 0;
+  match Z3Session.open(z3_path, timeout_ms, record_log) {
+    Err => {
+      print("hermit verify: error: could not start z3 binary: ");
+      print(z3_path);
+      print("\n");
+      Vec.free(files);
+      return 2;
+    }
+    Ok { session } => {
+      var z3 = session;
+      var interner = Interner.new();
+      var report = VerifyReport.new();
+
+      var fn_filter = SymId.invalid();
+      if !fn_filter_str.is_empty() {
+        fn_filter = interner.intern(fn_filter_str);
+      }
+      var dump_dir = SymId.invalid();
+      if record_log {
+        dump_dir = interner.intern(dump_smt_str);
+      }
+
+      let opts = VerifyOptions {
+        timeout_ms: timeout_ms,
+        verify_all: verify_all,
+        check_overflow: check_overflow,
+        fn_filter: fn_filter,
+        dump_smt_dir: dump_dir,
+      };
+
+      var load_ok = true;
+      var first_fn = true;
+      var fi: usize = 0;
+      while fi < files.len()
+        invariant fi <= files.len()
+      {
+        let fpath = files.get(fi);
+        var ast = Ast.new();
+        var diags = DiagBag.new();
+        var sources = SourceMap.new();
+        if !load_program_with_sources(fpath, &!ast, &!interner, &!diags, &!sources) {
+          load_ok = false;
+        } else {
+          first_fn = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, first_fn);
+        }
+        SourceMap.free(sources);
+        DiagBag.free(diags);
+        Ast.free(ast);
+        if !load_ok {
+          break;
+        }
+        fi = fi + 1;
+      }
+
+      Z3Session.close(z3);
+
+      if !load_ok {
+        exit_code = 2;
+      } else {
+        var out = ByteBuffer.new();
+        if as_json {
+          report.format_json(&interner, &!out);
+        } else {
+          report.format_text(&interner, &!out);
+        }
+        with r = &out {
+          print(r.as_slice());
+        }
+        ByteBuffer.free(out);
+        if report.all_proved() {
+          exit_code = 0;
+        } else {
+          exit_code = 1;
+        }
+      }
+
+      VerifyReport.free(report);
+      Interner.free(interner);
+    }
+  }
+
+  Vec.free(files);
+  return exit_code;
+}

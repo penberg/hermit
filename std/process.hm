@@ -12,6 +12,17 @@ export {
   EnvResult,
   Os,
   target_os,
+  Child,
+  Child.from_raw,
+  Child.raw_pid,
+  Child.raw_stdin_fd,
+  Child.raw_stdout_fd,
+  Child.into_raw_pid,
+  Child.write,
+  Child.write_all,
+  Child.read,
+  Child.wait,
+  SpawnResult,
   Process,
   SystemProcess,
   SystemProcess.new,
@@ -19,6 +30,10 @@ export {
   SystemProcess.arg,
   SystemProcess.env,
   SystemProcess.run,
+  SystemProcess.spawn,
+  SystemProcess.write,
+  SystemProcess.read,
+  SystemProcess.wait,
   SystemProcess.exit,
 }
 
@@ -28,6 +43,10 @@ unsafe fn host_process_arg_len(index: usize) -> usize = intrinsic("host_process_
 unsafe fn host_process_env_ptr(name: RawPtr, name_len: usize) -> RawPtr = intrinsic("host_process_env_ptr");
 unsafe fn host_process_env_len(val: RawPtr) -> usize = intrinsic("host_process_env_len");
 unsafe fn host_process_run(argv_ptr: RawPtr, argv_len: usize, input_ptr: RawPtr, input_len: usize) -> i32 = intrinsic("host_process_run");
+unsafe fn host_process_spawn(argv_ptr: RawPtr, argv_len: usize, stdin_fd_out: RawPtr, stdout_fd_out: RawPtr) -> i32 = intrinsic("host_process_spawn");
+unsafe fn host_process_write(fd: i32, data_ptr: RawPtr, data_len: usize) -> i64 = intrinsic("host_process_write");
+unsafe fn host_process_read(fd: i32, buf_ptr: RawPtr, buf_len: usize) -> i64 = intrinsic("host_process_read");
+unsafe fn host_process_wait(pid: i32, stdin_fd: i32, stdout_fd: i32) -> i32 = intrinsic("host_process_wait");
 unsafe fn host_process_exit(code: i32) = intrinsic("host_process_exit");
 unsafe fn host_process_os() -> u32 = intrinsic("host_process_os");
 
@@ -57,6 +76,76 @@ enum EnvResult : Free {
   NotSet,
 }
 
+/// Opaque `Linear` handle to a running child process with piped stdin/stdout.
+///
+/// Must be consumed via `Process.wait` or `Child.wait` so pipes are closed
+/// and the child process is reaped on every execution path.
+struct Child : Linear {
+  pid: i32,
+  stdin_fd: i32,
+  stdout_fd: i32,
+
+  unsafe fn from_raw(pid: i32, stdin_fd: i32, stdout_fd: i32) -> Child {
+    return Child { pid: pid, stdin_fd: stdin_fd, stdout_fd: stdout_fd };
+  }
+
+  unsafe fn raw_pid(self: Ref<Self>) -> i32 {
+    return self.pid;
+  }
+
+  unsafe fn raw_stdin_fd(self: Ref<Self>) -> i32 {
+    return self.stdin_fd;
+  }
+
+  unsafe fn raw_stdout_fd(self: Ref<Self>) -> i32 {
+    return self.stdout_fd;
+  }
+
+  unsafe fn into_raw_pid(c: Child) -> i32 {
+    match c {
+      Child { pid, .. } => {
+        return pid;
+      }
+    }
+  }
+
+  fn write<R: Region>(self: Mut<Self>, data: Slice<u8, R>) uses Process -> i64 {
+    return Process.write(self, data);
+  }
+
+  fn write_all<R: Region>(self: Mut<Self>, data: Slice<u8, R>) uses Process -> bool {
+    var offset: usize = 0;
+    while offset < data.len()
+      invariant offset <= data.len()
+    {
+      let n = Process.write(self, data.slice(offset, data.len()));
+      if n <= 0 {
+        return false;
+      }
+      let un = n as usize;
+      if un > data.len() - offset {
+        return false;
+      }
+      offset = offset + un;
+    }
+    return true;
+  }
+
+  fn read<R: Region>(self: Mut<Self>, buf: Mut<MutSlice<u8, R>>) uses Process -> i64 {
+    return Process.read(self, buf);
+  }
+
+  fn wait(c: Child) uses Process -> i32 {
+    return Process.wait(c);
+  }
+}
+
+/// Outcome of `Process.spawn`. Virally `Linear` because `Ok` carries a `Child`.
+enum SpawnResult {
+  Ok { child: Child },
+  Err,
+}
+
 /// Process effect.
 effect Process {
   /// Number of command-line arguments (including argv[0]).
@@ -77,6 +166,20 @@ effect Process {
     argv: Slice<Slice<u8, R1>, R2>,
     input: Slice<u8, R3>
   ) -> i32;
+
+  /// Spawn `argv[0]` (searched via PATH) with piped stdin and stdout.
+  fn spawn<R1: Region, R2: Region>(
+    argv: Slice<Slice<u8, R1>, R2>
+  ) -> SpawnResult;
+
+  /// Write `data` to `child`'s stdin pipe. Returns bytes written or `-1`.
+  fn write<R: Region>(child: Mut<Child>, data: Slice<u8, R>) -> i64;
+
+  /// Read from `child`'s stdout pipe into `buf`. Returns bytes read, `0` on EOF, or `-1`.
+  fn read<R: Region>(child: Mut<Child>, buf: Mut<MutSlice<u8, R>>) -> i64;
+
+  /// Close pipes and wait for `child` to exit. Returns exit status or `-1`.
+  fn wait(child: Child) -> i32;
 
   /// Flush standard streams and terminate the process with status `code`.
   fn exit(code: i32);
@@ -118,6 +221,46 @@ struct SystemProcess : Process {
     let ap = unsafe argv.as_ptr();
     let ip = unsafe input.as_ptr();
     return unsafe host_process_run(ap.to_raw(), argv.len(), ip.to_raw(), input.len());
+  }
+
+  fn spawn<R1: Region, R2: Region>(
+    self: Ref<Self>,
+    argv: Slice<Slice<u8, R1>, R2>
+  ) -> SpawnResult {
+    let ap = unsafe argv.as_ptr();
+    var stdin_fd: i32 = -1;
+    var stdout_fd: i32 = -1;
+    let pid = unsafe host_process_spawn(
+      ap.to_raw(),
+      argv.len(),
+      Ptr.of(&!stdin_fd).to_raw(),
+      Ptr.of(&!stdout_fd).to_raw()
+    );
+    if pid < 0 {
+      return SpawnResult.Err;
+    }
+    return SpawnResult.Ok {
+      child: unsafe Child.from_raw(pid, stdin_fd, stdout_fd),
+    };
+  }
+
+  fn write<R: Region>(self: Ref<Self>, child: Mut<Child>, data: Slice<u8, R>) -> i64 {
+    let fd = unsafe child.raw_stdin_fd();
+    let p = unsafe data.as_ptr();
+    return unsafe host_process_write(fd, p.to_raw(), data.len());
+  }
+
+  fn read<R: Region>(self: Ref<Self>, child: Mut<Child>, buf: Mut<MutSlice<u8, R>>) -> i64 {
+    let fd = unsafe child.raw_stdout_fd();
+    let p = unsafe buf.as_ptr();
+    return unsafe host_process_read(fd, p.to_raw(), buf.len());
+  }
+
+  fn wait(self: Ref<Self>, child: Child) -> i32 {
+    let stdin_fd = unsafe child.raw_stdin_fd();
+    let stdout_fd = unsafe child.raw_stdout_fd();
+    let pid = unsafe Child.into_raw_pid(child);
+    return unsafe host_process_wait(pid, stdin_fd, stdout_fd);
   }
 
   fn exit(self: Ref<Self>, code: i32) {

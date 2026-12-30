@@ -2392,6 +2392,100 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\tdo { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);\n");
 		fprintf(out, "\tif (waited < 0) return -1;\n");
 		fprintf(out, "\treturn WIFEXITED(status) ? (int32_t)WEXITSTATUS(status) : -1;\n");
+	} else if (strcmp(intr, "host_process_spawn") == 0) {
+		if (!mod->slice_u8_type[0]) {
+			error("internal error: Slice<u8> not instantiated for host_process_spawn");
+		}
+		fprintf(out, "\tif (argv_len == 0) {\n");
+		fprintf(out, "\t\tfputs(\"Process.spawn: empty argument list\\n\", stderr);\n");
+		fprintf(out, "\t\texit(1);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tconst hm__%s *items = (const hm__%s *)argv_ptr;\n",
+		        mod->slice_u8_type, mod->slice_u8_type);
+		fprintf(out, "\tchar **cargv = calloc((size_t)argv_len + 1, sizeof(char *));\n");
+		fprintf(out, "\tif (!cargv) return -1;\n");
+		fprintf(out, "\tfor (size_t i = 0; i < (size_t)argv_len; i++) {\n");
+		fprintf(out, "\t\tcargv[i] = hermit_cstr(items[i].ptr__f, items[i].len__f);\n");
+		fprintf(out, "\t\tif (!cargv[i]) {\n");
+		fprintf(out, "\t\t\tfor (size_t j = 0; j < i; j++) free(cargv[j]);\n");
+		fprintf(out, "\t\t\tfree(cargv);\n");
+		fprintf(out, "\t\t\treturn -1;\n");
+		fprintf(out, "\t\t}\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tint in_p[2], out_p[2], err_p[2];\n");
+		fprintf(out, "\tif (pipe(in_p) < 0) {\n");
+		fprintf(out, "\t\tfor (size_t i = 0; i < (size_t)argv_len; i++) free(cargv[i]);\n");
+		fprintf(out, "\t\tfree(cargv);\n");
+		fprintf(out, "\t\treturn -1;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tif (pipe(out_p) < 0) {\n");
+		fprintf(out, "\t\tclose(in_p[0]); close(in_p[1]);\n");
+		fprintf(out, "\t\tfor (size_t i = 0; i < (size_t)argv_len; i++) free(cargv[i]);\n");
+		fprintf(out, "\t\tfree(cargv);\n");
+		fprintf(out, "\t\treturn -1;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tif (pipe(err_p) < 0) {\n");
+		fprintf(out, "\t\tclose(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);\n");
+		fprintf(out, "\t\tfor (size_t i = 0; i < (size_t)argv_len; i++) free(cargv[i]);\n");
+		fprintf(out, "\t\tfree(cargv);\n");
+		fprintf(out, "\t\treturn -1;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tfcntl(err_p[1], F_SETFD, FD_CLOEXEC);\n");
+		fprintf(out, "\tfflush(NULL);\n");
+		fprintf(out, "\tpid_t pid = fork();\n");
+		fprintf(out, "\tif (pid < 0) {\n");
+		fprintf(out, "\t\tclose(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);\n");
+		fprintf(out, "\t\tfor (size_t i = 0; i < (size_t)argv_len; i++) free(cargv[i]);\n");
+		fprintf(out, "\t\tfree(cargv);\n");
+		fprintf(out, "\t\treturn -1;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tif (pid == 0) {\n");
+		fprintf(out, "\t\tclose(in_p[1]); close(out_p[0]); close(err_p[0]);\n");
+		fprintf(out, "\t\tif (dup2(in_p[0], STDIN_FILENO) < 0 || dup2(out_p[1], STDOUT_FILENO) < 0) {\n");
+		fprintf(out, "\t\t\tuint8_t b = 1; (void)write(err_p[1], &b, 1); _exit(127);\n");
+		fprintf(out, "\t\t}\n");
+		fprintf(out, "\t\tint dn = open(\"/dev/null\", O_WRONLY);\n");
+		fprintf(out, "\t\tif (dn >= 0) { (void)dup2(dn, STDERR_FILENO); close(dn); }\n");
+		fprintf(out, "\t\tclose(in_p[0]); close(out_p[1]);\n");
+		fprintf(out, "\t\texecvp(cargv[0], cargv);\n");
+		fprintf(out, "\t\tuint8_t b = 1; (void)write(err_p[1], &b, 1);\n");
+		fprintf(out, "\t\tclose(err_p[1]);\n");
+		fprintf(out, "\t\t_exit(127);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tclose(in_p[0]); close(out_p[1]); close(err_p[1]);\n");
+		fprintf(out, "\tfor (size_t i = 0; i < (size_t)argv_len; i++) free(cargv[i]);\n");
+		fprintf(out, "\tfree(cargv);\n");
+		fprintf(out, "\tuint8_t eb = 0;\n");
+		fprintf(out, "\tssize_t en;\n");
+		fprintf(out, "\tdo { en = read(err_p[0], &eb, 1); } while (en < 0 && errno == EINTR);\n");
+		fprintf(out, "\tclose(err_p[0]);\n");
+		fprintf(out, "\tif (en > 0) {\n");
+		fprintf(out, "\t\tclose(in_p[1]); close(out_p[0]);\n");
+		fprintf(out, "\t\tint st = 0;\n");
+		fprintf(out, "\t\twhile (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}\n");
+		fprintf(out, "\t\treturn -1;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\t*(int32_t *)stdin_fd_out = (int32_t)in_p[1];\n");
+		fprintf(out, "\t*(int32_t *)stdout_fd_out = (int32_t)out_p[0];\n");
+		fprintf(out, "\treturn (int32_t)pid;\n");
+	} else if (strcmp(intr, "host_process_write") == 0) {
+		fprintf(out, "\tvoid (*old_pipe)(int) = signal(SIGPIPE, SIG_IGN);\n");
+		fprintf(out, "\tssize_t n;\n");
+		fprintf(out, "\tdo { n = write((int)fd, data_ptr, (size_t)data_len); } while (n < 0 && errno == EINTR);\n");
+		fprintf(out, "\tsignal(SIGPIPE, old_pipe);\n");
+		fprintf(out, "\treturn n < 0 ? -1 : (int64_t)n;\n");
+	} else if (strcmp(intr, "host_process_read") == 0) {
+		fprintf(out, "\tssize_t n;\n");
+		fprintf(out, "\tdo { n = read((int)fd, buf_ptr, (size_t)buf_len); } while (n < 0 && errno == EINTR);\n");
+		fprintf(out, "\treturn n < 0 ? -1 : (int64_t)n;\n");
+	} else if (strcmp(intr, "host_process_wait") == 0) {
+		fprintf(out, "\tif (stdin_fd >= 0) close((int)stdin_fd);\n");
+		fprintf(out, "\tif (stdout_fd >= 0) close((int)stdout_fd);\n");
+		fprintf(out, "\tint status = 0;\n");
+		fprintf(out, "\tpid_t waited;\n");
+		fprintf(out, "\tdo { waited = waitpid((pid_t)pid, &status, 0); } while (waited < 0 && errno == EINTR);\n");
+		fprintf(out, "\tif (waited < 0) return -1;\n");
+		fprintf(out, "\treturn WIFEXITED(status) ? (int32_t)WEXITSTATUS(status) : -1;\n");
 	} else if (strcmp(intr, "host_process_exit") == 0) {
 		fprintf(out, "\tfflush(NULL);\n");
 		fprintf(out, "\texit((int)code);\n");
@@ -2694,10 +2788,8 @@ void emit_module(struct module *mod, FILE *out)
 		fprintf(out, "#include <string.h>\n");
 		if (needs_host_fs || needs_host_process) {
 			fprintf(out, "#include <errno.h>\n");
-			fprintf(out, "#include <unistd.h>\n");
-		}
-		if (needs_host_fs) {
 			fprintf(out, "#include <fcntl.h>\n");
+			fprintf(out, "#include <unistd.h>\n");
 		}
 		if (needs_host_process) {
 			fprintf(out, "#include <signal.h>\n");

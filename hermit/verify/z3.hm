@@ -1,0 +1,591 @@
+//! Thin SMT-LIB2 client talking to an interactive `z3 -in -smt2` subprocess.
+
+import std.alloc;
+import std.vec;
+import std.process;
+import compiler.buffer;
+import compiler.interner;
+
+export {
+  Z3_UNSAT,
+  Z3_SAT,
+  Z3_UNKNOWN,
+  smt_ident,
+  smt_int_i64,
+  smt_int_u64,
+  Z3Session,
+  Z3OpenResult,
+  Z3Session.open,
+  Z3Session.reset,
+  Z3Session.send,
+  Z3Session.check_sat,
+  Z3Session.get_values,
+  Z3Session.log_slice,
+  Z3Session.close,
+}
+
+const Z3_UNSAT: u8 = 0;
+const Z3_SAT: u8 = 1;
+const Z3_UNKNOWN: u8 = 2;
+
+fn is_alnum_byte(b: u8) -> bool {
+  return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
+}
+
+fn is_digit_byte(b: u8) -> bool {
+  return b >= '0' && b <= '9';
+}
+
+fn is_space_byte(b: u8) -> bool {
+  return b == ' ' || b == '\t' || b == '\n' || b == '\r';
+}
+
+/// Sanitize a Hermit type or symbol name into a valid SMT-LIB2 identifier.
+fn smt_ident<R: Region>(name: Slice<u8, R>, out: Mut<ByteBuffer>) {
+  if name.is_empty() || is_digit_byte(name.get(0)) {
+    let _ = out.push_slice("s_");
+  }
+  var i: usize = 0;
+  while i < name.len()
+    invariant i <= name.len()
+  {
+    let ch = name.get(i);
+    if is_alnum_byte(ch) || ch == '_' {
+      let _ = out.push(ch);
+    } else if ch == '<' {
+      let _ = out.push_slice("_LT_");
+    } else if ch == '>' {
+      let _ = out.push_slice("_GT_");
+    } else if ch == ',' {
+      let _ = out.push_slice("_C_");
+    } else if ch == '.' {
+      let _ = out.push_slice("_D_");
+    } else {
+      let _ = out.push('_');
+    }
+    i = i + 1;
+  }
+}
+
+/// Format a signed 64-bit integer as an SMT-LIB2 numeral (`(- N)` for negatives).
+fn smt_int_i64(n: i64, out: Mut<ByteBuffer>) {
+  if n < 0 {
+    let _ = out.push_slice("(- ");
+    let mag: u64 = (0 as u64) - (n as u64);
+    let _ = out.push_u64(mag);
+    let _ = out.push(')');
+  } else {
+    let _ = out.push_u64(n as u64);
+  }
+}
+
+/// Format an unsigned 64-bit integer as an SMT-LIB2 numeral.
+fn smt_int_u64(n: u64, out: Mut<ByteBuffer>) {
+  let _ = out.push_u64(n);
+}
+
+fn read_child_into(child: Mut<Child>, buf: Mut<Vec<u8, SystemAllocator>>) uses Process -> i64 {
+  var n: i64 = 0;
+  with m = &!buf {
+    var ms = m.as_mut_slice();
+    n = child.read(&!ms);
+    MutSlice.release(ms);
+  }
+  return n;
+}
+
+fn spawn_z3_argv(argv: Ref<Vec<Slice<u8, Static>, SystemAllocator>>) uses Process -> SpawnResult {
+  with av = &argv {
+    return Process.spawn(av.as_slice());
+  }
+}
+
+/// Incremental SMT-LIB2 session backed by a persistent `z3 -in -smt2` child.
+struct Z3Session : Linear {
+  child: Child,
+  timeout_ms: u32,
+  record_log: bool,
+  read_buf: Vec<u8, SystemAllocator>,
+  read_pos: usize,
+  read_len: usize,
+  log: ByteBuffer,
+
+  fn open(z3_path: Slice<u8, Static>, timeout_ms: u32, record_log: bool) uses Process -> Z3OpenResult {
+    var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let _ = argv.push(z3_path);
+    let _ = argv.push("-in");
+    let _ = argv.push("-smt2");
+    let spawned = spawn_z3_argv(&argv);
+    Vec.free(argv);
+
+    match spawned {
+      Ok { child } => {
+        var rbuf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+        let _ = rbuf.resize(4096, 0);
+        var sess = Z3Session {
+          child: child,
+          timeout_ms: timeout_ms,
+          record_log: record_log,
+          read_buf: rbuf,
+          read_pos: 0,
+          read_len: 0,
+          log: ByteBuffer.new(),
+        };
+        sess.send_options();
+        return Z3OpenResult.Ok { session: sess };
+      }
+      Err => {
+        return Z3OpenResult.Err;
+      }
+    }
+  }
+
+  fn send_options(self: Mut<Self>) uses Process {
+    var cmd = ByteBuffer.new();
+    let _ = cmd.push_slice("(set-option :timeout ");
+    let _ = cmd.push_u64(self.timeout_ms as u64);
+    let _ = cmd.push(')');
+    with r = &cmd {
+      self.send(r.as_slice());
+    }
+    ByteBuffer.free(cmd);
+    self.send("(set-option :produce-models true)");
+  }
+
+  fn reset(self: Mut<Self>) uses Process {
+    let _ = self.child.write_all("(reset)\n");
+    self.log.clear();
+    self.send_options();
+  }
+
+  fn send<R: Region>(self: Mut<Self>, cmd: Slice<u8, R>) uses Process {
+    if self.record_log {
+      let _ = self.log.push_slice(cmd);
+      let _ = self.log.push('\n');
+    }
+    let _ = self.child.write_all(cmd);
+    let _ = self.child.write_all("\n");
+  }
+
+  fn read_byte(self: Mut<Self>) uses Process -> i32 {
+    if self.read_pos < self.read_len && self.read_pos < self.read_buf.len() {
+      let b = self.read_buf.get(self.read_pos);
+      self.read_pos = self.read_pos + 1;
+      return b as i32;
+    }
+    if self.read_buf.is_empty() {
+      return -1;
+    }
+    let n = read_child_into(&!self.child, &!self.read_buf);
+    if n <= 0 {
+      self.read_pos = 0;
+      self.read_len = 0;
+      return -1;
+    }
+    let un = n as usize;
+    if self.read_buf.is_empty() {
+      self.read_pos = 0;
+      self.read_len = 0;
+      return -1;
+    }
+    if un > self.read_buf.len() {
+      self.read_len = self.read_buf.len();
+    } else {
+      self.read_len = un;
+    }
+    self.read_pos = 1;
+    return self.read_buf.get(0) as i32;
+  }
+
+  fn read_line(self: Mut<Self>, out: Mut<ByteBuffer>) uses Process -> bool {
+    out.clear();
+    var got_any = false;
+    while true {
+      let ch = self.read_byte();
+      if ch < 0 {
+        return got_any;
+      }
+      got_any = true;
+      let b = ch as u8;
+      if b == '\n' {
+        return true;
+      }
+      if b != '\r' {
+        let _ = out.push(b);
+      }
+    }
+    return got_any;
+  }
+
+  fn read_sexpr_response(self: Mut<Self>, out: Mut<ByteBuffer>) uses Process -> bool {
+    out.clear();
+    var line = ByteBuffer.new();
+    var depth: i32 = 0;
+    var started = false;
+    var in_str = false;
+    var in_pipe = false;
+
+    while true {
+      if !self.read_line(&!line) {
+        break;
+      }
+      var empty_line = true;
+      with lr = &line {
+        let s = lr.as_slice();
+        var i: usize = 0;
+        while i < s.len()
+          invariant i <= s.len()
+        {
+          if !is_space_byte(s.get(i)) {
+            empty_line = false;
+            break;
+          }
+          i = i + 1;
+        }
+        if !empty_line {
+          if !out.is_empty() {
+            let _ = out.push('\n');
+          }
+          let _ = out.push_slice(s);
+          var j: usize = 0;
+          while j < s.len()
+            invariant j <= s.len()
+          {
+            let ch = s.get(j);
+            if in_str {
+              if ch == '\\' && j + 1 < s.len() {
+                j = j + 2;
+                continue;
+              }
+              if ch == '"' {
+                in_str = false;
+              }
+            } else if in_pipe {
+              if ch == '|' {
+                in_pipe = false;
+              }
+            } else {
+              if ch == '"' {
+                in_str = true;
+              } else if ch == '|' {
+                in_pipe = true;
+              } else if ch == '(' {
+                depth = depth + 1;
+                started = true;
+              } else if ch == ')' {
+                depth = depth - 1;
+              }
+            }
+            j = j + 1;
+          }
+        }
+      }
+      if !empty_line && (!started || depth <= 0) {
+        break;
+      }
+    }
+    ByteBuffer.free(line);
+    return !out.is_empty();
+  }
+
+  fn check_sat(self: Mut<Self>) uses Process -> u8 {
+    self.send("(check-sat)");
+    var resp = ByteBuffer.new();
+    let ok = self.read_sexpr_response(&!resp);
+    var res = Z3_UNKNOWN;
+    if ok {
+      with rr = &resp {
+        let s = trim_slice(rr.as_slice());
+        if slice_eq(s, "unsat") {
+          res = Z3_UNSAT;
+        } else if slice_eq(s, "sat") {
+          res = Z3_SAT;
+        } else {
+          res = Z3_UNKNOWN;
+        }
+      }
+    }
+    ByteBuffer.free(resp);
+    return res;
+  }
+
+  fn get_values<R: Region>(
+    self: Mut<Self>,
+    queries: Slice<SymId, R>,
+    interner: Mut<Interner>,
+    out_vals: Mut<Vec<SymId, SystemAllocator>>
+  ) uses Process {
+    out_vals.clear();
+    if queries.is_empty() {
+      return;
+    }
+    var cmd = ByteBuffer.new();
+    let _ = cmd.push_slice("(get-value (");
+    var i: usize = 0;
+    while i < queries.len()
+      invariant i <= queries.len()
+    {
+      if i > 0 {
+        let _ = cmd.push(' ');
+      }
+      let q = queries.get(i);
+      if q.is_valid() && (q.index() as usize) < interner.len() {
+        with it = &interner {
+          let _ = cmd.push_slice(it.get(q));
+        }
+      }
+      i = i + 1;
+    }
+    let _ = cmd.push_slice("))");
+    with cr = &cmd {
+      self.send(cr.as_slice());
+    }
+    ByteBuffer.free(cmd);
+
+    var resp = ByteBuffer.new();
+    if !self.read_sexpr_response(&!resp) {
+      ByteBuffer.free(resp);
+      return;
+    }
+
+    with rr = &resp {
+      parse_get_value_response(rr.as_slice(), interner, out_vals);
+    }
+    ByteBuffer.free(resp);
+  }
+
+  fn log_slice<R: Region>(self: Ref<Self, R>) -> Slice<u8, R> {
+    return self.log.as_slice();
+  }
+
+  fn close(s: Z3Session) uses Process {
+    match s {
+      Z3Session { child, read_buf, log, .. } => {
+        var c = child;
+        let _ = c.write_all("(exit)\n");
+        let _ = Child.wait(c);
+        Vec.free(read_buf);
+        ByteBuffer.free(log);
+      }
+    }
+  }
+}
+
+enum Z3OpenResult {
+  Ok { session: Z3Session },
+  Err,
+}
+
+fn trim_slice<R: Region>(s: Slice<u8, R>) -> Slice<u8, R> {
+  var start: usize = 0;
+  var end: usize = s.len();
+  while start < end && is_space_byte(s.get(start))
+    invariant start <= end && end <= s.len()
+  {
+    start = start + 1;
+  }
+  while end > start && is_space_byte(s.get(end - 1))
+    invariant start <= end && end <= s.len()
+  {
+    end = end - 1;
+  }
+  return s.slice(start, end);
+}
+
+struct SexprCursor<R: Region> : Free {
+  src: Slice<u8, R>,
+  pos: usize,
+}
+
+fn sexpr_skip_ws<R: Region>(c: Mut<SexprCursor<R>>) {
+  while c.pos < c.src.len() && is_space_byte(c.src.get(c.pos)) {
+    c.pos = c.pos + 1;
+  }
+}
+
+fn sexpr_read_atom<R: Region>(c: Mut<SexprCursor<R>>, out: Mut<ByteBuffer>) -> bool {
+  sexpr_skip_ws(c);
+  if c.pos >= c.src.len() {
+    return false;
+  }
+  let ch = c.src.get(c.pos);
+  if ch == '(' || ch == ')' {
+    return false;
+  }
+  if ch == '"' {
+    let start = c.pos;
+    c.pos = c.pos + 1;
+    while c.pos < c.src.len() && c.src.get(c.pos) != '"'
+      invariant start <= c.pos && c.pos <= c.src.len()
+    {
+      if c.src.get(c.pos) == '\\' && c.pos + 1 < c.src.len() {
+        c.pos = c.pos + 2;
+      } else {
+        c.pos = c.pos + 1;
+      }
+    }
+    if c.pos < c.src.len() {
+      c.pos = c.pos + 1;
+    }
+    let _ = out.push_slice(c.src.slice(start, c.pos));
+    return true;
+  }
+  if ch == '|' {
+    let start = c.pos;
+    c.pos = c.pos + 1;
+    while c.pos < c.src.len() && c.src.get(c.pos) != '|'
+      invariant start <= c.pos && c.pos <= c.src.len()
+    {
+      c.pos = c.pos + 1;
+    }
+    if c.pos < c.src.len() {
+      c.pos = c.pos + 1;
+    }
+    let _ = out.push_slice(c.src.slice(start, c.pos));
+    return true;
+  }
+  let start = c.pos;
+  while c.pos < c.src.len()
+    invariant start <= c.pos && c.pos <= c.src.len()
+  {
+    let b = c.src.get(c.pos);
+    if is_space_byte(b) || b == '(' || b == ')' {
+      break;
+    }
+    c.pos = c.pos + 1;
+  }
+  let _ = out.push_slice(c.src.slice(start, c.pos));
+  return true;
+}
+
+fn sexpr_skip_one<R: Region>(c: Mut<SexprCursor<R>>) -> bool {
+  sexpr_skip_ws(c);
+  if c.pos >= c.src.len() {
+    return false;
+  }
+  if c.src.get(c.pos) == '(' {
+    c.pos = c.pos + 1;
+    while true {
+      sexpr_skip_ws(c);
+      if c.pos >= c.src.len() {
+        return false;
+      }
+      if c.src.get(c.pos) == ')' {
+        c.pos = c.pos + 1;
+        return true;
+      }
+      if !sexpr_skip_one(c) {
+        return false;
+      }
+    }
+  }
+  var scratch = ByteBuffer.new();
+  let ok = sexpr_read_atom(c, &!scratch);
+  ByteBuffer.free(scratch);
+  return ok;
+}
+
+fn sexpr_format_value<R: Region>(c: Mut<SexprCursor<R>>, out: Mut<ByteBuffer>) -> bool {
+  sexpr_skip_ws(c);
+  if c.pos >= c.src.len() {
+    return false;
+  }
+  if c.src.get(c.pos) != '(' {
+    return sexpr_read_atom(c, out);
+  }
+  c.pos = c.pos + 1;
+  sexpr_skip_ws(c);
+
+  // Check for unary negation `(- X)` -> `-X`.
+  var first = ByteBuffer.new();
+  let saved = c.pos;
+  if sexpr_read_atom(c, &!first) {
+    var is_minus = false;
+    with fr = &first {
+      is_minus = slice_eq(fr.as_slice(), "-");
+    }
+    if is_minus {
+      var second = ByteBuffer.new();
+      let ok2 = sexpr_format_value(c, &!second);
+      sexpr_skip_ws(c);
+      if ok2 && c.pos < c.src.len() && c.src.get(c.pos) == ')' {
+        c.pos = c.pos + 1;
+        let _ = out.push('-');
+        with sr = &second {
+          let _ = out.push_slice(sr.as_slice());
+        }
+        ByteBuffer.free(second);
+        ByteBuffer.free(first);
+        return true;
+      }
+      ByteBuffer.free(second);
+    }
+  }
+  ByteBuffer.free(first);
+
+  // General list value `(a b c)`.
+  c.pos = saved;
+  let _ = out.push('(');
+  var idx: usize = 0;
+  while true {
+    sexpr_skip_ws(c);
+    if c.pos >= c.src.len() {
+      return false;
+    }
+    if c.src.get(c.pos) == ')' {
+      c.pos = c.pos + 1;
+      let _ = out.push(')');
+      return true;
+    }
+    if idx > 0 {
+      let _ = out.push(' ');
+    }
+    if !sexpr_format_value(c, out) {
+      return false;
+    }
+    idx = idx + 1;
+  }
+  return true;
+}
+
+fn parse_get_value_response<R: Region>(
+  text: Slice<u8, R>,
+  interner: Mut<Interner>,
+  out_vals: Mut<Vec<SymId, SystemAllocator>>
+) {
+  var c = SexprCursor { src: text, pos: 0 };
+  sexpr_skip_ws(&!c);
+  if c.pos >= c.src.len() || c.src.get(c.pos) != '(' {
+    return;
+  }
+  c.pos = c.pos + 1;
+  var val_buf = ByteBuffer.new();
+  while true {
+    sexpr_skip_ws(&!c);
+    if c.pos >= c.src.len() || c.src.get(c.pos) == ')' {
+      break;
+    }
+    if c.src.get(c.pos) != '(' {
+      break;
+    }
+    c.pos = c.pos + 1;
+    // Skip key expression.
+    if !sexpr_skip_one(&!c) {
+      break;
+    }
+    // Read value expression.
+    val_buf.clear();
+    if !sexpr_format_value(&!c, &!val_buf) {
+      break;
+    }
+    with vr = &val_buf {
+      let sym = interner.intern(vr.as_slice());
+      let _ = out_vals.push(sym);
+    }
+    sexpr_skip_ws(&!c);
+    if c.pos < c.src.len() && c.src.get(c.pos) == ')' {
+      c.pos = c.pos + 1;
+    }
+  }
+  ByteBuffer.free(val_buf);
+}

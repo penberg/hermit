@@ -1,42 +1,94 @@
-import importlib.machinery
-import importlib.util
+import dataclasses
 import json
-import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERIFY_PATH = ROOT / "tools" / "hermit-verify"
-HC_PATH = ROOT / "hc" / "hc"
+HERMIT_PATH = ROOT / "hermit" / "hermit"
 
 
-def load_verify_module():
-    loader = importlib.machinery.SourceFileLoader("hermit_verify", str(VERIFY_PATH))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    loader.exec_module(mod)
-    return mod
+@dataclasses.dataclass
+class ObligationResult:
+    status: str
+    message: str
+    path: str
+    line: int
+    column: int
+    counterexample: dict
 
 
-hv = load_verify_module()
+@dataclasses.dataclass
+class FunctionResult:
+    name: str
+    path: str
+    line: int
+    status: str
+    obligations: list
+
+
+def verify_file(
+    input_file: str,
+    check_overflow: bool = False,
+    fn_filter: str | None = None,
+    verify_all: bool = False,
+    timeout_ms: int | None = None,
+    dump_smt_dir: str | None = None,
+) -> list[FunctionResult]:
+    cmd = [str(HERMIT_PATH), "verify", "--json"]
+    if check_overflow:
+        cmd.append("--check-overflow")
+    if fn_filter:
+        cmd.extend(["--fn", fn_filter])
+    if verify_all:
+        cmd.append("--all")
+    if timeout_ms is not None:
+        cmd.extend(["--timeout", str(timeout_ms)])
+    if dump_smt_dir:
+        cmd.extend(["--dump-smt", dump_smt_dir])
+    cmd.append(input_file)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(proc.stdout + proc.stderr)
+    payload = json.loads(proc.stdout)
+    out = []
+    for item in payload:
+        obs = [
+            ObligationResult(
+                status=o["status"],
+                message=o["message"],
+                path=o["path"],
+                line=o["line"],
+                column=o["column"],
+                counterexample=o["counterexample"],
+            )
+            for o in item["obligations"]
+        ]
+        out.append(
+            FunctionResult(
+                name=item["name"],
+                path=item["path"],
+                line=item["line"],
+                status=item["status"],
+                obligations=obs,
+            )
+        )
+    return out
 
 
 class TestHermitVerify(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not HC_PATH.is_file():
+        if not HERMIT_PATH.is_file():
             subprocess.run(["make", "-s", "-C", str(ROOT / "hc")], check=True)
+            subprocess.run(["make", "-s", "-C", str(ROOT / "hermit")], check=True)
 
     def _verify_source(self, src: str, **kwargs):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "test.hm"
             path.write_text(src, encoding="utf-8")
-            return hv.verify_file(str(path), hc_path=str(HC_PATH), **kwargs)
+            return verify_file(str(path), **kwargs)
 
     def test_clamp_proved(self):
         results = self._verify_source("""
@@ -224,7 +276,7 @@ fn unwrap_nonneg(m: MaybePos) -> r: i32
             "std/alloc.hm",
             "std/vec.hm",
         ):
-            res = hv.verify_file(str(ROOT / rel), hc_path=str(HC_PATH))
+            res = verify_file(str(ROOT / rel))
             self.assertTrue(all(r.status == "proved" for r in res), (rel, res))
 
     def test_const_bitwise_and_with_borrow(self):
@@ -1175,7 +1227,7 @@ fn abs_val(x: i32) -> r: i32
 }
 """, encoding="utf-8")
             proc = subprocess.run(
-                [str(VERIFY_PATH), "--hc", str(HC_PATH), "--json", "--dump-smt", str(smt_dir), str(src)],
+                [str(HERMIT_PATH), "verify", "--json", "--dump-smt", str(smt_dir), str(src)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1236,7 +1288,7 @@ fn bump_ten(w: Mut<Wide>, c: bool)
 }
 """, encoding="utf-8")
             proc = subprocess.run(
-                [str(VERIFY_PATH), "--hc", str(HC_PATH), "--json", "--dump-smt", str(smt_dir), str(src)],
+                [str(HERMIT_PATH), "verify", "--json", "--dump-smt", str(smt_dir), str(src)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1264,6 +1316,34 @@ fn check_str(arg: Slice<u8, Static>) -> r: bool
 }
 """)
         self.assertEqual(res["check_str"], "proved")
+
+    def test_cli_text_output_and_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            ok_file = Path(td) / "ok.hm"
+            bad_file = Path(td) / "bad.hm"
+            ok_file.write_text("fn id(x: i32) -> r: i32 ensures r == x { return x; }\n", encoding="utf-8")
+            bad_file.write_text("fn bad(a: i32, b: i32) -> i32 { return a / b; }\n", encoding="utf-8")
+
+            p_ok = subprocess.run(
+                [str(HERMIT_PATH), "verify", str(ok_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            self.assertIn("verified 1 function(s), 1 obligation(s) proved", p_ok.stdout)
+
+            p_bad = subprocess.run(
+                [str(HERMIT_PATH), "verify", str(ok_file), str(bad_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_bad.returncode, 1, p_bad.stdout + p_bad.stderr)
+            self.assertIn("cannot prove possible division by zero", p_bad.stdout)
+            self.assertIn("b = 0", p_bad.stdout)
+
+            p_noz3 = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--z3", "hermit_nonexistent_z3_xyz", str(ok_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_noz3.returncode, 2, p_noz3.stdout + p_noz3.stderr)
 
 
 if __name__ == "__main__":

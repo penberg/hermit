@@ -351,7 +351,7 @@ compile time and are erased completely before C code generation.
 
 Functions, methods, structs, and `while` loops can carry contracts —
 `requires`, `ensures` (with named return bindings and `old(...)`), and
-`invariant` — verified modularly by `tools/hermit-verify` using Z3:
+`invariant` — verified modularly by `hermit verify` using Z3:
 
 ```
 struct Counter {
