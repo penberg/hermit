@@ -1,0 +1,60 @@
+//! Specification for `compiler.span`.
+//!
+//! ## Intents
+//! 1. `Span.merge` produces the smallest half-open byte range covering both
+//!    input spans; it is commutative and idempotent.
+//! 2. `source_location` always computes a valid 1-based `(line, column)` pair,
+//!    is lexicographically monotonic in `offset`, and counts newlines accurately.
+
+/// # Span
+///
+/// Half-open byte range `[start, end)` with `start <= end`.
+spec Span {
+  /// The merged span covers every byte of both input spans.
+  prop merge_contains_both(self: Ref<Self>, other: Span) {
+    let m = self.merge(other);
+    assert(m.start() <= self.start() && m.start() <= other.start());
+    assert(m.end() >= self.end() && m.end() >= other.end());
+  }
+
+  /// Merging `a` with `b` yields the exact same span as merging `b` with `a`.
+  prop merge_commutative(self: Ref<Self>, other: Span) {
+    assert(self.merge(other) == other.merge(self));
+  }
+
+  /// Merging a span with itself leaves it unchanged.
+  prop merge_idempotent(self: Ref<Self>) {
+    assert(self.merge(self) == self);
+  }
+}
+
+/// `source_location` always produces 1-based line and column numbers,
+/// even for offset 0 or offsets past the end of `src`.
+prop source_location_one_based(src: Slice<u8>, offset: u32) {
+  let loc = source_location(src, offset);
+  assert(loc.line >= 1 && loc.column >= 1);
+}
+
+/// `source_location` is lexicographically monotonic in `offset`: a later byte
+/// offset is never on an earlier line, or on an earlier column of the same line.
+prop source_location_monotonic(src: Slice<u8>, a: u32, b: u32)
+  requires a <= b
+{
+  let la = source_location(src, a);
+  let lb = source_location(src, b);
+  assert(la.line < lb.line || (la.line == lb.line && la.column <= lb.column));
+}
+
+/// At the end of `src`, `source_location.line` equals `1 + count('\n' in src)`.
+prop source_location_counts_newlines(src: Slice<u8>) {
+  var nl: u32 = 0;
+  var i: usize = 0;
+  while i < src.len() {
+    if src.get(i) == '\n' {
+      nl = nl + 1;
+    }
+    i = i + 1;
+  }
+  let loc = source_location(src, src.len() as u32);
+  assert(loc.line == 1 + nl);
+}

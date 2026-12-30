@@ -1,0 +1,87 @@
+//! Specification for `compiler.token`.
+//!
+//! ## Intents
+//! 1. `lookup_keyword` only ever returns `TokenKind.Kw` or `TokenKind.Ident`.
+//! 2. Any slice shorter than 2 bytes, longer than 9 bytes, or containing a
+//!    non-ASCII-letter byte is classified as `TokenKind.Ident`.
+//! 3. All 28 reserved keywords map to their distinct `Keyword` variants, while
+//!    contextual words (`spec`, `in`, `old`, `self`, `Free`, `Linear`, `Region`)
+//!    remain `TokenKind.Ident`.
+
+/// `lookup_keyword` returns only `TokenKind.Ident` or `TokenKind.Kw`.
+prop lookup_keyword_only_ident_or_kw(text: Slice<u8>) {
+  let k = lookup_keyword(text);
+  match k {
+    Ident => {}
+    Kw { .. } => {}
+    _ => { assert(false); }
+  }
+}
+
+/// No reserved keyword has length below 2 or above 9.
+prop lookup_keyword_out_of_range_is_ident(text: Slice<u8>)
+  requires text.len() < 2 || text.len() > 9
+{
+  assert(lookup_keyword(text) == TokenKind.Ident);
+}
+
+/// Any text containing a byte outside ASCII letters (`A-Z`, `a-z`) is never
+/// classified as a reserved keyword.
+prop lookup_keyword_non_alpha_is_ident(text: Slice<u8>) {
+  var has_non_alpha = false;
+  var i: usize = 0;
+  while i < text.len() {
+    let b = text.get(i);
+    if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+      has_non_alpha = true;
+      break;
+    }
+    i = i + 1;
+  }
+  if has_non_alpha {
+    assert(lookup_keyword(text) == TokenKind.Ident);
+  }
+}
+
+/// All 28 reserved keywords map to their expected `Keyword` variants, and
+/// contextual words remain `TokenKind.Ident`.
+prop lookup_keyword_table_complete(dummy: u8) {
+  let _ = dummy;
+  assert(lookup_keyword("fn") == TokenKind.Kw { kw: Keyword.Fn });
+  assert(lookup_keyword("prop") == TokenKind.Kw { kw: Keyword.Prop });
+  assert(lookup_keyword("import") == TokenKind.Kw { kw: Keyword.Import });
+  assert(lookup_keyword("export") == TokenKind.Kw { kw: Keyword.Export });
+  assert(lookup_keyword("unsafe") == TokenKind.Kw { kw: Keyword.Unsafe });
+  assert(lookup_keyword("if") == TokenKind.Kw { kw: Keyword.If });
+  assert(lookup_keyword("else") == TokenKind.Kw { kw: Keyword.Else });
+  assert(lookup_keyword("while") == TokenKind.Kw { kw: Keyword.While });
+  assert(lookup_keyword("break") == TokenKind.Kw { kw: Keyword.Break });
+  assert(lookup_keyword("continue") == TokenKind.Kw { kw: Keyword.Continue });
+  assert(lookup_keyword("let") == TokenKind.Kw { kw: Keyword.Let });
+  assert(lookup_keyword("var") == TokenKind.Kw { kw: Keyword.Var });
+  assert(lookup_keyword("const") == TokenKind.Kw { kw: Keyword.Const });
+  assert(lookup_keyword("return") == TokenKind.Kw { kw: Keyword.Return });
+  assert(lookup_keyword("struct") == TokenKind.Kw { kw: Keyword.Struct });
+  assert(lookup_keyword("enum") == TokenKind.Kw { kw: Keyword.Enum });
+  assert(lookup_keyword("match") == TokenKind.Kw { kw: Keyword.Match });
+  assert(lookup_keyword("effect") == TokenKind.Kw { kw: Keyword.Effect });
+  assert(lookup_keyword("interface") == TokenKind.Kw { kw: Keyword.Interface });
+  assert(lookup_keyword("uses") == TokenKind.Kw { kw: Keyword.Uses });
+  assert(lookup_keyword("with") == TokenKind.Kw { kw: Keyword.With });
+  assert(lookup_keyword("requires") == TokenKind.Kw { kw: Keyword.Requires });
+  assert(lookup_keyword("ensures") == TokenKind.Kw { kw: Keyword.Ensures });
+  assert(lookup_keyword("invariant") == TokenKind.Kw { kw: Keyword.Invariant });
+  assert(lookup_keyword("as") == TokenKind.Kw { kw: Keyword.As });
+  assert(lookup_keyword("true") == TokenKind.Kw { kw: Keyword.True });
+  assert(lookup_keyword("false") == TokenKind.Kw { kw: Keyword.False });
+  assert(lookup_keyword("Self") == TokenKind.Kw { kw: Keyword.SelfType });
+
+  // Contextual words must remain ordinary identifiers.
+  assert(lookup_keyword("spec") == TokenKind.Ident);
+  assert(lookup_keyword("in") == TokenKind.Ident);
+  assert(lookup_keyword("old") == TokenKind.Ident);
+  assert(lookup_keyword("self") == TokenKind.Ident);
+  assert(lookup_keyword("Free") == TokenKind.Ident);
+  assert(lookup_keyword("Linear") == TokenKind.Ident);
+  assert(lookup_keyword("Region") == TokenKind.Ident);
+}

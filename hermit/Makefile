@@ -1,5 +1,6 @@
 HC ?= ../hc/hc
 HCFLAGS ?=
+HERMIT_SRCS := main.hm $(filter-out %_spec.hm,$(wildcard cmd/*.hm compiler/*.hm verify/*.hm))
 
 .PHONY: all test verify clean
 
@@ -8,12 +9,12 @@ all: hermit
 # The compiler, built with itself. This is the one installed by
 # "make install": the optimized, stripped binary that "hermit build"
 # produces.
-hermit: hermit0 main.hm cmd/*.hm compiler/*.hm verify/*.hm
+hermit: hermit0 $(HERMIT_SRCS)
 	./hermit0 build main.hm -o hermit
 
 # The bootstrap compiler, built with hc. Named hermit0 so the
 # self-hosted one can take the plain "hermit" name.
-hermit0: main.hm cmd/*.hm compiler/*.hm verify/*.hm
+hermit0: $(HERMIT_SRCS)
 	$(HC) $(HCFLAGS) main.hm -o hermit0
 
 test: hermit0
@@ -22,7 +23,7 @@ test: hermit0
 	@rm -f test_compiler
 
 verify: hermit
-	./hermit verify --all main.hm
+	./hermit verify .
 
 clean:
 	rm -f hermit hermit0 test_compiler

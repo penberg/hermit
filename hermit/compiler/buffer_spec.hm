@@ -1,0 +1,131 @@
+//! Specification for `compiler.buffer`.
+//!
+//! ## Intents
+//! 1. `ByteBuffer` appends bytes and slices in exact order without losing or
+//!    corrupting prior contents, and `clear` resets it to empty.
+//! 2. `push_u64` and `push_i64` format every 64-bit integer (including `0` and
+//!    `i64::MIN`) in canonical base-10 without leading zeros or overflow.
+//! 3. `push_hex_u8` formats every byte as two uppercase hexadecimal digits
+//!    whose decoded value equals the original byte.
+
+/// # ByteBuffer
+///
+/// Growable byte buffer with decimal and hexadecimal formatting helpers.
+spec ByteBuffer {
+  /// Every nibble in `0..16` maps to an uppercase ASCII hex digit (`0-9`, `A-F`).
+  prop hex_digit_valid_ascii(nibble: u8)
+    requires nibble < 16
+  {
+    let ch = ByteBuffer.hex_digit(nibble);
+    assert((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F'));
+  }
+
+  /// Pushing two slices sequentially produces their exact concatenation,
+  /// and `clear` restores an empty buffer.
+  prop push_slice_concatenates(a: Slice<u8>, b: Slice<u8>) {
+    var buf = ByteBuffer.new();
+    assert(buf.is_empty());
+    assert(buf.push_slice(a));
+    assert(buf.push_slice(b));
+    assert(buf.len() == a.len() + b.len());
+    with r = &buf {
+      let s = r.as_slice();
+      assert(slice_eq(s.slice(0, a.len()), a));
+      assert(slice_eq(s.slice(a.len(), a.len() + b.len()), b));
+    }
+    buf.clear();
+    assert(buf.is_empty() && buf.len() == 0);
+    ByteBuffer.free(buf);
+  }
+
+  /// `push_u64` emits canonical base-10 digits (no leading zero unless `0`)
+  /// that parse back to the exact input value.
+  prop push_u64_decimal_roundtrip(value: u64) {
+    var buf = ByteBuffer.new();
+    assert(buf.push_u64(value));
+    with r = &buf {
+      let s = r.as_slice();
+      assert(s.len() >= 1 && s.len() <= 20);
+      if value == 0 {
+        assert(s.len() == 1 && s.get(0) == '0');
+      } else {
+        assert(s.get(0) != '0');
+      }
+      var acc: u64 = 0;
+      var i: usize = 0;
+      while i < s.len() {
+        let ch = s.get(i);
+        assert(ch >= '0' && ch <= '9');
+        acc = acc * 10 + ((ch - '0') as u64);
+        i = i + 1;
+      }
+      assert(acc == value);
+    }
+    ByteBuffer.free(buf);
+  }
+
+  /// `push_i64` emits canonical signed base-10 digits (including `i64::MIN`)
+  /// that parse back to the exact input value.
+  prop push_i64_decimal_roundtrip(value: i64) {
+    var buf = ByteBuffer.new();
+    assert(buf.push_i64(value));
+    with r = &buf {
+      let s = r.as_slice();
+      assert(s.len() >= 1 && s.len() <= 20);
+      var start: usize = 0;
+      if value < 0 {
+        assert(s.get(0) == '-');
+        start = 1;
+        assert(s.len() >= 2);
+        assert(s.get(1) != '0');
+      } else if value == 0 {
+        assert(s.len() == 1 && s.get(0) == '0');
+      } else {
+        assert(s.get(0) != '0');
+      }
+      var mag: u64 = 0;
+      var i = start;
+      while i < s.len() {
+        let ch = s.get(i);
+        assert(ch >= '0' && ch <= '9');
+        mag = mag * 10 + ((ch - '0') as u64);
+        i = i + 1;
+      }
+      if value < 0 {
+        let expected: u64 = (0 as u64) - (value as u64);
+        assert(mag == expected);
+      } else {
+        assert(mag == (value as u64));
+      }
+    }
+    ByteBuffer.free(buf);
+  }
+
+  /// `push_hex_u8` emits exactly two uppercase hex digits decoding back to `byte`.
+  prop push_hex_u8_roundtrip(byte: u8) {
+    var buf = ByteBuffer.new();
+    assert(buf.push_hex_u8(byte));
+    with r = &buf {
+      let s = r.as_slice();
+      assert(s.len() == 2);
+      let c0 = s.get(0);
+      let c1 = s.get(1);
+      var hi: u8 = 0;
+      if c0 >= '0' && c0 <= '9' {
+        hi = c0 - '0';
+      } else {
+        assert(c0 >= 'A' && c0 <= 'F');
+        hi = 10 + (c0 - 'A');
+      }
+      var lo: u8 = 0;
+      if c1 >= '0' && c1 <= '9' {
+        lo = c1 - '0';
+      } else {
+        assert(c1 >= 'A' && c1 <= 'F');
+        lo = 10 + (c1 - 'A');
+      }
+      assert(((hi << 4) | lo) == byte);
+    }
+    ByteBuffer.free(buf);
+  }
+}

@@ -233,6 +233,8 @@ module-decl ::=
   enum-decl
   effect-decl
   interface-decl
+  spec-decl
+  prop-decl
 ```
 
 A source file uses the extension `.hm`.
@@ -1104,7 +1106,50 @@ while i < n
 }
 ```
 
-Whether contracts are verified statically (for example via an offline SMT verifier) or checked at run time is determined by the toolchain; `hc` validates contract syntax, typing, purity, and read-only rules and exports them via `--dump-ir`.
+Whether contracts are verified statically (for example via `hermit verify` using Z3) or checked at run time is determined by the toolchain; `hc` validates contract syntax, typing, purity, and read-only rules and exports them via `--dump-ir`.
+
+### Properties and specification files
+
+Higher-level behavioral properties that span multiple calls or state transitions can be declared with `prop`, either at module top level or grouped inside a `spec Type { ... }` block mirroring a `struct` or `enum`:
+
+```
+spec-decl ::=
+  'spec' identifier '{' prop-decl* '}'
+
+prop-decl ::=
+  'prop' identifier type-params? '(' receiver? parameter-list? ')' requires-clause* block
+
+requires-clause ::=
+  'requires' expression
+```
+
+`prop` is a reserved keyword; `spec` is contextual at top-level declaration position so identifiers named `spec` remain valid in expressions and bindings. Inside a `spec Type` block, a `prop` may take an immutable receiver (`self: Ref<Self>`) or omit it for type-level properties that construct and exercise values of `Type` directly.
+
+By convention, properties live in a companion `<module>_spec.hm` file alongside `<module>.hm` (for example `span_spec.hm` next to `span.hm`). A companion `_spec.hm` file shares the module's visibility (so properties can inspect private helpers such as `Interner.rehash`) and is completely absent from normal builds (`hermit build` and `hc` never load `*_spec.hm` files, and any inline `spec` or `prop` declarations are erased from generated code).
+
+```hermit
+/// # Span
+///
+/// Half-open byte range `[start, end)` with `start <= end`.
+spec Span {
+  /// Merging `a` with `b` yields the exact same span as merging `b` with `a`.
+  prop merge_commutative(self: Ref<Self>, other: Span) {
+    assert(self.merge(other) == other.merge(self));
+  }
+}
+
+prop source_location_one_based(src: Slice<u8>, offset: u32) {
+  let loc = source_location(src, offset);
+  assert(loc.line >= 1 && loc.column >= 1);
+}
+```
+
+Running `hermit verify <path>` (where `<path>` is a `.hm` module, a `_spec.hm` file, or a directory) checks module contracts and companion `_spec.hm` properties together. By default it prints a concise `ok`/`FAIL` row per module (omitted for a passing single-file check) and a compact 1- or 2-line `OK`/`FAIL` summary with a single run-wide seed; passing `-v` (`--verbose`) lists per-function counts and every property with its verification status:
+
+- `proved`: statically proved for all inputs by Z3 (never reported if Z3 timed out or relied on unmodeled constructs).
+- `tested (xN)`: exercised by choice-tape property-based testing over `N` valid inputs satisfying `requires` and struct invariants, reproducible via `--seed`.
+- `FAIL` / `prop <name>`: refuted by Z3 or by PBT with a shrunk counterexample and a copy-pasteable `replay:` command.
+- `unchecked`: neither proved nor tested (for example when `--no-pbt` is passed, no generator exists for a parameter type, or generated inputs could not satisfy `requires`); always exits non-zero.
 
 ## Block items
 
@@ -1927,6 +1972,8 @@ module-decl ::=
   enum-decl
   effect-decl
   interface-decl
+  spec-decl
+  prop-decl
 
 import-decl ::=
   'import' 'unsafe' ';'
@@ -1973,6 +2020,15 @@ return-type ::=
 contract-clause ::=
   'requires' expression
   'ensures' expression
+
+requires-clause ::=
+  'requires' expression
+
+spec-decl ::=
+  'spec' identifier '{' prop-decl* '}'
+
+prop-decl ::=
+  'prop' identifier type-params? '(' receiver? parameter-list? ')' requires-clause* block
 
 effect-clause ::=
   'uses' effect-list

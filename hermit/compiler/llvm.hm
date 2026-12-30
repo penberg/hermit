@@ -20,6 +20,7 @@ export {
   emit_llvm_module,
   emit_llvm_module_opt,
   emit_llvm_module_with_c,
+  emit_llvm_pbt_module,
 }
 
 const TY_INVALID: u32 = 4294967295;
@@ -389,6 +390,7 @@ struct Emitter : Linear {
   cur_ret_ty: u32,
   size_level: u32,
   terminated: bool,
+  pbt_mode: bool,
 
   fn new(c_env: CEnv) -> Emitter {
     return Emitter {
@@ -423,6 +425,7 @@ struct Emitter : Linear {
       cur_ret_ty: TY_VOID,
       size_level: 0,
       terminated: false,
+      pbt_mode: false,
     };
   }
 
@@ -1042,6 +1045,45 @@ fn decl_has_eq_conformance(ast: Ref<Ast>, interner: Ref<Interner>, conformances:
     i = i + 1;
   }
   return false;
+}
+
+fn find_spec_prop_on_decl(ast: Ref<Ast>, decl_idx: u32, prop_name: SymId) -> u32 {
+  if (decl_idx as usize) >= ast.decl_count() {
+    return TY_INVALID;
+  }
+  let d = ast.decl_at(decl_idx as usize);
+  var target_name = SymId.invalid();
+  match d.kind {
+    Struct { name, .. } => { target_name = name; }
+    Enum { name, .. } => { target_name = name; }
+    _ => { return TY_INVALID; }
+  }
+  var di: usize = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let sd = ast.decl_at(di);
+    match sd.kind {
+      Spec { target, props } => {
+        if target == target_name {
+          var pi: u32 = 0;
+          while pi < props.len()
+          {
+            if (props.start() as usize) + (pi as usize) < ast_u32_id_count(ast) {
+              let fidx = ast_u32_id(ast, props, pi);
+              if (fidx as usize) < ast.fn_count() && ast.fn_decl(fidx).name == prop_name {
+                return fidx;
+              }
+            }
+            pi = pi + 1;
+          }
+        }
+      }
+      _ => {}
+    }
+    di = di + 1;
+  }
+  return TY_INVALID;
 }
 
 fn find_method_on_decl(ast: Ref<Ast>, decl_idx: u32, method_name: SymId) -> u32 {
@@ -1823,8 +1865,13 @@ fn mangle_fn_name(
   subst_start: u32,
   subst_len: u32
 ) -> SymId {
-  if owner_ty == TY_INVALID && subst_len == 0 && sym_eq_str(&interner, fn_name, "main") {
-    return interner.intern("hm_main");
+  if owner_ty == TY_INVALID && subst_len == 0 {
+    if e.pbt_mode && sym_eq_str(&interner, fn_name, "pbt_main") {
+      return interner.intern("hm_main");
+    }
+    if !e.pbt_mode && sym_eq_str(&interner, fn_name, "main") {
+      return interner.intern("hm_main");
+    }
   }
   var buf = ByteBuffer.new();
   buf.push_slice("hm_");
@@ -3293,7 +3340,10 @@ fn infer_and_call_type_method(
     return val_undef(TY_VOID);
   }
   let didx = e.type_decls.get(td_idx as usize).decl_idx;
-  let mid = find_method_on_decl(ast, didx, member);
+  var mid = find_method_on_decl(ast, didx, member);
+  if mid == TY_INVALID && e.pbt_mode {
+    mid = find_spec_prop_on_decl(ast, didx, member);
+  }
   if mid == TY_INVALID || (didx as usize) >= ast.decl_count() || (mid as usize) >= ast.fn_count() {
     return val_undef(TY_VOID);
   }
@@ -3649,6 +3699,301 @@ fn try_emit_c_type_static_call(
   return val_undef(TY_INVALID);
 }
 
+fn emit_slice_ptr_len(
+  e: Mut<Emitter>,
+  av: Val,
+  out_ptr_reg: Mut<u32>,
+  out_len_reg: Mut<u32>
+) {
+  let sp = emit_spill_to_ptr(e, av);
+  let p_gep = e.fresh_reg();
+  let p_val = e.fresh_reg();
+  let l_gep = e.fresh_reg();
+  let l_val = e.fresh_reg();
+  e.body.push_slice("  %v");
+  e.body.push_u64(p_gep as u64);
+  e.body.push_slice(" = getelementptr ");
+  emit_ty_body(e, av.ty);
+  e.body.push_slice(", ptr %v");
+  e.body.push_u64(sp as u64);
+  e.body.push_slice(", i32 0, i32 0\n  %v");
+  e.body.push_u64(p_val as u64);
+  e.body.push_slice(" = load ptr, ptr %v");
+  e.body.push_u64(p_gep as u64);
+  e.body.push_slice("\n  %v");
+  e.body.push_u64(l_gep as u64);
+  e.body.push_slice(" = getelementptr ");
+  emit_ty_body(e, av.ty);
+  e.body.push_slice(", ptr %v");
+  e.body.push_u64(sp as u64);
+  e.body.push_slice(", i32 0, i32 1\n  %v");
+  e.body.push_u64(l_val as u64);
+  e.body.push_slice(" = load i64, ptr %v");
+  e.body.push_u64(l_gep as u64);
+  e.body.push('\n');
+  out_ptr_reg = p_val;
+  out_len_reg = l_val;
+}
+
+fn pbt_enqueue_str_fn(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  arg_eid: ExprId
+) -> SymId {
+  if !arg_eid.is_valid() || (arg_eid.index() as usize) >= ast.expr_count() {
+    return SymId.invalid();
+  }
+  let ae = ast.expr(arg_eid);
+  match ae.kind {
+    StrLit { bytes } => {
+      var fn_sym = SymId.invalid();
+      with ar = &ast {
+        fn_sym = interner.intern(ar.string_slice(bytes));
+      }
+      let fidx = lookup_fn_decl(&e, fn_sym);
+      if fidx >= 0 {
+        let iid = enqueue_inst_fn(e, ast, interner, e.fn_decls.get(fidx as usize).fn_idx, TY_INVALID, 0, 0);
+        if (iid as usize) < e.inst_fns.len() {
+          return e.inst_fns.get(iid as usize).llvm_name;
+        }
+      }
+    }
+    _ => {}
+  }
+  return SymId.invalid();
+}
+
+fn emit_pbt_builtin_call(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  name: SymId,
+  args: Range
+) -> Val {
+  if sym_eq_str(&interner, name, "pbt_assume") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+    let av = emit_cond_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0));
+    let z = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(z as u64);
+    e.body.push_slice(" = zext i1 ");
+    emit_val_body(e, av);
+    e.body.push_slice(" to i32\n  call void @hermit_pbt_assume(i32 %v");
+    e.body.push_u64(z as u64);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_draw_bool") && args.len() == 0 {
+    let r8 = e.fresh_reg();
+    let r1 = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r8 as u64);
+    e.body.push_slice(" = call i8 @hermit_pbt_draw_bool()\n  %v");
+    e.body.push_u64(r1 as u64);
+    e.body.push_slice(" = trunc i8 %v");
+    e.body.push_u64(r8 as u64);
+    e.body.push_slice(" to i1\n");
+    return val_reg(TY_BOOL, r1);
+  }
+  if sym_eq_str(&interner, name, "pbt_draw_u64") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+    let lov = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_U64);
+    let hiv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), TY_U64);
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    e.body.push_slice(" = call i64 @hermit_pbt_draw_u64(i64 ");
+    emit_val_body(e, lov);
+    e.body.push_slice(", i64 ");
+    emit_val_body(e, hiv);
+    e.body.push_slice(")\n");
+    return val_reg(TY_U64, r);
+  }
+  if sym_eq_str(&interner, name, "pbt_draw_i64") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+    let lov = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_I64);
+    let hiv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), TY_I64);
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    e.body.push_slice(" = call i64 @hermit_pbt_draw_i64(i64 ");
+    emit_val_body(e, lov);
+    e.body.push_slice(", i64 ");
+    emit_val_body(e, hiv);
+    e.body.push_slice(")\n");
+    return val_reg(TY_I64, r);
+  }
+  if sym_eq_str(&interner, name, "pbt_draw_slice_u8") && args.len() == 0 {
+    let pr = e.fresh_reg();
+    let lr = e.fresh_reg();
+    let s1 = e.fresh_reg();
+    let s2 = e.fresh_reg();
+    let sty = e.slice_u8_ty;
+    e.body.push_slice("  call void @hermit_pbt_draw_bytes_begin()\n  %v");
+    e.body.push_u64(pr as u64);
+    e.body.push_slice(" = call ptr @hermit_pbt_last_bytes_ptr()\n  %v");
+    e.body.push_u64(lr as u64);
+    e.body.push_slice(" = call i64 @hermit_pbt_last_bytes_len()\n  %v");
+    e.body.push_u64(s1 as u64);
+    e.body.push_slice(" = insertvalue ");
+    emit_ty_body(e, sty);
+    e.body.push_slice(" zeroinitializer, ptr %v");
+    e.body.push_u64(pr as u64);
+    e.body.push_slice(", 0\n  %v");
+    e.body.push_u64(s2 as u64);
+    e.body.push_slice(" = insertvalue ");
+    emit_ty_body(e, sty);
+    e.body.push_slice(" %v");
+    e.body.push_u64(s1 as u64);
+    e.body.push_slice(", i64 %v");
+    e.body.push_u64(lr as u64);
+    e.body.push_slice(", 1\n");
+    return val_reg(sty, s2);
+  }
+  if sym_eq_str(&interner, name, "pbt_run") && args.len() == 5 && (args.start() as usize) + 4 < ast.expr_id_count() {
+    let nv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), e.slice_u8_ty);
+    var np: u32 = 0;
+    var nl: u32 = 0;
+    emit_slice_ptr_len(e, nv, &!np, &!nl);
+    let step_llvm = pbt_enqueue_str_fn(e, ast, interner, ast_expr_id(ast, args, 1));
+    let print_llvm = pbt_enqueue_str_fn(e, ast, interner, ast_expr_id(ast, args, 2));
+    let runsv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 3), TY_U64);
+    let seedv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 4), TY_U64);
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    e.body.push_slice(" = call i32 @hermit_pbt_run(ptr %v");
+    e.body.push_u64(np as u64);
+    e.body.push_slice(", i64 %v");
+    e.body.push_u64(nl as u64);
+    e.body.push_slice(", ptr @");
+    push_sym(&!e.body, &interner, step_llvm);
+    e.body.push_slice(", ptr @");
+    push_sym(&!e.body, &interner, print_llvm);
+    e.body.push_slice(", i64 ");
+    emit_val_body(e, runsv);
+    e.body.push_slice(", i64 ");
+    emit_val_body(e, seedv);
+    e.body.push_slice(")\n");
+    return val_reg(TY_I32, r);
+  }
+  if sym_eq_str(&interner, name, "pbt_print_i64") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+    let nv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), e.slice_u8_ty);
+    var np: u32 = 0;
+    var nl: u32 = 0;
+    emit_slice_ptr_len(e, nv, &!np, &!nl);
+    let vv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), TY_I64);
+    e.body.push_slice("  call void @hermit_pbt_print_i64(ptr %v");
+    e.body.push_u64(np as u64);
+    e.body.push_slice(", i64 %v");
+    e.body.push_u64(nl as u64);
+    e.body.push_slice(", i64 ");
+    emit_val_body(e, vv);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_print_u64") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+    let nv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), e.slice_u8_ty);
+    var np: u32 = 0;
+    var nl: u32 = 0;
+    emit_slice_ptr_len(e, nv, &!np, &!nl);
+    let vv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), TY_U64);
+    e.body.push_slice("  call void @hermit_pbt_print_u64(ptr %v");
+    e.body.push_u64(np as u64);
+    e.body.push_slice(", i64 %v");
+    e.body.push_u64(nl as u64);
+    e.body.push_slice(", i64 ");
+    emit_val_body(e, vv);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_print_bool") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+    let nv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), e.slice_u8_ty);
+    var np: u32 = 0;
+    var nl: u32 = 0;
+    emit_slice_ptr_len(e, nv, &!np, &!nl);
+    let vv = emit_cond_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1));
+    let z = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(z as u64);
+    e.body.push_slice(" = zext i1 ");
+    emit_val_body(e, vv);
+    e.body.push_slice(" to i8\n  call void @hermit_pbt_print_bool(ptr %v");
+    e.body.push_u64(np as u64);
+    e.body.push_slice(", i64 %v");
+    e.body.push_u64(nl as u64);
+    e.body.push_slice(", i8 %v");
+    e.body.push_u64(z as u64);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_print_bytes") && args.len() == 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+    let nv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), e.slice_u8_ty);
+    var np: u32 = 0;
+    var nl: u32 = 0;
+    emit_slice_ptr_len(e, nv, &!np, &!nl);
+    let sv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 1), e.slice_u8_ty);
+    var sp: u32 = 0;
+    var sl: u32 = 0;
+    emit_slice_ptr_len(e, sv, &!sp, &!sl);
+    e.body.push_slice("  call void @hermit_pbt_print_bytes(ptr %v");
+    e.body.push_u64(np as u64);
+    e.body.push_slice(", i64 %v");
+    e.body.push_u64(nl as u64);
+    e.body.push_slice(", ptr %v");
+    e.body.push_u64(sp as u64);
+    e.body.push_slice(", i64 %v");
+    e.body.push_u64(sl as u64);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_print_raw") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+    let sv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), e.slice_u8_ty);
+    var sp: u32 = 0;
+    var sl: u32 = 0;
+    emit_slice_ptr_len(e, sv, &!sp, &!sl);
+    e.body.push_slice("  call void @hermit_pbt_print_raw(ptr %v");
+    e.body.push_u64(sp as u64);
+    e.body.push_slice(", i64 %v");
+    e.body.push_u64(sl as u64);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_print_i64_val") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+    let vv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_I64);
+    e.body.push_slice("  call void @hermit_pbt_print_i64_val(i64 ");
+    emit_val_body(e, vv);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_print_u64_val") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+    let vv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_U64);
+    e.body.push_slice("  call void @hermit_pbt_print_u64_val(i64 ");
+    emit_val_body(e, vv);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_print_bool_val") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+    let vv = emit_cond_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0));
+    let z = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(z as u64);
+    e.body.push_slice(" = zext i1 ");
+    emit_val_body(e, vv);
+    e.body.push_slice(" to i8\n  call void @hermit_pbt_print_bool_val(i8 %v");
+    e.body.push_u64(z as u64);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  if sym_eq_str(&interner, name, "pbt_exit") && args.len() == 1 && (args.start() as usize) < ast.expr_id_count() {
+    let cv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), TY_I32);
+    e.body.push_slice("  call void @hermit_process_exit(i32 ");
+    emit_val_body(e, cv);
+    e.body.push_slice(")\n");
+    return val_undef(TY_VOID);
+  }
+  return val_undef(TY_INVALID);
+}
+
 fn emit_call(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
@@ -3722,6 +4067,12 @@ fn emit_call(
         }
         let sp = emit_spill_to_ptr(e, av);
         return emit_load_ptr(e, sp, dst);
+      }
+      if e.pbt_mode {
+        let pbt_res = emit_pbt_builtin_call(e, ast, interner, diags, name, args);
+        if pbt_res.ty != TY_INVALID {
+          return pbt_res;
+        }
       }
       let fidx = lookup_fn_decl(&e, name);
       if fidx >= 0 {
@@ -3799,7 +4150,10 @@ fn emit_call(
         let rv = emit_expr(e, ast, interner, diags, ast_expr_id(ast, args, 0), raddr.ty);
         return emit_eq_values(e, ast, interner, lv, rv, false);
       }
-      let mid = find_method_on_decl(ast, rinfo.decl_idx, field);
+      var mid = find_method_on_decl(ast, rinfo.decl_idx, field);
+      if mid == TY_INVALID && e.pbt_mode {
+        mid = find_spec_prop_on_decl(ast, rinfo.decl_idx, field);
+      }
       if mid != TY_INVALID {
         let iid = enqueue_inst_fn(e, ast, interner, mid, raddr.ty, rinfo.targs_start, rinfo.targs_len);
         return emit_direct_call(e, ast, interner, diags, iid, true, raddr.reg, args);
@@ -5738,6 +6092,12 @@ fn index_decls(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>) {
           e.fn_decls.push(FnDeclEntry { name: f.name, fn_idx: fn_idx });
         }
       }
+      Prop { fn_idx } => {
+        if e.pbt_mode && (fn_idx as usize) < ast.fn_count() {
+          let f = ast.fn_decl(fn_idx);
+          e.fn_decls.push(FnDeclEntry { name: f.name, fn_idx: fn_idx });
+        }
+      }
       _ => {}
     }
     d = d + 1;
@@ -5763,7 +6123,7 @@ fn index_decls(e: Mut<Emitter>, ast: Ref<Ast>, interner: Mut<Interner>) {
 
 // ---- Module Output Assembly ----
 
-fn emit_runtime_decls(out: Mut<ByteBuffer>) {
+fn emit_runtime_decls(out: Mut<ByteBuffer>, pbt_mode: bool) {
   out.push_slice("; ModuleID = 'hermit'\n\n");
   out.push_slice("declare void @hermit_print(ptr, i64) nounwind\n");
   out.push_slice("declare void @hermit_assert(i32) nounwind\n");
@@ -5790,7 +6150,26 @@ fn emit_runtime_decls(out: Mut<ByteBuffer>) {
   out.push_slice("declare i64 @hermit_process_read(i32, ptr, i64) nounwind\n");
   out.push_slice("declare i32 @hermit_process_wait(i32, i32, i32) nounwind\n");
   out.push_slice("declare void @hermit_process_exit(i32) noreturn cold nounwind\n");
-  out.push_slice("declare i32 @hermit_process_os() nounwind\n\n");
+  out.push_slice("declare i32 @hermit_process_os() nounwind\n");
+  if pbt_mode {
+    out.push_slice("declare void @hermit_pbt_assume(i32)\n");
+    out.push_slice("declare i8 @hermit_pbt_draw_bool()\n");
+    out.push_slice("declare i64 @hermit_pbt_draw_u64(i64, i64)\n");
+    out.push_slice("declare i64 @hermit_pbt_draw_i64(i64, i64)\n");
+    out.push_slice("declare void @hermit_pbt_draw_bytes_begin()\n");
+    out.push_slice("declare ptr @hermit_pbt_last_bytes_ptr()\n");
+    out.push_slice("declare i64 @hermit_pbt_last_bytes_len()\n");
+    out.push_slice("declare i32 @hermit_pbt_run(ptr, i64, ptr, ptr, i64, i64)\n");
+    out.push_slice("declare void @hermit_pbt_print_i64(ptr, i64, i64)\n");
+    out.push_slice("declare void @hermit_pbt_print_u64(ptr, i64, i64)\n");
+    out.push_slice("declare void @hermit_pbt_print_bool(ptr, i64, i8)\n");
+    out.push_slice("declare void @hermit_pbt_print_bytes(ptr, i64, ptr, i64)\n");
+    out.push_slice("declare void @hermit_pbt_print_raw(ptr, i64)\n");
+    out.push_slice("declare void @hermit_pbt_print_i64_val(i64)\n");
+    out.push_slice("declare void @hermit_pbt_print_u64_val(i64)\n");
+    out.push_slice("declare void @hermit_pbt_print_bool_val(i8)\n");
+  }
+  out.push('\n');
 }
 
 fn emit_type_defs(e: Ref<Emitter>, interner: Ref<Interner>, out: Mut<ByteBuffer>) {
@@ -6000,47 +6379,32 @@ fn emit_c_extern_decls(e: Mut<Emitter>, interner: Mut<Interner>, out: Mut<ByteBu
   }
 }
 
-/// Emit textual LLVM IR for all reachable functions starting from `main`.
-fn emit_llvm_module(
-  ast: Ref<Ast>,
-  interner: Mut<Interner>,
-  diags: Mut<DiagBag>,
-  out: Mut<ByteBuffer>
-) -> bool {
-  return emit_llvm_module_opt(ast, interner, diags, out, 0);
-}
-
-/// Emit textual LLVM IR with function size attributes (`size_level`: 0 none,
-/// 1 `optsize`, 2 `optsize minsize`).
-fn emit_llvm_module_opt(
-  ast: Ref<Ast>,
-  interner: Mut<Interner>,
-  diags: Mut<DiagBag>,
-  out: Mut<ByteBuffer>,
-  size_level: u32
-) -> bool {
-  let empty_c = CEnv.new();
-  return emit_llvm_module_with_c(ast, interner, diags, empty_c, out, size_level);
-}
-
-/// Emit textual LLVM IR using imported C declarations from `c_env`.
-fn emit_llvm_module_with_c(
+fn emit_llvm_module_impl(
   ast: Ref<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
   c_env: CEnv,
   out: Mut<ByteBuffer>,
-  size_level: u32
+  size_level: u32,
+  pbt_mode: bool
 ) -> bool {
   var e = Emitter.new(c_env);
   e.size_level = size_level;
+  e.pbt_mode = pbt_mode;
   init_builtin_types(&!e, interner);
   index_decls(&!e, ast, interner);
 
-  let main_sym = interner.intern("main");
-  let main_idx = lookup_fn_decl(&e, main_sym);
+  var entry_sym = interner.intern("main");
+  if pbt_mode {
+    entry_sym = interner.intern("pbt_main");
+  }
+  let main_idx = lookup_fn_decl(&e, entry_sym);
   if main_idx < 0 {
-    diags.error(Span.new(0, 0), "missing `main` function");
+    if pbt_mode {
+      diags.error(Span.new(0, 0), "missing `pbt_main` function");
+    } else {
+      diags.error(Span.new(0, 0), "missing `main` function");
+    }
     Emitter.free(e);
     return false;
   }
@@ -6057,7 +6421,7 @@ fn emit_llvm_module_with_c(
     error_named(diags, &interner, Span.new(0, 0), "unsupported C type ", e.unsupported_c_ty);
   }
 
-  emit_runtime_decls(out);
+  emit_runtime_decls(out, pbt_mode);
   emit_type_defs(&e, &interner, out);
   emit_c_extern_decls(&!e, interner, out);
   emit_str_pool(&e, out);
@@ -6067,4 +6431,51 @@ fn emit_llvm_module_with_c(
 
   Emitter.free(e);
   return !diags.has_errors();
+}
+
+/// Emit textual LLVM IR using imported C declarations from `c_env`.
+fn emit_llvm_module_with_c(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  c_env: CEnv,
+  out: Mut<ByteBuffer>,
+  size_level: u32
+) -> bool {
+  return emit_llvm_module_impl(ast, interner, diags, c_env, out, size_level, false);
+}
+
+/// Emit textual LLVM IR for all reachable functions starting from `main`.
+fn emit_llvm_module(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  out: Mut<ByteBuffer>
+) -> bool {
+  let empty_c = CEnv.new();
+  return emit_llvm_module_impl(ast, interner, diags, empty_c, out, 0, false);
+}
+
+/// Emit textual LLVM IR with function size attributes (`size_level`: 0 none,
+/// 1 `optsize`, 2 `optsize minsize`).
+fn emit_llvm_module_opt(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  out: Mut<ByteBuffer>,
+  size_level: u32
+) -> bool {
+  let empty_c = CEnv.new();
+  return emit_llvm_module_impl(ast, interner, diags, empty_c, out, size_level, false);
+}
+
+/// Emit textual LLVM IR for a PBT runner starting from `pbt_main`.
+fn emit_llvm_pbt_module(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  out: Mut<ByteBuffer>
+) -> bool {
+  let empty_c = CEnv.new();
+  return emit_llvm_module_impl(ast, interner, diags, empty_c, out, 0, true);
 }

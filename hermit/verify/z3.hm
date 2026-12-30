@@ -154,8 +154,31 @@ struct Z3Session : Linear {
 
   fn reset(self: Mut<Self>) uses Process {
     let _ = self.child.write_all("(reset)\n");
+    var ignored = false;
+    self.sync(&!ignored);
     self.log.clear();
     self.send_options();
+  }
+
+  fn sync(self: Mut<Self>, had_stray: Mut<bool>) uses Process {
+    had_stray = false;
+    let _ = self.child.write_all("(echo \"__HERMIT_SYNC__\")\n");
+    var line = ByteBuffer.new();
+    while self.read_line(&!line) {
+      var done = false;
+      with lr = &line {
+        let s = trim_slice(lr.as_slice());
+        if slice_eq(s, "__HERMIT_SYNC__") || slice_eq(s, "\"__HERMIT_SYNC__\"") {
+          done = true;
+        } else if !s.is_empty() {
+          had_stray = true;
+        }
+      }
+      if done {
+        break;
+      }
+    }
+    ByteBuffer.free(line);
   }
 
   fn send<R: Region>(self: Mut<Self>, cmd: Slice<u8, R>) uses Process {
@@ -289,11 +312,13 @@ struct Z3Session : Linear {
   }
 
   fn check_sat(self: Mut<Self>) uses Process -> u8 {
+    var had_err = false;
+    self.sync(&!had_err);
     self.send("(check-sat)");
     var resp = ByteBuffer.new();
     let ok = self.read_sexpr_response(&!resp);
     var res = Z3_UNKNOWN;
-    if ok {
+    if ok && !had_err {
       with rr = &resp {
         let s = trim_slice(rr.as_slice());
         if slice_eq(s, "unsat") {
@@ -337,6 +362,8 @@ struct Z3Session : Linear {
       i = i + 1;
     }
     let _ = cmd.push_slice("))");
+    var had_err = false;
+    self.sync(&!had_err);
     with cr = &cmd {
       self.send(cr.as_slice());
     }

@@ -1,0 +1,104 @@
+//! Specification for `compiler.ast`.
+//!
+//! ## Intents
+//! 1. Typed AST handles (`ExprId`, `StmtId`, `TypeRefId`, `DeclId`) are valid
+//!    if and only if they differ from their `invalid()` sentinel.
+//! 2. `Ast` string, node, and range pools store values without overlap and
+//!    return exact copies on retrieval.
+
+/// # ExprId
+///
+/// Handle indexing into `Ast.exprs`, with `invalid()` as the null sentinel.
+spec ExprId {
+  /// An `ExprId` is valid if and only if it is not `ExprId.invalid()`.
+  prop valid_iff_not_invalid(self: Ref<Self>) {
+    assert(self.is_valid() == (self != ExprId.invalid()));
+  }
+}
+
+/// # StmtId
+///
+/// Handle indexing into `Ast.stmts`, with `invalid()` as the null sentinel.
+spec StmtId {
+  /// A `StmtId` is valid if and only if it is not `StmtId.invalid()`.
+  prop valid_iff_not_invalid(self: Ref<Self>) {
+    assert(self.is_valid() == (self != StmtId.invalid()));
+  }
+}
+
+/// # TypeRefId
+///
+/// Handle indexing into `Ast.type_refs`, with `invalid()` as the null sentinel.
+spec TypeRefId {
+  /// A `TypeRefId` is valid if and only if it is not `TypeRefId.invalid()`.
+  prop valid_iff_not_invalid(self: Ref<Self>) {
+    assert(self.is_valid() == (self != TypeRefId.invalid()));
+  }
+}
+
+/// # DeclId
+///
+/// Handle indexing into `Ast.decls`, with `invalid()` as the null sentinel.
+spec DeclId {
+  /// A `DeclId` is valid if and only if it is not `DeclId.invalid()`.
+  prop valid_iff_not_invalid(self: Ref<Self>) {
+    assert(self.is_valid() == (self != DeclId.invalid()));
+  }
+}
+
+/// # Ast
+///
+/// Arena owning all AST nodes, strings, and contiguous child ranges.
+spec Ast {
+  /// Adding two strings stores both slices without overlap and returns exact
+  /// bytes from `string_slice`.
+  prop add_string_roundtrip(a: Slice<u8>, b: Slice<u8>) {
+    var ast = Ast.new();
+    let ra = ast.add_string(a);
+    let rb = ast.add_string(b);
+    assert(ra.len() == (a.len() as u32));
+    assert(rb.len() == (b.len() as u32));
+    with ar = &ast {
+      assert(slice_eq(ar.string_slice(ra), a));
+      assert(slice_eq(ar.string_slice(rb), b));
+    }
+    Ast.free(ast);
+  }
+
+  /// Adding expressions assigns sequential valid `ExprId`s and retrieves exact
+  /// values without clobbering earlier entries.
+  prop add_expr_roundtrip(v1: u64, v2: u64, s1: Span, s2: Span) {
+    var ast = Ast.new();
+    let e1 = Expr { kind: ExprKind.IntLit { value: v1 }, span: s1 };
+    let e2 = Expr { kind: ExprKind.ByteLit { value: v2 }, span: s2 };
+    let id1 = ast.add_expr(e1);
+    let id2 = ast.add_expr(e2);
+    assert(id1.is_valid() && id2.is_valid() && id1 != id2);
+    assert(id1.index() == 0 && id2.index() == 1);
+    assert(ast.expr_count() == 2);
+    assert(ast.expr(id1) == e1);
+    assert(ast.expr(id2) == e2);
+    Ast.free(ast);
+  }
+
+  /// Pushing contiguous `u32` ranges preserves exact element order and values.
+  prop push_u32_range_roundtrip(a: u32, b: u32, c: u32) {
+    var ast = Ast.new();
+    var v1: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(v1.push(a));
+    assert(v1.push(b));
+    var v2: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(v2.push(c));
+    var r1 = Range.empty();
+    var r2 = Range.empty();
+    with s1 = &v1 { r1 = ast_push_u32_ids(&!ast, s1.as_slice()); }
+    with s2 = &v2 { r2 = ast_push_u32_ids(&!ast, s2.as_slice()); }
+    assert(r1.len() == 2 && r2.len() == 1);
+    assert(ast_u32_id(&ast, r1, 0) == a);
+    assert(ast_u32_id(&ast, r1, 1) == b);
+    assert(ast_u32_id(&ast, r2, 0) == c);
+    Vec.free(v2);
+    Vec.free(v1);
+    Ast.free(ast);
+  }
+}

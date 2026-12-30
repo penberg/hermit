@@ -1,0 +1,222 @@
+//! Specification for `compiler.parser`.
+//!
+//! ## Intents
+//! 1. `parse_source` is total on arbitrary byte input and arbitrary Hermit
+//!    token sequences: it never crashes, always returns `!diags.has_errors()`,
+//!    leaves `diags` unmuted, and emits only in-bounds declaration spans.
+//! 2. Well-formed function, struct, `spec`, and `prop` declarations parse with
+//!    zero diagnostics and produce the expected AST nodes and closing-brace
+//!    spans.
+//! 3. Deeply nested expressions terminate cleanly via `MAX_EXPR_DEPTH` rather
+//!    than overflowing the stack, and restore `diags` to unmuted afterward.
+
+/// Parsing any arbitrary byte slice terminates cleanly, agrees with
+/// `!diags.has_errors()`, leaves `diags` unmuted, and emits in-bounds spans.
+prop parse_arbitrary_bytes_never_crashes(src: Slice<u8>) {
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  let ok = parse_source(src, &!ast, &!interner, &!diags);
+  assert(ok == !diags.has_errors());
+
+  var i: usize = 0;
+  while i < ast.decl_count() {
+    let d = ast.decl_at(i);
+    assert((d.span.start() as usize) <= (d.span.end() as usize));
+    assert((d.span.end() as usize) <= src.len());
+    i = i + 1;
+  }
+
+  // `parse_source` must always unmute `diags` before returning.
+  let before = diags.count();
+  assert(diags.warning(Span.empty(0), "probe"));
+  assert(diags.count() == before + 1);
+
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+}
+
+/// Parsing a generated function containing any `u64` literal succeeds with
+/// zero diagnostics and produces one `DeclKind.Fn` referencing one `FnDecl`.
+prop parse_generated_fn_succeeds(val: u64) {
+  var src = ByteBuffer.new();
+  assert(src.push_slice("fn add_k(x: u64) -> u64 { return x + "));
+  assert(src.push_u64(val));
+  assert(src.push_slice("; }\n"));
+
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  with r = &src {
+    assert(parse_source(r.as_slice(), &!ast, &!interner, &!diags));
+  }
+  assert(!diags.has_errors());
+  assert(ast.decl_count() == 1);
+  assert(ast.fn_count() == 1);
+  match ast.decl_at(0).kind {
+    Fn { fn_idx } => {
+      assert(fn_idx == 0);
+    }
+    _ => { assert(false); }
+  }
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+  ByteBuffer.free(src);
+}
+
+/// Parsing a `struct`, a `spec` block, and a top-level `prop` succeeds with
+/// zero diagnostics, records all three declarations, and places closing-brace
+/// spans accurately.
+prop parse_spec_and_prop_succeeds(n: u32) {
+  var src = ByteBuffer.new();
+  assert(src.push_slice("struct Box : Free { x: u32 }\n"));
+  assert(src.push_slice("spec Box {\n  prop check_x(self: Ref<Self>) {\n    assert(self.x == self.x);\n  }\n}\n"));
+  assert(src.push_slice("prop top_check(a: u32) requires a >= "));
+  assert(src.push_u64(n as u64));
+  assert(src.push_slice(" { assert(a >= "));
+  assert(src.push_u64(n as u64));
+  assert(src.push_slice("); }\n"));
+
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  with r = &src {
+    let s = r.as_slice();
+    assert(parse_source(s, &!ast, &!interner, &!diags));
+    assert(ast.decl_count() == 3);
+    // Struct span must end right after `}`.
+    let st_span = ast.decl_at(0).span;
+    assert(st_span.end() > 0 && s.get((st_span.end() as usize) - 1) == '}');
+    // Spec span must end right after `}`.
+    let sp_span = ast.decl_at(1).span;
+    assert(sp_span.end() > 0 && s.get((sp_span.end() as usize) - 1) == '}');
+    match ast.decl_at(1).kind {
+      Spec { props, .. } => {
+        assert(props.len() == 1);
+      }
+      _ => { assert(false); }
+    }
+    match ast.decl_at(2).kind {
+      Prop { fn_idx } => {
+        let fd = ast.fn_decl(fn_idx);
+        assert(fd.span.end() > 0 && s.get((fd.span.end() as usize) - 1) == '}');
+      }
+      _ => { assert(false); }
+    }
+  }
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+  ByteBuffer.free(src);
+}
+
+/// Deeply nested parenthesized expressions exceeding `MAX_EXPR_DEPTH` report
+/// an error without crashing and leave `diags` unmuted.
+prop parse_deep_nesting_bounded(extra: u8) {
+  let depth: usize = 260 + ((extra % 32) as usize);
+  var src = ByteBuffer.new();
+  assert(src.push_slice("fn f() -> i32 { return "));
+  var i: usize = 0;
+  while i < depth {
+    assert(src.push('('));
+    i = i + 1;
+  }
+  assert(src.push('1'));
+  i = 0;
+  while i < depth {
+    assert(src.push(')'));
+    i = i + 1;
+  }
+  assert(src.push_slice("; }\n"));
+
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  with r = &src {
+    let ok = parse_source(r.as_slice(), &!ast, &!interner, &!diags);
+    assert(!ok && diags.has_errors());
+  }
+  let before = diags.count();
+  assert(diags.warning(Span.empty(0), "probe"));
+  assert(diags.count() == before + 1);
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+  ByteBuffer.free(src);
+}
+
+/// Grammar-aware token-soup fuzzing: concatenating arbitrary sequences of real
+/// Hermit keywords, operators, delimiters, literals, and identifiers must
+/// never crash `parse_source`, must preserve `ok == !diags.has_errors()`, must
+/// unmute `diags`, and must emit only in-bounds declaration spans.
+prop parse_token_soup_never_crashes(ops: Slice<u8>) {
+  var src = ByteBuffer.new();
+  var i: usize = 0;
+  while i < ops.len() {
+    let k: u8 = ops.get(i) % 36;
+    if i > 0 { assert(src.push(' ')); }
+    if k == 0 { assert(src.push_slice("fn")); }
+    else if k == 1 { assert(src.push_slice("struct")); }
+    else if k == 2 { assert(src.push_slice("enum")); }
+    else if k == 3 { assert(src.push_slice("spec")); }
+    else if k == 4 { assert(src.push_slice("prop")); }
+    else if k == 5 { assert(src.push_slice("if")); }
+    else if k == 6 { assert(src.push_slice("else")); }
+    else if k == 7 { assert(src.push_slice("while")); }
+    else if k == 8 { assert(src.push_slice("match")); }
+    else if k == 9 { assert(src.push_slice("with")); }
+    else if k == 10 { assert(src.push_slice("let")); }
+    else if k == 11 { assert(src.push_slice("var")); }
+    else if k == 12 { assert(src.push_slice("return")); }
+    else if k == 13 { assert(src.push_slice("requires")); }
+    else if k == 14 { assert(src.push_slice("ensures")); }
+    else if k == 15 { assert(src.push_slice("invariant")); }
+    else if k == 16 { assert(src.push_slice("import")); }
+    else if k == 17 { assert(src.push_slice("export")); }
+    else if k == 18 { assert(src.push_slice("effect")); }
+    else if k == 19 { assert(src.push_slice("interface")); }
+    else if k == 20 { assert(src.push_slice("(")); }
+    else if k == 21 { assert(src.push_slice(")")); }
+    else if k == 22 { assert(src.push_slice("{")); }
+    else if k == 23 { assert(src.push_slice("}")); }
+    else if k == 24 { assert(src.push_slice("<")); }
+    else if k == 25 { assert(src.push_slice(">")); }
+    else if k == 26 { assert(src.push_slice("->")); }
+    else if k == 27 { assert(src.push_slice("=>")); }
+    else if k == 28 { assert(src.push_slice(";")); }
+    else if k == 29 { assert(src.push_slice(":")); }
+    else if k == 30 { assert(src.push_slice(",")); }
+    else if k == 31 { assert(src.push_slice(".")); }
+    else if k == 32 { assert(src.push_slice("+")); }
+    else if k == 33 { assert(src.push_slice("==")); }
+    else if k == 34 { assert(src.push_slice("x")); }
+    else { assert(src.push_slice("42")); }
+    i = i + 1;
+  }
+
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  with r = &src {
+    let s = r.as_slice();
+    let ok = parse_source(s, &!ast, &!interner, &!diags);
+    assert(ok == !diags.has_errors());
+    var d: usize = 0;
+    while d < ast.decl_count() {
+      let decl = ast.decl_at(d);
+      assert((decl.span.start() as usize) <= (decl.span.end() as usize));
+      assert((decl.span.end() as usize) <= s.len());
+      d = d + 1;
+    }
+  }
+  let before = diags.count();
+  assert(diags.warning(Span.empty(0), "probe"));
+  assert(diags.count() == before + 1);
+
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+  ByteBuffer.free(src);
+}

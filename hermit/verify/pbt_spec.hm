@@ -1,0 +1,60 @@
+//! Specification for `verify.pbt`.
+//!
+//! ## Intents
+//! 1. `dir_of_slice` never returns an empty directory and matches the last `'/'`
+//!    in `path`.
+//! 2. `is_prim_type_name` accepts all 11 primitive Hermit type names and rejects
+//!    non-primitive names.
+
+/// `dir_of_slice` returns `"."` when `path` has no `'/'`, `"/"` when the last
+/// `'/'` is at index 0, and the prefix before the last `'/'` otherwise.
+prop dir_of_slice_well_formed(path: Slice<u8>) {
+  var out = ByteBuffer.new();
+  dir_of_slice(path, &!out);
+  var has_slash = false;
+  var last_slash: usize = 0;
+  var i: usize = 0;
+  while i < path.len() {
+    if path.get(i) == '/' {
+      has_slash = true;
+      last_slash = i;
+    }
+    i = i + 1;
+  }
+  with r = &out {
+    let d = r.as_slice();
+    assert(!d.is_empty());
+    if !has_slash {
+      assert(slice_eq(d, "."));
+    } else if last_slash == 0 {
+      assert(slice_eq(d, "/"));
+    } else {
+      assert(slice_eq(d, path.slice(0, last_slash)));
+    }
+  }
+  ByteBuffer.free(out);
+}
+
+/// `is_prim_type_name` accepts all 11 primitive scalar types and rejects
+/// `Slice`, `Span`, invalid `SymId`, and longer unknown names.
+prop is_prim_type_name_accurate(other: Slice<u8>) {
+  var it = Interner.new();
+  assert(is_prim_type_name(&it, it.intern("bool")));
+  assert(is_prim_type_name(&it, it.intern("i8")));
+  assert(is_prim_type_name(&it, it.intern("i16")));
+  assert(is_prim_type_name(&it, it.intern("i32")));
+  assert(is_prim_type_name(&it, it.intern("i64")));
+  assert(is_prim_type_name(&it, it.intern("isize")));
+  assert(is_prim_type_name(&it, it.intern("u8")));
+  assert(is_prim_type_name(&it, it.intern("u16")));
+  assert(is_prim_type_name(&it, it.intern("u32")));
+  assert(is_prim_type_name(&it, it.intern("u64")));
+  assert(is_prim_type_name(&it, it.intern("usize")));
+  assert(!is_prim_type_name(&it, it.intern("Slice")));
+  assert(!is_prim_type_name(&it, it.intern("Span")));
+  assert(!is_prim_type_name(&it, SymId.invalid()));
+  if other.len() > 5 {
+    assert(!is_prim_type_name(&it, it.intern(other)));
+  }
+  Interner.free(it);
+}

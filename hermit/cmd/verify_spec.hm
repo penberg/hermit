@@ -1,0 +1,58 @@
+//! Specification for `cmd.verify`.
+//!
+//! ## Intents
+//! 1. `parse_u64_slice` round-trips every `u64` formatted in base 10 and
+//!    rejects empty or non-digit slices.
+//! 2. `parse_u32_arg` round-trips every `u32` formatted in base 10 and
+//!    rejects values above `u32::MAX` as well as empty or non-digit slices.
+
+/// Formatting any `u64` as decimal and parsing with `parse_u64_slice` succeeds
+/// and returns the exact original value.
+prop parse_u64_slice_roundtrip(value: u64) {
+  var buf = ByteBuffer.new();
+  assert(buf.push_u64(value));
+  var ok = false;
+  var got: u64 = 0;
+  with r = &buf {
+    got = parse_u64_slice(r.as_slice(), &!ok);
+  }
+  assert(ok);
+  assert(got == value);
+  ByteBuffer.free(buf);
+}
+
+/// `parse_u64_slice` rejects empty slices and any slice containing a non-digit.
+prop parse_u64_slice_rejects_non_digits(s: Slice<u8>) {
+  var has_bad = s.is_empty();
+  var i: usize = 0;
+  while i < s.len() {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      has_bad = true;
+      break;
+    }
+    i = i + 1;
+  }
+  var ok = false;
+  let _ = parse_u64_slice(s, &!ok);
+  if has_bad {
+    assert(!ok);
+  } else {
+    assert(ok);
+  }
+}
+
+/// Formatting any `u32` as decimal and parsing with `parse_u32_arg` succeeds
+/// and returns the exact original value.
+prop parse_u32_arg_roundtrip(value: u32) {
+  var buf = ByteBuffer.new();
+  assert(buf.push_u64(value as u64));
+  var ok = false;
+  var got: u32 = 0;
+  with r = &buf {
+    got = parse_u32_arg(r.as_slice(), &!ok);
+  }
+  assert(ok);
+  assert(got == value);
+  ByteBuffer.free(buf);
+}

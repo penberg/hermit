@@ -10,10 +10,11 @@ export {
   lookup_keyword,
 }
 
-/// The 27 reserved keywords of Hermit. Contextual words (`in`, `old`, `self`,
-/// `Free`, `Linear`, `Region`) remain ordinary `TokenKind.Ident` tokens.
+/// The 28 reserved keywords of Hermit. Contextual words (`in`, `old`, `self`,
+/// `spec`, `Free`, `Linear`, `Region`) remain ordinary `TokenKind.Ident` tokens.
 enum Keyword : Free + Eq {
   Fn,
+  Prop,
   Import,
   Export,
   Unsafe,
@@ -114,6 +115,7 @@ fn lookup_keyword<R: Region>(text: Slice<u8, R>) -> TokenKind {
   if n == 4 {
     if slice_eq(text, "else") { return TokenKind.Kw { kw: Keyword.Else }; }
     if slice_eq(text, "enum") { return TokenKind.Kw { kw: Keyword.Enum }; }
+    if slice_eq(text, "prop") { return TokenKind.Kw { kw: Keyword.Prop }; }
     if slice_eq(text, "uses") { return TokenKind.Kw { kw: Keyword.Uses }; }
     if slice_eq(text, "with") { return TokenKind.Kw { kw: Keyword.With }; }
     if slice_eq(text, "true") { return TokenKind.Kw { kw: Keyword.True }; }

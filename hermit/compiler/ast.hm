@@ -52,6 +52,7 @@ export {
   Ast.add_string,
   Ast.string_slice,
   Ast.add_expr,
+  Ast.set_expr_span,
   Ast.expr,
   Ast.expr_count,
   Ast.add_stmt,
@@ -382,6 +383,8 @@ enum DeclKind : Free + Eq {
   Enum { name: SymId, type_params: Range, conformances: Range, variants: Range, methods: Range },
   Effect { name: SymId, ops: Range },
   Interface { name: SymId, methods: Range },
+  Spec { target: SymId, props: Range },
+  Prop { fn_idx: u32 },
 }
 
 struct Decl : Free + Eq {
@@ -473,6 +476,13 @@ struct Ast : Linear {
       return ExprId.invalid();
     }
     return ExprId { raw: id };
+  }
+
+  fn set_expr_span(self: Mut<Self>, id: ExprId, span: Span) {
+    if id.is_valid() && (id.index() as usize) < self.exprs.len() {
+      let cur = self.exprs.get(id.index() as usize);
+      self.exprs.set(id.index() as usize, Expr { kind: cur.kind, span: span });
+    }
   }
 
   fn expr(self: Ref<Self>, id: ExprId) -> Expr

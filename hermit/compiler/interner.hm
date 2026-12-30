@@ -108,7 +108,7 @@ struct Interner : Linear {
   }
 
   fn rehash(self: Mut<Self>, new_cap: usize) -> bool {
-    if new_cap == 0 {
+    if new_cap == 0 || new_cap <= self.entries.len() {
       return false;
     }
     var next: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
@@ -141,11 +141,13 @@ struct Interner : Linear {
       }
       i = i + 1;
     }
-    self.buckets.clear();
-    if !self.buckets.reserve(new_cap) {
-      Vec.free(next);
-      return false;
+    if self.buckets.capacity() < new_cap {
+      if !self.buckets.reserve(new_cap - self.buckets.len()) {
+        Vec.free(next);
+        return false;
+      }
     }
+    self.buckets.clear();
     var j: usize = 0;
     while j < next.len()
       invariant j <= next.len()

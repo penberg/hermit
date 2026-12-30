@@ -1,0 +1,1476 @@
+//! Choice-tape property-based testing driver generator and runner.
+//!
+//! For any `prop` that Z3 did not prove (or refute without unmodeled
+//! approximations), synthesizes a Hermit PBT driver (`pbt_step_*`,
+//! `pbt_print_*`, `pbt_main`), compiles it via `emit_llvm_pbt_module` and
+//! `clang -DHERMIT_PBT_RT`, runs it, and cleans up the temporary binary.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.ast;
+import compiler.parser;
+import compiler.loader;
+import compiler.llvm;
+import verify.vcgen;
+
+export {
+  PbtSummary,
+  push_prop_display_name,
+  prop_matches_filter,
+  run_pbt_on_props,
+  is_prim_type_name,
+  dir_of_slice,
+}
+
+struct PbtSummary : Free {
+  tested: u64,
+  failed: u64,
+  unchecked: u64,
+  internal_err: bool,
+}
+
+fn push_sym_buf(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return;
+  }
+  with it = &interner {
+    let _ = out.push_slice(it.get(sym));
+  }
+}
+
+fn sym_eq_buf(interner: Ref<Interner>, sym: SymId, s: Slice<u8, Static>) -> bool {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return false;
+  }
+  var eq = false;
+  with it = &interner {
+    eq = slice_eq(it.get(sym), s);
+  }
+  return eq;
+}
+
+fn dir_of_slice<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) {
+  out.clear();
+  var i = path.len();
+  while i > 0
+    invariant i <= path.len()
+  {
+    i = i - 1;
+    if path.get(i) == '/' {
+      if i == 0 {
+        let _ = out.push_slice("/");
+      } else {
+        let _ = out.push_slice(path.slice(0, i));
+      }
+      return;
+    }
+  }
+  let _ = out.push_slice(".");
+}
+
+fn resolve_pbt_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer>) uses Fs, Process {
+  var rt = ByteBuffer.new();
+  resolve_runtime_path(explicit_runtime, &!rt);
+  var rt_dir = ByteBuffer.new();
+  with r = &rt {
+    dir_of_slice(r.as_slice(), &!rt_dir);
+  }
+  out.clear();
+  with d = &rt_dir {
+    let _ = out.push_slice(d.as_slice());
+  }
+  let _ = out.push_slice("/hermit_pbt_rt.c");
+  ByteBuffer.free(rt_dir);
+  ByteBuffer.free(rt);
+}
+
+fn push_prop_display_name(
+  out: Mut<ByteBuffer>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  item: PropCheckItem
+) {
+  if item.owner.is_valid() {
+    push_sym_buf(out, interner, item.owner);
+    let _ = out.push('.');
+  }
+  if (item.fn_idx as usize) < ast.fn_count() {
+    push_sym_buf(out, interner, ast.fn_decl(item.fn_idx).name);
+  }
+}
+
+fn prop_matches_filter<R: Region>(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  item: PropCheckItem,
+  filter: Slice<u8, R>
+) -> bool {
+  if filter.is_empty() {
+    return true;
+  }
+  var qn = ByteBuffer.new();
+  push_prop_display_name(&!qn, ast, interner, item);
+  var matched = false;
+  with qr = &qn {
+    matched = slice_eq(qr.as_slice(), filter);
+  }
+  ByteBuffer.free(qn);
+  if matched {
+    return true;
+  }
+  if (item.fn_idx as usize) < ast.fn_count() {
+    let nm = ast.fn_decl(item.fn_idx).name;
+    if nm.is_valid() && (nm.index() as usize) < interner.len() {
+      with it = &interner {
+        matched = slice_eq(it.get(nm), filter);
+      }
+    }
+  }
+  return matched;
+}
+
+fn is_prim_type_name(interner: Ref<Interner>, name: SymId) -> bool {
+  return sym_eq_buf(interner, name, "bool")
+      || sym_eq_buf(interner, name, "i8")
+      || sym_eq_buf(interner, name, "i16")
+      || sym_eq_buf(interner, name, "i32")
+      || sym_eq_buf(interner, name, "i64")
+      || sym_eq_buf(interner, name, "isize")
+      || sym_eq_buf(interner, name, "u8")
+      || sym_eq_buf(interner, name, "u16")
+      || sym_eq_buf(interner, name, "u32")
+      || sym_eq_buf(interner, name, "u64")
+      || sym_eq_buf(interner, name, "usize");
+}
+
+fn find_type_decl_idx(ast: Ref<Ast>, name: SymId) -> i32 {
+  var i: usize = 0;
+  while i < ast.decl_count()
+    invariant i <= ast.decl_count()
+  {
+    let decl = ast.decl_at(i);
+    match decl.kind {
+      Struct { name as sname, .. } => {
+        if sname == name { return i as i32; }
+      }
+      Enum { name as ename, .. } => {
+        if ename == name { return i as i32; }
+      }
+      _ => {}
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn can_generate_type_ref(ast: Ref<Ast>, interner: Ref<Interner>, tid: TypeRefId, depth: u32) -> bool {
+  if depth > 8 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return false;
+  }
+  let tr = ast.type_ref(tid);
+  match tr.kind {
+    Named { name, args } => {
+      if args.len() == 0 && is_prim_type_name(interner, name) {
+        return true;
+      }
+      if sym_eq_buf(interner, name, "Slice") && args.len() >= 1 && (args.start() as usize) < ast_type_id_count(ast) {
+        let elem = ast_type_id(ast, args, 0);
+        if elem.is_valid() && (elem.index() as usize) < ast.type_ref_count() {
+          match ast.type_ref(elem).kind {
+            Named { name as ename, args as eargs } => {
+              return eargs.len() == 0 && sym_eq_buf(interner, ename, "u8");
+            }
+            _ => { return false; }
+          }
+        }
+        return false;
+      }
+      if args.len() == 0 {
+        return can_generate_named_type(ast, interner, name, depth + 1);
+      }
+      return false;
+    }
+    _ => { return false; }
+  }
+}
+
+fn can_generate_named_type(ast: Ref<Ast>, interner: Ref<Interner>, name: SymId, depth: u32) -> bool {
+  if depth > 8 {
+    return false;
+  }
+  let didx = find_type_decl_idx(ast, name);
+  if didx < 0 || (didx as usize) >= ast.decl_count() {
+    return false;
+  }
+  let decl = ast.decl_at(didx as usize);
+  match decl.kind {
+    Struct { type_params, conformances, fields, .. } => {
+      if type_params.len() > 0 {
+        return false;
+      }
+      // Require `: Free` so PBT doesn't leak Linear structs on longjmp.
+      var is_free = false;
+      var ci: u32 = 0;
+      while ci < conformances.len() {
+        if (conformances.start() as usize) + (ci as usize) < ast_sym_id_count(ast) {
+          if sym_eq_buf(interner, ast_sym_id(ast, conformances, ci), "Free") {
+            is_free = true;
+            break;
+          }
+        }
+        ci = ci + 1;
+      }
+      if !is_free {
+        return false;
+      }
+      var fi: u32 = 0;
+      while fi < fields.len() {
+        if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, fields, fi);
+          if !can_generate_type_ref(ast, interner, fd.ty, depth + 1) {
+            return false;
+          }
+        }
+        fi = fi + 1;
+      }
+      return true;
+    }
+    Enum { type_params, conformances, variants, .. } => {
+      if type_params.len() > 0 || variants.len() == 0 {
+        return false;
+      }
+      var is_free = false;
+      var ci: u32 = 0;
+      while ci < conformances.len() {
+        if (conformances.start() as usize) + (ci as usize) < ast_sym_id_count(ast) {
+          if sym_eq_buf(interner, ast_sym_id(ast, conformances, ci), "Free") {
+            is_free = true;
+            break;
+          }
+        }
+        ci = ci + 1;
+      }
+      if !is_free {
+        return false;
+      }
+      var vi: u32 = 0;
+      while vi < variants.len() {
+        if (variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+          let vd = ast_variant(ast, variants, vi);
+          var fi: u32 = 0;
+          while fi < vd.fields.len() {
+            if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+              let fd = ast_field(ast, vd.fields, fi);
+              if !can_generate_type_ref(ast, interner, fd.ty, depth + 1) {
+                return false;
+              }
+            }
+            fi = fi + 1;
+          }
+        }
+        vi = vi + 1;
+      }
+      return true;
+    }
+    _ => { return false; }
+  }
+}
+
+fn can_generate_prop(ast: Ref<Ast>, interner: Ref<Interner>, item: PropCheckItem) -> bool {
+  if (item.fn_idx as usize) >= ast.fn_count() {
+    return false;
+  }
+  let f = ast.fn_decl(item.fn_idx);
+  if f.has_self {
+    if !item.owner.is_valid() || !can_generate_named_type(ast, interner, item.owner, 0) {
+      return false;
+    }
+  }
+  var pi: u32 = 0;
+  while pi < f.params.len()
+    invariant pi <= f.params.len()
+  {
+    if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+      let p = ast_param(ast, f.params, pi);
+      if p.is_borrow || !can_generate_type_ref(ast, interner, p.ty, 0) {
+        return false;
+      }
+    }
+    pi = pi + 1;
+  }
+  return true;
+}
+
+fn emit_type_ref_ast(
+  out: Mut<ByteBuffer>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  tid: TypeRefId,
+  depth: u32
+) {
+  if depth > 16 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return;
+  }
+  let tr = ast.type_ref(tid);
+  match tr.kind {
+    Named { name, args } => {
+      push_sym_buf(out, interner, name);
+      if args.len() > 0 {
+        let _ = out.push('<');
+        var i: u32 = 0;
+        while i < args.len() {
+          if i > 0 { let _ = out.push_slice(", "); }
+          if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+            emit_type_ref_ast(out, ast, interner, ast_type_id(ast, args, i), depth + 1);
+          }
+          i = i + 1;
+        }
+        let _ = out.push('>');
+      }
+    }
+    CAbi { name } => {
+      let _ = out.push_slice("C.");
+      push_sym_buf(out, interner, name);
+    }
+    SelfType => {
+      let _ = out.push_slice("Self");
+    }
+    Void => {}
+  }
+}
+
+fn emit_expr_ast<R: Region>(
+  out: Mut<ByteBuffer>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  eid: ExprId,
+  self_var: Slice<u8, R>,
+  depth: u32
+) {
+  if depth > 48 || !eid.is_valid() || (eid.index() as usize) >= ast.expr_count() {
+    let _ = out.push_slice("true");
+    return;
+  }
+  let ex = ast.expr(eid);
+  match ex.kind {
+    Ident { name } => {
+      if !self_var.is_empty() && sym_eq_buf(interner, name, "self") {
+        let _ = out.push_slice(self_var);
+      } else {
+        push_sym_buf(out, interner, name);
+      }
+    }
+    IntLit { value } => {
+      let _ = out.push_u64(value);
+    }
+    ByteLit { value } => {
+      let _ = out.push_u64(value);
+    }
+    BoolLit { value } => {
+      if value { let _ = out.push_slice("true"); } else { let _ = out.push_slice("false"); }
+    }
+    StrLit { bytes } => {
+      let _ = out.push('"');
+      with ar = &ast {
+        let s = ar.string_slice(bytes);
+        var i: usize = 0;
+        while i < s.len()
+          invariant i <= s.len()
+        {
+          let b = s.get(i);
+          if b == '\n' { let _ = out.push_slice("\\n"); }
+          else if b == '\t' { let _ = out.push_slice("\\t"); }
+          else if b == '\r' { let _ = out.push_slice("\\r"); }
+          else if b == '\\' { let _ = out.push_slice("\\\\"); }
+          else if b == '"' { let _ = out.push_slice("\\\""); }
+          else { let _ = out.push(b); }
+          i = i + 1;
+        }
+      }
+      let _ = out.push('"');
+    }
+    Unary { op, operand } => {
+      let _ = out.push('(');
+      match op {
+        Not => { let _ = out.push('!'); }
+        Plus => { let _ = out.push('+'); }
+        Neg => { let _ = out.push('-'); }
+        BitNot => { let _ = out.push('~'); }
+      }
+      emit_expr_ast(out, ast, interner, operand, self_var, depth + 1);
+      let _ = out.push(')');
+    }
+    Borrow { is_mut, operand } => {
+      let _ = out.push('(');
+      if is_mut { let _ = out.push_slice("&!"); } else { let _ = out.push('&'); }
+      emit_expr_ast(out, ast, interner, operand, self_var, depth + 1);
+      let _ = out.push(')');
+    }
+    Cast { operand, target } => {
+      let _ = out.push('(');
+      emit_expr_ast(out, ast, interner, operand, self_var, depth + 1);
+      let _ = out.push_slice(" as ");
+      emit_type_ref_ast(out, ast, interner, target, 0);
+      let _ = out.push(')');
+    }
+    Binary { op, left, right } => {
+      let _ = out.push('(');
+      emit_expr_ast(out, ast, interner, left, self_var, depth + 1);
+      match op {
+        Or => { let _ = out.push_slice(" || "); }
+        And => { let _ = out.push_slice(" && "); }
+        Eq => { let _ = out.push_slice(" == "); }
+        Ne => { let _ = out.push_slice(" != "); }
+        Lt => { let _ = out.push_slice(" < "); }
+        Le => { let _ = out.push_slice(" <= "); }
+        Gt => { let _ = out.push_slice(" > "); }
+        Ge => { let _ = out.push_slice(" >= "); }
+        BitOr => { let _ = out.push_slice(" | "); }
+        BitXor => { let _ = out.push_slice(" ^ "); }
+        BitAnd => { let _ = out.push_slice(" & "); }
+        Shl => { let _ = out.push_slice(" << "); }
+        Shr => { let _ = out.push_slice(" >> "); }
+        Add => { let _ = out.push_slice(" + "); }
+        Sub => { let _ = out.push_slice(" - "); }
+        Mul => { let _ = out.push_slice(" * "); }
+        Div => { let _ = out.push_slice(" / "); }
+        Mod => { let _ = out.push_slice(" % "); }
+      }
+      emit_expr_ast(out, ast, interner, right, self_var, depth + 1);
+      let _ = out.push(')');
+    }
+    Call { callee, args, is_unsafe } => {
+      if is_unsafe { let _ = out.push_slice("unsafe "); }
+      emit_expr_ast(out, ast, interner, callee, self_var, depth + 1);
+      let _ = out.push('(');
+      var i: u32 = 0;
+      while i < args.len() {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+          emit_expr_ast(out, ast, interner, ast_expr_id(ast, args, i), self_var, depth + 1);
+        }
+        i = i + 1;
+      }
+      let _ = out.push(')');
+    }
+    Field { object, field } => {
+      emit_expr_ast(out, ast, interner, object, self_var, depth + 1);
+      let _ = out.push('.');
+      push_sym_buf(out, interner, field);
+    }
+    StructLit { type_name, fields } => {
+      push_sym_buf(out, interner, type_name);
+      let _ = out.push_slice(" { ");
+      var i: u32 = 0;
+      while i < fields.len() {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+          let fi = ast_field_init(ast, fields, i);
+          push_sym_buf(out, interner, fi.name);
+          let _ = out.push_slice(": ");
+          emit_expr_ast(out, ast, interner, fi.value, self_var, depth + 1);
+        }
+        i = i + 1;
+      }
+      let _ = out.push_slice(" }");
+    }
+    EnumCtor { enum_name, variant, fields, has_fields } => {
+      push_sym_buf(out, interner, enum_name);
+      let _ = out.push('.');
+      push_sym_buf(out, interner, variant);
+      if has_fields {
+        let _ = out.push_slice(" { ");
+        var i: u32 = 0;
+        while i < fields.len() {
+          if i > 0 { let _ = out.push_slice(", "); }
+          if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+            let fi = ast_field_init(ast, fields, i);
+            push_sym_buf(out, interner, fi.name);
+            let _ = out.push_slice(": ");
+            emit_expr_ast(out, ast, interner, fi.value, self_var, depth + 1);
+          }
+          i = i + 1;
+        }
+        let _ = out.push_slice(" }");
+      }
+    }
+    Old { operand } => {
+      let _ = out.push_slice("old(");
+      emit_expr_ast(out, ast, interner, operand, self_var, depth + 1);
+      let _ = out.push(')');
+    }
+  }
+}
+
+fn emit_draw_prim_expr(out: Mut<ByteBuffer>, interner: Ref<Interner>, name: SymId) {
+  if sym_eq_buf(interner, name, "bool") {
+    let _ = out.push_slice("pbt_draw_bool()");
+  } else if sym_eq_buf(interner, name, "u8") {
+    let _ = out.push_slice("(pbt_draw_u64(0, 255) as u8)");
+  } else if sym_eq_buf(interner, name, "u16") {
+    let _ = out.push_slice("(pbt_draw_u64(0, 65535) as u16)");
+  } else if sym_eq_buf(interner, name, "u32") {
+    let _ = out.push_slice("(pbt_draw_u64(0, 4294967295) as u32)");
+  } else if sym_eq_buf(interner, name, "u64") {
+    let _ = out.push_slice("pbt_draw_u64(0, 18446744073709551615)");
+  } else if sym_eq_buf(interner, name, "usize") {
+    let _ = out.push_slice("(pbt_draw_u64(0, 18446744073709551615) as usize)");
+  } else if sym_eq_buf(interner, name, "i8") {
+    let _ = out.push_slice("(pbt_draw_i64(-128, 127) as i8)");
+  } else if sym_eq_buf(interner, name, "i16") {
+    let _ = out.push_slice("(pbt_draw_i64(-32768, 32767) as i16)");
+  } else if sym_eq_buf(interner, name, "i32") {
+    let _ = out.push_slice("(pbt_draw_i64(-2147483648, 2147483647) as i32)");
+  } else if sym_eq_buf(interner, name, "i64") {
+    let _ = out.push_slice("pbt_draw_i64(-9223372036854775807 - 1, 9223372036854775807)");
+  } else if sym_eq_buf(interner, name, "isize") {
+    let _ = out.push_slice("(pbt_draw_i64(-9223372036854775807 - 1, 9223372036854775807) as isize)");
+  } else {
+    let _ = out.push('0');
+  }
+}
+
+fn emit_draw_named_type(
+  out: Mut<ByteBuffer>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  type_name: SymId,
+  var_name: Slice<u8, Static>,
+  next_tmp: Mut<u32>,
+  depth: u32
+) {
+  if depth > 8 {
+    return;
+  }
+  let didx = find_type_decl_idx(ast, type_name);
+  if didx < 0 || (didx as usize) >= ast.decl_count() {
+    return;
+  }
+  let decl = ast.decl_at(didx as usize);
+  match decl.kind {
+    Struct { fields, invariants, .. } => {
+      var field_tmps: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var fi: u32 = 0;
+      while fi < fields.len() {
+        if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, fields, fi);
+          let tid = next_tmp;
+          next_tmp = next_tmp + 1;
+          let _ = field_tmps.push(tid);
+          emit_draw_type_ref_to_tmp(out, ast, interner, fd.ty, tid, next_tmp, depth + 1);
+        }
+        fi = fi + 1;
+      }
+      let _ = out.push_slice("  let ");
+      let _ = out.push_slice(var_name);
+      let _ = out.push_slice(" = ");
+      push_sym_buf(out, interner, type_name);
+      let _ = out.push_slice(" { ");
+      fi = 0;
+      while fi < fields.len() && (fi as usize) < field_tmps.len() {
+        if fi > 0 { let _ = out.push_slice(", "); }
+        if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, fields, fi);
+          push_sym_buf(out, interner, fd.name);
+          let _ = out.push_slice(": pbt_t");
+          let _ = out.push_u64(field_tmps.get(fi as usize) as u64);
+        }
+        fi = fi + 1;
+      }
+      let _ = out.push_slice(" };\n");
+      Vec.free(field_tmps);
+
+      // Enforce struct invariants via pbt_assume so generated values are valid.
+      var ii: u32 = 0;
+      while ii < invariants.len() {
+        if (invariants.start() as usize) + (ii as usize) < ast.expr_id_count() {
+          let eid = ast_expr_id(ast, invariants, ii);
+          if eid.is_valid() && (eid.index() as usize) < ast.expr_count() {
+            let _ = out.push_slice("  pbt_assume(");
+            emit_expr_ast(out, ast, interner, eid, var_name, 0);
+            let _ = out.push_slice(");\n");
+          }
+        }
+        ii = ii + 1;
+      }
+    }
+    Enum { variants, .. } => {
+      let tag_tmp = next_tmp;
+      next_tmp = next_tmp + 1;
+      let _ = out.push_slice("  let pbt_t");
+      let _ = out.push_u64(tag_tmp as u64);
+      let _ = out.push_slice(" = pbt_draw_u64(0, ");
+      if variants.len() > 0 {
+        let _ = out.push_u64((variants.len() - 1) as u64);
+      } else {
+        let _ = out.push('0');
+      }
+      let _ = out.push_slice(");\n");
+
+      var vi: u32 = 0;
+      while vi < variants.len() {
+        if (variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+          let vd = ast_variant(ast, variants, vi);
+          if vi == 0 {
+            let _ = out.push_slice("  var ");
+            let _ = out.push_slice(var_name);
+            let _ = out.push_slice(": ");
+            push_sym_buf(out, interner, type_name);
+            let _ = out.push_slice(" = ");
+            push_sym_buf(out, interner, type_name);
+            let _ = out.push('.');
+            push_sym_buf(out, interner, vd.name);
+            if vd.has_payload {
+              var fts: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+              var fi: u32 = 0;
+              let _ = out.push_slice(" { ");
+              while fi < vd.fields.len() {
+                if fi > 0 { let _ = out.push_slice(", "); }
+                if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                  let fd = ast_field(ast, vd.fields, fi);
+                  push_sym_buf(out, interner, fd.name);
+                  let _ = out.push_slice(": ");
+                  if fd.ty.is_valid() && (fd.ty.index() as usize) < ast.type_ref_count() {
+                    match ast.type_ref(fd.ty).kind {
+                      Named { name as fnm, .. } => { emit_draw_prim_expr(out, interner, fnm); }
+                      _ => { let _ = out.push('0'); }
+                    }
+                  }
+                }
+                fi = fi + 1;
+              }
+              let _ = out.push_slice(" }");
+              Vec.free(fts);
+            }
+            let _ = out.push_slice(";\n");
+          } else {
+            let _ = out.push_slice("  if pbt_t");
+            let _ = out.push_u64(tag_tmp as u64);
+            let _ = out.push_slice(" == ");
+            let _ = out.push_u64(vi as u64);
+            let _ = out.push_slice(" {\n");
+            var field_tmps: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+            var fi: u32 = 0;
+            while fi < vd.fields.len() {
+              if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                let fd = ast_field(ast, vd.fields, fi);
+                let tid = next_tmp;
+                next_tmp = next_tmp + 1;
+                let _ = field_tmps.push(tid);
+                emit_draw_type_ref_to_tmp(out, ast, interner, fd.ty, tid, next_tmp, depth + 1);
+              }
+              fi = fi + 1;
+            }
+            let _ = out.push_slice("    ");
+            let _ = out.push_slice(var_name);
+            let _ = out.push_slice(" = ");
+            push_sym_buf(out, interner, type_name);
+            let _ = out.push('.');
+            push_sym_buf(out, interner, vd.name);
+            if vd.has_payload {
+              let _ = out.push_slice(" { ");
+              fi = 0;
+              while fi < vd.fields.len() && (fi as usize) < field_tmps.len() {
+                if fi > 0 { let _ = out.push_slice(", "); }
+                if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                  let fd = ast_field(ast, vd.fields, fi);
+                  push_sym_buf(out, interner, fd.name);
+                  let _ = out.push_slice(": pbt_t");
+                  let _ = out.push_u64(field_tmps.get(fi as usize) as u64);
+                }
+                fi = fi + 1;
+              }
+              let _ = out.push_slice(" }");
+            }
+            let _ = out.push_slice(";\n  }\n");
+            Vec.free(field_tmps);
+          }
+        }
+        vi = vi + 1;
+      }
+    }
+    _ => {}
+  }
+}
+
+fn emit_draw_type_ref_to_tmp(
+  out: Mut<ByteBuffer>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  tid: TypeRefId,
+  tmp_id: u32,
+  next_tmp: Mut<u32>,
+  depth: u32
+) {
+  if depth > 8 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return;
+  }
+  let tr = ast.type_ref(tid);
+  match tr.kind {
+    Named { name, args } => {
+      if args.len() == 0 && is_prim_type_name(interner, name) {
+        let _ = out.push_slice("  let pbt_t");
+        let _ = out.push_u64(tmp_id as u64);
+        let _ = out.push_slice(" = ");
+        emit_draw_prim_expr(out, interner, name);
+        let _ = out.push_slice(";\n");
+      } else if sym_eq_buf(interner, name, "Slice") {
+        let _ = out.push_slice("  let pbt_t");
+        let _ = out.push_u64(tmp_id as u64);
+        let _ = out.push_slice(" = pbt_draw_slice_u8();\n");
+      } else {
+        var vname = ByteBuffer.new();
+        let _ = vname.push_slice("pbt_t");
+        let _ = vname.push_u64(tmp_id as u64);
+        emit_draw_named_type_to_tmp(out, ast, interner, name, &vname, next_tmp, depth + 1);
+        ByteBuffer.free(vname);
+      }
+    }
+    _ => {}
+  }
+}
+
+fn emit_draw_named_type_to_tmp(
+  out: Mut<ByteBuffer>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  type_name: SymId,
+  var_name: Ref<ByteBuffer>,
+  next_tmp: Mut<u32>,
+  depth: u32
+) {
+  if depth > 8 {
+    return;
+  }
+  let didx = find_type_decl_idx(ast, type_name);
+  if didx < 0 || (didx as usize) >= ast.decl_count() {
+    return;
+  }
+  let decl = ast.decl_at(didx as usize);
+  match decl.kind {
+    Struct { fields, invariants, .. } => {
+      var field_tmps: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var fi: u32 = 0;
+      while fi < fields.len() {
+        if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, fields, fi);
+          let tid = next_tmp;
+          next_tmp = next_tmp + 1;
+          let _ = field_tmps.push(tid);
+          emit_draw_type_ref_to_tmp(out, ast, interner, fd.ty, tid, next_tmp, depth + 1);
+        }
+        fi = fi + 1;
+      }
+      let _ = out.push_slice("  let ");
+      with vr = &var_name { let _ = out.push_slice(vr.as_slice()); }
+      let _ = out.push_slice(" = ");
+      push_sym_buf(out, interner, type_name);
+      let _ = out.push_slice(" { ");
+      fi = 0;
+      while fi < fields.len() && (fi as usize) < field_tmps.len() {
+        if fi > 0 { let _ = out.push_slice(", "); }
+        if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, fields, fi);
+          push_sym_buf(out, interner, fd.name);
+          let _ = out.push_slice(": pbt_t");
+          let _ = out.push_u64(field_tmps.get(fi as usize) as u64);
+        }
+        fi = fi + 1;
+      }
+      let _ = out.push_slice(" };\n");
+      Vec.free(field_tmps);
+
+      var ii: u32 = 0;
+      while ii < invariants.len() {
+        if (invariants.start() as usize) + (ii as usize) < ast.expr_id_count() {
+          let eid = ast_expr_id(ast, invariants, ii);
+          if eid.is_valid() && (eid.index() as usize) < ast.expr_count() {
+            let _ = out.push_slice("  pbt_assume(");
+            with vr = &var_name {
+              emit_expr_ast(out, ast, interner, eid, vr.as_slice(), 0);
+            }
+            let _ = out.push_slice(");\n");
+          }
+        }
+        ii = ii + 1;
+      }
+    }
+    _ => {
+      emit_draw_named_type(out, ast, interner, type_name, "pbt_enum_tmp", next_tmp, depth);
+      let _ = out.push_slice("  let ");
+      with vr = &var_name { let _ = out.push_slice(vr.as_slice()); }
+      let _ = out.push_slice(" = pbt_enum_tmp;\n");
+    }
+  }
+}
+
+fn emit_print_prim_param(
+  out: Mut<ByteBuffer>,
+  interner: Ref<Interner>,
+  type_name: SymId,
+  pname: Ref<ByteBuffer>,
+  var_expr: Ref<ByteBuffer>
+) {
+  if sym_eq_buf(interner, type_name, "bool") {
+    let _ = out.push_slice("  pbt_print_bool(\"");
+    with pn = &pname { let _ = out.push_slice(pn.as_slice()); }
+    let _ = out.push_slice("\", ");
+    with ve = &var_expr { let _ = out.push_slice(ve.as_slice()); }
+    let _ = out.push_slice(");\n");
+  } else if sym_eq_buf(interner, type_name, "i8")
+         || sym_eq_buf(interner, type_name, "i16")
+         || sym_eq_buf(interner, type_name, "i32")
+         || sym_eq_buf(interner, type_name, "i64")
+         || sym_eq_buf(interner, type_name, "isize") {
+    let _ = out.push_slice("  pbt_print_i64(\"");
+    with pn = &pname { let _ = out.push_slice(pn.as_slice()); }
+    let _ = out.push_slice("\", ");
+    with ve = &var_expr { let _ = out.push_slice(ve.as_slice()); }
+    let _ = out.push_slice(" as i64);\n");
+  } else {
+    let _ = out.push_slice("  pbt_print_u64(\"");
+    with pn = &pname { let _ = out.push_slice(pn.as_slice()); }
+    let _ = out.push_slice("\", ");
+    with ve = &var_expr { let _ = out.push_slice(ve.as_slice()); }
+    let _ = out.push_slice(" as u64);\n");
+  }
+}
+
+fn emit_print_named_struct(
+  out: Mut<ByteBuffer>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  pname: Ref<ByteBuffer>,
+  type_name: SymId,
+  var_expr: Ref<ByteBuffer>
+) {
+  let didx = find_type_decl_idx(ast, type_name);
+  if didx < 0 || (didx as usize) >= ast.decl_count() {
+    return;
+  }
+  let decl = ast.decl_at(didx as usize);
+  match decl.kind {
+    Struct { fields, .. } => {
+      let _ = out.push_slice("  pbt_print_raw(\"    ");
+      with pn = &pname { let _ = out.push_slice(pn.as_slice()); }
+      let _ = out.push_slice(" = ");
+      push_sym_buf(out, interner, type_name);
+      let _ = out.push_slice(" { \");\n");
+      var fi: u32 = 0;
+      while fi < fields.len() {
+        if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, fields, fi);
+          if fi > 0 {
+            let _ = out.push_slice("  pbt_print_raw(\", \");\n");
+          }
+          let _ = out.push_slice("  pbt_print_raw(\"");
+          push_sym_buf(out, interner, fd.name);
+          let _ = out.push_slice(": \");\n");
+          if fd.ty.is_valid() && (fd.ty.index() as usize) < ast.type_ref_count() {
+            match ast.type_ref(fd.ty).kind {
+              Named { name as fty, args as fargs } => {
+                if fargs.len() == 0 && sym_eq_buf(interner, fty, "bool") {
+                  let _ = out.push_slice("  pbt_print_bool_val(");
+                  with ve = &var_expr { let _ = out.push_slice(ve.as_slice()); }
+                  let _ = out.push('.');
+                  push_sym_buf(out, interner, fd.name);
+                  let _ = out.push_slice(");\n");
+                } else if fargs.len() == 0 && (
+                    sym_eq_buf(interner, fty, "i8") ||
+                    sym_eq_buf(interner, fty, "i16") ||
+                    sym_eq_buf(interner, fty, "i32") ||
+                    sym_eq_buf(interner, fty, "i64") ||
+                    sym_eq_buf(interner, fty, "isize")) {
+                  let _ = out.push_slice("  pbt_print_i64_val(");
+                  with ve = &var_expr { let _ = out.push_slice(ve.as_slice()); }
+                  let _ = out.push('.');
+                  push_sym_buf(out, interner, fd.name);
+                  let _ = out.push_slice(" as i64);\n");
+                } else if fargs.len() == 0 && is_prim_type_name(interner, fty) {
+                  let _ = out.push_slice("  pbt_print_u64_val(");
+                  with ve = &var_expr { let _ = out.push_slice(ve.as_slice()); }
+                  let _ = out.push('.');
+                  push_sym_buf(out, interner, fd.name);
+                  let _ = out.push_slice(" as u64);\n");
+                } else {
+                  let _ = out.push_slice("  pbt_print_raw(\"...\");\n");
+                }
+              }
+              _ => {
+                let _ = out.push_slice("  pbt_print_raw(\"...\");\n");
+              }
+            }
+          }
+        }
+        fi = fi + 1;
+      }
+      let _ = out.push_slice("  pbt_print_raw(\" }\\n\");\n");
+    }
+    _ => {
+      let _ = out.push_slice("  pbt_print_raw(\"    ");
+      with pn = &pname { let _ = out.push_slice(pn.as_slice()); }
+      let _ = out.push_slice(" = <");
+      push_sym_buf(out, interner, type_name);
+      let _ = out.push_slice(">\\n\");\n");
+    }
+  }
+}
+
+fn emit_print_param(
+  out: Mut<ByteBuffer>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  tid: TypeRefId,
+  pname: Ref<ByteBuffer>,
+  var_expr: Ref<ByteBuffer>
+) {
+  if !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return;
+  }
+  let tr = ast.type_ref(tid);
+  match tr.kind {
+    Named { name, args } => {
+      if args.len() == 0 && is_prim_type_name(interner, name) {
+        emit_print_prim_param(out, interner, name, pname, var_expr);
+      } else if sym_eq_buf(interner, name, "Slice") {
+        let _ = out.push_slice("  pbt_print_bytes(\"");
+        with pn = &pname { let _ = out.push_slice(pn.as_slice()); }
+        let _ = out.push_slice("\", ");
+        with ve = &var_expr { let _ = out.push_slice(ve.as_slice()); }
+        let _ = out.push_slice(");\n");
+      } else {
+        emit_print_named_struct(out, ast, interner, pname, name, var_expr);
+      }
+    }
+    _ => {}
+  }
+}
+
+fn generate_pbt_driver(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  props: Ref<Vec<PropCheckItem, SystemAllocator>>,
+  runs: u64,
+  seed: u64,
+  out: Mut<ByteBuffer>,
+  detail_out: Mut<ByteBuffer>,
+  unchecked_out: Mut<u64>
+) -> usize {
+  out.clear();
+  unchecked_out = 0;
+
+  var runnable: Vec<usize, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var i: usize = 0;
+  while i < props.len()
+    invariant i <= props.len()
+  {
+    let item = props.get(i);
+    if item.z3_status == PROP_Z3_INCONCLUSIVE {
+      if can_generate_prop(ast, interner, item) {
+        let _ = runnable.push(i);
+      } else {
+        let _ = detail_out.push_slice("     unchecked  ");
+        push_prop_display_name(detail_out, ast, interner, item);
+        let _ = detail_out.push_slice(" (unsupported generator type)\n");
+        unchecked_out = unchecked_out + 1;
+      }
+    }
+    i = i + 1;
+  }
+
+  if runnable.is_empty() {
+    Vec.free(runnable);
+    return 0;
+  }
+
+  var ri: usize = 0;
+  while ri < runnable.len()
+    invariant ri <= runnable.len()
+  {
+    let pi_idx = runnable.get(ri);
+    if pi_idx < props.len() {
+      let item = props.get(pi_idx);
+      if (item.fn_idx as usize) < ast.fn_count() {
+        let f = ast.fn_decl(item.fn_idx);
+        var next_tmp: u32 = 0;
+
+        // 1. Step function.
+        let _ = out.push_slice("fn pbt_step_");
+        let _ = out.push_u64(ri as u64);
+        let _ = out.push_slice("() {\n");
+        if f.has_self {
+          emit_draw_named_type(out, ast, interner, item.owner, "pbt_self", &!next_tmp, 0);
+        }
+        var pi: u32 = 0;
+        while pi < f.params.len()
+          invariant pi <= f.params.len()
+        {
+          if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+            let p = ast_param(ast, f.params, pi);
+            let ptmp = next_tmp;
+            next_tmp = next_tmp + 1;
+            emit_draw_type_ref_to_tmp(out, ast, interner, p.ty, ptmp, &!next_tmp, 0);
+            let _ = out.push_slice("  let ");
+            push_sym_buf(out, interner, p.name);
+            let _ = out.push_slice(" = pbt_t");
+            let _ = out.push_u64(ptmp as u64);
+            let _ = out.push_slice(";\n");
+          }
+          pi = pi + 1;
+        }
+        // Emit `requires` clauses as `pbt_assume(...)`.
+        var rqi: u32 = 0;
+        while rqi < f.preconditions.len()
+          invariant rqi <= f.preconditions.len()
+        {
+          if (f.preconditions.start() as usize) + (rqi as usize) < ast.expr_id_count() {
+            let req_id = ast_expr_id(ast, f.preconditions, rqi);
+            if req_id.is_valid() && (req_id.index() as usize) < ast.expr_count() {
+              let _ = out.push_slice("  pbt_assume(");
+              emit_expr_ast(out, ast, interner, req_id, "pbt_self", 0);
+              let _ = out.push_slice(");\n");
+            }
+          }
+          rqi = rqi + 1;
+        }
+        // Call the property itself.
+        let _ = out.push_slice("  ");
+        if item.owner.is_valid() {
+          if f.has_self {
+            let _ = out.push_slice("pbt_self.");
+          } else {
+            push_sym_buf(out, interner, item.owner);
+            let _ = out.push('.');
+          }
+        }
+        push_sym_buf(out, interner, f.name);
+        let _ = out.push('(');
+        pi = 0;
+        while pi < f.params.len()
+          invariant pi <= f.params.len()
+        {
+          if pi > 0 { let _ = out.push_slice(", "); }
+          if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+            push_sym_buf(out, interner, ast_param(ast, f.params, pi).name);
+          }
+          pi = pi + 1;
+        }
+        let _ = out.push_slice(");\n}\n\n");
+
+        // 2. Print function (replays same draws and prints shrunk counterexample).
+        next_tmp = 0;
+        let _ = out.push_slice("fn pbt_print_");
+        let _ = out.push_u64(ri as u64);
+        let _ = out.push_slice("() {\n");
+        if f.has_self {
+          emit_draw_named_type(out, ast, interner, item.owner, "pbt_self", &!next_tmp, 0);
+        }
+        pi = 0;
+        while pi < f.params.len()
+          invariant pi <= f.params.len()
+        {
+          if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+            let p = ast_param(ast, f.params, pi);
+            let ptmp = next_tmp;
+            next_tmp = next_tmp + 1;
+            emit_draw_type_ref_to_tmp(out, ast, interner, p.ty, ptmp, &!next_tmp, 0);
+            let _ = out.push_slice("  let ");
+            push_sym_buf(out, interner, p.name);
+            let _ = out.push_slice(" = pbt_t");
+            let _ = out.push_u64(ptmp as u64);
+            let _ = out.push_slice(";\n");
+          }
+          pi = pi + 1;
+        }
+        if f.has_self {
+          var sname = ByteBuffer.new();
+          let _ = sname.push_slice("self");
+          var sexpr = ByteBuffer.new();
+          let _ = sexpr.push_slice("pbt_self");
+          emit_print_named_struct(out, ast, interner, &sname, item.owner, &sexpr);
+          ByteBuffer.free(sexpr);
+          ByteBuffer.free(sname);
+        }
+        pi = 0;
+        while pi < f.params.len()
+          invariant pi <= f.params.len()
+        {
+          if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+            let p = ast_param(ast, f.params, pi);
+            var pn = ByteBuffer.new();
+            push_sym_buf(&!pn, interner, p.name);
+            emit_print_param(out, ast, interner, p.ty, &pn, &pn);
+            ByteBuffer.free(pn);
+          }
+          pi = pi + 1;
+        }
+        let _ = out.push_slice("}\n\n");
+      }
+    }
+    ri = ri + 1;
+  }
+
+  // 3. Entry point `pbt_main`.
+  let _ = out.push_slice("fn pbt_main() {\n  var fails: i32 = 0;\n");
+  ri = 0;
+  while ri < runnable.len()
+    invariant ri <= runnable.len()
+  {
+    let pi_idx = runnable.get(ri);
+    if pi_idx < props.len() {
+      let item = props.get(pi_idx);
+      let _ = out.push_slice("  if pbt_run(\"");
+      push_prop_display_name(out, ast, interner, item);
+      let _ = out.push_slice("\", \"pbt_step_");
+      let _ = out.push_u64(ri as u64);
+      let _ = out.push_slice("\", \"pbt_print_");
+      let _ = out.push_u64(ri as u64);
+      let _ = out.push_slice("\", ");
+      let _ = out.push_u64(runs);
+      let _ = out.push_slice(", ");
+      let _ = out.push_u64(seed);
+      let _ = out.push_slice(") != 0 { fails = fails + 1; }\n");
+    }
+    ri = ri + 1;
+  }
+  let _ = out.push_slice("  if fails > 0 { pbt_exit(1); }\n}\n");
+
+  let count = runnable.len();
+  Vec.free(runnable);
+  return count;
+}
+
+fn invoke_clang_pbt<R1: Region, R2: Region, R3: Region, R4: Region>(
+  ir: Slice<u8, R1>,
+  rt_path: Slice<u8, R2>,
+  pbt_rt_path: Slice<u8, R3>,
+  out_bin: Slice<u8, R4>
+) uses Process -> i32 {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("clang"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-x"); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice("ir"); let e2 = arg_bytes.len();
+  let s3 = arg_bytes.len(); let _ = arg_bytes.push_slice("-"); let e3 = arg_bytes.len();
+  let s4 = arg_bytes.len(); let _ = arg_bytes.push_slice("-x"); let e4 = arg_bytes.len();
+  let s5 = arg_bytes.len(); let _ = arg_bytes.push_slice("c"); let e5 = arg_bytes.len();
+  let s6 = arg_bytes.len(); let _ = arg_bytes.push_slice(rt_path); let e6 = arg_bytes.len();
+  let s7 = arg_bytes.len(); let _ = arg_bytes.push_slice(pbt_rt_path); let e7 = arg_bytes.len();
+  let s8 = arg_bytes.len(); let _ = arg_bytes.push_slice("-DHERMIT_PBT_RT"); let e8 = arg_bytes.len();
+  let s9 = arg_bytes.len(); let _ = arg_bytes.push_slice("-O0"); let e9 = arg_bytes.len();
+  let s10 = arg_bytes.len(); let _ = arg_bytes.push_slice("-Wno-override-module"); let e10 = arg_bytes.len();
+  let s11 = arg_bytes.len(); let _ = arg_bytes.push_slice("-o"); let e11 = arg_bytes.len();
+  let s12 = arg_bytes.len(); let _ = arg_bytes.push_slice(out_bin); let e12 = arg_bytes.len();
+
+  var status: i32 = 1;
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    if s3 <= e3 && e3 <= raw.len() { let _ = argv.push(raw.slice(s3, e3)); }
+    if s4 <= e4 && e4 <= raw.len() { let _ = argv.push(raw.slice(s4, e4)); }
+    if s5 <= e5 && e5 <= raw.len() { let _ = argv.push(raw.slice(s5, e5)); }
+    if s6 <= e6 && e6 <= raw.len() { let _ = argv.push(raw.slice(s6, e6)); }
+    if s7 <= e7 && e7 <= raw.len() { let _ = argv.push(raw.slice(s7, e7)); }
+    if s8 <= e8 && e8 <= raw.len() { let _ = argv.push(raw.slice(s8, e8)); }
+    if s9 <= e9 && e9 <= raw.len() { let _ = argv.push(raw.slice(s9, e9)); }
+    if s10 <= e10 && e10 <= raw.len() { let _ = argv.push(raw.slice(s10, e10)); }
+    if s11 <= e11 && e11 <= raw.len() { let _ = argv.push(raw.slice(s11, e11)); }
+    if s12 <= e12 && e12 <= raw.len() { let _ = argv.push(raw.slice(s12, e12)); }
+    with av = &argv {
+      status = Process.run(av.as_slice(), ir);
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+  return status;
+}
+
+fn run_binary_capture(
+  bin_path: Ref<ByteBuffer>,
+  out_bytes: Mut<Vec<u8, SystemAllocator>>
+) uses Process -> i32 {
+  var status: i32 = 1;
+  with bp = &bin_path {
+    var argv: Vec<Slice<u8, bp>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let _ = argv.push(bp.as_slice());
+    with av = &argv {
+      match Process.spawn(av.as_slice()) {
+        Ok { child } => {
+          var ch = child;
+          var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          if chunk.resize(4096, 0) {
+            while true {
+              var n: i64 = 0;
+              with m = &!chunk {
+                var ms = m.as_mut_slice();
+                n = ch.read(&!ms);
+                MutSlice.release(ms);
+              }
+              if n <= 0 {
+                break;
+              }
+              var k: usize = 0;
+              let un = n as usize;
+              while k < un && k < chunk.len()
+                invariant k <= chunk.len()
+              {
+                let _ = out_bytes.push(chunk.get(k));
+                k = k + 1;
+              }
+            }
+          }
+          Vec.free(chunk);
+          status = Child.wait(ch);
+        }
+        Err => {
+          status = 127;
+        }
+      }
+    }
+    Vec.free(argv);
+  }
+  return status;
+}
+
+fn find_byte<R: Region>(s: Slice<u8, R>, start: usize, needle: u8) -> r: usize
+  requires start <= s.len()
+  ensures start <= r && r <= s.len()
+{
+  var i = start;
+  while i < s.len()
+    invariant start <= i && i <= s.len()
+  {
+    if s.get(i) == needle {
+      return i;
+    }
+    i = i + 1;
+  }
+  return s.len();
+}
+
+fn starts_with_lit<R: Region>(s: Slice<u8, R>, prefix: Slice<u8, Static>) -> bool {
+  if s.len() < prefix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(0, prefix.len()), prefix);
+}
+
+fn parse_pbt_output<R1: Region, R2: Region>(
+  raw: Slice<u8, R1>,
+  file_path: Slice<u8, R2>,
+  seed: u64,
+  verbose: bool,
+  detail_out: Mut<ByteBuffer>,
+  summary: Mut<PbtSummary>
+) {
+  var cur_fail_name = ByteBuffer.new();
+  var in_fail = false;
+  var pos: usize = 0;
+  while pos < raw.len()
+    invariant pos <= raw.len()
+  {
+    let line_start = pos;
+    let nl = find_byte(raw, pos, '\n');
+    var line_end = nl;
+    if nl < raw.len() {
+      pos = nl + 1;
+    } else {
+      pos = raw.len();
+    }
+    if line_end > line_start && raw.get(line_end - 1) == '\r' {
+      line_end = line_end - 1;
+    }
+    let line = raw.slice(line_start, line_end);
+
+    if starts_with_lit(line, "@HERMIT_PBT_PASS\t") && line.len() >= 17 {
+      let t1 = find_byte(line, 17, '\t');
+      let name = line.slice(17, t1);
+      summary.tested = summary.tested + 1;
+      if verbose {
+        let _ = detail_out.push_slice("     tested     ");
+        let _ = detail_out.push_slice(name);
+        if t1 + 1 <= line.len() {
+          let _ = detail_out.push_slice(" (x");
+          let _ = detail_out.push_slice(line.slice(t1 + 1, line.len()));
+          let _ = detail_out.push(')');
+        }
+        let _ = detail_out.push('\n');
+      }
+    } else if starts_with_lit(line, "@HERMIT_PBT_FAIL\t") && line.len() >= 17 {
+      let t1 = find_byte(line, 17, '\t');
+      let name = line.slice(17, t1);
+      summary.failed = summary.failed + 1;
+      cur_fail_name.clear();
+      let _ = cur_fail_name.push_slice(name);
+      in_fail = true;
+
+      let _ = detail_out.push_slice("     prop ");
+      let _ = detail_out.push_slice(name);
+      if t1 + 1 <= line.len() {
+        let t2 = find_byte(line, t1 + 1, '\t');
+        let run_str = line.slice(t1 + 1, t2);
+        let _ = detail_out.push_slice(" (run ");
+        let _ = detail_out.push_slice(run_str);
+        if t2 + 1 <= line.len() {
+          let t3 = find_byte(line, t2 + 1, '\t');
+          let shrunk_str = line.slice(t2 + 1, t3);
+          if !shrunk_str.is_empty() && !slice_eq(shrunk_str, "0") {
+            let _ = detail_out.push_slice(", shrunk ");
+            let _ = detail_out.push_slice(shrunk_str);
+          }
+          let _ = detail_out.push_slice(")\n");
+          if t3 + 1 <= line.len() {
+            let _ = detail_out.push_slice("       ");
+            let _ = detail_out.push_slice(line.slice(t3 + 1, line.len()));
+            let _ = detail_out.push('\n');
+          }
+        } else {
+          let _ = detail_out.push_slice(")\n");
+        }
+      } else {
+        let _ = detail_out.push('\n');
+      }
+      let _ = detail_out.push_slice("       shrunk counterexample:\n");
+    } else if slice_eq(line, "@HERMIT_PBT_END") {
+      if in_fail {
+        let _ = detail_out.push_slice("       replay: hermit verify --prop ");
+        with cn = &cur_fail_name {
+          let _ = detail_out.push_slice(cn.as_slice());
+        }
+        let _ = detail_out.push_slice(" --seed ");
+        let _ = detail_out.push_u64(seed);
+        let _ = detail_out.push(' ');
+        let _ = detail_out.push_slice(file_path);
+        let _ = detail_out.push('\n');
+        in_fail = false;
+      }
+    } else if starts_with_lit(line, "@HERMIT_PBT_UNCHECKED\t") && line.len() >= 22 {
+      let t1 = find_byte(line, 22, '\t');
+      let name = line.slice(22, t1);
+      summary.unchecked = summary.unchecked + 1;
+      let _ = detail_out.push_slice("     unchecked  ");
+      let _ = detail_out.push_slice(name);
+      let _ = detail_out.push_slice(" (0 valid runs");
+      if t1 + 1 <= line.len() {
+        let _ = detail_out.push_slice(", ");
+        let _ = detail_out.push_slice(line.slice(t1 + 1, line.len()));
+        let _ = detail_out.push_slice(" discarded");
+      }
+      let _ = detail_out.push_slice(")\n");
+    } else if in_fail {
+      let _ = detail_out.push_slice("     ");
+      let _ = detail_out.push_slice(line);
+      let _ = detail_out.push('\n');
+    }
+  }
+  ByteBuffer.free(cur_fail_name);
+}
+
+fn run_rm_f(path: Ref<ByteBuffer>) uses Process {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("rm"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-f"); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len();
+  with p = &path { let _ = arg_bytes.push_slice(p.as_slice()); }
+  let e2 = arg_bytes.len();
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      let _ = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+}
+
+/// Compile and execute PBT for all `PROP_Z3_INCONCLUSIVE` entries in `props`.
+/// Appends failures, unchecked diagnostics, and (when `verbose`) per-property
+/// `tested` lines into `detail_out`, and returns counts in `PbtSummary`.
+fn run_pbt_on_props<R: Region>(
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  props: Ref<Vec<PropCheckItem, SystemAllocator>>,
+  runs: u64,
+  seed: u64,
+  file_path: Slice<u8, R>,
+  verbose: bool,
+  explicit_runtime: Slice<u8, Static>,
+  detail_out: Mut<ByteBuffer>
+) uses Fs, Process -> PbtSummary {
+  var summary = PbtSummary {
+    tested: 0,
+    failed: 0,
+    unchecked: 0,
+    internal_err: false,
+  };
+  var unchecked_props: u64 = 0;
+  var driver_src = ByteBuffer.new();
+  let gen_count = generate_pbt_driver(
+    &ast, &interner, props, runs, seed, &!driver_src, detail_out, &!unchecked_props
+  );
+  summary.unchecked = unchecked_props;
+  if gen_count > 0 {
+    var parsed_driver = false;
+    with ds = &driver_src {
+      parsed_driver = parse_source(ds.as_slice(), ast, interner, diags);
+    }
+    if !parsed_driver {
+      let _ = detail_out.push_slice("     error: internal error parsing generated PBT driver\n");
+      summary.internal_err = true;
+    } else {
+      var ir = ByteBuffer.new();
+      if !emit_llvm_pbt_module(&ast, interner, diags, &!ir) {
+        let _ = detail_out.push_slice("     error: internal error emitting PBT LLVM IR\n");
+        summary.internal_err = true;
+      } else {
+        var rt_path = ByteBuffer.new();
+        var pbt_rt_path = ByteBuffer.new();
+        resolve_runtime_path(explicit_runtime, &!rt_path);
+        resolve_pbt_runtime_path(explicit_runtime, &!pbt_rt_path);
+
+        var bin_path = ByteBuffer.new();
+        let _ = bin_path.push_slice("/tmp/hermit_pbt_runner");
+
+        var cc_rc: i32 = 1;
+        with ir_r = &ir, rt_r = &rt_path, prt_r = &pbt_rt_path, bp_r = &bin_path {
+          cc_rc = invoke_clang_pbt(ir_r.as_slice(), rt_r.as_slice(), prt_r.as_slice(), bp_r.as_slice());
+        }
+        if cc_rc != 0 {
+          let _ = detail_out.push_slice("     error: clang failed to compile PBT runner\n");
+          summary.internal_err = true;
+        } else {
+          var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          let run_rc = run_binary_capture(&bin_path, &!raw_out);
+          with ro = &raw_out {
+            parse_pbt_output(ro.as_slice(), file_path, seed, verbose, detail_out, &!summary);
+          }
+          Vec.free(raw_out);
+          if run_rc != 0 && summary.failed == 0 && summary.unchecked == unchecked_props {
+            let _ = detail_out.push_slice("     error: PBT runner exited unexpectedly\n");
+            summary.internal_err = true;
+          }
+        }
+        run_rm_f(&bin_path);
+        ByteBuffer.free(bin_path);
+        ByteBuffer.free(pbt_rt_path);
+        ByteBuffer.free(rt_path);
+      }
+      ByteBuffer.free(ir);
+    }
+  }
+  ByteBuffer.free(driver_src);
+  return summary;
+}
