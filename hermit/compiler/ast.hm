@@ -82,6 +82,7 @@ export {
   ast_type_param_count,
   ast_field_count,
   ast_variant_count,
+  ast_export_count,
   ast_push_expr_ids,
   ast_expr_id,
   ast_push_stmt_ids,
@@ -706,6 +707,12 @@ fn ast_variant_count(ast: Ref<Ast>) -> n: usize
   ensures n == ast.variants.len()
 {
   return ast.variants.len();
+}
+
+fn ast_export_count(ast: Ref<Ast>) -> n: usize
+  ensures n == ast.exports.len()
+{
+  return ast.exports.len();
 }
 
 fn ast_push_expr_ids<R: Region>(ast: Mut<Ast>, items: Slice<ExprId, R>) -> Range {

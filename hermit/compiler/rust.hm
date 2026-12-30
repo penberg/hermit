@@ -1,0 +1,2497 @@
+//! Rust source backend (`hermit build --emit-rust`) for the self-hosted Hermit compiler.
+//!
+//! Lowers parsed Hermit modules into idiomatic, zero-dependency Rust source
+//! (`extern "Rust"`, native `#[repr(Rust)]` structs/enums, `&'r [T]` / `&'r mut [T]`
+//! slices tied to Hermit lexical regions, traits for `effect`s and `interface`s,
+//! `pub` visibility derived from `export { ... }`, wrapping integer arithmetic
+//! matching the Hermit spec, and runtime `assert!` guards for `requires` clauses
+//! on exported functions).
+
+import std.alloc;
+import std.vec;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.ast;
+import compiler.loader;
+
+export {
+  emit_rust_module,
+  emit_rust_program,
+}
+
+struct RustStructInfo : Free {
+  name: SymId,
+  has_methods: bool,
+  is_free: bool,
+  is_linear: bool,
+  derives_eq: bool,
+  fields: Range,
+}
+
+struct RustEnumInfo : Free {
+  name: SymId,
+  is_free: bool,
+  derives_eq: bool,
+  variants: Range,
+}
+
+struct RustFnInfo : Free {
+  owner: SymId,
+  name: SymId,
+  ret_type: TypeRefId,
+  effects: Range,
+  has_self: bool,
+  self_mut: bool,
+}
+
+struct RustConstInfo : Free {
+  name: SymId,
+  ty: TypeRefId,
+}
+
+struct RustLocalInfo : Free {
+  name: SymId,
+  ty_name: SymId,
+  is_borrow: bool,
+  is_mut: bool,
+  is_slice: bool,
+  is_mut_slice: bool,
+}
+
+struct RustExprHint : Free {
+  ty_name: SymId,
+  is_borrow: bool,
+  is_mut: bool,
+  is_slice: bool,
+  is_mut_slice: bool,
+}
+
+struct RustEmitter : Linear {
+  structs: Vec<RustStructInfo, SystemAllocator>,
+  enums: Vec<RustEnumInfo, SystemAllocator>,
+  effects: Vec<SymId, SystemAllocator>,
+  fns: Vec<RustFnInfo, SystemAllocator>,
+  consts: Vec<RustConstInfo, SystemAllocator>,
+  exports: Vec<ExportItem, SystemAllocator>,
+  locals: Vec<RustLocalInfo, SystemAllocator>,
+  active_effects: Vec<SymId, SystemAllocator>,
+  cur_self_type: SymId,
+  cur_self_mut: bool,
+  has_explicit_exports: bool,
+
+  fn new() -> RustEmitter {
+    return RustEmitter {
+      structs: Vec.new(SystemAllocator.new()),
+      enums: Vec.new(SystemAllocator.new()),
+      effects: Vec.new(SystemAllocator.new()),
+      fns: Vec.new(SystemAllocator.new()),
+      consts: Vec.new(SystemAllocator.new()),
+      exports: Vec.new(SystemAllocator.new()),
+      locals: Vec.new(SystemAllocator.new()),
+      active_effects: Vec.new(SystemAllocator.new()),
+      cur_self_type: SymId.invalid(),
+      cur_self_mut: false,
+      has_explicit_exports: false,
+    };
+  }
+
+  fn free(e: RustEmitter) {
+    match e {
+      RustEmitter {
+        structs,
+        enums,
+        effects,
+        fns,
+        consts,
+        exports,
+        locals,
+        active_effects,
+        ..
+      } => {
+        Vec.free(structs);
+        Vec.free(enums);
+        Vec.free(effects);
+        Vec.free(fns);
+        Vec.free(consts);
+        Vec.free(exports);
+        Vec.free(locals);
+        Vec.free(active_effects);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Symbol & formatting helpers
+// ---------------------------------------------------------------------------
+
+fn rs_sym_eq(interner: Ref<Interner>, id: SymId, lit: Slice<u8, Static>) -> bool {
+  if !id.is_valid() || (id.index() as usize) >= interner.len() {
+    return false;
+  }
+  var eq = false;
+  with it = &interner {
+    eq = slice_eq(it.get(id), lit);
+  }
+  return eq;
+}
+
+fn rs_is_keyword<R: Region>(s: Slice<u8, R>) -> bool {
+  return slice_eq(s, "type") || slice_eq(s, "ref") || slice_eq(s, "box") ||
+         slice_eq(s, "move") || slice_eq(s, "loop") || slice_eq(s, "mod") ||
+         slice_eq(s, "pub") || slice_eq(s, "use") || slice_eq(s, "mut") ||
+         slice_eq(s, "impl") || slice_eq(s, "trait") || slice_eq(s, "where") ||
+         slice_eq(s, "async") || slice_eq(s, "await") || slice_eq(s, "dyn") ||
+         slice_eq(s, "crate") || slice_eq(s, "super") || slice_eq(s, "yield") ||
+         slice_eq(s, "try") || slice_eq(s, "macro") || slice_eq(s, "abstract") ||
+         slice_eq(s, "become") || slice_eq(s, "do") || slice_eq(s, "final") ||
+         slice_eq(s, "override") || slice_eq(s, "priv") || slice_eq(s, "typeof") ||
+         slice_eq(s, "unsized") || slice_eq(s, "virtual") || slice_eq(s, "in");
+}
+
+fn rs_push_ident(out: Mut<ByteBuffer>, interner: Ref<Interner>, id: SymId) {
+  if !id.is_valid() || (id.index() as usize) >= interner.len() {
+    let _ = out.push_slice("_invalid");
+    return;
+  }
+  with it = &interner {
+    let s = it.get(id);
+    if rs_is_keyword(s) {
+      let _ = out.push_slice("r#");
+    }
+    let _ = out.push_slice(s);
+  }
+}
+
+fn rs_push_lifetime(out: Mut<ByteBuffer>, interner: Ref<Interner>, id: SymId) {
+  if rs_sym_eq(interner, id, "Static") {
+    let _ = out.push_slice("'static");
+    return;
+  }
+  let _ = out.push('\'');
+  if !id.is_valid() || (id.index() as usize) >= interner.len() {
+    let _ = out.push('a');
+    return;
+  }
+  with it = &interner {
+    let s = it.get(id);
+    var i: usize = 0;
+    while i < s.len()
+      invariant i <= s.len()
+    {
+      let b = s.get(i);
+      if b >= 'A' && b <= 'Z' {
+        let _ = out.push(b + 32);
+      } else {
+        let _ = out.push(b);
+      }
+      i = i + 1;
+    }
+  }
+}
+
+fn rs_push_indent(out: Mut<ByteBuffer>, depth: u32) {
+  var i: u32 = 0;
+  while i < depth
+    invariant i <= depth
+  {
+    let _ = out.push_slice("    ");
+    i = i + 1;
+  }
+}
+
+fn rs_path_ends_with<R: Region>(s: Slice<u8, R>, suffix: Slice<u8, Static>) -> bool {
+  if s.len() < suffix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(s.len() - suffix.len(), s.len()), suffix);
+}
+
+fn rs_is_prelude_path<R: Region>(path: Slice<u8, R>) -> bool {
+  return rs_path_ends_with(path, "/unsafe.hm") ||
+         rs_path_ends_with(path, "/allocator.hm") ||
+         rs_path_ends_with(path, "/eq.hm") ||
+         rs_path_ends_with(path, "/slice.hm") ||
+         slice_eq(path, "unsafe.hm") ||
+         slice_eq(path, "allocator.hm") ||
+         slice_eq(path, "eq.hm") ||
+         slice_eq(path, "slice.hm");
+}
+
+// ---------------------------------------------------------------------------
+// Index lookups
+// ---------------------------------------------------------------------------
+
+fn rs_find_struct(e: Ref<RustEmitter>, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.structs.len()
+{
+  var i: usize = 0;
+  while i < e.structs.len()
+    invariant i <= e.structs.len()
+  {
+    if e.structs.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32;
+      }
+      return -1;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn rs_find_enum(e: Ref<RustEmitter>, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.enums.len()
+{
+  var i: usize = 0;
+  while i < e.enums.len()
+    invariant i <= e.enums.len()
+  {
+    if e.enums.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32;
+      }
+      return -1;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn rs_is_effect(e: Ref<RustEmitter>, name: SymId) -> bool {
+  var i: usize = 0;
+  while i < e.effects.len()
+    invariant i <= e.effects.len()
+  {
+    if e.effects.get(i) == name {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn rs_is_type_name(e: Ref<RustEmitter>, interner: Ref<Interner>, name: SymId) -> bool {
+  if rs_find_struct(e, name) >= 0 || rs_find_enum(e, name) >= 0 {
+    return true;
+  }
+  return rs_sym_eq(interner, name, "Self") ||
+         rs_sym_eq(interner, name, "Slice") ||
+         rs_sym_eq(interner, name, "MutSlice");
+}
+
+fn rs_is_exported_decl(e: Ref<RustEmitter>, name: SymId) -> bool {
+  if !e.has_explicit_exports {
+    return true;
+  }
+  var i: usize = 0;
+  while i < e.exports.len()
+    invariant i <= e.exports.len()
+  {
+    let item = e.exports.get(i);
+    if item.name == name && !item.member.is_valid() {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn rs_is_exported_method(e: Ref<RustEmitter>, owner: SymId, method: SymId) -> bool {
+  if !e.has_explicit_exports {
+    return true;
+  }
+  var i: usize = 0;
+  while i < e.exports.len()
+    invariant i <= e.exports.len()
+  {
+    let item = e.exports.get(i);
+    if item.name == owner && item.member == method {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn rs_find_fn_sig(e: Ref<RustEmitter>, owner: SymId, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.fns.len()
+{
+  var i: usize = 0;
+  while i < e.fns.len()
+    invariant i <= e.fns.len()
+  {
+    let f = e.fns.get(i);
+    if f.owner == owner && f.name == name {
+      if i <= 2147483647 {
+        return i as i32;
+      }
+      return -1;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn rs_find_local(e: Ref<RustEmitter>, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.locals.len()
+{
+  var i = e.locals.len();
+  while i > 0
+    invariant i <= e.locals.len()
+  {
+    i = i - 1;
+    if e.locals.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32;
+      }
+      return -1;
+    }
+  }
+  return -1;
+}
+
+fn rs_find_const(e: Ref<RustEmitter>, name: SymId) -> idx: i32
+  ensures idx < 0 || (idx as usize) < e.consts.len()
+{
+  var i: usize = 0;
+  while i < e.consts.len()
+    invariant i <= e.consts.len()
+  {
+    if e.consts.get(i).name == name {
+      if i <= 2147483647 {
+        return i as i32;
+      }
+      return -1;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn rs_type_ref_head(ast: Ref<Ast>, tr: TypeRefId) -> SymId {
+  if !tr.is_valid() || (tr.index() as usize) >= ast.type_ref_count() {
+    return SymId.invalid();
+  }
+  let node = ast.type_ref(tr);
+  match node.kind {
+    Named { name, .. } => { return name; }
+    CAbi { name }      => { return name; }
+    SelfType           => { return SymId.invalid(); }
+    Void               => { return SymId.invalid(); }
+  }
+}
+
+fn rs_is_type_ref_slice(ast: Ref<Ast>, interner: Ref<Interner>, tr: TypeRefId) -> bool {
+  return rs_sym_eq(interner, rs_type_ref_head(ast, tr), "Slice");
+}
+
+fn rs_is_type_ref_mut_slice(ast: Ref<Ast>, interner: Ref<Interner>, tr: TypeRefId) -> bool {
+  return rs_sym_eq(interner, rs_type_ref_head(ast, tr), "MutSlice");
+}
+
+fn rs_is_region_tp(ast: Ref<Ast>, interner: Ref<Interner>, tp: TypeParam) -> bool {
+  var bi: u32 = 0;
+  while bi < tp.bounds.len()
+    invariant bi <= tp.bounds.len()
+  {
+    if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+      let b = ast_sym_id(ast, tp.bounds, bi);
+      if rs_sym_eq(interner, b, "Region") {
+        return true;
+      }
+    }
+    bi = bi + 1;
+  }
+  return false;
+}
+
+fn rs_range_has_sym(ast: Ref<Ast>, interner: Ref<Interner>, r: Range, lit: Slice<u8, Static>) -> bool {
+  var i: u32 = 0;
+  while i < r.len()
+    invariant i <= r.len()
+  {
+    if (r.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      if rs_sym_eq(interner, ast_sym_id(ast, r, i), lit) {
+        return true;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Indexing pass over emitted declarations
+// ---------------------------------------------------------------------------
+
+fn rs_index_decl(
+  e: Mut<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  decl_idx: usize,
+  collect_exports: bool
+) {
+  if decl_idx >= ast.decl_count() {
+    return;
+  }
+  let decl = ast.decl_at(decl_idx);
+  match decl.kind {
+    Export { items } => {
+      if collect_exports {
+        e.has_explicit_exports = true;
+        var i: u32 = 0;
+        while i < items.len()
+          invariant i <= items.len()
+        {
+          if (items.start() as usize) + (i as usize) < ast_export_count(ast) {
+            let _ = e.exports.push(ast_export_item(ast, items, i));
+          }
+          i = i + 1;
+        }
+      }
+    }
+    Const { name, ty, .. } => {
+      let _ = e.consts.push(RustConstInfo { name: name, ty: ty });
+    }
+    Fn { fn_idx } => {
+      if (fn_idx as usize) < ast.fn_count() {
+        let f = ast.fn_decl(fn_idx);
+        let _ = e.fns.push(RustFnInfo {
+          owner: SymId.invalid(),
+          name: f.name,
+          ret_type: f.ret_type,
+          effects: f.effects,
+          has_self: f.has_self,
+          self_mut: f.self_mut,
+        });
+      }
+    }
+    Struct { name, conformances, fields, methods, .. } => {
+      let is_lin = rs_range_has_sym(ast, interner, conformances, "Linear");
+      let is_fr = !is_lin;
+      let eq = rs_range_has_sym(ast, interner, conformances, "Eq");
+      let _ = e.structs.push(RustStructInfo {
+        name: name,
+        has_methods: methods.len() > 0,
+        is_free: is_fr,
+        is_linear: is_lin,
+        derives_eq: eq,
+        fields: fields,
+      });
+      var mi: u32 = 0;
+      while mi < methods.len()
+        invariant mi <= methods.len()
+      {
+        if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+          let fidx = ast_u32_id(ast, methods, mi);
+          if (fidx as usize) < ast.fn_count() {
+            let f = ast.fn_decl(fidx);
+            let _ = e.fns.push(RustFnInfo {
+              owner: name,
+              name: f.name,
+              ret_type: f.ret_type,
+              effects: f.effects,
+              has_self: f.has_self,
+              self_mut: f.self_mut,
+            });
+          }
+        }
+        mi = mi + 1;
+      }
+    }
+    Enum { name, conformances, variants, methods, .. } => {
+      let is_lin = rs_range_has_sym(ast, interner, conformances, "Linear");
+      let is_fr = !is_lin;
+      let eq = rs_range_has_sym(ast, interner, conformances, "Eq");
+      let _ = e.enums.push(RustEnumInfo {
+        name: name,
+        is_free: is_fr,
+        derives_eq: eq,
+        variants: variants,
+      });
+      var mi: u32 = 0;
+      while mi < methods.len()
+        invariant mi <= methods.len()
+      {
+        if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+          let fidx = ast_u32_id(ast, methods, mi);
+          if (fidx as usize) < ast.fn_count() {
+            let f = ast.fn_decl(fidx);
+            let _ = e.fns.push(RustFnInfo {
+              owner: name,
+              name: f.name,
+              ret_type: f.ret_type,
+              effects: f.effects,
+              has_self: f.has_self,
+              self_mut: f.self_mut,
+            });
+          }
+        }
+        mi = mi + 1;
+      }
+    }
+    Effect { name, .. } => {
+      let _ = e.effects.push(name);
+    }
+    _ => {}
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight expression type-name inference (for `match`, borrows, slices)
+// ---------------------------------------------------------------------------
+
+fn rs_empty_hint() -> RustExprHint {
+  return RustExprHint {
+    ty_name: SymId.invalid(),
+    is_borrow: false,
+    is_mut: false,
+    is_slice: false,
+    is_mut_slice: false,
+  };
+}
+
+fn rs_hint_from_tr(e: Ref<RustEmitter>, ast: Ref<Ast>, interner: Ref<Interner>, tr: TypeRefId) -> RustExprHint {
+  if !tr.is_valid() || (tr.index() as usize) >= ast.type_ref_count() {
+    return rs_empty_hint();
+  }
+  let node = ast.type_ref(tr);
+  match node.kind {
+    SelfType => {
+      return RustExprHint {
+        ty_name: e.cur_self_type,
+        is_borrow: false,
+        is_mut: false,
+        is_slice: false,
+        is_mut_slice: false,
+      };
+    }
+    Named { name, .. } => {
+      let is_sl = rs_sym_eq(interner, name, "Slice");
+      let is_msl = rs_sym_eq(interner, name, "MutSlice");
+      return RustExprHint {
+        ty_name: name,
+        is_borrow: false,
+        is_mut: false,
+        is_slice: is_sl,
+        is_mut_slice: is_msl,
+      };
+    }
+    _ => {
+      return rs_empty_hint();
+    }
+  }
+}
+
+fn rs_if_self_sym(e: Ref<RustEmitter>, interner: Ref<Interner>, name: SymId) -> SymId {
+  if rs_sym_eq(interner, name, "Self") {
+    return e.cur_self_type;
+  }
+  return name;
+}
+
+fn rs_infer_hint(
+  e: Ref<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  eid: ExprId,
+  depth: u32
+) -> RustExprHint {
+  if depth > 32 || !eid.is_valid() || (eid.index() as usize) >= ast.expr_count() {
+    return rs_empty_hint();
+  }
+  let expr = ast.expr(eid);
+  match expr.kind {
+    Ident { name } => {
+      if rs_sym_eq(interner, name, "self") {
+        return RustExprHint {
+          ty_name: e.cur_self_type,
+          is_borrow: true,
+          is_mut: e.cur_self_mut,
+          is_slice: false,
+          is_mut_slice: false,
+        };
+      }
+      let li = rs_find_local(e, name);
+      if li >= 0 {
+        let l = e.locals.get(li as usize);
+        return RustExprHint {
+          ty_name: l.ty_name,
+          is_borrow: l.is_borrow,
+          is_mut: l.is_mut,
+          is_slice: l.is_slice,
+          is_mut_slice: l.is_mut_slice,
+        };
+      }
+      let ci = rs_find_const(e, name);
+      if ci >= 0 {
+        return rs_hint_from_tr(e, ast, interner, e.consts.get(ci as usize).ty);
+      }
+      return rs_empty_hint();
+    }
+    StrLit { .. } => {
+      return RustExprHint {
+        ty_name: SymId.invalid(),
+        is_borrow: false,
+        is_mut: false,
+        is_slice: true,
+        is_mut_slice: false,
+      };
+    }
+    Borrow { is_mut, operand } => {
+      var h = rs_infer_hint(e, ast, interner, operand, depth + 1);
+      h.is_borrow = true;
+      h.is_mut = is_mut;
+      return h;
+    }
+    Cast { target, .. } => {
+      return rs_hint_from_tr(e, ast, interner, target);
+    }
+    StructLit { type_name, .. } => {
+      return RustExprHint {
+        ty_name: type_name,
+        is_borrow: false,
+        is_mut: false,
+        is_slice: false,
+        is_mut_slice: false,
+      };
+    }
+    EnumCtor { enum_name, .. } => {
+      return RustExprHint {
+        ty_name: enum_name,
+        is_borrow: false,
+        is_mut: false,
+        is_slice: false,
+        is_mut_slice: false,
+      };
+    }
+    Field { object, field } => {
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        let obj_expr = ast.expr(object);
+        match obj_expr.kind {
+          Ident { name } => {
+            if rs_find_enum(e, name) >= 0 {
+              return RustExprHint {
+                ty_name: name,
+                is_borrow: false,
+                is_mut: false,
+                is_slice: false,
+                is_mut_slice: false,
+              };
+            }
+          }
+          _ => {}
+        }
+      }
+      let obj_h = rs_infer_hint(e, ast, interner, object, depth + 1);
+      let si = rs_find_struct(e, obj_h.ty_name);
+      if si >= 0 {
+        let st = e.structs.get(si as usize);
+        var fi: u32 = 0;
+        while fi < st.fields.len()
+          invariant fi <= st.fields.len()
+        {
+          if (st.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+            let fd = ast_field(ast, st.fields, fi);
+            if fd.name == field {
+              return rs_hint_from_tr(e, ast, interner, fd.ty);
+            }
+          }
+          fi = fi + 1;
+        }
+      }
+      return rs_empty_hint();
+    }
+    Call { callee, .. } => {
+      if !callee.is_valid() || (callee.index() as usize) >= ast.expr_count() {
+        return rs_empty_hint();
+      }
+      let cal = ast.expr(callee);
+      match cal.kind {
+        Ident { name } => {
+          let fi = rs_find_fn_sig(e, SymId.invalid(), name);
+          if fi >= 0 {
+            return rs_hint_from_tr(e, ast, interner, e.fns.get(fi as usize).ret_type);
+          }
+        }
+        Field { object, field } => {
+          if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+            let obj_expr = ast.expr(object);
+            match obj_expr.kind {
+              Ident { name } => {
+                if rs_sym_eq(interner, name, "MutSlice") && rs_sym_eq(interner, field, "into_slice") {
+                  return RustExprHint {
+                    ty_name: SymId.invalid(),
+                    is_borrow: false,
+                    is_mut: false,
+                    is_slice: true,
+                    is_mut_slice: false,
+                  };
+                }
+                if rs_sym_eq(interner, name, "MutSlice") && rs_sym_eq(interner, field, "slice") {
+                  return RustExprHint {
+                    ty_name: SymId.invalid(),
+                    is_borrow: false,
+                    is_mut: false,
+                    is_slice: false,
+                    is_mut_slice: true,
+                  };
+                }
+                let owner = rs_if_self_sym(e, interner, name);
+                let fi = rs_find_fn_sig(e, owner, field);
+                if fi >= 0 {
+                  return rs_hint_from_tr(e, ast, interner, e.fns.get(fi as usize).ret_type);
+                }
+              }
+              _ => {}
+            }
+          }
+          let obj_h = rs_infer_hint(e, ast, interner, object, depth + 1);
+          if (obj_h.is_slice || obj_h.is_mut_slice) && rs_sym_eq(interner, field, "slice") {
+            return RustExprHint {
+              ty_name: SymId.invalid(),
+              is_borrow: false,
+              is_mut: false,
+              is_slice: obj_h.is_slice,
+              is_mut_slice: obj_h.is_mut_slice,
+            };
+          }
+          if obj_h.ty_name.is_valid() {
+            let fi = rs_find_fn_sig(e, obj_h.ty_name, field);
+            if fi >= 0 {
+              return rs_hint_from_tr(e, ast, interner, e.fns.get(fi as usize).ret_type);
+            }
+          }
+        }
+        _ => {}
+      }
+      return rs_empty_hint();
+    }
+    _ => {
+      return rs_empty_hint();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Type reference & generic parameter emission
+// ---------------------------------------------------------------------------
+
+fn rs_is_likely_region_arg(interner: Ref<Interner>, id: SymId) -> bool {
+  if rs_sym_eq(interner, id, "Static") {
+    return true;
+  }
+  if !id.is_valid() || (id.index() as usize) >= interner.len() {
+    return false;
+  }
+  var ok = false;
+  with it = &interner {
+    let s = it.get(id);
+    if s.len() >= 1 && s.get(0) == 'R' {
+      var all_digits = true;
+      var i: usize = 1;
+      while i < s.len()
+        invariant i <= s.len()
+      {
+        let b = s.get(i);
+        if b < '0' || b > '9' {
+          all_digits = false;
+          break;
+        }
+        i = i + 1;
+      }
+      ok = all_digits;
+    }
+  }
+  return ok;
+}
+
+fn rs_emit_type_ref(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  tr: TypeRefId,
+  out: Mut<ByteBuffer>
+) {
+  if !tr.is_valid() || (tr.index() as usize) >= ast.type_ref_count() {
+    let _ = out.push_slice("()");
+    return;
+  }
+  let node = ast.type_ref(tr);
+  match node.kind {
+    Void => {
+      let _ = out.push_slice("()");
+    }
+    SelfType => {
+      let _ = out.push_slice("Self");
+    }
+    CAbi { name } => {
+      let _ = out.push_slice("core::ffi::c_");
+      rs_push_ident(out, interner, name);
+    }
+    Named { name, args } => {
+      if rs_sym_eq(interner, name, "Slice") {
+        let _ = out.push('&');
+        if args.len() >= 2 && (args.start() as usize) + 1 < ast_type_id_count(ast) {
+          let r_tr = ast_type_id(ast, args, 1);
+          let r_name = rs_type_ref_head(ast, r_tr);
+          if r_name.is_valid() {
+            rs_push_lifetime(out, interner, r_name);
+            let _ = out.push(' ');
+          }
+        }
+        let _ = out.push('[');
+        if args.len() >= 1 && (args.start() as usize) < ast_type_id_count(ast) {
+          rs_emit_type_ref(ast, interner, ast_type_id(ast, args, 0), out);
+        } else {
+          let _ = out.push_slice("u8");
+        }
+        let _ = out.push(']');
+        return;
+      }
+      if rs_sym_eq(interner, name, "MutSlice") {
+        let _ = out.push('&');
+        if args.len() >= 2 && (args.start() as usize) + 1 < ast_type_id_count(ast) {
+          let r_tr = ast_type_id(ast, args, 1);
+          let r_name = rs_type_ref_head(ast, r_tr);
+          if r_name.is_valid() {
+            rs_push_lifetime(out, interner, r_name);
+            let _ = out.push(' ');
+          }
+        }
+        let _ = out.push_slice("mut [");
+        if args.len() >= 1 && (args.start() as usize) < ast_type_id_count(ast) {
+          rs_emit_type_ref(ast, interner, ast_type_id(ast, args, 0), out);
+        } else {
+          let _ = out.push_slice("u8");
+        }
+        let _ = out.push(']');
+        return;
+      }
+
+      rs_push_ident(out, interner, name);
+      if args.len() > 0 {
+        let _ = out.push('<');
+        var i: u32 = 0;
+        while i < args.len()
+          invariant i <= args.len()
+        {
+          if i > 0 {
+            let _ = out.push_slice(", ");
+          }
+          if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+            let arg_tr = ast_type_id(ast, args, i);
+            let arg_name = rs_type_ref_head(ast, arg_tr);
+            if arg_name.is_valid() && rs_is_likely_region_arg(interner, arg_name) {
+              rs_push_lifetime(out, interner, arg_name);
+            } else {
+              rs_emit_type_ref(ast, interner, arg_tr, out);
+            }
+          }
+          i = i + 1;
+        }
+        let _ = out.push('>');
+      }
+    }
+  }
+}
+
+fn rs_emit_tparams_decl(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  tparams: Range,
+  out: Mut<ByteBuffer>
+) {
+  if tparams.len() == 0 {
+    return;
+  }
+  let _ = out.push('<');
+  var first = true;
+  // Lifetimes must appear before type parameters in Rust.
+  var i: u32 = 0;
+  while i < tparams.len()
+    invariant i <= tparams.len()
+  {
+    if (tparams.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, i);
+      if rs_is_region_tp(ast, interner, tp) {
+        if !first { let _ = out.push_slice(", "); }
+        first = false;
+        rs_push_lifetime(out, interner, tp.name);
+      }
+    }
+    i = i + 1;
+  }
+  var j: u32 = 0;
+  while j < tparams.len()
+    invariant j <= tparams.len()
+  {
+    if (tparams.start() as usize) + (j as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, j);
+      if !rs_is_region_tp(ast, interner, tp) {
+        if !first { let _ = out.push_slice(", "); }
+        first = false;
+        rs_push_ident(out, interner, tp.name);
+        var bound_first = true;
+        var bi: u32 = 0;
+        while bi < tp.bounds.len()
+          invariant bi <= tp.bounds.len()
+        {
+          if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+            let b = ast_sym_id(ast, tp.bounds, bi);
+            if !rs_sym_eq(interner, b, "Linear") {
+              if bound_first {
+                let _ = out.push_slice(": ");
+                bound_first = false;
+              } else {
+                let _ = out.push_slice(" + ");
+              }
+              if rs_sym_eq(interner, b, "Free") {
+                let _ = out.push_slice("Copy");
+              } else if rs_sym_eq(interner, b, "Eq") {
+                let _ = out.push_slice("PartialEq + Eq");
+              } else {
+                rs_push_ident(out, interner, b);
+              }
+            }
+          }
+          bi = bi + 1;
+        }
+      }
+    }
+    j = j + 1;
+  }
+  let _ = out.push('>');
+}
+
+fn rs_emit_tparams_use(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  tparams: Range,
+  out: Mut<ByteBuffer>
+) {
+  if tparams.len() == 0 {
+    return;
+  }
+  let _ = out.push('<');
+  var first = true;
+  var i: u32 = 0;
+  while i < tparams.len()
+    invariant i <= tparams.len()
+  {
+    if (tparams.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, i);
+      if rs_is_region_tp(ast, interner, tp) {
+        if !first { let _ = out.push_slice(", "); }
+        first = false;
+        rs_push_lifetime(out, interner, tp.name);
+      }
+    }
+    i = i + 1;
+  }
+  var j: u32 = 0;
+  while j < tparams.len()
+    invariant j <= tparams.len()
+  {
+    if (tparams.start() as usize) + (j as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, tparams, j);
+      if !rs_is_region_tp(ast, interner, tp) {
+        if !first { let _ = out.push_slice(", "); }
+        first = false;
+        rs_push_ident(out, interner, tp.name);
+      }
+    }
+    j = j + 1;
+  }
+  let _ = out.push('>');
+}
+
+fn rs_emit_param_type(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  p: Param,
+  out: Mut<ByteBuffer>
+) {
+  // Collapse `Mut<MutSlice<T, R>>` -> `&'r mut [T]` and `Ref<MutSlice<T, R>>` /
+  // `Ref<Slice<T, R>>` -> `&'r [T]` so Rust callers pass normal slices directly.
+  if p.is_borrow && rs_is_type_ref_mut_slice(ast, interner, p.ty) {
+    if p.is_mut || !p.ty.is_valid() || (p.ty.index() as usize) >= ast.type_ref_count() {
+      rs_emit_type_ref(ast, interner, p.ty, out);
+    } else {
+      let node = ast.type_ref(p.ty);
+      match node.kind {
+        Named { args, .. } => {
+          let _ = out.push('&');
+          if args.len() >= 2 && (args.start() as usize) + 1 < ast_type_id_count(ast) {
+            let r_name = rs_type_ref_head(ast, ast_type_id(ast, args, 1));
+            if r_name.is_valid() {
+              rs_push_lifetime(out, interner, r_name);
+              let _ = out.push(' ');
+            }
+          }
+          let _ = out.push('[');
+          if args.len() >= 1 && (args.start() as usize) < ast_type_id_count(ast) {
+            rs_emit_type_ref(ast, interner, ast_type_id(ast, args, 0), out);
+          } else {
+            let _ = out.push_slice("u8");
+          }
+          let _ = out.push(']');
+        }
+        _ => {
+          rs_emit_type_ref(ast, interner, p.ty, out);
+        }
+      }
+    }
+    return;
+  }
+  if p.is_borrow && !p.is_mut && rs_is_type_ref_slice(ast, interner, p.ty) {
+    rs_emit_type_ref(ast, interner, p.ty, out);
+    return;
+  }
+  if p.is_borrow {
+    let _ = out.push('&');
+    if p.region.is_valid() {
+      rs_push_lifetime(out, interner, p.region);
+      let _ = out.push(' ');
+    }
+    if p.is_mut {
+      let _ = out.push_slice("mut ");
+    }
+  }
+  rs_emit_type_ref(ast, interner, p.ty, out);
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+fn rs_is_untyped_lit(ast: Ref<Ast>, eid: ExprId) -> bool {
+  if !eid.is_valid() || (eid.index() as usize) >= ast.expr_count() {
+    return false;
+  }
+  let expr = ast.expr(eid);
+  match expr.kind {
+    IntLit { .. }  => { return true; }
+    ByteLit { .. } => { return true; }
+    _              => { return false; }
+  }
+}
+
+fn rs_push_escaped_bytes<R: Region>(out: Mut<ByteBuffer>, bytes: Slice<u8, R>) {
+  let _ = out.push_slice("&b\"");
+  var i: usize = 0;
+  while i < bytes.len()
+    invariant i <= bytes.len()
+  {
+    let b = bytes.get(i);
+    if b == '\\' {
+      let _ = out.push_slice("\\\\");
+    } else if b == '"' {
+      let _ = out.push_slice("\\\"");
+    } else if b == '\n' {
+      let _ = out.push_slice("\\n");
+    } else if b == '\r' {
+      let _ = out.push_slice("\\r");
+    } else if b == '\t' {
+      let _ = out.push_slice("\\t");
+    } else if b >= 32 && b <= 126 {
+      let _ = out.push(b);
+    } else {
+      let _ = out.push_slice("\\x");
+      let _ = out.push_hex_u8(b);
+    }
+    i = i + 1;
+  }
+  let _ = out.push_slice("\"[..]");
+}
+
+fn rs_emit_effect_args(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  effects: Range,
+  had_args: bool,
+  out: Mut<ByteBuffer>
+) {
+  var first = !had_args;
+  var i: u32 = 0;
+  while i < effects.len()
+    invariant i <= effects.len()
+  {
+    if (effects.start() as usize) + (i as usize) < ast_sym_id_count(ast) {
+      let eff = ast_sym_id(ast, effects, i);
+      if !first { let _ = out.push_slice(", "); }
+      first = false;
+      let _ = out.push_slice("__eff_");
+      rs_push_ident(out, interner, eff);
+    }
+    i = i + 1;
+  }
+}
+
+fn rs_emit_expr(
+  e: Ref<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  eid: ExprId,
+  in_const: bool,
+  out: Mut<ByteBuffer>
+) {
+  if !eid.is_valid() || (eid.index() as usize) >= ast.expr_count() {
+    let _ = out.push_slice("()");
+    return;
+  }
+  let expr = ast.expr(eid);
+  match expr.kind {
+    Ident { name } => {
+      rs_push_ident(out, interner, name);
+    }
+    IntLit { value } => {
+      let _ = out.push_u64(value);
+    }
+    ByteLit { value } => {
+      let _ = out.push_u64(value);
+    }
+    BoolLit { value } => {
+      if value {
+        let _ = out.push_slice("true");
+      } else {
+        let _ = out.push_slice("false");
+      }
+    }
+    StrLit { bytes } => {
+      with ar = &ast {
+        rs_push_escaped_bytes(out, ar.string_slice(bytes));
+      }
+    }
+    Unary { op, operand } => {
+      match op {
+        Not => {
+          let _ = out.push_slice("!(");
+          rs_emit_expr(e, ast, interner, operand, in_const, out);
+          let _ = out.push(')');
+        }
+        Plus => {
+          let _ = out.push('(');
+          rs_emit_expr(e, ast, interner, operand, in_const, out);
+          let _ = out.push(')');
+        }
+        Neg => {
+          if in_const || rs_is_untyped_lit(ast, operand) {
+            let _ = out.push_slice("(-");
+            rs_emit_expr(e, ast, interner, operand, in_const, out);
+            let _ = out.push(')');
+          } else {
+            let _ = out.push('(');
+            rs_emit_expr(e, ast, interner, operand, in_const, out);
+            let _ = out.push_slice(").wrapping_neg()");
+          }
+        }
+        BitNot => {
+          let _ = out.push_slice("!(");
+          rs_emit_expr(e, ast, interner, operand, in_const, out);
+          let _ = out.push(')');
+        }
+      }
+    }
+    Borrow { is_mut, operand } => {
+      let h = rs_infer_hint(e, ast, interner, operand, 0);
+      if h.is_mut_slice && is_mut {
+        let _ = out.push_slice("&mut *(");
+        rs_emit_expr(e, ast, interner, operand, in_const, out);
+        let _ = out.push(')');
+      } else if h.is_slice && !is_mut {
+        rs_emit_expr(e, ast, interner, operand, in_const, out);
+      } else if is_mut {
+        let _ = out.push_slice("&mut (");
+        rs_emit_expr(e, ast, interner, operand, in_const, out);
+        let _ = out.push(')');
+      } else {
+        let _ = out.push_slice("&(");
+        rs_emit_expr(e, ast, interner, operand, in_const, out);
+        let _ = out.push(')');
+      }
+    }
+    Cast { operand, target } => {
+      let _ = out.push('(');
+      rs_emit_expr(e, ast, interner, operand, in_const, out);
+      let _ = out.push_slice(" as ");
+      rs_emit_type_ref(ast, interner, target, out);
+      let _ = out.push(')');
+    }
+    Binary { op, left, right } => {
+      match op {
+        Add => {
+          if in_const || rs_is_untyped_lit(ast, left) {
+            let _ = out.push('(');
+            rs_emit_expr(e, ast, interner, left, in_const, out);
+            let _ = out.push_slice(" + ");
+            rs_emit_expr(e, ast, interner, right, in_const, out);
+            let _ = out.push(')');
+          } else {
+            let _ = out.push('(');
+            rs_emit_expr(e, ast, interner, left, in_const, out);
+            let _ = out.push_slice(").wrapping_add(");
+            rs_emit_expr(e, ast, interner, right, in_const, out);
+            let _ = out.push(')');
+          }
+        }
+        Sub => {
+          if in_const || rs_is_untyped_lit(ast, left) {
+            let _ = out.push('(');
+            rs_emit_expr(e, ast, interner, left, in_const, out);
+            let _ = out.push_slice(" - ");
+            rs_emit_expr(e, ast, interner, right, in_const, out);
+            let _ = out.push(')');
+          } else {
+            let _ = out.push('(');
+            rs_emit_expr(e, ast, interner, left, in_const, out);
+            let _ = out.push_slice(").wrapping_sub(");
+            rs_emit_expr(e, ast, interner, right, in_const, out);
+            let _ = out.push(')');
+          }
+        }
+        Mul => {
+          if in_const || rs_is_untyped_lit(ast, left) {
+            let _ = out.push('(');
+            rs_emit_expr(e, ast, interner, left, in_const, out);
+            let _ = out.push_slice(" * ");
+            rs_emit_expr(e, ast, interner, right, in_const, out);
+            let _ = out.push(')');
+          } else {
+            let _ = out.push('(');
+            rs_emit_expr(e, ast, interner, left, in_const, out);
+            let _ = out.push_slice(").wrapping_mul(");
+            rs_emit_expr(e, ast, interner, right, in_const, out);
+            let _ = out.push(')');
+          }
+        }
+        Eq => {
+          let lh = rs_infer_hint(e, ast, interner, left, 0);
+          let rh = rs_infer_hint(e, ast, interner, right, 0);
+          let _ = out.push('(');
+          if lh.is_borrow && !rh.is_borrow {
+            let _ = out.push('*');
+          }
+          rs_emit_expr(e, ast, interner, left, in_const, out);
+          let _ = out.push_slice(" == ");
+          if rh.is_borrow && !lh.is_borrow {
+            let _ = out.push('*');
+          }
+          rs_emit_expr(e, ast, interner, right, in_const, out);
+          let _ = out.push(')');
+        }
+        Ne => {
+          let lh = rs_infer_hint(e, ast, interner, left, 0);
+          let rh = rs_infer_hint(e, ast, interner, right, 0);
+          let _ = out.push('(');
+          if lh.is_borrow && !rh.is_borrow {
+            let _ = out.push('*');
+          }
+          rs_emit_expr(e, ast, interner, left, in_const, out);
+          let _ = out.push_slice(" != ");
+          if rh.is_borrow && !lh.is_borrow {
+            let _ = out.push('*');
+          }
+          rs_emit_expr(e, ast, interner, right, in_const, out);
+          let _ = out.push(')');
+        }
+        _ => {
+          let _ = out.push('(');
+          rs_emit_expr(e, ast, interner, left, in_const, out);
+          match op {
+            Or     => { let _ = out.push_slice(" || "); }
+            And    => { let _ = out.push_slice(" && "); }
+            Lt     => { let _ = out.push_slice(" < "); }
+            Le     => { let _ = out.push_slice(" <= "); }
+            Gt     => { let _ = out.push_slice(" > "); }
+            Ge     => { let _ = out.push_slice(" >= "); }
+            BitOr  => { let _ = out.push_slice(" | "); }
+            BitXor => { let _ = out.push_slice(" ^ "); }
+            BitAnd => { let _ = out.push_slice(" & "); }
+            Shl    => { let _ = out.push_slice(" << "); }
+            Shr    => { let _ = out.push_slice(" >> "); }
+            Div    => { let _ = out.push_slice(" / "); }
+            Mod    => { let _ = out.push_slice(" % "); }
+            _      => {}
+          }
+          rs_emit_expr(e, ast, interner, right, in_const, out);
+          let _ = out.push(')');
+        }
+      }
+    }
+    Field { object, field } => {
+      var is_static = false;
+      var is_eff = false;
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        let obj = ast.expr(object);
+        match obj.kind {
+          Ident { name } => {
+            if rs_is_type_name(e, interner, name) {
+              is_static = true;
+            } else if rs_is_effect(e, name) {
+              is_eff = true;
+            }
+          }
+          _ => {}
+        }
+      }
+      if is_static {
+        rs_emit_expr(e, ast, interner, object, in_const, out);
+        let _ = out.push_slice("::");
+        rs_push_ident(out, interner, field);
+      } else if is_eff {
+        let _ = out.push_slice("__eff_");
+        rs_emit_expr(e, ast, interner, object, in_const, out);
+        let _ = out.push('.');
+        rs_push_ident(out, interner, field);
+      } else {
+        rs_emit_expr(e, ast, interner, object, in_const, out);
+        let _ = out.push('.');
+        rs_push_ident(out, interner, field);
+      }
+    }
+    StructLit { type_name, fields } => {
+      rs_push_ident(out, interner, type_name);
+      let _ = out.push_slice(" { ");
+      var i: u32 = 0;
+      while i < fields.len()
+        invariant i <= fields.len()
+      {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+          let fi = ast_field_init(ast, fields, i);
+          rs_push_ident(out, interner, fi.name);
+          let _ = out.push_slice(": ");
+          rs_emit_expr(e, ast, interner, fi.value, in_const, out);
+        }
+        i = i + 1;
+      }
+      let _ = out.push_slice(" }");
+    }
+    EnumCtor { enum_name, variant, fields, has_fields } => {
+      rs_push_ident(out, interner, enum_name);
+      let _ = out.push_slice("::");
+      rs_push_ident(out, interner, variant);
+      if has_fields {
+        let _ = out.push_slice(" { ");
+        var i: u32 = 0;
+        while i < fields.len()
+          invariant i <= fields.len()
+        {
+          if i > 0 { let _ = out.push_slice(", "); }
+          if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+            let fi = ast_field_init(ast, fields, i);
+            rs_push_ident(out, interner, fi.name);
+            let _ = out.push_slice(": ");
+            rs_emit_expr(e, ast, interner, fi.value, in_const, out);
+          }
+          i = i + 1;
+        }
+        let _ = out.push_slice(" }");
+      }
+    }
+    Call { callee, args, .. } => {
+      rs_emit_call_expr(e, ast, interner, callee, args, in_const, out);
+    }
+    Old { operand } => {
+      rs_emit_expr(e, ast, interner, operand, in_const, out);
+    }
+  }
+}
+
+fn rs_emit_call_expr(
+  e: Ref<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  callee: ExprId,
+  args: Range,
+  in_const: bool,
+  out: Mut<ByteBuffer>
+) {
+  if !callee.is_valid() || (callee.index() as usize) >= ast.expr_count() {
+    let _ = out.push_slice("()");
+    return;
+  }
+  let cal = ast.expr(callee);
+  match cal.kind {
+    Ident { name } => {
+      if rs_sym_eq(interner, name, "assert") && args.len() >= 1 && (args.start() as usize) < ast.expr_id_count() {
+        let _ = out.push_slice("assert!(");
+        rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+        let _ = out.push(')');
+        return;
+      }
+      if rs_sym_eq(interner, name, "print") && args.len() >= 1 && (args.start() as usize) < ast.expr_id_count() {
+        let _ = out.push_slice("{ let _ = std::io::Write::write_all(&mut std::io::stdout(), ");
+        rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+        let _ = out.push_slice("); }");
+        return;
+      }
+      if rs_sym_eq(interner, name, "slice_eq") && args.len() >= 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+        let _ = out.push('(');
+        rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+        let _ = out.push_slice(" == ");
+        rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 1), in_const, out);
+        let _ = out.push(')');
+        return;
+      }
+
+      rs_push_ident(out, interner, name);
+      let _ = out.push('(');
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+          rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, i), in_const, out);
+        }
+        i = i + 1;
+      }
+      let fi = rs_find_fn_sig(e, SymId.invalid(), name);
+      if fi >= 0 {
+        rs_emit_effect_args(ast, interner, e.fns.get(fi as usize).effects, args.len() > 0, out);
+      }
+      let _ = out.push(')');
+      return;
+    }
+    Field { object, field } => {
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        let obj = ast.expr(object);
+        match obj.kind {
+          Ident { name } => {
+            if rs_sym_eq(interner, name, "MutSlice") {
+              if rs_sym_eq(interner, field, "release") && args.len() >= 1 && (args.start() as usize) < ast.expr_id_count() {
+                let _ = out.push_slice("core::mem::drop(");
+                rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+                let _ = out.push(')');
+                return;
+              }
+              if rs_sym_eq(interner, field, "into_slice") && args.len() >= 1 && (args.start() as usize) < ast.expr_id_count() {
+                let _ = out.push_slice("&*(");
+                rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+                let _ = out.push(')');
+                return;
+              }
+              if rs_sym_eq(interner, field, "slice") && args.len() >= 3 && (args.start() as usize) + 2 < ast.expr_id_count() {
+                let _ = out.push_slice("&mut (");
+                rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+                let _ = out.push_slice(")[(");
+                rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 1), in_const, out);
+                let _ = out.push_slice(")..(");
+                rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 2), in_const, out);
+                let _ = out.push_slice(")]");
+                return;
+              }
+            }
+            if rs_is_type_name(e, interner, name) {
+              rs_push_ident(out, interner, name);
+              let _ = out.push_slice("::");
+              rs_push_ident(out, interner, field);
+              let _ = out.push('(');
+              var i: u32 = 0;
+              while i < args.len()
+                invariant i <= args.len()
+              {
+                if i > 0 { let _ = out.push_slice(", "); }
+                if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+                  rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, i), in_const, out);
+                }
+                i = i + 1;
+              }
+              let owner = rs_if_self_sym(e, interner, name);
+              let fi = rs_find_fn_sig(e, owner, field);
+              if fi >= 0 {
+                rs_emit_effect_args(ast, interner, e.fns.get(fi as usize).effects, args.len() > 0, out);
+              }
+              let _ = out.push(')');
+              return;
+            }
+            if rs_is_effect(e, name) {
+              let _ = out.push_slice("__eff_");
+              rs_push_ident(out, interner, name);
+              let _ = out.push('.');
+              rs_push_ident(out, interner, field);
+              let _ = out.push('(');
+              var i: u32 = 0;
+              while i < args.len()
+                invariant i <= args.len()
+              {
+                if i > 0 { let _ = out.push_slice(", "); }
+                if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+                  rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, i), in_const, out);
+                }
+                i = i + 1;
+              }
+              let _ = out.push(')');
+              return;
+            }
+          }
+          _ => {}
+        }
+      }
+
+      let recv_h = rs_infer_hint(e, ast, interner, object, 0);
+      if recv_h.is_slice || recv_h.is_mut_slice {
+        if rs_sym_eq(interner, field, "get") && args.len() >= 1 && (args.start() as usize) < ast.expr_id_count() {
+          let _ = out.push('(');
+          rs_emit_expr(e, ast, interner, object, in_const, out);
+          let _ = out.push_slice(")[");
+          rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+          let _ = out.push(']');
+          return;
+        }
+        if rs_sym_eq(interner, field, "set") && args.len() >= 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+          let _ = out.push_slice("{ (");
+          rs_emit_expr(e, ast, interner, object, in_const, out);
+          let _ = out.push_slice(")[");
+          rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+          let _ = out.push_slice("] = ");
+          rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 1), in_const, out);
+          let _ = out.push_slice("; }");
+          return;
+        }
+        if rs_sym_eq(interner, field, "slice") && args.len() >= 2 && (args.start() as usize) + 1 < ast.expr_id_count() {
+          let _ = out.push_slice("&(");
+          rs_emit_expr(e, ast, interner, object, in_const, out);
+          let _ = out.push_slice(")[(");
+          rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 0), in_const, out);
+          let _ = out.push_slice(")..(");
+          rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, 1), in_const, out);
+          let _ = out.push_slice(")]");
+          return;
+        }
+      }
+
+      rs_emit_expr(e, ast, interner, object, in_const, out);
+      let _ = out.push('.');
+      rs_push_ident(out, interner, field);
+      let _ = out.push('(');
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+          rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, i), in_const, out);
+        }
+        i = i + 1;
+      }
+      if recv_h.ty_name.is_valid() {
+        let fi = rs_find_fn_sig(e, recv_h.ty_name, field);
+        if fi >= 0 {
+          rs_emit_effect_args(ast, interner, e.fns.get(fi as usize).effects, args.len() > 0, out);
+        }
+      }
+      let _ = out.push(')');
+      return;
+    }
+    _ => {
+      rs_emit_expr(e, ast, interner, callee, in_const, out);
+      let _ = out.push('(');
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+          rs_emit_expr(e, ast, interner, ast_expr_id(ast, args, i), in_const, out);
+        }
+        i = i + 1;
+      }
+      let _ = out.push(')');
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Statements & blocks
+// ---------------------------------------------------------------------------
+
+fn rs_emit_block_stmts(
+  e: Mut<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  stmts: Range,
+  indent: u32,
+  out: Mut<ByteBuffer>
+) {
+  let saved_locals = e.locals.len();
+  var i: u32 = 0;
+  while i < stmts.len()
+    invariant i <= stmts.len()
+  {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      let sid = ast_stmt_id(ast, stmts, i);
+      rs_emit_stmt(e, ast, interner, sid, indent, out);
+    }
+    i = i + 1;
+  }
+  while e.locals.len() > saved_locals {
+    let _ = e.locals.pop();
+  }
+}
+
+fn rs_push_arm_bindings(
+  e: Mut<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  subj_ty: SymId,
+  arm: MatchArm
+) {
+  let ei = rs_find_enum(&e, subj_ty);
+  if ei >= 0 {
+    let en = e.enums.get(ei as usize);
+    var vi: u32 = 0;
+    while vi < en.variants.len()
+      invariant vi <= en.variants.len()
+    {
+      if (en.variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+        let vd = ast_variant(ast, en.variants, vi);
+        if vd.name == arm.variant {
+          var bi: u32 = 0;
+          while bi < arm.bindings.len()
+            invariant bi <= arm.bindings.len()
+          {
+            if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+              let fb = ast_field_binding(ast, arm.bindings, bi);
+              var fi: u32 = 0;
+              while fi < vd.fields.len()
+                invariant fi <= vd.fields.len()
+              {
+                if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                  let fd = ast_field(ast, vd.fields, fi);
+                  if fd.name == fb.field {
+                    let h = rs_hint_from_tr(&e, ast, interner, fd.ty);
+                    let _ = e.locals.push(RustLocalInfo {
+                      name: fb.binding,
+                      ty_name: h.ty_name,
+                      is_borrow: false,
+                      is_mut: false,
+                      is_slice: h.is_slice,
+                      is_mut_slice: h.is_mut_slice,
+                    });
+                    break;
+                  }
+                }
+                fi = fi + 1;
+              }
+            }
+            bi = bi + 1;
+          }
+          return;
+        }
+      }
+      vi = vi + 1;
+    }
+    return;
+  }
+
+  let si = rs_find_struct(&e, subj_ty);
+  if si >= 0 {
+    let st = e.structs.get(si as usize);
+    var bi: u32 = 0;
+    while bi < arm.bindings.len()
+      invariant bi <= arm.bindings.len()
+    {
+      if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+        let fb = ast_field_binding(ast, arm.bindings, bi);
+        var fi: u32 = 0;
+        while fi < st.fields.len()
+          invariant fi <= st.fields.len()
+        {
+          if (st.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+            let fd = ast_field(ast, st.fields, fi);
+            if fd.name == fb.field {
+              let h = rs_hint_from_tr(&e, ast, interner, fd.ty);
+              let _ = e.locals.push(RustLocalInfo {
+                name: fb.binding,
+                ty_name: h.ty_name,
+                is_borrow: false,
+                is_mut: false,
+                is_slice: h.is_slice,
+                is_mut_slice: h.is_mut_slice,
+              });
+              break;
+            }
+          }
+          fi = fi + 1;
+        }
+      }
+      bi = bi + 1;
+    }
+  }
+}
+
+fn rs_emit_stmt(
+  e: Mut<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  sid: StmtId,
+  indent: u32,
+  out: Mut<ByteBuffer>
+) {
+  if !sid.is_valid() || (sid.index() as usize) >= ast.stmt_count() {
+    return;
+  }
+  let stmt = ast.stmt(sid);
+  match stmt.kind {
+    Let { name, ty, init } => {
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("let ");
+      rs_push_ident(out, interner, name);
+      if ty.is_valid() {
+        let _ = out.push_slice(": ");
+        rs_emit_type_ref(ast, interner, ty, out);
+      }
+      let _ = out.push_slice(" = ");
+      rs_emit_expr(&e, ast, interner, init, false, out);
+      let _ = out.push_slice(";\n");
+
+      var h = rs_empty_hint();
+      if ty.is_valid() {
+        h = rs_hint_from_tr(&e, ast, interner, ty);
+      } else {
+        h = rs_infer_hint(&e, ast, interner, init, 0);
+      }
+      let _ = e.locals.push(RustLocalInfo {
+        name: name,
+        ty_name: h.ty_name,
+        is_borrow: h.is_borrow,
+        is_mut: false,
+        is_slice: h.is_slice,
+        is_mut_slice: h.is_mut_slice,
+      });
+    }
+    Var { name, ty, init } => {
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("let mut ");
+      rs_push_ident(out, interner, name);
+      if ty.is_valid() {
+        let _ = out.push_slice(": ");
+        rs_emit_type_ref(ast, interner, ty, out);
+      }
+      let _ = out.push_slice(" = ");
+      rs_emit_expr(&e, ast, interner, init, false, out);
+      let _ = out.push_slice(";\n");
+
+      var h = rs_empty_hint();
+      if ty.is_valid() {
+        h = rs_hint_from_tr(&e, ast, interner, ty);
+      } else {
+        h = rs_infer_hint(&e, ast, interner, init, 0);
+      }
+      let _ = e.locals.push(RustLocalInfo {
+        name: name,
+        ty_name: h.ty_name,
+        is_borrow: h.is_borrow,
+        is_mut: h.is_mut,
+        is_slice: h.is_slice,
+        is_mut_slice: h.is_mut_slice,
+      });
+    }
+    Assign { lhs, rhs } => {
+      rs_push_indent(out, indent);
+      var need_deref = false;
+      if lhs.is_valid() && (lhs.index() as usize) < ast.expr_count() {
+        let lhs_expr = ast.expr(lhs);
+        match lhs_expr.kind {
+          Ident { name } => {
+            let li = rs_find_local(&e, name);
+            if li >= 0 {
+              let l = e.locals.get(li as usize);
+              if l.is_borrow && !l.is_mut_slice && !l.is_slice {
+                need_deref = true;
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      if need_deref {
+        let _ = out.push('*');
+      }
+      rs_emit_expr(&e, ast, interner, lhs, false, out);
+      let _ = out.push_slice(" = ");
+      rs_emit_expr(&e, ast, interner, rhs, false, out);
+      let _ = out.push_slice(";\n");
+    }
+    If { cond, then_stmts, else_stmts } => {
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("if ");
+      rs_emit_expr(&e, ast, interner, cond, false, out);
+      let _ = out.push_slice(" {\n");
+      rs_emit_block_stmts(e, ast, interner, then_stmts, indent + 1, out);
+      rs_push_indent(out, indent);
+      if else_stmts.len() > 0 {
+        let _ = out.push_slice("} else {\n");
+        rs_emit_block_stmts(e, ast, interner, else_stmts, indent + 1, out);
+        rs_push_indent(out, indent);
+      }
+      let _ = out.push_slice("}\n");
+    }
+    While { cond, body, .. } => {
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("while ");
+      rs_emit_expr(&e, ast, interner, cond, false, out);
+      let _ = out.push_slice(" {\n");
+      rs_emit_block_stmts(e, ast, interner, body, indent + 1, out);
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("}\n");
+    }
+    Break => {
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("break;\n");
+    }
+    Continue => {
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("continue;\n");
+    }
+    Return { value } => {
+      rs_push_indent(out, indent);
+      if value.is_valid() {
+        let _ = out.push_slice("return ");
+        rs_emit_expr(&e, ast, interner, value, false, out);
+        let _ = out.push_slice(";\n");
+      } else {
+        let _ = out.push_slice("return;\n");
+      }
+    }
+    Expr { expr } => {
+      rs_push_indent(out, indent);
+      rs_emit_expr(&e, ast, interner, expr, false, out);
+      let _ = out.push_slice(";\n");
+    }
+    Match { subject, arms } => {
+      let subj_h = rs_infer_hint(&e, ast, interner, subject, 0);
+      let is_struct_match = rs_find_struct(&e, subj_h.ty_name) >= 0;
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("match ");
+      rs_emit_expr(&e, ast, interner, subject, false, out);
+      let _ = out.push_slice(" {\n");
+
+      var ai: u32 = 0;
+      while ai < arms.len()
+        invariant ai <= arms.len()
+      {
+        if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+          let arm = ast_match_arm(ast, arms, ai);
+          rs_push_indent(out, indent + 1);
+          if arm.is_wildcard {
+            let _ = out.push('_');
+          } else {
+            if !is_struct_match && subj_h.ty_name.is_valid() {
+              rs_push_ident(out, interner, subj_h.ty_name);
+              let _ = out.push_slice("::");
+            }
+            rs_push_ident(out, interner, arm.variant);
+            if arm.has_bindings || arm.has_rest {
+              let _ = out.push_slice(" { ");
+              var bi: u32 = 0;
+              while bi < arm.bindings.len()
+                invariant bi <= arm.bindings.len()
+              {
+                if bi > 0 { let _ = out.push_slice(", "); }
+                if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+                  let fb = ast_field_binding(ast, arm.bindings, bi);
+                  rs_push_ident(out, interner, fb.field);
+                  if fb.field != fb.binding {
+                    let _ = out.push_slice(": ");
+                    rs_push_ident(out, interner, fb.binding);
+                  }
+                }
+                bi = bi + 1;
+              }
+              if arm.has_rest {
+                if arm.bindings.len() > 0 { let _ = out.push_slice(", "); }
+                let _ = out.push_slice("..");
+              }
+              let _ = out.push_slice(" }");
+            }
+          }
+          let _ = out.push_slice(" => {\n");
+          let saved = e.locals.len();
+          if !arm.is_wildcard {
+            rs_push_arm_bindings(e, ast, interner, subj_h.ty_name, arm);
+          }
+          rs_emit_block_stmts(e, ast, interner, arm.body, indent + 2, out);
+          while e.locals.len() > saved {
+            let _ = e.locals.pop();
+          }
+          rs_push_indent(out, indent + 1);
+          let _ = out.push_slice("}\n");
+        }
+        ai = ai + 1;
+      }
+
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("}\n");
+    }
+    With { handlers, borrows, body } => {
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("{\n");
+      let saved_locals = e.locals.len();
+      let saved_effs = e.active_effects.len();
+
+      var hi: u32 = 0;
+      while hi < handlers.len()
+        invariant hi <= handlers.len()
+      {
+        if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
+          let hb = ast_handler(ast, handlers, hi);
+          var ei: u32 = 0;
+          while ei < hb.effects.len()
+            invariant ei <= hb.effects.len()
+          {
+            if (hb.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+              let eff = ast_sym_id(ast, hb.effects, ei);
+              rs_push_indent(out, indent + 1);
+              let _ = out.push_slice("let __eff_");
+              rs_push_ident(out, interner, eff);
+              let _ = out.push_slice(": &dyn ");
+              rs_push_ident(out, interner, eff);
+              let _ = out.push_slice(" = &");
+              rs_push_ident(out, interner, hb.binding);
+              let _ = out.push_slice(";\n");
+              let _ = e.active_effects.push(eff);
+            }
+            ei = ei + 1;
+          }
+        }
+        hi = hi + 1;
+      }
+
+      var bi: u32 = 0;
+      while bi < borrows.len()
+        invariant bi <= borrows.len()
+      {
+        if (borrows.start() as usize) + (bi as usize) < ast_borrow_count(ast) {
+          let bb = ast_borrow(ast, borrows, bi);
+          let th = rs_infer_hint(&e, ast, interner, bb.target, 0);
+          rs_push_indent(out, indent + 1);
+          if bb.is_mut {
+            let _ = out.push_slice("let mut ");
+          } else {
+            let _ = out.push_slice("let ");
+          }
+          rs_push_ident(out, interner, bb.name);
+          if bb.is_mut {
+            let _ = out.push_slice(" = &mut ");
+          } else {
+            let _ = out.push_slice(" = &");
+          }
+          rs_emit_expr(&e, ast, interner, bb.target, false, out);
+          let _ = out.push_slice(";\n");
+          let _ = e.locals.push(RustLocalInfo {
+            name: bb.name,
+            ty_name: th.ty_name,
+            is_borrow: true,
+            is_mut: bb.is_mut,
+            is_slice: th.is_slice,
+            is_mut_slice: th.is_mut_slice,
+          });
+        }
+        bi = bi + 1;
+      }
+
+      rs_emit_block_stmts(e, ast, interner, body, indent + 1, out);
+
+      while e.active_effects.len() > saved_effs {
+        let _ = e.active_effects.pop();
+      }
+      while e.locals.len() > saved_locals {
+        let _ = e.locals.pop();
+      }
+      rs_push_indent(out, indent);
+      let _ = out.push_slice("}\n");
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Functions, structs, enums, traits
+// ---------------------------------------------------------------------------
+
+fn rs_emit_fn_decl(
+  e: Mut<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  f: FnDecl,
+  is_pub: bool,
+  in_trait: bool,
+  owner_type: SymId,
+  indent: u32,
+  out: Mut<ByteBuffer>
+) {
+  if !in_trait && !rs_sym_eq(interner, f.name, "main") {
+    rs_push_indent(out, indent);
+    let _ = out.push_slice("#[inline]\n");
+  }
+  rs_push_indent(out, indent);
+  if is_pub && !in_trait {
+    let _ = out.push_slice("pub ");
+  }
+  let _ = out.push_slice("fn ");
+  rs_push_ident(out, interner, f.name);
+  rs_emit_tparams_decl(ast, interner, f.type_params, out);
+  let _ = out.push('(');
+
+  let saved_locals = e.locals.len();
+  let saved_effs = e.active_effects.len();
+  let saved_self_type = e.cur_self_type;
+  let saved_self_mut = e.cur_self_mut;
+  e.cur_self_type = owner_type;
+  e.cur_self_mut = f.self_mut;
+
+  var first = true;
+  if f.has_self {
+    first = false;
+    let _ = out.push('&');
+    if f.self_region.is_valid() {
+      rs_push_lifetime(out, interner, f.self_region);
+      let _ = out.push(' ');
+    }
+    if f.self_mut {
+      let _ = out.push_slice("mut self");
+    } else {
+      let _ = out.push_slice("self");
+    }
+  } else if in_trait {
+    first = false;
+    let _ = out.push_slice("&self");
+  }
+
+  var pi: u32 = 0;
+  while pi < f.params.len()
+    invariant pi <= f.params.len()
+  {
+    if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+      let p = ast_param(ast, f.params, pi);
+      if !first { let _ = out.push_slice(", "); }
+      first = false;
+      rs_push_ident(out, interner, p.name);
+      let _ = out.push_slice(": ");
+      rs_emit_param_type(ast, interner, p, out);
+
+      let h = rs_hint_from_tr(&e, ast, interner, p.ty);
+      let collapsed_mut_slice = p.is_borrow && h.is_mut_slice;
+      let collapsed_slice = p.is_borrow && h.is_slice;
+      let _ = e.locals.push(RustLocalInfo {
+        name: p.name,
+        ty_name: h.ty_name,
+        is_borrow: p.is_borrow && !collapsed_mut_slice && !collapsed_slice,
+        is_mut: p.is_mut,
+        is_slice: h.is_slice || (collapsed_mut_slice && !p.is_mut),
+        is_mut_slice: h.is_mut_slice && (!p.is_borrow || p.is_mut),
+      });
+    }
+    pi = pi + 1;
+  }
+
+  var ei: u32 = 0;
+  while ei < f.effects.len()
+    invariant ei <= f.effects.len()
+  {
+    if (f.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+      let eff = ast_sym_id(ast, f.effects, ei);
+      if !first { let _ = out.push_slice(", "); }
+      first = false;
+      let _ = out.push_slice("__eff_");
+      rs_push_ident(out, interner, eff);
+      let _ = out.push_slice(": &dyn ");
+      rs_push_ident(out, interner, eff);
+      let _ = e.active_effects.push(eff);
+    }
+    ei = ei + 1;
+  }
+
+  let _ = out.push(')');
+  if f.ret_type.is_valid() && (f.ret_type.index() as usize) < ast.type_ref_count() {
+    let rnode = ast.type_ref(f.ret_type);
+    match rnode.kind {
+      Void => {}
+      _ => {
+        let _ = out.push_slice(" -> ");
+        rs_emit_type_ref(ast, interner, f.ret_type, out);
+      }
+    }
+  }
+
+  if !f.has_body || in_trait {
+    let _ = out.push_slice(";\n");
+  } else {
+    let _ = out.push_slice(" {\n");
+    if is_pub {
+      var ri: u32 = 0;
+      while ri < f.preconditions.len()
+        invariant ri <= f.preconditions.len()
+      {
+        if (f.preconditions.start() as usize) + (ri as usize) < ast.expr_id_count() {
+          rs_push_indent(out, indent + 1);
+          let _ = out.push_slice("assert!(");
+          rs_emit_expr(&e, ast, interner, ast_expr_id(ast, f.preconditions, ri), false, out);
+          let _ = out.push_slice(", \"hermit requires precondition violated\");\n");
+        }
+        ri = ri + 1;
+      }
+    }
+    rs_emit_block_stmts(e, ast, interner, f.body, indent + 1, out);
+    rs_push_indent(out, indent);
+    let _ = out.push_slice("}\n");
+  }
+
+  e.cur_self_type = saved_self_type;
+  e.cur_self_mut = saved_self_mut;
+  while e.active_effects.len() > saved_effs {
+    let _ = e.active_effects.pop();
+  }
+  while e.locals.len() > saved_locals {
+    let _ = e.locals.pop();
+  }
+}
+
+fn rs_emit_derives(is_free: bool, derives_eq: bool, is_linear: bool, out: Mut<ByteBuffer>) {
+  if is_linear {
+    let _ = out.push_slice("#[must_use]\n");
+  }
+  let _ = out.push_slice("#[derive(Debug");
+  if is_free {
+    let _ = out.push_slice(", Clone, Copy");
+  }
+  if derives_eq {
+    let _ = out.push_slice(", PartialEq, Eq");
+  }
+  let _ = out.push_slice(")]\n");
+}
+
+fn rs_emit_decl(
+  e: Mut<RustEmitter>,
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  decl_idx: usize,
+  out: Mut<ByteBuffer>
+) {
+  if decl_idx >= ast.decl_count() {
+    return;
+  }
+  let decl = ast.decl_at(decl_idx);
+  match decl.kind {
+    Import { .. } => {}
+    Export { .. } => {}
+    Const { name, ty, init } => {
+      if rs_is_exported_decl(&e, name) {
+        let _ = out.push_slice("pub ");
+      }
+      let _ = out.push_slice("const ");
+      rs_push_ident(out, interner, name);
+      let _ = out.push_slice(": ");
+      rs_emit_type_ref(ast, interner, ty, out);
+      let _ = out.push_slice(" = ");
+      rs_emit_expr(&e, ast, interner, init, true, out);
+      let _ = out.push_slice(";\n");
+    }
+    Fn { fn_idx } => {
+      if (fn_idx as usize) < ast.fn_count() {
+        let f = ast.fn_decl(fn_idx);
+        let pub_fn = rs_is_exported_decl(&e, f.name);
+        let _ = out.push('\n');
+        rs_emit_fn_decl(e, ast, interner, f, pub_fn, false, SymId.invalid(), 0, out);
+      }
+    }
+    Struct { name, type_params, conformances, fields, methods, .. } => {
+      let pub_ty = rs_is_exported_decl(&e, name);
+      let is_lin = rs_range_has_sym(ast, interner, conformances, "Linear");
+      let is_fr = !is_lin;
+      let eq = rs_range_has_sym(ast, interner, conformances, "Eq");
+      let pub_fields = pub_ty && methods.len() == 0;
+
+      let _ = out.push('\n');
+      rs_emit_derives(is_fr, eq, is_lin, out);
+      if pub_ty {
+        let _ = out.push_slice("pub ");
+      }
+      let _ = out.push_slice("struct ");
+      rs_push_ident(out, interner, name);
+      rs_emit_tparams_decl(ast, interner, type_params, out);
+      let _ = out.push_slice(" {\n");
+
+      var fi: u32 = 0;
+      while fi < fields.len()
+        invariant fi <= fields.len()
+      {
+        if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+          let fd = ast_field(ast, fields, fi);
+          rs_push_indent(out, 1);
+          if pub_fields {
+            let _ = out.push_slice("pub ");
+          }
+          rs_push_ident(out, interner, fd.name);
+          let _ = out.push_slice(": ");
+          rs_emit_type_ref(ast, interner, fd.ty, out);
+          let _ = out.push_slice(",\n");
+        }
+        fi = fi + 1;
+      }
+      let _ = out.push_slice("}\n");
+
+      if methods.len() > 0 {
+        let _ = out.push_slice("\nimpl");
+        rs_emit_tparams_decl(ast, interner, type_params, out);
+        let _ = out.push(' ');
+        rs_push_ident(out, interner, name);
+        rs_emit_tparams_use(ast, interner, type_params, out);
+        let _ = out.push_slice(" {\n");
+
+        var mi: u32 = 0;
+        while mi < methods.len()
+          invariant mi <= methods.len()
+        {
+          if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+            let fidx = ast_u32_id(ast, methods, mi);
+            if (fidx as usize) < ast.fn_count() {
+              let f = ast.fn_decl(fidx);
+              let pub_m = rs_is_exported_method(&e, name, f.name);
+              rs_emit_fn_decl(e, ast, interner, f, pub_m, false, name, 1, out);
+            }
+          }
+          mi = mi + 1;
+        }
+        let _ = out.push_slice("}\n");
+      }
+    }
+    Enum { name, type_params, conformances, variants, methods } => {
+      let pub_ty = rs_is_exported_decl(&e, name);
+      let is_lin = rs_range_has_sym(ast, interner, conformances, "Linear");
+      let is_fr = !is_lin;
+      let eq = rs_range_has_sym(ast, interner, conformances, "Eq");
+
+      let _ = out.push('\n');
+      rs_emit_derives(is_fr, eq, is_lin, out);
+      if pub_ty {
+        let _ = out.push_slice("pub ");
+      }
+      let _ = out.push_slice("enum ");
+      rs_push_ident(out, interner, name);
+      rs_emit_tparams_decl(ast, interner, type_params, out);
+      let _ = out.push_slice(" {\n");
+
+      var vi: u32 = 0;
+      while vi < variants.len()
+        invariant vi <= variants.len()
+      {
+        if (variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+          let vd = ast_variant(ast, variants, vi);
+          rs_push_indent(out, 1);
+          rs_push_ident(out, interner, vd.name);
+          if vd.has_payload {
+            let _ = out.push_slice(" { ");
+            var fi: u32 = 0;
+            while fi < vd.fields.len()
+              invariant fi <= vd.fields.len()
+            {
+              if fi > 0 { let _ = out.push_slice(", "); }
+              if (vd.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                let fd = ast_field(ast, vd.fields, fi);
+                rs_push_ident(out, interner, fd.name);
+                let _ = out.push_slice(": ");
+                rs_emit_type_ref(ast, interner, fd.ty, out);
+              }
+              fi = fi + 1;
+            }
+            let _ = out.push_slice(" }");
+          }
+          let _ = out.push_slice(",\n");
+        }
+        vi = vi + 1;
+      }
+      let _ = out.push_slice("}\n");
+
+      if methods.len() > 0 {
+        let _ = out.push_slice("\nimpl");
+        rs_emit_tparams_decl(ast, interner, type_params, out);
+        let _ = out.push(' ');
+        rs_push_ident(out, interner, name);
+        rs_emit_tparams_use(ast, interner, type_params, out);
+        let _ = out.push_slice(" {\n");
+
+        var mi: u32 = 0;
+        while mi < methods.len()
+          invariant mi <= methods.len()
+        {
+          if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+            let fidx = ast_u32_id(ast, methods, mi);
+            if (fidx as usize) < ast.fn_count() {
+              let f = ast.fn_decl(fidx);
+              let pub_m = rs_is_exported_method(&e, name, f.name);
+              rs_emit_fn_decl(e, ast, interner, f, pub_m, false, name, 1, out);
+            }
+          }
+          mi = mi + 1;
+        }
+        let _ = out.push_slice("}\n");
+      }
+    }
+    Effect { name, ops } => {
+      let pub_ty = rs_is_exported_decl(&e, name);
+      let _ = out.push('\n');
+      if pub_ty {
+        let _ = out.push_slice("pub ");
+      }
+      let _ = out.push_slice("trait ");
+      rs_push_ident(out, interner, name);
+      let _ = out.push_slice(" {\n");
+      var oi: u32 = 0;
+      while oi < ops.len()
+        invariant oi <= ops.len()
+      {
+        if (ops.start() as usize) + (oi as usize) < ast_u32_id_count(ast) {
+          let fidx = ast_u32_id(ast, ops, oi);
+          if (fidx as usize) < ast.fn_count() {
+            let f = ast.fn_decl(fidx);
+            rs_emit_fn_decl(e, ast, interner, f, false, true, name, 1, out);
+          }
+        }
+        oi = oi + 1;
+      }
+      let _ = out.push_slice("}\n");
+    }
+    Interface { name, methods } => {
+      let pub_ty = rs_is_exported_decl(&e, name);
+      let _ = out.push('\n');
+      if pub_ty {
+        let _ = out.push_slice("pub ");
+      }
+      let _ = out.push_slice("trait ");
+      rs_push_ident(out, interner, name);
+      let _ = out.push_slice(" {\n");
+      var mi: u32 = 0;
+      while mi < methods.len()
+        invariant mi <= methods.len()
+      {
+        if (methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+          let fidx = ast_u32_id(ast, methods, mi);
+          if (fidx as usize) < ast.fn_count() {
+            let f = ast.fn_decl(fidx);
+            rs_emit_fn_decl(e, ast, interner, f, false, true, name, 1, out);
+          }
+        }
+        mi = mi + 1;
+      }
+      let _ = out.push_slice("}\n");
+    }
+  }
+}
+
+fn rs_emit_header(out: Mut<ByteBuffer>) {
+  let _ = out.push_slice("// Generated by `hermit build --emit-rust`. Do not edit manually.\n");
+  let _ = out.push_slice("#[allow(\n");
+  let _ = out.push_slice("    dead_code,\n");
+  let _ = out.push_slice("    unused_variables,\n");
+  let _ = out.push_slice("    unused_assignments,\n");
+  let _ = out.push_slice("    unused_mut,\n");
+  let _ = out.push_slice("    unused_parens,\n");
+  let _ = out.push_slice("    unreachable_code,\n");
+  let _ = out.push_slice("    unreachable_patterns,\n");
+  let _ = out.push_slice("    clippy::all\n");
+  let _ = out.push_slice(")]\n");
+  let _ = out.push_slice("mod __hermit_generated {\n");
+}
+
+fn rs_emit_footer(out: Mut<ByteBuffer>) {
+  let _ = out.push_slice("}\n\n");
+  let _ = out.push_slice("#[allow(unused_imports)]\n");
+  let _ = out.push_slice("pub use __hermit_generated::*;\n");
+}
+
+/// Emit Rust source for a single parsed `Ast` (used by unit tests).
+fn emit_rust_module(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  diags: Mut<DiagBag>,
+  out: Mut<ByteBuffer>
+) -> bool {
+  var e = RustEmitter.new();
+  var i: usize = 0;
+  while i < ast.decl_count()
+    invariant i <= ast.decl_count()
+  {
+    rs_index_decl(&!e, ast, interner, i, true);
+    i = i + 1;
+  }
+
+  rs_emit_header(out);
+  var j: usize = 0;
+  while j < ast.decl_count()
+    invariant j <= ast.decl_count()
+  {
+    rs_emit_decl(&!e, ast, interner, j, out);
+    j = j + 1;
+  }
+  rs_emit_footer(out);
+
+  RustEmitter.free(e);
+  return true;
+}
+
+/// Emit Rust source for a loaded multi-module program, skipping prelude modules
+/// and applying `pub` visibility from the entry module's `export { ... }`.
+fn emit_rust_program(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  interner: Ref<Interner>,
+  diags: Mut<DiagBag>,
+  out: Mut<ByteBuffer>
+) -> bool {
+  var e = RustEmitter.new();
+
+  var mi: usize = 0;
+  while mi < sources.module_count()
+    invariant mi <= sources.module_count()
+  {
+    let m = sources.module_at(mi);
+    var skip = false;
+    if m.path.is_valid() && (m.path.index() as usize) < interner.len() {
+      with it = &interner {
+        skip = rs_is_prelude_path(it.get(m.path));
+      }
+    }
+    if !skip {
+      var d = m.decl_start as usize;
+      let end = m.decl_end as usize;
+      while d < end && d < ast.decl_count() {
+        rs_index_decl(&!e, ast, interner, d, m.is_entry);
+        d = d + 1;
+      }
+    }
+    mi = mi + 1;
+  }
+
+  rs_emit_header(out);
+  var mj: usize = 0;
+  while mj < sources.module_count()
+    invariant mj <= sources.module_count()
+  {
+    let m = sources.module_at(mj);
+    var skip = false;
+    if m.path.is_valid() && (m.path.index() as usize) < interner.len() {
+      with it = &interner {
+        skip = rs_is_prelude_path(it.get(m.path));
+      }
+    }
+    if !skip {
+      var d = m.decl_start as usize;
+      let end = m.decl_end as usize;
+      while d < end && d < ast.decl_count() {
+        rs_emit_decl(&!e, ast, interner, d, out);
+        d = d + 1;
+      }
+    }
+    mj = mj + 1;
+  }
+  rs_emit_footer(out);
+
+  RustEmitter.free(e);
+  return true;
+}
