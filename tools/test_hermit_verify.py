@@ -1605,5 +1605,479 @@ prop double_even(x: i32) {
         self.assertIn("contracts proved", p_all.stdout)
 
 
+class TestHermitContractRefinement(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not HERMIT_PATH.is_file():
+            subprocess.run(["make", "-s", "-C", str(ROOT / "hc")], check=True)
+            subprocess.run(["make", "-s", "-C", str(ROOT / "hermit")], check=True)
+
+    def _run_baseline(self, old_src: str, new_src: str, extra_args=None, old_spec: str | None = None, new_spec: str | None = None):
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = Path(td) / "old"
+            new_dir = Path(td) / "new"
+            old_dir.mkdir()
+            new_dir.mkdir()
+            old_p = old_dir / "mod.hm"
+            new_p = new_dir / "mod.hm"
+            old_p.write_text(old_src, encoding="utf-8")
+            new_p.write_text(new_src, encoding="utf-8")
+            if old_spec is not None:
+                (old_dir / "mod_spec.hm").write_text(old_spec, encoding="utf-8")
+            if new_spec is not None:
+                (new_dir / "mod_spec.hm").write_text(new_spec, encoding="utf-8")
+            cmd = [str(HERMIT_PATH), "verify", "--baseline", str(old_p)]
+            if extra_args:
+                cmd.extend(extra_args)
+            cmd.append(str(new_p))
+            return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+    def _git(self, cwd: Path, *args: str):
+        subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def _init_git_repo(self, td: Path):
+        self._git(td, "init", "-q")
+        self._git(td, "config", "user.name", "Test")
+        self._git(td, "config", "user.email", "test@example.com")
+
+    def test_postcondition_weakened_and_strengthened(self):
+        old_src = """
+fn clamp(x: i32, lo: i32, hi: i32) -> r: i32
+  requires lo <= hi
+  ensures r >= lo && r <= hi
+{
+  if x < lo { return lo; }
+  if x > hi { return hi; }
+  return x;
+}
+"""
+        # Weakening postcondition (dropping upper bound) is caught with a counterexample.
+        weak_src = """
+fn clamp(x: i32, lo: i32, hi: i32) -> r: i32
+  requires lo <= hi
+  ensures r >= lo
+{
+  if x < lo { return lo; }
+  return x;
+}
+"""
+        p_weak = self._run_baseline(old_src, weak_src, ["--diff-only"])
+        self.assertEqual(p_weak.returncode, 1, p_weak.stdout + p_weak.stderr)
+        self.assertIn("contract weakened: postcondition", p_weak.stdout)
+        self.assertIn("in `clamp`", p_weak.stdout)
+        self.assertIn("counterexample:", p_weak.stdout)
+
+        # Removing postcondition completely is caught.
+        removed_src = """
+fn clamp(x: i32, lo: i32, hi: i32) -> r: i32
+  requires lo <= hi
+{
+  return lo;
+}
+"""
+        p_rem = self._run_baseline(old_src, removed_src, ["--diff-only"])
+        self.assertEqual(p_rem.returncode, 1, p_rem.stdout + p_rem.stderr)
+        self.assertIn("contract weakened: postcondition", p_rem.stdout)
+
+        # Splitting conjunction, renaming params/ret, and strengthening passes.
+        strong_src = """
+fn clamp(val: i32, min_v: i32, max_v: i32) -> out: i32
+  requires min_v <= max_v
+  ensures out >= min_v
+  ensures out <= max_v
+  ensures min_v == max_v || out >= min_v
+{
+  if val < min_v { return min_v; }
+  if val > max_v { return max_v; }
+  return val;
+}
+"""
+        p_ok = self._run_baseline(old_src, strong_src)
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+        self.assertIn("OK   ", p_ok.stdout)
+        self.assertIn("refined", p_ok.stdout)
+
+    def test_precondition_strengthened_and_weakened(self):
+        old_src = """
+fn pos_double(x: i32) -> r: i32
+  requires x > 0 && x < 100
+  ensures r > 0
+{
+  return x + x;
+}
+"""
+        # Strengthening precondition (`x > 1`) rejects `x = 1`.
+        strict_src = """
+fn pos_double(x: i32) -> r: i32
+  requires x > 1 && x < 100
+  ensures r > 0
+{
+  return x + x;
+}
+"""
+        p_bad = self._run_baseline(old_src, strict_src, ["--diff-only", "--json"])
+        self.assertEqual(p_bad.returncode, 1, p_bad.stdout + p_bad.stderr)
+        data = json.loads(p_bad.stdout)
+        self.assertEqual(data[0]["status"], "failed")
+        failed = [o for o in data[0]["obligations"] if o["status"] == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("precondition", failed[0]["message"])
+        self.assertEqual(failed[0]["counterexample"].get("x"), "1")
+
+        # Weakening precondition (`x >= 0`) AND using P_old in ensures (`r >= x`) passes!
+        weaker_pre = """
+fn pos_double(x: i32) -> r: i32
+  requires x >= 0 && x < 100
+  ensures r >= x
+{
+  return x + x;
+}
+"""
+        p_ok = self._run_baseline(old_src, weaker_pre)
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+        # Adding a precondition to a previously unconstrained function is caught.
+        unconstrained = "fn div_id(a: i32, b: i32) -> i32 { return a; }\n"
+        added_req = "fn div_id(a: i32, b: i32) -> i32 requires b != 0 { return a / b; }\n"
+        p_add = self._run_baseline(unconstrained, added_req, ["--diff-only"])
+        self.assertEqual(p_add.returncode, 1, p_add.stdout + p_add.stderr)
+        self.assertIn("precondition `(b != 0)` strengthened", p_add.stdout)
+        self.assertIn("b = 0", p_add.stdout)
+
+    def test_struct_invariant_and_mut_self_old(self):
+        old_src = """
+struct Counter {
+  value: i32,
+  max: i32,
+
+  invariant self.value >= 0;
+  invariant self.value <= self.max;
+
+  fn inc(self: Mut<Self>)
+    requires self.value < self.max
+    ensures self.value == old(self.value) + 1
+    ensures self.max == old(self.max)
+  {
+    self.value = self.value + 1;
+  }
+}
+"""
+        # Weakening struct invariant is caught.
+        weak_inv = old_src.replace("invariant self.value <= self.max;\n", "")
+        p_inv = self._run_baseline(old_src, weak_inv, ["--diff-only"])
+        self.assertEqual(p_inv.returncode, 1, p_inv.stdout + p_inv.stderr)
+        self.assertIn("struct invariant `(self.value <= self.max)` weakened in `Counter`", p_inv.stdout)
+
+        # Weakening `ensures` with `old(...)` is caught with old(self) and self counterexample.
+        weak_inc = old_src.replace("ensures self.value == old(self.value) + 1", "ensures self.value >= old(self.value)")
+        p_inc = self._run_baseline(old_src, weak_inc, ["--diff-only"])
+        self.assertEqual(p_inc.returncode, 1, p_inc.stdout + p_inc.stderr)
+        self.assertIn("postcondition `(self.value == (old(self.value) + 1))` weakened in `Counter.inc`", p_inc.stdout)
+        self.assertIn("old(self).value =", p_inc.stdout)
+        self.assertIn("self.value =", p_inc.stdout)
+
+        # Adding a new field and strengthening invariants is allowed.
+        strong_struct = """
+struct Counter {
+  value: i32,
+  max: i32,
+  steps: i32,
+
+  invariant self.value >= 0;
+  invariant self.value <= self.max;
+  invariant self.steps >= 0;
+
+  fn inc(self: Mut<Self>)
+    requires self.value < self.max
+    ensures self.value == old(self.value) + 1
+    ensures self.max == old(self.max)
+    ensures self.steps == old(self.steps)
+  {
+    self.value = self.value + 1;
+  }
+}
+"""
+        p_ok = self._run_baseline(old_src, strong_struct)
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+    def test_interface_and_effect_contracts(self):
+        old_src = """
+interface Bounded {
+  fn limit(self: Ref<Self>, x: i32) -> r: i32
+    requires x >= 0
+    ensures r >= 0 && r <= 100;
+}
+
+effect Store {
+  fn get(idx: i32) -> v: i32
+    requires idx >= 0
+    ensures v >= 0;
+}
+"""
+        # Weakening interface ensures and strengthening effect requires are both caught.
+        weak_src = """
+interface Bounded {
+  fn limit(self: Ref<Self>, x: i32) -> r: i32
+    requires x >= 0
+    ensures r >= 0;
+}
+
+effect Store {
+  fn get(idx: i32) -> v: i32
+    requires idx > 0
+    ensures v >= 0;
+}
+"""
+        p_weak = self._run_baseline(old_src, weak_src, ["--diff-only"])
+        self.assertEqual(p_weak.returncode, 1, p_weak.stdout + p_weak.stderr)
+        self.assertIn("in `Bounded.limit`", p_weak.stdout)
+        self.assertIn("in `Store.get`", p_weak.stdout)
+
+        # Strengthening both passes.
+        strong_src = """
+interface Bounded {
+  fn limit(self: Ref<Self>, x: i32) -> r: i32
+    ensures r >= 0 && r <= 50;
+}
+
+effect Store {
+  fn get(idx: i32) -> v: i32
+    requires idx >= -1
+    ensures v > 0;
+}
+"""
+        p_ok = self._run_baseline(old_src, strong_src, ["--diff-only"])
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+    def test_indirect_weakening_via_const_and_helper(self):
+        old_src = """
+const MIN_OUT: i32 = 10;
+
+fn is_valid(x: i32) -> bool {
+  return x >= MIN_OUT;
+}
+
+fn compute(x: i32) -> r: i32
+  ensures is_valid(r)
+{
+  if x < MIN_OUT { return MIN_OUT; }
+  return x;
+}
+"""
+        # Lowering MIN_OUT weakens compute's postcondition without editing compute!
+        lower_const = old_src.replace("const MIN_OUT: i32 = 10;", "const MIN_OUT: i32 = 0;")
+        p_const = self._run_baseline(old_src, lower_const, ["--diff-only"])
+        self.assertEqual(p_const.returncode, 1, p_const.stdout + p_const.stderr)
+        self.assertIn("postcondition `is_valid(r)` weakened in `compute`", p_const.stdout)
+
+        # Relaxing helper predicate weakens compute's postcondition without editing compute!
+        weak_helper = old_src.replace("return x >= MIN_OUT;", "return true;")
+        p_helper = self._run_baseline(old_src, weak_helper, ["--diff-only"])
+        self.assertEqual(p_helper.returncode, 1, p_helper.stdout + p_helper.stderr)
+        self.assertIn("postcondition `is_valid(r)` weakened in `compute`", p_helper.stdout)
+
+    def test_prop_and_spec_refinement(self):
+        impl = """
+fn twice(x: i32) -> i32
+  requires x >= 0 && x < 100
+{
+  return x + x;
+}
+"""
+        old_spec = """
+prop twice_nonneg(x: i32)
+  requires x >= 0 && x < 100
+{
+  let r = twice(x);
+  assert(r >= x && r >= 0);
+}
+
+prop twice_even(x: i32)
+  requires x >= 0 && x < 100
+{
+  assert(twice(x) % 2 == 0);
+}
+"""
+        # Deleting a prop is caught.
+        deleted_spec = """
+prop twice_nonneg(x: i32)
+  requires x >= 0 && x < 100
+{
+  let r = twice(x);
+  assert(r >= x && r >= 0);
+}
+"""
+        p_del = self._run_baseline(impl, impl, ["--diff-only"], old_spec=old_spec, new_spec=deleted_spec)
+        self.assertEqual(p_del.returncode, 1, p_del.stdout + p_del.stderr)
+        self.assertIn("prop `twice_even` removed", p_del.stdout)
+
+        # Strengthening a prop's `requires` is caught with a counterexample.
+        strict_req_spec = old_spec.replace("x < 100", "x < 50", 1)
+        p_req = self._run_baseline(impl, impl, ["--diff-only"], old_spec=old_spec, new_spec=strict_req_spec)
+        self.assertEqual(p_req.returncode, 1, p_req.stdout + p_req.stderr)
+        self.assertIn("prop precondition", p_req.stdout)
+        self.assertIn("in `twice_nonneg`", p_req.stdout)
+
+        # Weakening a straight-line prop assertion is caught by Z3.
+        weak_assert_spec = old_spec.replace("assert(r >= x && r >= 0);", "assert(r >= 0);")
+        p_wa = self._run_baseline(impl, impl, ["--diff-only"], old_spec=old_spec, new_spec=weak_assert_spec)
+        self.assertEqual(p_wa.returncode, 1, p_wa.stdout + p_wa.stderr)
+        self.assertIn("prop assertion", p_wa.stdout)
+        self.assertIn("weakened in `twice_nonneg`", p_wa.stdout)
+
+        # Adding an extra assertion to a prop passes.
+        strong_spec = old_spec.replace(
+            "assert(r >= x && r >= 0);",
+            "assert(r >= x && r >= 0);\n  assert(r <= 200);",
+        )
+        p_ok = self._run_baseline(impl, impl, ["--diff-only"], old_spec=old_spec, new_spec=strong_spec)
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+    def test_generics_and_incompatible_signature(self):
+        old_src = """
+struct Box<T> {
+  val: T,
+  count: usize,
+  invariant self.count > 0;
+
+  fn count(self: Ref<Self>) -> n: usize
+    ensures n > 0
+  {
+    return self.count;
+  }
+}
+"""
+        # Renaming generic type param T -> U is allowed.
+        renamed_tp = old_src.replace("<T>", "<U>").replace("val: T,", "val: U,")
+        p_ok = self._run_baseline(old_src, renamed_tp, ["--diff-only"])
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+        # Incompatible signature change on a contracted fn is rejected cleanly.
+        bad_sig = """
+fn f(x: i32) -> r: i32 ensures r >= 0 { return 0; }
+"""
+        changed_sig = """
+fn f(x: i64) -> r: i64 ensures r >= 0 { return 0; }
+"""
+        p_sig = self._run_baseline(bad_sig, changed_sig, ["--diff-only"])
+        self.assertEqual(p_sig.returncode, 1, p_sig.stdout + p_sig.stderr)
+        self.assertIn("signature changed incompatibly", p_sig.stdout)
+
+    def test_git_since_workflow_and_auto_discovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._init_git_repo(repo)
+            mod = repo / "calc.hm"
+            spec = repo / "calc_spec.hm"
+            mod.write_text("""
+fn abs_nonneg(x: i32) -> r: i32
+  requires x > -2147483647
+  ensures r >= 0
+{
+  if x < 0 { return -x; }
+  return x;
+}
+""", encoding="utf-8")
+            spec.write_text("""
+prop abs_idempotent(x: i32)
+  requires x > -2147483647
+{
+  assert(abs_nonneg(abs_nonneg(x)) == abs_nonneg(x));
+}
+""", encoding="utf-8")
+            self._git(repo, "add", "calc.hm", "calc_spec.hm")
+            self._git(repo, "commit", "-q", "-m", "initial")
+
+            # 1. Clean working tree: auto-discovery reports no .hm files changed.
+            p_clean = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--since", "HEAD"],
+                cwd=str(repo), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_clean.returncode, 0, p_clean.stdout + p_clean.stderr)
+            self.assertIn("no .hm files changed since HEAD", p_clean.stdout)
+
+            # 2. Weaken postcondition in working tree: `hermit verify --since HEAD` auto-discovers and fails!
+            mod.write_text("""
+fn abs_nonneg(x: i32) -> r: i32
+  requires x > -2147483647
+  ensures r >= -1
+{
+  if x < 0 { return -x; }
+  return x;
+}
+""", encoding="utf-8")
+            p_weak = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--since", "HEAD", "--no-pbt"],
+                cwd=str(repo), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_weak.returncode, 1, p_weak.stdout + p_weak.stderr)
+            self.assertIn("contract weakened: postcondition `(r >= 0)` weakened in `abs_nonneg`", p_weak.stdout)
+            self.assertIn("r = -1", p_weak.stdout)
+            self.assertIn("1 contract weakened", p_weak.stdout)
+
+            # 3. Restore contract, delete calc_spec.hm: auto-discovery catches the deleted prop!
+            self._git(repo, "checkout", "--", "calc.hm")
+            spec.unlink()
+            p_delspec = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--since", "HEAD", "--diff-only"],
+                cwd=str(repo), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_delspec.returncode, 1, p_delspec.stdout + p_delspec.stderr)
+            self.assertIn("prop `abs_idempotent` removed", p_delspec.stdout)
+
+            # 4. Restore calc_spec.hm, strengthen contract, commit, check against HEAD~1.
+            self._git(repo, "checkout", "--", "calc_spec.hm")
+            mod.write_text("""
+fn abs_nonneg(x: i32) -> r: i32
+  requires x > -2147483647
+  ensures r >= 0
+  ensures r >= x
+{
+  if x < 0 { return -x; }
+  return x;
+}
+""", encoding="utf-8")
+            self._git(repo, "add", "calc.hm")
+            self._git(repo, "commit", "-q", "-m", "strengthen")
+            p_strong = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--since", "HEAD~1", "--diff-only"],
+                cwd=str(repo), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_strong.returncode, 0, p_strong.stdout + p_strong.stderr)
+            self.assertIn("OK   ", p_strong.stdout)
+
+            # 5. Brand-new file not in HEAD~1 has no baseline and passes cleanly.
+            new_mod = repo / "fresh.hm"
+            new_mod.write_text("fn one() -> r: i32 ensures r == 1 { return 1; }\n", encoding="utf-8")
+            p_new = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--since", "HEAD~1", str(new_mod)],
+                cwd=str(repo), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_new.returncode, 0, p_new.stdout + p_new.stderr)
+
+            # 6. Invalid CLI combinations exit 2.
+            p_badrev = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--since", "nonexistent_rev_xyz", str(mod)],
+                cwd=str(repo), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_badrev.returncode, 2)
+            p_both = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--since", "HEAD", "--baseline", str(mod), str(mod)],
+                cwd=str(repo), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_both.returncode, 2)
+            p_diffonly = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--diff-only", str(mod)],
+                cwd=str(repo), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_diffonly.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

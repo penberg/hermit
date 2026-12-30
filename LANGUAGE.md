@@ -1151,6 +1151,19 @@ Running `hermit verify <path>` (where `<path>` is a `.hm` module, a `_spec.hm` f
 - `FAIL` / `prop <name>`: refuted by Z3 or by PBT with a shrunk counterexample and a copy-pasteable `replay:` command.
 - `unchecked`: neither proved nor tested (for example when `--no-pbt` is passed, no generator exists for a parameter type, or generated inputs could not satisfy `requires`); always exits non-zero.
 
+### Contract refinement checking
+
+`hermit verify` can also check that contracts and property specifications were not weakened relative to a baseline git revision (`--since <rev>`) or a baseline `.hm` file (`--baseline <path>`). When `--since <rev>` is given without explicit `<path>` arguments, `hermit verify` automatically discovers `.hm` files changed relative to `<rev>` via `git diff`. Passing `--diff-only` runs only the Z3 refinement check without verifying function bodies or running PBT.
+
+Using Z3, refinement checking verifies standard behavioral subtyping across functions, methods, interface methods, effect operations, intrinsics, struct invariants, and `prop`/`spec` declarations:
+
+- **Preconditions (`requires`)** may be weakened or kept equivalent, but not strengthened (`P_old => P_new`).
+- **Postconditions (`ensures`)** may be strengthened or kept equivalent, but not weakened (`P_old && Inv_new(post) && Q_new => Q_old`).
+- **Struct invariants (`invariant`)** may be strengthened or kept equivalent, but not weakened (`Inv_new => Inv_old`).
+- **Properties (`prop` / `spec`)** may not be deleted, may not strengthen `requires`, and may not weaken assertions.
+
+Refinement checking evaluates baseline contracts in the baseline module graph (including constants, struct invariants, and inlined pure helpers at `<rev>`) and current contracts in the current module graph, catching both direct contract edits and indirect weakening via edited constants or pure helper functions.
+
 ## Block items
 
 A function body is a block. A block is delimited by `{` and `}` and contains zero or more _block items_. Across Hermit, every declaration or statement that does not end with a `{ ... }` block must be terminated with a semicolon `;` (this covers `import`, `const`, bodyless `fn` declarations in `effect`/`interface`/prelude intrinsics, `struct` `invariant` declarations, `let`, `var`, assignments, `break`, `continue`, `return`, and expression statements). Block-delimited constructs (`export`, `struct`, `enum`, `effect`, `interface`, `fn` with a body, `if`, `while`, `match`, and `with`) are not followed by a semicolon. Each block item is either a local declaration or a statement:

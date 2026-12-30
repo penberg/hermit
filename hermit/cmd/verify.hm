@@ -20,6 +20,8 @@ import verify.z3;
 import verify.result;
 import verify.vcgen;
 import verify.pbt;
+import verify.git;
+import verify.refine;
 
 export {
   cmd_verify,
@@ -43,6 +45,9 @@ fn print_verify_usage() {
   print("  --no-pbt           Skip PBT (report unproved properties as unchecked)\n");
   print("  --runtime <rt.c>   Path to hermit_rt.c for PBT compilation\n");
   print("  --check-overflow   Assert no integer overflow on +, -, *, /\n");
+  print("  --since <rev>      Check contracts were not weakened since git revision <rev>\n");
+  print("  --baseline <path>  Check contracts were not weakened against baseline .hm file\n");
+  print("  --diff-only        Only check contract refinement (skip body verification and PBT)\n");
   print("  --dump-smt <dir>   Write .smt2 queries to directory\n");
   print("  --json             Emit JSON output (contracts only)\n");
 }
@@ -443,6 +448,9 @@ struct VerifyTotals : Free {
   ob_proved: u64,
   ob_failed: u64,
   ob_unknown: u64,
+  ref_proved: u64,
+  ref_failed: u64,
+  ref_unknown: u64,
   props_proved: u64,
   props_tested: u64,
   props_failed: u64,
@@ -457,6 +465,9 @@ fn empty_verify_totals() -> VerifyTotals {
     ob_proved: 0,
     ob_failed: 0,
     ob_unknown: 0,
+    ref_proved: 0,
+    ref_failed: 0,
+    ref_unknown: 0,
     props_proved: 0,
     props_tested: 0,
     props_failed: 0,
@@ -523,8 +534,10 @@ fn emit_module_row<R: Region>(
   show_row: bool,
   verbose: bool,
   check_contracts: bool,
+  check_refinement: bool,
   mod_fns: u64,
   mod_ob_proved: u64,
+  mod_ref_proved: u64,
   detail: Ref<ByteBuffer>
 ) {
   if !show_row {
@@ -538,12 +551,22 @@ fn emit_module_row<R: Region>(
   }
   let _ = out.push_slice(file_path);
   let _ = out.push('\n');
-  if verbose && check_contracts {
+  if verbose && (check_contracts || check_refinement) {
     let _ = out.push_slice("     ");
-    push_count(&!out, mod_fns, "fn", "fns");
-    let _ = out.push_slice(", ");
-    push_count(&!out, mod_ob_proved, "contract", "contracts");
-    let _ = out.push_slice(" proved\n");
+    var sep = false;
+    if check_contracts {
+      push_count(&!out, mod_fns, "fn", "fns");
+      let _ = out.push_slice(", ");
+      push_count(&!out, mod_ob_proved, "contract", "contracts");
+      let _ = out.push_slice(" proved");
+      sep = true;
+    }
+    if check_refinement {
+      if sep { let _ = out.push_slice(", "); }
+      let _ = out.push_u64(mod_ref_proved);
+      let _ = out.push_slice(" refined");
+    }
+    let _ = out.push('\n');
   }
   with d = &detail {
     let _ = out.push_slice(d.as_slice());
@@ -559,11 +582,14 @@ fn print_final_summary<R: Region>(
   single_path: Slice<u8, R>,
   single_compact: bool,
   check_contracts: bool,
+  check_refinement: bool,
   runs: u64,
   seed: u64
 ) {
   let all_ok = totals.ob_failed == 0
             && totals.ob_unknown == 0
+            && totals.ref_failed == 0
+            && totals.ref_unknown == 0
             && totals.props_failed == 0
             && totals.props_unchecked == 0
             && !totals.pbt_err;
@@ -577,10 +603,24 @@ fn print_final_summary<R: Region>(
     let _ = out.push_slice("OK   ");
     if single_compact {
       let _ = out.push_slice(single_path);
-      if check_contracts {
+      if check_contracts && check_refinement {
+        let _ = out.push_slice(": ");
+        push_count(&!out, totals.ob_proved, "contract", "contracts");
+        let _ = out.push_slice(" proved, ");
+        let _ = out.push_u64(totals.ref_proved);
+        let _ = out.push_slice(" refined");
+      } else if check_contracts {
         let _ = out.push_slice(": ");
         push_count(&!out, totals.ob_proved, "contract", "contracts");
         let _ = out.push_slice(" proved");
+      } else if check_refinement {
+        let _ = out.push_slice(": ");
+        if totals.ref_proved > 0 {
+          let _ = out.push_u64(totals.ref_proved);
+          let _ = out.push_slice(" refined");
+        } else {
+          let _ = out.push_slice("no contracts weakened");
+        }
       }
     } else {
       push_count(&!out, totals.modules, "module", "modules");
@@ -588,6 +628,11 @@ fn print_final_summary<R: Region>(
         let _ = out.push_slice(", ");
         push_count(&!out, totals.ob_proved, "contract", "contracts");
         let _ = out.push_slice(" proved");
+      }
+      if check_refinement {
+        let _ = out.push_slice(", ");
+        let _ = out.push_u64(totals.ref_proved);
+        let _ = out.push_slice(" refined");
       }
     }
     let _ = out.push('\n');
@@ -602,6 +647,18 @@ fn print_final_summary<R: Region>(
     if totals.ob_unknown > 0 {
       if sep { let _ = out.push_slice(", "); }
       push_count(&!out, totals.ob_unknown, "contract", "contracts");
+      let _ = out.push_slice(" unknown");
+      sep = true;
+    }
+    if totals.ref_failed > 0 {
+      if sep { let _ = out.push_slice(", "); }
+      push_count(&!out, totals.ref_failed, "contract", "contracts");
+      let _ = out.push_slice(" weakened");
+      sep = true;
+    }
+    if totals.ref_unknown > 0 {
+      if sep { let _ = out.push_slice(", "); }
+      push_count(&!out, totals.ref_unknown, "refinement", "refinements");
       let _ = out.push_slice(" unknown");
       sep = true;
     }
@@ -721,6 +778,443 @@ fn finish_props_for_file<R: Region>(
   return mod_ok;
 }
 
+struct RefineCounts : Free {
+  proved: u64,
+  failed: u64,
+  unknown: u64,
+  load_ok: bool,
+  first_fn: bool,
+}
+
+fn run_refinement_for_file<R: Region>(
+  file_path: Slice<u8, R>,
+  baseline_str: Slice<u8, Static>,
+  git: Mut<GitSession>,
+  ast_new: Ref<Ast>,
+  sources_new: Ref<SourceMap>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  refine_opts: RefineOptions,
+  load_specs: bool,
+  as_json: bool,
+  refine_report: Mut<VerifyReport>,
+  detail: Mut<ByteBuffer>,
+  first_fn_in: bool
+) uses Fs, Process -> RefineCounts {
+  var counts = RefineCounts {
+    proved: 0,
+    failed: 0,
+    unknown: 0,
+    load_ok: true,
+    first_fn: first_fn_in,
+  };
+  var base_path = ByteBuffer.new();
+  var root_override = ByteBuffer.new();
+  var has_base = false;
+  if !baseline_str.is_empty() {
+    let _ = base_path.push_slice(baseline_str);
+    has_base = true;
+  } else {
+    var rel_path = ByteBuffer.new();
+    if git.rel_path_for(file_path, &!rel_path) {
+      with rp = &rel_path {
+        let _ = git.materialize_for_file(
+          rp.as_slice(), load_specs, refine_opts.verify_all, interner, &!base_path, &!has_base
+        );
+      }
+      with g_ref = &git {
+        let _ = root_override.push_slice(g_ref.temp_root_slice());
+      }
+    }
+    ByteBuffer.free(rel_path);
+  }
+
+  if has_base {
+    var ast_old = Ast.new();
+    var diags_old = DiagBag.new();
+    var sources_old = SourceMap.new();
+    var base_ok = false;
+    with bp = &base_path, ro = &root_override {
+      base_ok = load_program_from_root(
+        bp.as_slice(), ro.as_slice(), load_specs, refine_opts.verify_all, true,
+        &!ast_old, interner, &!diags_old, &!sources_old
+      );
+    }
+    if !base_ok {
+      counts.load_ok = false;
+    } else {
+      let ref_fn_start = refine_report.fn_count();
+      let ref_ob_start = refine_report.obligation_count();
+      counts.first_fn = check_contract_refinement(
+        &ast_old, &sources_old, ast_new, sources_new,
+        interner, z3, refine_opts, refine_report, counts.first_fn
+      );
+      let ref_fn_end = refine_report.fn_count();
+      let ref_ob_end = refine_report.obligation_count();
+      if ref_ob_start <= refine_report.obligation_count() {
+        var roi = ref_ob_start;
+        while roi < ref_ob_end && roi < refine_report.obligation_count()
+          invariant roi <= refine_report.obligation_count()
+        {
+          let st = refine_report.obligation_at(roi).status;
+          if st == OB_PROVED {
+            counts.proved = counts.proved + 1;
+          } else if st == OB_FAILED {
+            counts.failed = counts.failed + 1;
+          } else {
+            counts.unknown = counts.unknown + 1;
+          }
+          roi = roi + 1;
+        }
+      }
+      if !as_json && (counts.failed > 0 || counts.unknown > 0) {
+        refine_report.format_refinement_failures_range(ref_fn_start, ref_fn_end, &interner, detail);
+      }
+    }
+    SourceMap.free(sources_old);
+    DiagBag.free(diags_old);
+    Ast.free(ast_old);
+  }
+  ByteBuffer.free(root_override);
+  ByteBuffer.free(base_path);
+  return counts;
+}
+
+struct VerifyCliOpts : Free {
+  z3_path: Slice<u8, Static>,
+  timeout_ms: u32,
+  fn_filter_str: Slice<u8, Static>,
+  prop_filter_str: Slice<u8, Static>,
+  verify_all: bool,
+  check_overflow: bool,
+  since_rev_str: Slice<u8, Static>,
+  baseline_str: Slice<u8, Static>,
+  diff_only: bool,
+  dump_smt_str: Slice<u8, Static>,
+  as_json: bool,
+  verbose: bool,
+  no_z3: bool,
+  no_pbt: bool,
+  seed: u64,
+  runs: u64,
+  explicit_runtime: Slice<u8, Static>,
+}
+
+fn run_verify_no_z3(
+  cli: VerifyCliOpts,
+  path_interner: Ref<Interner>,
+  files: Ref<Vec<SymId, SystemAllocator>>
+) uses Fs, Process -> i32 {
+  let single_compact = files.len() == 1 && !cli.verbose;
+  var interner = Interner.new();
+  var totals = empty_verify_totals();
+  var load_ok = true;
+  var fi: usize = 0;
+  while fi < files.len()
+    invariant fi <= files.len()
+  {
+    let fpath_sym = files.get(fi);
+    if fpath_sym.is_valid() && (fpath_sym.index() as usize) < path_interner.len() {
+      var ast = Ast.new();
+      var diags = DiagBag.new();
+      var sources = SourceMap.new();
+      var ok = false;
+      with pit = &path_interner {
+        ok = load_program_with_sources_and_specs(
+          pit.get(fpath_sym), true, cli.verify_all, true, &!ast, &!interner, &!diags, &!sources
+        );
+      }
+      if !ok {
+        load_ok = false;
+      } else {
+        totals.modules = totals.modules + 1;
+        var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+        collect_props(&ast, &sources, &interner, cli.verify_all, cli.prop_filter_str, &!props);
+        var detail = ByteBuffer.new();
+        var mod_ok = true;
+        if !props.is_empty() {
+          with pit = &path_interner {
+            mod_ok = finish_props_for_file(
+              &!ast, &!interner, &!diags, &props, cli.runs, cli.seed, cli.no_pbt, cli.verbose,
+              pit.get(fpath_sym), cli.explicit_runtime, &!detail, &!totals
+            );
+          }
+        }
+        with pit = &path_interner {
+          emit_module_row(
+            pit.get(fpath_sym), mod_ok, !single_compact || !mod_ok, cli.verbose, false, false, 0, 0, 0, &detail
+          );
+        }
+        ByteBuffer.free(detail);
+        Vec.free(props);
+      }
+      SourceMap.free(sources);
+      DiagBag.free(diags);
+      Ast.free(ast);
+    }
+    if !load_ok {
+      break;
+    }
+    fi = fi + 1;
+  }
+
+  var exit_code: i32 = 2;
+  if load_ok {
+    if !files.is_empty() {
+      let first_sym = files.get(0);
+      if first_sym.is_valid() && (first_sym.index() as usize) < path_interner.len() {
+        with pit = &path_interner {
+          print_final_summary(totals, pit.get(first_sym), single_compact, false, false, cli.runs, cli.seed);
+        }
+      }
+    }
+    if totals.props_failed == 0 && totals.props_unchecked == 0 && !totals.pbt_err {
+      exit_code = 0;
+    } else {
+      exit_code = 1;
+    }
+  }
+  Interner.free(interner);
+  return exit_code;
+}
+
+fn run_verify_z3(
+  cli: VerifyCliOpts,
+  path_interner: Ref<Interner>,
+  files: Ref<Vec<SymId, SystemAllocator>>,
+  git: Mut<GitSession>
+) uses Fs, Process -> i32 {
+  let record_log = !cli.dump_smt_str.is_empty();
+  let single_compact = files.len() == 1 && !cli.verbose;
+  let has_refinement = !cli.since_rev_str.is_empty() || !cli.baseline_str.is_empty();
+
+  match Z3Session.open(cli.z3_path, cli.timeout_ms, record_log) {
+    Err => {
+      print("hermit verify: error: could not start z3 binary: ");
+      print(cli.z3_path);
+      print("\n");
+      return 2;
+    }
+    Ok { session } => {
+      var z3 = session;
+      var interner = Interner.new();
+      var report = VerifyReport.new();
+      var refine_report = VerifyReport.new();
+      var totals = empty_verify_totals();
+
+      var fn_filter = SymId.invalid();
+      if !cli.fn_filter_str.is_empty() {
+        fn_filter = interner.intern(cli.fn_filter_str);
+      }
+      var prop_filter = SymId.invalid();
+      if !cli.prop_filter_str.is_empty() {
+        prop_filter = interner.intern(cli.prop_filter_str);
+      }
+      var dump_dir = SymId.invalid();
+      if record_log {
+        dump_dir = interner.intern(cli.dump_smt_str);
+      }
+
+      let opts = VerifyOptions {
+        timeout_ms: cli.timeout_ms,
+        verify_all: cli.verify_all,
+        check_overflow: cli.check_overflow,
+        fn_filter: fn_filter,
+        dump_smt_dir: dump_dir,
+      };
+
+      let load_specs = (!cli.as_json || has_refinement) && cli.fn_filter_str.is_empty();
+      let check_contracts = cli.prop_filter_str.is_empty();
+      let run_body_checks = !cli.diff_only && check_contracts;
+      let run_prop_checks = !cli.diff_only && !cli.as_json && cli.fn_filter_str.is_empty();
+      let refine_opts = RefineOptions {
+        verify_all: cli.verify_all,
+        check_contracts: check_contracts,
+        check_props: load_specs,
+        fn_filter: fn_filter,
+        prop_filter: prop_filter,
+        dump_smt_dir: dump_dir,
+      };
+
+      var load_ok = true;
+      var first_fn = true;
+      var fi: usize = 0;
+      while fi < files.len()
+        invariant fi <= files.len()
+      {
+        let fpath_sym = files.get(fi);
+        if fpath_sym.is_valid() && (fpath_sym.index() as usize) < path_interner.len() {
+          var ast = Ast.new();
+          var diags = DiagBag.new();
+          var sources = SourceMap.new();
+          var ok = false;
+          with pit = &path_interner {
+            ok = load_program_with_sources_and_specs(
+              pit.get(fpath_sym), load_specs, cli.verify_all, true, &!ast, &!interner, &!diags, &!sources
+            );
+          }
+          if !ok {
+            load_ok = false;
+          } else {
+            totals.modules = totals.modules + 1;
+            var detail = ByteBuffer.new();
+            let fn_start = report.fn_count();
+            let ob_start = report.obligation_count();
+            if run_body_checks {
+              first_fn = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, first_fn);
+            }
+            let fn_end = report.fn_count();
+            let ob_end = report.obligation_count();
+
+            var mod_fns: u64 = 0;
+            if fn_end >= fn_start {
+              mod_fns = (fn_end - fn_start) as u64;
+            }
+            var mod_ob_proved: u64 = 0;
+            var mod_ob_failed: u64 = 0;
+            var mod_ob_unknown: u64 = 0;
+            if ob_start <= report.obligation_count() {
+              var oi = ob_start;
+              while oi < ob_end && oi < report.obligation_count()
+                invariant oi <= report.obligation_count()
+              {
+                let st = report.obligation_at(oi).status;
+                if st == OB_PROVED {
+                  mod_ob_proved = mod_ob_proved + 1;
+                } else if st == OB_FAILED {
+                  mod_ob_failed = mod_ob_failed + 1;
+                } else {
+                  mod_ob_unknown = mod_ob_unknown + 1;
+                }
+                oi = oi + 1;
+              }
+            }
+            totals.fns = totals.fns + mod_fns;
+            totals.ob_proved = totals.ob_proved + mod_ob_proved;
+            totals.ob_failed = totals.ob_failed + mod_ob_failed;
+            totals.ob_unknown = totals.ob_unknown + mod_ob_unknown;
+
+            if !cli.as_json && (mod_ob_failed > 0 || mod_ob_unknown > 0) {
+              report.format_failures_range(fn_start, fn_end, &interner, &!detail);
+            }
+
+            var mod_ref_proved: u64 = 0;
+            var mod_ref_failed: u64 = 0;
+            var mod_ref_unknown: u64 = 0;
+            if has_refinement {
+              var rc = RefineCounts {
+                proved: 0,
+                failed: 0,
+                unknown: 0,
+                load_ok: true,
+                first_fn: first_fn,
+              };
+              with pit = &path_interner {
+                rc = run_refinement_for_file(
+                  pit.get(fpath_sym), cli.baseline_str, git, &ast, &sources,
+                  &!interner, &!z3, refine_opts, load_specs, cli.as_json,
+                  &!refine_report, &!detail, first_fn
+                );
+              }
+              first_fn = rc.first_fn;
+              if !rc.load_ok {
+                load_ok = false;
+              }
+              mod_ref_proved = rc.proved;
+              mod_ref_failed = rc.failed;
+              mod_ref_unknown = rc.unknown;
+            }
+            totals.ref_proved = totals.ref_proved + mod_ref_proved;
+            totals.ref_failed = totals.ref_failed + mod_ref_failed;
+            totals.ref_unknown = totals.ref_unknown + mod_ref_unknown;
+
+            var props_ok = true;
+            if load_ok && run_prop_checks {
+              var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+              collect_props(&ast, &sources, &interner, cli.verify_all, cli.prop_filter_str, &!props);
+              if !props.is_empty() {
+                first_fn = verify_properties(
+                  &ast, &sources, &!interner, &!z3, opts, &!props, &!detail, first_fn
+                );
+                with pit = &path_interner {
+                  props_ok = finish_props_for_file(
+                    &!ast, &!interner, &!diags, &props, cli.runs, cli.seed, cli.no_pbt, cli.verbose,
+                    pit.get(fpath_sym), cli.explicit_runtime, &!detail, &!totals
+                  );
+                }
+              }
+              Vec.free(props);
+            }
+
+            let mod_ok = mod_ob_failed == 0 && mod_ob_unknown == 0
+                      && mod_ref_failed == 0 && mod_ref_unknown == 0
+                      && props_ok;
+            if load_ok && !cli.as_json {
+              with pit = &path_interner {
+                emit_module_row(
+                  pit.get(fpath_sym), mod_ok, !single_compact || !mod_ok,
+                  cli.verbose, run_body_checks, has_refinement,
+                  mod_fns, mod_ob_proved, mod_ref_proved, &detail
+                );
+              }
+            }
+            ByteBuffer.free(detail);
+          }
+          SourceMap.free(sources);
+          DiagBag.free(diags);
+          Ast.free(ast);
+        }
+        if !load_ok {
+          break;
+        }
+        fi = fi + 1;
+      }
+
+      Z3Session.close(z3);
+
+      var exit_code: i32 = 2;
+      if load_ok {
+        if cli.as_json {
+          var out = ByteBuffer.new();
+          if cli.diff_only {
+            refine_report.format_json(&interner, &!out);
+          } else {
+            report.format_json(&interner, &!out);
+          }
+          with r = &out {
+            print(r.as_slice());
+          }
+          ByteBuffer.free(out);
+        } else if !files.is_empty() {
+          let first_sym = files.get(0);
+          if first_sym.is_valid() && (first_sym.index() as usize) < path_interner.len() {
+            with pit = &path_interner {
+              print_final_summary(
+                totals, pit.get(first_sym), single_compact, run_body_checks, has_refinement, cli.runs, cli.seed
+              );
+            }
+          }
+        }
+        let all_ok = report.all_proved()
+                  && refine_report.all_proved()
+                  && totals.props_failed == 0
+                  && totals.props_unchecked == 0
+                  && !totals.pbt_err;
+        if all_ok {
+          exit_code = 0;
+        } else {
+          exit_code = 1;
+        }
+      }
+
+      VerifyReport.free(refine_report);
+      VerifyReport.free(report);
+      Interner.free(interner);
+      return exit_code;
+    }
+  }
+}
+
 /// Implement `hermit verify [options] <path>...`.
 fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
   let argc = Process.arg_count();
@@ -730,6 +1224,9 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
   var prop_filter_str: Slice<u8, Static> = "";
   var verify_all = false;
   var check_overflow = false;
+  var since_rev_str: Slice<u8, Static> = "";
+  var baseline_str: Slice<u8, Static> = "";
+  var diff_only = false;
   var dump_smt_str: Slice<u8, Static> = "";
   var as_json = false;
   var verbose = false;
@@ -861,6 +1358,31 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 1;
       continue;
     }
+    if slice_eq(arg, "--since") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit verify: missing revision after --since\n");
+        return 2;
+      }
+      since_rev_str = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--baseline") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit verify: missing file after --baseline\n");
+        return 2;
+      }
+      baseline_str = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--diff-only") {
+      diff_only = true;
+      i = i + 1;
+      continue;
+    }
     if slice_eq(arg, "--dump-smt") {
       if i + 1 >= argc {
         Vec.free(raw_inputs);
@@ -887,7 +1409,26 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     i = i + 1;
   }
 
-  if raw_inputs.is_empty() {
+  let has_since = !since_rev_str.is_empty();
+  let has_baseline_opt = !baseline_str.is_empty();
+  let has_refinement = has_since || has_baseline_opt;
+
+  if has_since && has_baseline_opt {
+    Vec.free(raw_inputs);
+    print("hermit verify: cannot combine --since and --baseline\n");
+    return 2;
+  }
+  if diff_only && !has_refinement {
+    Vec.free(raw_inputs);
+    print("hermit verify: --diff-only requires --since or --baseline\n");
+    return 2;
+  }
+  if no_z3 && has_refinement {
+    Vec.free(raw_inputs);
+    print("hermit verify: --since/--baseline requires Z3 (cannot combine with --no-z3)\n");
+    return 2;
+  }
+  if raw_inputs.is_empty() && !has_since {
     Vec.free(raw_inputs);
     print_verify_usage();
     return 2;
@@ -907,7 +1448,90 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
   expand_input_paths(&raw_inputs, &!path_interner, &!files);
   Vec.free(raw_inputs);
 
+  var git = GitSession.empty();
+  if has_since {
+    var start_dir = ByteBuffer.new();
+    if !files.is_empty() {
+      let first_s = files.get(0);
+      if first_s.is_valid() && (first_s.index() as usize) < path_interner.len() {
+        with pit = &path_interner {
+          dir_of_slice(pit.get(first_s), &!start_dir);
+        }
+      }
+    }
+    if start_dir.is_empty() {
+      let _ = start_dir.push('.');
+    }
+    var open_rc = GIT_OPEN_NOT_REPO;
+    with sd = &start_dir {
+      open_rc = git.init(sd.as_slice(), since_rev_str);
+    }
+    ByteBuffer.free(start_dir);
+    if open_rc != GIT_OPEN_OK {
+      GitSession.close(git);
+      Vec.free(files);
+      Interner.free(path_interner);
+      if open_rc == GIT_OPEN_NOT_REPO {
+        print("hermit verify: --since requires a git repository\n");
+      } else if open_rc == GIT_OPEN_BAD_REV {
+        print("hermit verify: invalid git revision: ");
+        print(since_rev_str);
+        print("\n");
+      } else {
+        print("hermit verify: failed to create temporary directory for git baseline\n");
+      }
+      return 2;
+    }
+
+    if files.is_empty() {
+      let diff_ok = git.changed_hm_files(&!path_interner, &!files);
+      if !diff_ok {
+        GitSession.close(git);
+        Vec.free(files);
+        Interner.free(path_interner);
+        print("hermit verify: failed to inspect git diff against ");
+        print(since_rev_str);
+        print("\n");
+        return 2;
+      }
+      sort_sym_paths(&path_interner, &!files);
+      if files.is_empty() {
+        GitSession.close(git);
+        Vec.free(files);
+        Interner.free(path_interner);
+        if as_json {
+          print("[]\n");
+        } else {
+          print("OK   no .hm files changed since ");
+          print(since_rev_str);
+          print("\n");
+        }
+        return 0;
+      }
+    }
+  }
+
+  if has_baseline_opt {
+    if files.len() != 1 {
+      GitSession.close(git);
+      Vec.free(files);
+      Interner.free(path_interner);
+      print("hermit verify: --baseline requires a single target .hm file\n");
+      return 2;
+    }
+    if !Fs.exists(baseline_str) {
+      GitSession.close(git);
+      Vec.free(files);
+      Interner.free(path_interner);
+      print("hermit verify: baseline file not found: ");
+      print(baseline_str);
+      print("\n");
+      return 2;
+    }
+  }
+
   if files.is_empty() {
+    GitSession.close(git);
     Vec.free(files);
     Interner.free(path_interner);
     print("hermit verify: no .hm files found\n");
@@ -918,256 +1542,34 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     seed = generate_random_seed();
   }
 
-  let single_compact = files.len() == 1 && !verbose;
-
-  // Fast path when --no-z3 is specified: skip spawning Z3 altogether and run PBT directly.
-  if no_z3 {
-    var interner = Interner.new();
-    var totals = empty_verify_totals();
-    var load_ok = true;
-    var fi: usize = 0;
-    while fi < files.len()
-      invariant fi <= files.len()
-    {
-      let fpath_sym = files.get(fi);
-      if fpath_sym.is_valid() && (fpath_sym.index() as usize) < path_interner.len() {
-        var ast = Ast.new();
-        var diags = DiagBag.new();
-        var sources = SourceMap.new();
-        var ok = false;
-        with pit = &path_interner {
-          ok = load_program_with_sources_and_specs(
-            pit.get(fpath_sym), true, verify_all, true, &!ast, &!interner, &!diags, &!sources
-          );
-        }
-        if !ok {
-          load_ok = false;
-        } else {
-          totals.modules = totals.modules + 1;
-          var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
-          collect_props(&ast, &sources, &interner, verify_all, prop_filter_str, &!props);
-          var detail = ByteBuffer.new();
-          var mod_ok = true;
-          if !props.is_empty() {
-            with pit = &path_interner {
-              mod_ok = finish_props_for_file(
-                &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, verbose,
-                pit.get(fpath_sym), explicit_runtime, &!detail, &!totals
-              );
-            }
-          }
-          with pit = &path_interner {
-            emit_module_row(
-              pit.get(fpath_sym), mod_ok, !single_compact || !mod_ok, verbose, false, 0, 0, &detail
-            );
-          }
-          ByteBuffer.free(detail);
-          Vec.free(props);
-        }
-        SourceMap.free(sources);
-        DiagBag.free(diags);
-        Ast.free(ast);
-      }
-      if !load_ok {
-        break;
-      }
-      fi = fi + 1;
-    }
-
-    var exit_code: i32 = 2;
-    if load_ok {
-      let first_sym = files.get(0);
-      if first_sym.is_valid() && (first_sym.index() as usize) < path_interner.len() {
-        with pit = &path_interner {
-          print_final_summary(totals, pit.get(first_sym), single_compact, false, runs, seed);
-        }
-      }
-      if totals.props_failed == 0 && totals.props_unchecked == 0 && !totals.pbt_err {
-        exit_code = 0;
-      } else {
-        exit_code = 1;
-      }
-    }
-    Interner.free(interner);
-    Vec.free(files);
-    Interner.free(path_interner);
-    return exit_code;
-  }
+  let cli = VerifyCliOpts {
+    z3_path: z3_path,
+    timeout_ms: timeout_ms,
+    fn_filter_str: fn_filter_str,
+    prop_filter_str: prop_filter_str,
+    verify_all: verify_all,
+    check_overflow: check_overflow,
+    since_rev_str: since_rev_str,
+    baseline_str: baseline_str,
+    diff_only: diff_only,
+    dump_smt_str: dump_smt_str,
+    as_json: as_json,
+    verbose: verbose,
+    no_z3: no_z3,
+    no_pbt: no_pbt,
+    seed: seed,
+    runs: runs,
+    explicit_runtime: explicit_runtime,
+  };
 
   var exit_code: i32 = 0;
-  match Z3Session.open(z3_path, timeout_ms, record_log) {
-    Err => {
-      print("hermit verify: error: could not start z3 binary: ");
-      print(z3_path);
-      print("\n");
-      Vec.free(files);
-      Interner.free(path_interner);
-      return 2;
-    }
-    Ok { session } => {
-      var z3 = session;
-      var interner = Interner.new();
-      var report = VerifyReport.new();
-      var totals = empty_verify_totals();
-
-      var fn_filter = SymId.invalid();
-      if !fn_filter_str.is_empty() {
-        fn_filter = interner.intern(fn_filter_str);
-      }
-      var dump_dir = SymId.invalid();
-      if record_log {
-        dump_dir = interner.intern(dump_smt_str);
-      }
-
-      let opts = VerifyOptions {
-        timeout_ms: timeout_ms,
-        verify_all: verify_all,
-        check_overflow: check_overflow,
-        fn_filter: fn_filter,
-        dump_smt_dir: dump_dir,
-      };
-
-      let load_specs = !as_json && fn_filter_str.is_empty();
-      let check_contracts = prop_filter_str.is_empty();
-      var load_ok = true;
-      var first_fn = true;
-      var fi: usize = 0;
-      while fi < files.len()
-        invariant fi <= files.len()
-      {
-        let fpath_sym = files.get(fi);
-        if fpath_sym.is_valid() && (fpath_sym.index() as usize) < path_interner.len() {
-          var ast = Ast.new();
-          var diags = DiagBag.new();
-          var sources = SourceMap.new();
-          var ok = false;
-          with pit = &path_interner {
-            ok = load_program_with_sources_and_specs(
-              pit.get(fpath_sym), load_specs, verify_all, true, &!ast, &!interner, &!diags, &!sources
-            );
-          }
-          if !ok {
-            load_ok = false;
-          } else {
-            totals.modules = totals.modules + 1;
-            var detail = ByteBuffer.new();
-            let fn_start = report.fn_count();
-            let ob_start = report.obligation_count();
-            if check_contracts {
-              first_fn = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, first_fn);
-            }
-            let fn_end = report.fn_count();
-            let ob_end = report.obligation_count();
-
-            var mod_fns: u64 = 0;
-            if fn_end >= fn_start {
-              mod_fns = (fn_end - fn_start) as u64;
-            }
-            var mod_ob_proved: u64 = 0;
-            var mod_ob_failed: u64 = 0;
-            var mod_ob_unknown: u64 = 0;
-            if ob_start <= report.obligation_count() {
-              var oi = ob_start;
-              while oi < ob_end && oi < report.obligation_count()
-                invariant oi <= report.obligation_count()
-              {
-                let st = report.obligation_at(oi).status;
-                if st == OB_PROVED {
-                  mod_ob_proved = mod_ob_proved + 1;
-                } else if st == OB_FAILED {
-                  mod_ob_failed = mod_ob_failed + 1;
-                } else {
-                  mod_ob_unknown = mod_ob_unknown + 1;
-                }
-                oi = oi + 1;
-              }
-            }
-            totals.fns = totals.fns + mod_fns;
-            totals.ob_proved = totals.ob_proved + mod_ob_proved;
-            totals.ob_failed = totals.ob_failed + mod_ob_failed;
-            totals.ob_unknown = totals.ob_unknown + mod_ob_unknown;
-
-            if !as_json && (mod_ob_failed > 0 || mod_ob_unknown > 0) {
-              report.format_failures_range(fn_start, fn_end, &interner, &!detail);
-            }
-
-            var props_ok = true;
-            if load_specs {
-              var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
-              collect_props(&ast, &sources, &interner, verify_all, prop_filter_str, &!props);
-              if !props.is_empty() {
-                first_fn = verify_properties(
-                  &ast, &sources, &!interner, &!z3, opts, &!props, &!detail, first_fn
-                );
-                with pit = &path_interner {
-                  props_ok = finish_props_for_file(
-                    &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, verbose,
-                    pit.get(fpath_sym), explicit_runtime, &!detail, &!totals
-                  );
-                }
-              }
-              Vec.free(props);
-            }
-
-            let mod_ok = mod_ob_failed == 0 && mod_ob_unknown == 0 && props_ok;
-            if !as_json {
-              with pit = &path_interner {
-                emit_module_row(
-                  pit.get(fpath_sym), mod_ok, !single_compact || !mod_ok,
-                  verbose, check_contracts, mod_fns, mod_ob_proved, &detail
-                );
-              }
-            }
-            ByteBuffer.free(detail);
-          }
-          SourceMap.free(sources);
-          DiagBag.free(diags);
-          Ast.free(ast);
-        }
-        if !load_ok {
-          break;
-        }
-        fi = fi + 1;
-      }
-
-      Z3Session.close(z3);
-
-      if !load_ok {
-        exit_code = 2;
-      } else {
-        if as_json {
-          var out = ByteBuffer.new();
-          report.format_json(&interner, &!out);
-          with r = &out {
-            print(r.as_slice());
-          }
-          ByteBuffer.free(out);
-        } else {
-          let first_sym = files.get(0);
-          if first_sym.is_valid() && (first_sym.index() as usize) < path_interner.len() {
-            with pit = &path_interner {
-              print_final_summary(
-                totals, pit.get(first_sym), single_compact, check_contracts, runs, seed
-              );
-            }
-          }
-        }
-        let all_ok = report.all_proved()
-                  && totals.props_failed == 0
-                  && totals.props_unchecked == 0
-                  && !totals.pbt_err;
-        if all_ok {
-          exit_code = 0;
-        } else {
-          exit_code = 1;
-        }
-      }
-
-      VerifyReport.free(report);
-      Interner.free(interner);
-    }
+  if no_z3 {
+    exit_code = run_verify_no_z3(cli, &path_interner, &files);
+  } else {
+    exit_code = run_verify_z3(cli, &path_interner, &files, &!git);
   }
 
+  GitSession.close(git);
   Vec.free(files);
   Interner.free(path_interner);
   return exit_code;
