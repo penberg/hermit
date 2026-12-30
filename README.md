@@ -4,6 +4,9 @@
   <p>A fast and safe programming language that enables correct and verifiable code.</p>
 </div>
 
+Read the [blog post](https://penberg.org/blog/hermit.html) for the motivation
+behind Hermit.
+
 > [!NOTE]
 > Hermit is experimental. Syntax, semantics, and the compiler are subject to
 > change without notice. See [hermit-doom](https://github.com/penberg/hermit-doom)
