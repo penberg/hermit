@@ -119,7 +119,7 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 ```
@@ -254,9 +254,9 @@ An import declaration brings another module into the current module's scope. It 
 
 ```
 import-decl ::=
-  'import' 'unsafe'
-  'import' 'C' string-literal?
-  'import' module-path
+  'import' 'unsafe' ';'
+  'import' 'C' string-literal? ';'
+  'import' module-path ';'
 
 module-path ::=
   identifier
@@ -342,10 +342,10 @@ struct Point {
 struct Handle : Linear {
   fd: i32,
 
-  fn open(fd: i32) -> Handle { return Handle { fd: fd } }
+  fn open(fd: i32) -> Handle { return Handle { fd: fd }; }
   fn close(h: Handle) -> i32 {
     match h {
-      Handle { fd } => { return fd }
+      Handle { fd } => { return fd; }
     }
   }
 }
@@ -357,7 +357,7 @@ A constant declaration introduces a named, immutable compile-time constant at mo
 
 ```
 const-decl ::=
-  'const' identifier ':' type-ref '=' expression
+  'const' identifier ':' type-ref '=' expression ';'
 ```
 
 Constant declarations are permitted only at module scope; writing `const` inside a block is a compile error. The type annotation is required, and the declared type must belong to the `Free` universe (a primitive type, a C ABI type, or a `Free` struct or enum, including concrete generic instantiations). Declaring a constant of a `Linear` type is a compile error.
@@ -386,18 +386,18 @@ export {
   ORIGIN,
 }
 
-const FRACBITS: u32 = 16
-const FRACUNIT: i32 = 1 << FRACBITS
-const MF_SOLID: u32 = 1 << 1
-const MF_SHOOTABLE: u32 = 1 << 2
-const MF_DEFAULT: u32 = MF_SOLID | MF_SHOOTABLE
+const FRACBITS: u32 = 16;
+const FRACUNIT: i32 = 1 << FRACBITS;
+const MF_SOLID: u32 = 1 << 1;
+const MF_SHOOTABLE: u32 = 1 << 2;
+const MF_DEFAULT: u32 = MF_SOLID | MF_SHOOTABLE;
 
 struct Point : Eq {
   x: i32,
   y: i32,
 }
 
-const ORIGIN: Point = Point { x: 0, y: 0 }
+const ORIGIN: Point = Point { x: 0, y: 0 };
 ```
 
 ### Function declarations
@@ -433,9 +433,9 @@ A function without a return type returns no value. A call to such a function has
 ```hermit
 fn log(code: i32) {
   if code == 0 {
-    return
+    return;
   }
-  print("failed\n")
+  print("failed\n");
 }
 ```
 
@@ -567,11 +567,11 @@ struct Point {
   y: i32,
 
   fn origin() -> Point {
-    return Point { x: 0, y: 0 }
+    return Point { x: 0, y: 0 };
   }
 
   fn squared_length(self: Ref<Self>) -> i32 {
-    return self.x * self.x + self.y * self.y
+    return self.x * self.x + self.y * self.y;
   }
 }
 
@@ -580,13 +580,13 @@ enum Shape {
   Rectangle { width: i32, height: i32 },
 
   fn unit_circle() -> Shape {
-    return Shape.Circle { radius: 1 }
+    return Shape.Circle { radius: 1 };
   }
 
   fn area(self: Ref<Self>) -> i32 {
     match self {
-      Circle    { radius }        => { return 3 * radius * radius }
-      Rectangle { width, height } => { return width * height }
+      Circle    { radius }        => { return 3 * radius * radius; }
+      Rectangle { width, height } => { return width * height; }
     }
   }
 }
@@ -611,14 +611,14 @@ struct Pair<A, B> {
 
 fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
   match p {
-    Pair { first, second } => { return Pair { first: second, second: first } }
+    Pair { first, second } => { return Pair { first: second, second: first }; }
   }
 }
 
 fn main() {
-  let p: Pair<i32, bool> = Pair { first: 1, second: true }
-  let q = swap(p)                        // Pair<bool, i32>
-  let none: Option<u8> = Option.None
+  let p: Pair<i32, bool> = Pair { first: 1, second: true };
+  let q = swap(p);                        // Pair<bool, i32>
+  let none: Option<u8> = Option.None;
 }
 ```
 
@@ -733,13 +733,13 @@ So the body of a function with an unbounded parameter must move each value of th
 ```hermit
 fn unwrap_or<T: Free>(o: Option<T>, fallback: T) -> T {
   match o {
-    None           => { return fallback }
-    Some { value } => { return value }      // 'fallback' is discarded here
+    None           => { return fallback; }
+    Some { value } => { return value; }      // 'fallback' is discarded here
   }
 }
 
 fn both<T: Free>(x: T) -> Pair<T, T> {
-  return Pair { first: x, second: x }       // 'x' is copied
+  return Pair { first: x, second: x };       // 'x' is copied
 }
 ```
 
@@ -761,8 +761,8 @@ enum Maybe<T: Free> {
 
   fn get_or(self: Ref<Self>, fallback: T) -> T {
     match self {
-      Nothing        => { return fallback }
-      Just { value } => { return value }
+      Nothing        => { return fallback; }
+      Just { value } => { return value; }
     }
   }
 }
@@ -807,10 +807,10 @@ The following rules complete the inference:
 - An expected type that still contains an undetermined type parameter determines nothing. In `swap(Pair { first: 1, second: Option.None })`, the inner `Option.None` has nothing to determine its `T`, which is a compile error.
 
 ```hermit
-let a = Option.Some { value: 3 }                // Option<i32>
-let b: Option<u8> = Option.Some { value: 3 }    // Option<u8>
-let c = Option.None                             // ERROR: cannot infer 'T'; annotate 'c'
-let d: Option<u8> = Option.Some { value: a }    // ERROR: 'value' has type 'Option<i32>', expected 'u8'
+let a = Option.Some { value: 3 };                // Option<i32>
+let b: Option<u8> = Option.Some { value: 3 };    // Option<u8>
+let c = Option.None;                             // ERROR: cannot infer 'T'; annotate 'c'
+let d: Option<u8> = Option.Some { value: a };    // ERROR: 'value' has type 'Option<i32>', expected 'u8'
 ```
 
 An instance method call infers nothing: the type of the receiver is an instantiation, and it fixes the type arguments. A `match` pattern names a struct or a variant without type arguments, as for a type that is not generic.
@@ -835,28 +835,28 @@ For example:
 
 ```hermit
 interface Counter {
-  fn get(self: Ref<Self>) -> i32
-  fn bump(self: Mut<Self>, delta: i32) -> i32
+  fn get(self: Ref<Self>) -> i32;
+  fn bump(self: Mut<Self>, delta: i32) -> i32;
 }
 
 struct Simple {
   n: i32,
 
   fn get(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 
   fn bump(self: Mut<Self>, delta: i32) -> i32 {
-    self.n = self.n + delta
-    return self.n
+    self.n = self.n + delta;
+    return self.n;
   }
 }
 
 fn step_twice<T: Free + Counter>(c: T, step: i32) -> i32 {
-  var m = c
-  let a = m.bump(step)
-  let b = m.bump(step)
-  return a + b + m.get()
+  var m = c;
+  let a = m.bump(step);
+  let b = m.bump(step);
+  return a + b + m.get();
 }
 ```
 
@@ -869,8 +869,8 @@ interface-decl ::=
   'interface' identifier '{' interface-method-decl+ '}'
 
 interface-method-decl ::=
-  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type?
-  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type?
+  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? contract-clause* ';'
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type? contract-clause* ';'
 ```
 
 An interface declares one or more method signatures without bodies. Each method may be an instance method (`self: Ref<Self>` or `self: Mut<Self>`) or a type method (no receiver), may be declared `unsafe`, may take value or borrowed (`Ref<T>`, `Mut<T>`) parameters, may refer to `Self` in parameter and return types (including nested inside generic type arguments), may carry a `uses` effect clause before the optional return type, and declares no type parameters of its own. Method names must be unique within an interface.
@@ -915,11 +915,11 @@ For example:
 
 ```hermit
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn elapsed(since: u64) uses Clock -> u64 {
-  return Clock.now() - since
+  return Clock.now() - since;
 }
 
 struct FakeClock : Clock {
@@ -927,17 +927,17 @@ struct FakeClock : Clock {
   calls: u32,
 
   fn now(self: Mut<Self>) -> u64 {
-    self.calls = self.calls + 1
-    return self.t
+    self.calls = self.calls + 1;
+    return self.t;
   }
 }
 
 fn test_elapsed() -> bool {
-  var fake = FakeClock { t: 100, calls: 0 }
+  var fake = FakeClock { t: 100, calls: 0 };
   with fake: Clock {
-    assert(elapsed(40) == 60)
+    assert(elapsed(40) == 60);
   }
-  return fake.calls == 1
+  return fake.calls == 1;
 }
 ```
 
@@ -952,7 +952,7 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' return-type? contract-clause*
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' return-type? contract-clause* ';'
 ```
 
 An effect declares one or more operations. An operation is a function signature without a body: it has a name, optional `Region` parameters (non-region type parameters are a compile error), zero or more parameters, an optional `unsafe` modifier, and an optional return type. Operation signatures participate in region elision in the same way as function signatures. An operation without a return type returns no value. An operation has no receiver and no effect clause. Operation names must be unique within an effect.
@@ -978,11 +978,11 @@ For example:
 
 ```hermit
 fn elapsed(since: u64) uses Clock -> u64 {
-  return Clock.now() - since
+  return Clock.now() - since;
 }
 
 fn sync(dir: Path) uses Fs, Net -> i32 {
-  return Net.send(Fs.read(dir))
+  return Net.send(Fs.read(dir));
 }
 ```
 
@@ -1045,22 +1045,22 @@ struct Counter {
   value: i32,
   max: i32,
 
-  invariant self.value >= 0
-  invariant self.value <= self.max
+  invariant self.value >= 0;
+  invariant self.value <= self.max;
 
   fn new(max: i32) -> c: Counter
     requires max >= 0
     ensures c.value == 0
     ensures c.max == max
   {
-    return Counter { value: 0, max: max }
+    return Counter { value: 0, max: max };
   }
 
   fn inc(self: Mut<Self>)
     requires self.value < self.max
     ensures self.value == old(self.value) + 1
   {
-    self.value = self.value + 1
+    self.value = self.value + 1;
   }
 }
 ```
@@ -1091,7 +1091,7 @@ When a return type names its result (`-> r: T`), `r` is in scope as an immutable
 
 ### Struct and loop invariants
 
-A `struct` declaration may include one or more `invariant` clauses after its fields and before its methods. Inside a struct invariant, `self` is in scope as an immutable borrow of the enclosing struct (including its type parameters if generic).
+A `struct` declaration may include one or more `invariant` declarations (`invariant expr;`) after its fields and before its methods. Inside a struct invariant, `self` is in scope as an immutable borrow of the enclosing struct (including its type parameters if generic).
 
 A `while` statement may include one or more `invariant` clauses between its condition and its body block:
 
@@ -1100,7 +1100,7 @@ while i < n
   invariant i >= 0
   invariant i <= n
 {
-  i = i + 1
+  i = i + 1;
 }
 ```
 
@@ -1108,7 +1108,7 @@ Whether contracts are verified statically (for example via an offline SMT verifi
 
 ## Block items
 
-A function body is a block. A block is delimited by `{` and `}` and contains zero or more _block items_; semicolons are not required between them. Each block item is either a local declaration or a statement:
+A function body is a block. A block is delimited by `{` and `}` and contains zero or more _block items_. Across Hermit, every declaration or statement that does not end with a `{ ... }` block must be terminated with a semicolon `;` (this covers `import`, `const`, bodyless `fn` declarations in `effect`/`interface`/prelude intrinsics, `struct` `invariant` declarations, `let`, `var`, assignments, `break`, `continue`, `return`, and expression statements). Block-delimited constructs (`export`, `struct`, `enum`, `effect`, `interface`, `fn` with a body, `if`, `while`, `match`, and `with`) are not followed by a semicolon. Each block item is either a local declaration or a statement:
 
 ```
 block ::=
@@ -1137,8 +1137,8 @@ statement ::=
 For example:
 
 ```hermit
-let message = "hello, world!\n"
-print(message)
+let message = "hello, world!\n";
+print(message);
 ```
 
 ## Local declarations
@@ -1148,8 +1148,8 @@ print(message)
 A `let` or `var` declaration binds a name to the value of an expression in the enclosing block:
 
 ```
-let-decl ::= 'let' identifier type-annotation? '=' expression
-var-decl ::= 'var' identifier type-annotation? '=' expression
+let-decl ::= 'let' identifier type-annotation? '=' expression ';'
+var-decl ::= 'var' identifier type-annotation? '=' expression ';'
 
 type-annotation ::= ':' type-ref
 ```
@@ -1157,26 +1157,26 @@ type-annotation ::= ':' type-ref
 The optional type annotation gives the type of the binding:
 
 ```hermit
-let limit: u64 = 5000000000
-var count: u8 = 0
-let origin: Point = Point { x: 0, y: 0 }
+let limit: u64 = 5000000000;
+var count: u8 = 0;
+let origin: Point = Point { x: 0, y: 0 };
 ```
 
 With an annotation, the binding has the annotated type, and the initializer must have that type; there is no implicit conversion, only an explicit [cast](#cast-expression). The annotated type must be a primitive type, a C ABI type, a declared struct or enum, or a type parameter in scope; a generic struct or enum is written with its type arguments. An initializer whose type differs is a compile error:
 
 ```hermit
 fn widen(n: i32) -> u64 {
-  let wide: u64 = n   // ERROR: the initializer has type 'i32'; write 'n as u64'
-  return wide
+  let wide: u64 = n;   // ERROR: the initializer has type 'i32'; write 'n as u64'
+  return wide;
 }
 ```
 
 An integer literal has no type of its own and takes the annotated type, which must be an integer type or a C ABI numeric type. A literal whose value does not fit the annotated primitive type is a compile error, as is a negated literal when the annotated type is unsigned:
 
 ```hermit
-let a: u8 = 255     // ok
-let b: u8 = 256     // ERROR: 256 does not fit 'u8'
-let c: u8 = -1      // ERROR: 'u8' is unsigned
+let a: u8 = 255;     // ok
+let b: u8 = 256;     // ERROR: 256 does not fit 'u8'
+let c: u8 = -1;      // ERROR: 'u8' is unsigned
 ```
 
 An arithmetic expression has the type of its operands, where an integer literal operand takes the type of the other operand. Comparisons and the logical operators have type `bool`. So `let next: u8 = count + 1` is accepted when `count` is a `u8`. Arithmetic or an ordering comparison on operands of two different types is a compile error; convert one operand with a [cast](#cast-expression).
@@ -1184,8 +1184,8 @@ An arithmetic expression has the type of its operands, where an integer literal 
 Without an annotation, the binding takes the type of its initializer. An integer literal initializer gives the binding type `i32`, so a binding that must hold another integer type needs an annotation:
 
 ```hermit
-var total = 0         // i32
-var total: u64 = 0    // u64
+var total = 0;         // i32
+var total: u64 = 0;    // u64
 ```
 
 A `let` binding is _immutable_: its value never changes after introduction. The name cannot appear on the left-hand side of an [assignment](#assignment-statement), and no field reachable from a let-bound value may be assigned.
@@ -1203,7 +1203,7 @@ A `let` or `var` may reuse a name already in scope; the new declaration _shadows
 An assignment statement updates the storage named by its left-hand side:
 
 ```
-assign-stmt ::= lvalue '=' expression
+assign-stmt ::= lvalue '=' expression ';'
 
 lvalue ::=
   identifier
@@ -1242,11 +1242,11 @@ For example:
 ```hermit
 fn sign(n: i32) -> i32 {
   if n < 0 {
-    return 0 - 1
+    return 0 - 1;
   } else if n == 0 {
-    return 0
+    return 0;
   } else {
-    return 1
+    return 1;
   }
 }
 ```
@@ -1259,7 +1259,7 @@ A `while` statement executes a block repeatedly for as long as a condition holds
 
 ```
 while-stmt ::=
-  'while' expression invariant-decl* block
+  'while' expression invariant-clause* block
 ```
 
 The condition is evaluated before each execution of the block. If it is non-zero, the block is executed and the statement starts over; otherwise the statement ends. The block may therefore run zero times.
@@ -1270,13 +1270,13 @@ For example:
 
 ```hermit
 fn sum_to(n: u64) -> u64 {
-  var total: u64 = 0
-  var i: u64 = 1
+  var total: u64 = 0;
+  var i: u64 = 1;
   while i <= n {
-    total = total + i
-    i = i + 1
+    total = total + i;
+    i = i + 1;
   }
-  return total
+  return total;
 }
 ```
 
@@ -1288,10 +1288,10 @@ A `break` statement ends the innermost enclosing `while` statement. A `continue`
 
 ```
 break-stmt ::=
-  'break'
+  'break' ';'
 
 continue-stmt ::=
-  'continue'
+  'continue' ';'
 ```
 
 A `break` or `continue` that is not inside the block of a `while` statement is a compile error. Both apply to the innermost enclosing loop only; there is no way to name an outer loop.
@@ -1300,15 +1300,15 @@ A `break` or `continue` may appear inside an `if`, `match`, or `with` statement 
 
 ```hermit
 fn first_multiple(of: u64, above: u64) -> u64 {
-  var n = above
+  var n = above;
   while true {
-    n = n + 1
+    n = n + 1;
     if n % of != 0 {
-      continue
+      continue;
     }
-    break
+    break;
   }
-  return n
+  return n;
 }
 ```
 
@@ -1353,9 +1353,9 @@ A `match` statement on an enum is _exhaustive_: every variant of the subject's e
 ```hermit
 fn is_weekend(d: Day) -> bool {
   match d {
-    Saturday => { return true }
-    Sunday   => { return true }
-    _        => { return false }
+    Saturday => { return true; }
+    Sunday   => { return true; }
+    _        => { return false; }
   }
 }
 ```
@@ -1367,7 +1367,7 @@ For a struct subject, the `match` has exactly one arm, whose pattern is the stru
 ```hermit
 fn sum(p: Point) -> i32 {
   match p {
-    Point { x, y } => { return x + y }
+    Point { x, y } => { return x + y; }
   }
 }
 ```
@@ -1379,8 +1379,8 @@ For example:
 ```hermit
 fn area(s: Shape) -> i32 {
   match s {
-    Circle    { radius }        => { return 3 * radius * radius }
-    Rectangle { width, height } => { return width * height }
+    Circle    { radius }        => { return 3 * radius * radius; }
+    Rectangle { width, height } => { return width * height; }
   }
 }
 ```
@@ -1420,7 +1420,7 @@ Naming the same effect twice in one `with` statement (within one `effect-sum` or
 
 ```hermit
 with host: Fs + Net {
-  run()
+  run();
 }
 ```
 
@@ -1434,13 +1434,13 @@ In each `borrow-binding` of the form `r = &target` (shared borrow) or `m = &!tar
 
 ```hermit
 with m = &!buf {
-  var s = m.as_mut_slice()    // MutSlice<u8, m>; consumes `m`
-  s.set(0, 'H')
-  MutSlice.release(s)
+  var s = m.as_mut_slice();    // MutSlice<u8, m>; consumes `m`
+  s.set(0, 'H');
+  MutSlice.release(s);
 }
 with r = &buf {
-  let s = r.as_slice()        // Slice<u8, r>; `buf` is locked until `}`
-  print(s)
+  let s = r.as_slice();        // Slice<u8, r>; `buf` is locked until `}`
+  print(s);
 }
 ```
 
@@ -1462,15 +1462,13 @@ A return statement ends the enclosing function, yielding a value if the function
 
 ```
 return-stmt ::=
-  'return' expression?
+  'return' expression? ';'
 ```
 
 Whether the expression is present is determined by the enclosing function:
 
 - In a function with a return type, the expression is required, and its value is the function's result.
-- In a function without a return type, the expression is not permitted. Such a `return` must be the last statement of its enclosing block.
-
-The second rule exists because statements are not separated by a terminator: an expression after `return` belongs to the `return`. Requiring a `return` without an expression to end its block keeps `return` followed by an expression from being read two ways, and rules out code that could never run.
+- In a function without a return type, the expression is not permitted; the statement is written `return;`.
 
 A function without a return type also returns when control reaches the end of its body. In a function with a return type, control must not be able to reach the end of the body; otherwise the function is a compile error. Control cannot reach the end of a body whose last statement is a `return`; an `if` with an `else` whose blocks both end this way; a `match` whose every arm does; a `with` statement whose block does; or a `while true` loop that contains no `break` of its own.
 
@@ -1480,7 +1478,7 @@ An expression statement evaluates an expression and discards its value:
 
 ```
 expression-stmt ::=
-  expression
+  expression ';'
 ```
 
 A result of `Linear` type is a compile error: it must be bound or otherwise consumed. See [Move semantics](#move-semantics).
@@ -1569,7 +1567,7 @@ A byte literal is a single character between single quotes, such as `'a'`. It is
 
 ```hermit
 fn is_digit(b: u8) -> bool {
-  return b >= '0' && b <= '9'
+  return b >= '0' && b <= '9';
 }
 ```
 
@@ -1640,7 +1638,7 @@ The ordering operators (`<`, `<=`, `>`, `>=`) and arithmetic operators apply to 
 enum Color : Eq { Red, Green, Blue }
 
 fn is_red(c: Color) -> bool {
-  return c == Color.Red
+  return c == Color.Red;
 }
 ```
 
@@ -1658,8 +1656,8 @@ A cast is the only way to convert between integer types; nothing converts implic
 
 ```hermit
 fn widen(n: i32) -> u64 {
-  let wide: u64 = n as u64
-  return wide
+  let wide: u64 = n as u64;
+  return wide;
 }
 ```
 
@@ -1668,10 +1666,10 @@ The target type `T` must be an integer type: one of the primitive integer types,
 The result has type `T`. Its value is the operand's value if `T` can represent it. Otherwise the value _wraps_: the result is the operand's value modulo 2ᴺ, where N is the width of `T` in bits, read as a two's-complement number when `T` is signed. A cast never fails at run time.
 
 ```hermit
-let a: u8 = 300 as u8          // 44: 300 modulo 256
-let b: u8 = -1 as u8           // 255
-let c: i8 = 200 as i8          // -56
-let d: i64 = (0 - 5) as i64    // -5: widening keeps the value
+let a: u8 = 300 as u8;          // 44: 300 modulo 256
+let b: u8 = -1 as u8;           // 255
+let c: i8 = 200 as i8;          // -56
+let d: i64 = (0 - 5) as i64;    // -5: widening keeps the value
 ```
 
 A cast binds tighter than the binary operators and looser than the unary operators, and casts chain from left to right. So `a * b as u64` means `a * (b as u64)`, `-x as u8` means `(-x) as u8`, and `x as u8 as u64` means `(x as u8) as u64`. An integer literal operand is not checked against the range of `T`: the cast states that wrapping is intended.
@@ -1691,8 +1689,8 @@ The callee must name a declared function, a method of the receiver's type, an op
 A call to an `unsafe` function, method, effect operation, or C function is written by prefixing the call with `unsafe`:
 
 ```hermit
-let bits: u32 = unsafe bitcast(x)
-unsafe ptr.write(i, value)
+let bits: u32 = unsafe bitcast(x);
+unsafe ptr.write(i, value);
 ```
 
 The `unsafe` prefix obeys these rules:
@@ -1749,63 +1747,63 @@ Every module is compiled with an implicit prelude in scope. The prelude provides
 The prelude loads `prelude/unsafe.hm`, which declares the intrinsic functions `bitcast` and `forget` and the opaque `RawPtr`, `ConstRawPtr`, `Ptr<T>`, and `ConstPtr<T>` types using compiler-private `= intrinsic("...")` declarations (forbidden in user code). These declarations are visible only in modules that include `import unsafe`:
 
 ```hermit
-unsafe fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast")
-unsafe fn forget<T>(value: T) = intrinsic("unsafe_forget")
+unsafe fn bitcast<A, B>(value: A) -> B = intrinsic("unsafe_bitcast");
+unsafe fn forget<T>(value: T) = intrinsic("unsafe_forget");
 
 struct RawPtr = intrinsic("rawptr") {
-  fn null() -> RawPtr = intrinsic("rawptr_null")
-  unsafe fn from_addr(addr: usize) -> RawPtr = intrinsic("rawptr_from_addr")
-  unsafe fn copy(dst: RawPtr, src: RawPtr, len: usize) = intrinsic("rawptr_copy")
+  fn null() -> RawPtr = intrinsic("rawptr_null");
+  unsafe fn from_addr(addr: usize) -> RawPtr = intrinsic("rawptr_from_addr");
+  unsafe fn copy(dst: RawPtr, src: RawPtr, len: usize) = intrinsic("rawptr_copy");
 
-  fn as_const(self: Ref<Self>) -> ConstRawPtr = intrinsic("rawptr_as_const")
-  fn is_null(self: Ref<Self>) -> bool = intrinsic("rawptr_is_null")
-  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("rawptr_eq")
-  fn addr(self: Ref<Self>) -> usize = intrinsic("rawptr_addr")
-  unsafe fn add(self: Ref<Self>, offset: usize) -> RawPtr = intrinsic("rawptr_add")
-  unsafe fn read_u8(self: Ref<Self>, offset: usize) -> u8 = intrinsic("rawptr_read_u8")
-  unsafe fn write_u8(self: Ref<Self>, offset: usize, value: u8) = intrinsic("rawptr_write_u8")
+  fn as_const(self: Ref<Self>) -> ConstRawPtr = intrinsic("rawptr_as_const");
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("rawptr_is_null");
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("rawptr_eq");
+  fn addr(self: Ref<Self>) -> usize = intrinsic("rawptr_addr");
+  unsafe fn add(self: Ref<Self>, offset: usize) -> RawPtr = intrinsic("rawptr_add");
+  unsafe fn read_u8(self: Ref<Self>, offset: usize) -> u8 = intrinsic("rawptr_read_u8");
+  unsafe fn write_u8(self: Ref<Self>, offset: usize, value: u8) = intrinsic("rawptr_write_u8");
 }
 
 struct ConstRawPtr = intrinsic("constrawptr") {
-  fn null() -> ConstRawPtr = intrinsic("constrawptr_null")
-  fn from_raw(raw: RawPtr) -> ConstRawPtr = intrinsic("constrawptr_from_raw")
+  fn null() -> ConstRawPtr = intrinsic("constrawptr_null");
+  fn from_raw(raw: RawPtr) -> ConstRawPtr = intrinsic("constrawptr_from_raw");
 
-  fn is_null(self: Ref<Self>) -> bool = intrinsic("constrawptr_is_null")
-  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("constrawptr_eq")
-  fn addr(self: Ref<Self>) -> usize = intrinsic("constrawptr_addr")
-  unsafe fn add(self: Ref<Self>, offset: usize) -> ConstRawPtr = intrinsic("constrawptr_add")
-  unsafe fn read_u8(self: Ref<Self>, offset: usize) -> u8 = intrinsic("constrawptr_read_u8")
-  unsafe fn cast_mut(self: Ref<Self>) -> RawPtr = intrinsic("constrawptr_cast_mut")
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("constrawptr_is_null");
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("constrawptr_eq");
+  fn addr(self: Ref<Self>) -> usize = intrinsic("constrawptr_addr");
+  unsafe fn add(self: Ref<Self>, offset: usize) -> ConstRawPtr = intrinsic("constrawptr_add");
+  unsafe fn read_u8(self: Ref<Self>, offset: usize) -> u8 = intrinsic("constrawptr_read_u8");
+  unsafe fn cast_mut(self: Ref<Self>) -> RawPtr = intrinsic("constrawptr_cast_mut");
 }
 
 struct Ptr<T> = intrinsic("ptr") {
-  fn null() -> Ptr<T> = intrinsic("ptr_null")
-  fn from_raw(raw: RawPtr) -> Ptr<T> = intrinsic("ptr_from_raw")
-  fn of(value: Mut<T>) -> Ptr<T> = intrinsic("ptr_of")
+  fn null() -> Ptr<T> = intrinsic("ptr_null");
+  fn from_raw(raw: RawPtr) -> Ptr<T> = intrinsic("ptr_from_raw");
+  fn of(value: Mut<T>) -> Ptr<T> = intrinsic("ptr_of");
 
-  fn to_raw(self: Ref<Self>) -> RawPtr = intrinsic("ptr_to_raw")
-  fn as_const(self: Ref<Self>) -> ConstPtr<T> = intrinsic("ptr_as_const")
-  fn is_null(self: Ref<Self>) -> bool = intrinsic("ptr_is_null")
-  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("ptr_eq")
-  fn elem_size(self: Ref<Self>) -> usize = intrinsic("ptr_elem_size")
-  fn elem_align(self: Ref<Self>) -> usize = intrinsic("ptr_elem_align")
-  unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("ptr_read")
-  unsafe fn write(self: Ref<Self>, index: usize, value: T) = intrinsic("ptr_write")
+  fn to_raw(self: Ref<Self>) -> RawPtr = intrinsic("ptr_to_raw");
+  fn as_const(self: Ref<Self>) -> ConstPtr<T> = intrinsic("ptr_as_const");
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("ptr_is_null");
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("ptr_eq");
+  fn elem_size(self: Ref<Self>) -> usize = intrinsic("ptr_elem_size");
+  fn elem_align(self: Ref<Self>) -> usize = intrinsic("ptr_elem_align");
+  unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("ptr_read");
+  unsafe fn write(self: Ref<Self>, index: usize, value: T) = intrinsic("ptr_write");
 }
 
 struct ConstPtr<T> = intrinsic("constptr") {
-  fn null() -> ConstPtr<T> = intrinsic("constptr_null")
-  fn from_raw(raw: ConstRawPtr) -> ConstPtr<T> = intrinsic("constptr_from_raw")
-  fn from_ptr(ptr: Ptr<T>) -> ConstPtr<T> = intrinsic("constptr_from_ptr")
-  fn of(value: Ref<T>) -> ConstPtr<T> = intrinsic("constptr_of")
+  fn null() -> ConstPtr<T> = intrinsic("constptr_null");
+  fn from_raw(raw: ConstRawPtr) -> ConstPtr<T> = intrinsic("constptr_from_raw");
+  fn from_ptr(ptr: Ptr<T>) -> ConstPtr<T> = intrinsic("constptr_from_ptr");
+  fn of(value: Ref<T>) -> ConstPtr<T> = intrinsic("constptr_of");
 
-  fn to_raw(self: Ref<Self>) -> ConstRawPtr = intrinsic("constptr_to_raw")
-  fn is_null(self: Ref<Self>) -> bool = intrinsic("constptr_is_null")
-  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("constptr_eq")
-  fn elem_size(self: Ref<Self>) -> usize = intrinsic("constptr_elem_size")
-  fn elem_align(self: Ref<Self>) -> usize = intrinsic("constptr_elem_align")
-  unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("constptr_read")
-  unsafe fn cast_mut(self: Ref<Self>) -> Ptr<T> = intrinsic("constptr_cast_mut")
+  fn to_raw(self: Ref<Self>) -> ConstRawPtr = intrinsic("constptr_to_raw");
+  fn is_null(self: Ref<Self>) -> bool = intrinsic("constptr_is_null");
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool = intrinsic("constptr_eq");
+  fn elem_size(self: Ref<Self>) -> usize = intrinsic("constptr_elem_size");
+  fn elem_align(self: Ref<Self>) -> usize = intrinsic("constptr_elem_align");
+  unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("constptr_read");
+  unsafe fn cast_mut(self: Ref<Self>) -> Ptr<T> = intrinsic("constptr_cast_mut");
 }
 ```
 
@@ -1822,7 +1820,7 @@ The prelude brings the `Eq` interface into scope from `prelude/eq.hm`:
 
 ```hermit
 interface Eq {
-  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool
+  fn eq(self: Ref<Self>, other: Ref<Self>) -> bool;
 }
 ```
 
@@ -1836,18 +1834,18 @@ The prelude also brings the safe fallible memory allocation interface and its li
 
 ```hermit
 struct Memory : Linear {
-  fn nil() -> Memory
-  fn size(self: Ref<Self>) -> usize
-  fn swap(self: Mut<Self>, other: Mut<Memory>)
+  fn nil() -> Memory;
+  fn size(self: Ref<Self>) -> usize;
+  fn swap(self: Mut<Self>, other: Mut<Memory>);
 
-  unsafe fn as_raw(self: Ref<Self>) -> RawPtr
-  unsafe fn into_raw(m: Memory) -> RawPtr
-  unsafe fn replace_raw(self: Mut<Self>, ptr: RawPtr, size: usize)
+  unsafe fn as_raw(self: Ref<Self>) -> RawPtr;
+  unsafe fn into_raw(m: Memory) -> RawPtr;
+  unsafe fn replace_raw(self: Mut<Self>, ptr: RawPtr, size: usize);
 }
 
 interface Allocator {
-  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool
-  fn free(self: Mut<Self>, mem: Memory)
+  fn resize(self: Mut<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool;
+  fn free(self: Mut<Self>, mem: Memory);
 }
 ```
 
@@ -1931,9 +1929,9 @@ module-decl ::=
   interface-decl
 
 import-decl ::=
-  'import' 'unsafe'
-  'import' 'C' string-literal?
-  'import' module-path
+  'import' 'unsafe' ';'
+  'import' 'C' string-literal? ';'
+  'import' module-path ';'
 
 module-path ::=
   identifier
@@ -1952,7 +1950,7 @@ export-item ::=
   identifier '.' identifier
 
 const-decl ::=
-  'const' identifier ':' type-ref '=' expression
+  'const' identifier ':' type-ref '=' expression ';'
 
 function-decl ::=
   'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' effect-clause? return-type? contract-clause* block
@@ -1987,19 +1985,22 @@ effect-decl ::=
   'effect' identifier '{' operation-decl+ '}'
 
 operation-decl ::=
-  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' return-type? contract-clause*
+  'unsafe'? 'fn' identifier type-params? '(' parameter-list? ')' return-type? contract-clause* ';'
 
 interface-decl ::=
   'interface' identifier '{' interface-method-decl+ '}'
 
 interface-method-decl ::=
-  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? contract-clause*
-  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type? contract-clause*
+  'unsafe'? 'fn' identifier '(' receiver (',' parameter-list)? ')' effect-clause? return-type? contract-clause* ';'
+  'unsafe'? 'fn' identifier '(' parameter-list? ')' effect-clause? return-type? contract-clause* ';'
 
 struct-decl ::=
-  'struct' identifier type-params? conformance-clause? '{' field-list? invariant-decl* method-decl* '}'
+  'struct' identifier type-params? conformance-clause? '{' field-list? struct-invariant-decl* method-decl* '}'
 
-invariant-decl ::=
+struct-invariant-decl ::=
+  'invariant' expression ';'
+
+invariant-clause ::=
   'invariant' expression
 
 conformance-clause ::=
@@ -2115,10 +2116,10 @@ local-decl ::=
   var-decl
 
 let-decl ::=
-  'let' identifier type-annotation? '=' expression
+  'let' identifier type-annotation? '=' expression ';'
 
 var-decl ::=
-  'var' identifier type-annotation? '=' expression
+  'var' identifier type-annotation? '=' expression ';'
 
 type-annotation ::=
   ':' type-ref
@@ -2135,7 +2136,7 @@ statement ::=
   expression-stmt
 
 assign-stmt ::=
-  lvalue '=' expression
+  lvalue '=' expression ';'
 
 lvalue ::=
   identifier
@@ -2147,13 +2148,13 @@ if-stmt ::=
   'if' expression block 'else' if-stmt
 
 while-stmt ::=
-  'while' expression invariant-decl* block
+  'while' expression invariant-clause* block
 
 break-stmt ::=
-  'break'
+  'break' ';'
 
 continue-stmt ::=
-  'continue'
+  'continue' ';'
 
 match-stmt ::=
   'match' expression '{' match-arm+ '}'
@@ -2201,10 +2202,10 @@ borrow-binding ::=
   identifier '=' '&' '!'? lvalue
 
 return-stmt ::=
-  'return' expression?
+  'return' expression? ';'
 
 expression-stmt ::=
-  expression
+  expression ';'
 
 expression ::=
   logical-or-expr
