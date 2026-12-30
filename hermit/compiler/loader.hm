@@ -15,6 +15,7 @@ import compiler.interner;
 import compiler.diag;
 import compiler.ast;
 import compiler.parser;
+import compiler.cimport;
 
 export {
   ModuleInfo,
@@ -28,6 +29,7 @@ export {
   resolve_runtime_path,
   load_program,
   load_program_with_sources,
+  load_program_with_c,
 }
 
 /// Source provenance for one loaded module in an `Ast`.
@@ -410,6 +412,7 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
   entry_dir: Slice<u8, R2>,
   std_dir: Slice<u8, R3>,
   loaded: Mut<Vec<SymId, SystemAllocator>>,
+  c_headers: Mut<CHeaderList>,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
@@ -464,6 +467,9 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
     return false;
   }
 
+  var file_dir = ByteBuffer.new();
+  dir_of_path(file_path, &!file_dir);
+
   let decl_end = ast.decl_count();
   let _ = sources.modules.push(ModuleInfo {
     path: path_sym,
@@ -478,8 +484,12 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
   while d < decl_end && d < ast.decl_count() {
     let decl = ast.decl_at(d);
     match decl.kind {
-      Import { path, is_unsafe, is_c, .. } => {
-        if !is_unsafe && !is_c && path.len() > 0 && (path.start() as usize) < ast_sym_id_count(&ast) {
+      Import { path, is_unsafe, is_c, c_header } => {
+        if is_c && !c_header.is_empty() {
+          with ar = &ast, fd = &file_dir {
+            c_headers.add(ar.string_slice(c_header), fd.as_slice());
+          }
+        } else if !is_unsafe && !is_c && path.len() > 0 && (path.start() as usize) < ast_sym_id_count(&ast) {
           let seg_count = path.len();
           var mod_path = ByteBuffer.new();
           let first_sym = ast_sym_id(&ast, path, 0);
@@ -514,11 +524,12 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
           var child_ok = false;
           with mp = &mod_path {
             child_ok = load_module_file(
-              mp.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, sources, false, depth + 1
+              mp.as_slice(), entry_dir, std_dir, loaded, c_headers, ast, interner, diags, sources, false, depth + 1
             );
           }
           ByteBuffer.free(mod_path);
           if !child_ok {
+            ByteBuffer.free(file_dir);
             return false;
           }
         }
@@ -527,6 +538,7 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
     }
     d = d + 1;
   }
+  ByteBuffer.free(file_dir);
   return true;
 }
 
@@ -536,6 +548,7 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   entry_dir: Slice<u8, R2>,
   std_dir: Slice<u8, R3>,
   loaded: Mut<Vec<SymId, SystemAllocator>>,
+  c_headers: Mut<CHeaderList>,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
@@ -547,20 +560,19 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   p.push_slice(filename);
   var ok = false;
   with pr = &p {
-    ok = load_module_file(pr.as_slice(), entry_dir, std_dir, loaded, ast, interner, diags, sources, false, 0);
+    ok = load_module_file(pr.as_slice(), entry_dir, std_dir, loaded, c_headers, ast, interner, diags, sources, false, 0);
   }
   ByteBuffer.free(p);
   return ok;
 }
 
-/// Load prelude, `entry_path`, and all transitive imports into `ast`,
-/// recording each module's path, source text, and declaration range in `sources`.
-fn load_program_with_sources<R: Region>(
+fn load_program_full<R: Region>(
   entry_path: Slice<u8, R>,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
-  sources: Mut<SourceMap>
+  sources: Mut<SourceMap>,
+  c_headers: Mut<CHeaderList>
 ) uses Fs, Process -> bool {
   var prelude_dir = ByteBuffer.new();
   var std_dir = ByteBuffer.new();
@@ -579,17 +591,47 @@ fn load_program_with_sources<R: Region>(
     let ps = pr.as_slice();
     let ss = sr.as_slice();
     let es = er.as_slice();
-    if ok { ok = load_prelude_file(ps, "unsafe.hm", es, ss, &!loaded, ast, interner, diags, sources); }
-    if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, &!loaded, ast, interner, diags, sources); }
-    if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, &!loaded, ast, interner, diags, sources); }
-    if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, &!loaded, ast, interner, diags, sources); }
-    if ok { ok = load_module_file(entry_path, es, ss, &!loaded, ast, interner, diags, sources, true, 0); }
+    if ok { ok = load_prelude_file(ps, "unsafe.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_module_file(entry_path, es, ss, &!loaded, c_headers, ast, interner, diags, sources, true, 0); }
   }
 
   Vec.free(loaded);
   ByteBuffer.free(entry_dir);
   ByteBuffer.free(std_dir);
   ByteBuffer.free(prelude_dir);
+  return ok;
+}
+
+/// Load prelude, `entry_path`, and all transitive imports into `ast`,
+/// recording each module's path, source text, and declaration range in `sources`.
+fn load_program_with_sources<R: Region>(
+  entry_path: Slice<u8, R>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>
+) uses Fs, Process -> bool {
+  var c_headers = CHeaderList.new();
+  let ok = load_program_full(entry_path, ast, interner, diags, sources, &!c_headers);
+  CHeaderList.free(c_headers);
+  return ok;
+}
+
+/// Load prelude, `entry_path`, and all transitive imports into `ast`,
+/// collecting all `import C "<header>"` declarations into `c_headers`.
+fn load_program_with_c<R: Region>(
+  entry_path: Slice<u8, R>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  c_headers: Mut<CHeaderList>
+) uses Fs, Process -> bool {
+  var sources = SourceMap.new();
+  let ok = load_program_full(entry_path, ast, interner, diags, &!sources, c_headers);
+  SourceMap.free(sources);
   return ok;
 }
 
@@ -606,7 +648,9 @@ fn load_program<R: Region>(
   diags: Mut<DiagBag>
 ) uses Fs, Process -> bool {
   var sources = SourceMap.new();
-  let ok = load_program_with_sources(entry_path, ast, interner, diags, &!sources);
+  var c_headers = CHeaderList.new();
+  let ok = load_program_full(entry_path, ast, interner, diags, &!sources, &!c_headers);
+  CHeaderList.free(c_headers);
   SourceMap.free(sources);
   return ok;
 }
