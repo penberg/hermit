@@ -3027,6 +3027,7 @@ fn emit_call(
       return val_undef(TY_VOID);
     }
     _ => {
+      diags.error(ce.span, "this expression is not a function and cannot be called");
       return val_undef(TY_VOID);
     }
   }
