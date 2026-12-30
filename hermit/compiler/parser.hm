@@ -517,6 +517,9 @@ fn parse_primary<R1: Region, R2: Region>(
           span: tok.span,
         });
       }
+      if kw == Keyword.Match {
+        return parse_match_expr(c, ast, interner, diags);
+      }
       diags.error(tok.span, "expected expression");
       return ExprId.invalid();
     }
@@ -924,14 +927,12 @@ fn parse_while_stmt<R1: Region, R2: Region>(
   });
 }
 
-fn parse_match_stmt<R1: Region, R2: Region>(
+fn parse_match_arms<R1: Region, R2: Region>(
   c: Mut<Cursor<R1, R2>>,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
-) -> StmtId {
-  let start_span = c.advance().span;
-  let subject = parse_cond_expr(c, ast, interner, diags);
+) -> Range {
   expect_punct(c, diags, Punct.LBrace, "expected '{' after match subject");
   var arms: Vec<MatchArm, SystemAllocator> = Vec.new(SystemAllocator.new());
   while !c.at_eof() && !c.is_punct(Punct.RBrace) {
@@ -979,17 +980,33 @@ fn parse_match_stmt<R1: Region, R2: Region>(
       }
     }
     expect_punct(c, diags, Punct.FatArrow, "expected '=>' in match arm");
-    let body = parse_block(c, ast, interner, diags);
+    var is_expr = false;
+    var body = Range.empty();
+    var arm_expr = ExprId.invalid();
+    if c.is_punct(Punct.LBrace) {
+      body = parse_block(c, ast, interner, diags);
+      c.eat_punct(Punct.Comma);
+    } else {
+      is_expr = true;
+      let saved_no_struct = c.no_struct_lit;
+      c.no_struct_lit = false;
+      arm_expr = parse_expr(c, ast, interner, diags);
+      c.no_struct_lit = saved_no_struct;
+      if !c.eat_punct(Punct.Comma) && !c.is_punct(Punct.RBrace) {
+        diags.error(c.peek().span, "expected ',' or '}' after match arm expression");
+      }
+    }
     arms.push(MatchArm {
       variant: variant,
       is_wildcard: is_wildcard,
       has_bindings: has_bindings,
       has_rest: has_rest,
+      is_expr: is_expr,
       bindings: bindings,
       body: body,
+      expr: arm_expr,
       span: arm_start.merge(c.cur_span()),
     });
-    c.eat_punct(Punct.Comma);
     if c.pos == before {
       c.advance();
     }
@@ -1000,6 +1017,33 @@ fn parse_match_stmt<R1: Region, R2: Region>(
     arm_range = ast_push_match_arms(ast, ar.as_slice());
   }
   Vec.free(arms);
+  return arm_range;
+}
+
+fn parse_match_expr<R1: Region, R2: Region>(
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  let start_span = c.advance().span;
+  let subject = parse_cond_expr(c, ast, interner, diags);
+  let arm_range = parse_match_arms(c, ast, interner, diags);
+  return ast.add_expr(Expr {
+    kind: ExprKind.Match { subject: subject, arms: arm_range },
+    span: start_span.merge(c.cur_span()),
+  });
+}
+
+fn parse_match_stmt<R1: Region, R2: Region>(
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> StmtId {
+  let start_span = c.advance().span;
+  let subject = parse_cond_expr(c, ast, interner, diags);
+  let arm_range = parse_match_arms(c, ast, interner, diags);
   return ast.add_stmt(Stmt {
     kind: StmtKind.Match { subject: subject, arms: arm_range },
     span: start_span.merge(c.cur_span()),

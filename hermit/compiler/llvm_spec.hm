@@ -296,3 +296,119 @@ prop emit_llvm_random_arith_chain(ops: Slice<u8>, seed_val: u64) {
   Interner.free(interner);
   Ast.free(ast);
 }
+
+/// Emitting LLVM IR for a module containing a match expression with a
+/// wildcard arm succeeds cleanly and produces deterministic IR.
+prop emit_llvm_match_expr_deterministic(val: u32) {
+  var ast = Ast.new();
+  var interner = Interner.new();
+  let sp = Span.empty(0);
+  let os_name = interner.intern("Os");
+  let darwin_name = interner.intern("Darwin");
+  let linux_name = interner.intern("Linux");
+  let main_name = interner.intern("main");
+  let n_name = interner.intern("n");
+  let u32_name = interner.intern("u32");
+
+  var vars: Vec<VariantDecl, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(vars.push(VariantDecl { name: darwin_name, has_payload: false, fields: Range.empty(), span: sp }));
+  assert(vars.push(VariantDecl { name: linux_name, has_payload: false, fields: Range.empty(), span: sp }));
+  var var_range = Range.empty();
+  with vr = &vars { var_range = ast_push_variants(&!ast, vr.as_slice()); }
+  Vec.free(vars);
+  let _ = ast.add_decl(Decl {
+    kind: DeclKind.Enum {
+      name: os_name,
+      type_params: Range.empty(),
+      conformances: Range.empty(),
+      variants: var_range,
+      methods: Range.empty(),
+    },
+    span: sp,
+  });
+
+  let os_ident = ast.add_expr(Expr { kind: ExprKind.Ident { name: os_name }, span: sp });
+  let subj = ast.add_expr(Expr { kind: ExprKind.Field { object: os_ident, field: darwin_name }, span: sp });
+  let arm0_val = ast.add_expr(Expr { kind: ExprKind.IntLit { value: val as u64 }, span: sp });
+  let arm1_val = ast.add_expr(Expr { kind: ExprKind.IntLit { value: 0 }, span: sp });
+
+  var arms: Vec<MatchArm, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(arms.push(MatchArm {
+    variant: darwin_name,
+    is_wildcard: false,
+    has_bindings: false,
+    has_rest: false,
+    is_expr: true,
+    bindings: Range.empty(),
+    body: Range.empty(),
+    expr: arm0_val,
+    span: sp,
+  }));
+  assert(arms.push(MatchArm {
+    variant: SymId.invalid(),
+    is_wildcard: true,
+    has_bindings: false,
+    has_rest: false,
+    is_expr: true,
+    bindings: Range.empty(),
+    body: Range.empty(),
+    expr: arm1_val,
+    span: sp,
+  }));
+  var arm_range = Range.empty();
+  with ar = &arms { arm_range = ast_push_match_arms(&!ast, ar.as_slice()); }
+  Vec.free(arms);
+
+  let match_e = ast.add_expr(Expr { kind: ExprKind.Match { subject: subj, arms: arm_range }, span: sp });
+  let u32_ty = ast.add_type_ref(TypeRef { kind: TypeRefKind.Named { name: u32_name, args: Range.empty() }, span: sp });
+  let void_ty = ast.add_type_ref(TypeRef { kind: TypeRefKind.Void, span: sp });
+  let let_s = ast.add_stmt(Stmt { kind: StmtKind.Let { name: n_name, ty: u32_ty, init: match_e }, span: sp });
+
+  var body_vec: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(body_vec.push(let_s));
+  var body_range = Range.empty();
+  with bv = &body_vec { body_range = ast_push_stmt_ids(&!ast, bv.as_slice()); }
+  Vec.free(body_vec);
+
+  let main_fn_idx = ast.add_fn(FnDecl {
+    name: main_name,
+    type_params: Range.empty(),
+    params: Range.empty(),
+    effects: Range.empty(),
+    ret_name: SymId.invalid(),
+    ret_type: void_ty,
+    preconditions: Range.empty(),
+    postconditions: Range.empty(),
+    body: body_range,
+    has_body: true,
+    is_unsafe: false,
+    has_self: false,
+    self_mut: false,
+    self_region: SymId.invalid(),
+    intrinsic: Range.empty(),
+    span: sp,
+  });
+  let _ = ast.add_decl(Decl { kind: DeclKind.Fn { fn_idx: main_fn_idx }, span: sp });
+
+  var d1 = DiagBag.new();
+  var ir1 = ByteBuffer.new();
+  assert(emit_llvm_module(&ast, &!interner, &!d1, &!ir1));
+  assert(!d1.has_errors());
+  assert(!ir1.is_empty());
+
+  var d2 = DiagBag.new();
+  var ir2 = ByteBuffer.new();
+  assert(emit_llvm_module(&ast, &!interner, &!d2, &!ir2));
+  assert(!d2.has_errors());
+
+  with r1 = &ir1, r2 = &ir2 {
+    assert(slice_eq(r1.as_slice(), r2.as_slice()));
+  }
+
+  ByteBuffer.free(ir2);
+  DiagBag.free(d2);
+  ByteBuffer.free(ir1);
+  DiagBag.free(d1);
+  Interner.free(interner);
+  Ast.free(ast);
+}

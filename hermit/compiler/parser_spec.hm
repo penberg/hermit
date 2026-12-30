@@ -220,3 +220,36 @@ prop parse_token_soup_never_crashes(ops: Slice<u8>) {
   Ast.free(ast);
   ByteBuffer.free(src);
 }
+
+/// Parsing match expressions with expression arms, block arms, and wildcards
+/// succeeds, while omitting the comma between expression arms fails.
+prop parse_match_expr_succeeds(val: u32) {
+  var src = ByteBuffer.new();
+  assert(src.push_slice("enum Os { Darwin, Linux }\nfn f(os: Os) -> u32 {\n  let a = match os { Darwin => "));
+  assert(src.push_u64(val as u64));
+  assert(src.push_slice(", _ => { let x: u32 = 0; x; } };\n  return a;\n}\n"));
+
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  with r = &src {
+    assert(parse_source(r.as_slice(), &!ast, &!interner, &!diags));
+  }
+  assert(!diags.has_errors());
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+  ByteBuffer.free(src);
+
+  var bad_ast = Ast.new();
+  var bad_it = Interner.new();
+  var bad_diags = DiagBag.new();
+  assert(!parse_source(
+    "enum Os { Darwin, Linux }\nfn main() { let d = match Os.Darwin { Darwin => true _ => false }; }\n",
+    &!bad_ast, &!bad_it, &!bad_diags
+  ));
+  assert(bad_diags.has_errors());
+  DiagBag.free(bad_diags);
+  Interner.free(bad_it);
+  Ast.free(bad_ast);
+}
