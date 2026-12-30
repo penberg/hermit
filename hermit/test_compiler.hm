@@ -377,6 +377,37 @@ fn test_hermit_build_c_e2e() uses Process {
   rm_file("./.test_c_cli");
 }
 
+fn test_parse_spec_and_prop_erased() {
+  let src = "struct Pair : Free { a: i32, b: i32 }\nspec Pair {\n  prop sym(self: Ref<Self>) { assert(self.a == self.a); }\n}\nprop top_p(x: i32) requires x >= 0 { assert(x >= 0); }\nfn main() { let p = Pair { a: 1, b: 2 }; assert(p.a == 1); }\n";
+  var ast = Ast.new();
+  var it = Interner.new();
+  var diags = DiagBag.new();
+  var ir = ByteBuffer.new();
+
+  assert(parse_source(src, &!ast, &!it, &!diags));
+  assert(!diags.has_errors());
+  assert(ast.decl_count() == 4);
+  assert(emit_llvm_module(&ast, &!it, &!diags, &!ir));
+  assert(!diags.has_errors());
+  // Normal builds must erase all `spec` and `prop` declarations completely.
+  with r = &ir {
+    let s = r.as_slice();
+    var i: usize = 0;
+    while i + 5 <= s.len() {
+      assert(!slice_eq(s.slice(i, i + 5), "top_p"));
+      if i + 11 <= s.len() {
+        assert(!slice_eq(s.slice(i, i + 11), "hermit_pbt_"));
+      }
+      i = i + 1;
+    }
+  }
+
+  ByteBuffer.free(ir);
+  DiagBag.free(diags);
+  Interner.free(it);
+  Ast.free(ast);
+}
+
 fn main() {
   test_span();
   test_buffer();
@@ -385,6 +416,7 @@ fn main() {
   test_parse_and_llvm();
   test_return_statements();
   test_mandatory_semicolons();
+  test_parse_spec_and_prop_erased();
   let fs = SystemFs.new();
   let proc = SystemProcess.new();
   with fs: Fs, proc: Process {

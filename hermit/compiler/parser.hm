@@ -74,6 +74,13 @@ struct Cursor<R1: Region, R2: Region> : Free {
     return Span.empty(end_pos);
   }
 
+  fn prev_span(self: Ref<Self>) -> Span {
+    if self.pos > 0 && self.pos <= self.tokens.len() {
+      return self.tokens.get(self.pos - 1).span;
+    }
+    return Span.empty(0);
+  }
+
   fn advance(self: Mut<Self>) -> Token {
     if self.has_pending {
       self.has_pending = false;
@@ -521,6 +528,7 @@ fn parse_primary<R1: Region, R2: Region>(
         let inner = parse_expr(c, ast, interner, diags);
         c.no_struct_lit = saved;
         expect_punct(c, diags, Punct.RParen, "expected ')' after expression");
+        ast.set_expr_span(inner, tok.span.merge(c.prev_span()));
         return inner;
       }
       diags.error(tok.span, "expected expression");
@@ -1505,7 +1513,7 @@ fn parse_struct_decl<R1: Region, R2: Region>(
       methods: m_range,
       intrinsic: intrinsic,
     },
-    span: start_span.merge(c.cur_span()),
+    span: start_span.merge(c.prev_span()),
   });
 }
 
@@ -1593,7 +1601,177 @@ fn parse_enum_decl<R1: Region, R2: Region>(
       variants: v_range,
       methods: m_range,
     },
-    span: start_span.merge(c.cur_span()),
+    span: start_span.merge(c.prev_span()),
+  });
+}
+
+fn parse_prop_decl<R1: Region, R2: Region>(
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  allow_self: bool
+) -> u32 {
+  let start_span = c.peek().span;
+  if !c.eat_kw(Keyword.Prop) {
+    diags.error(start_span, "expected 'prop'");
+    return 4294967295;
+  }
+  let name = expect_ident(c, interner, diags, "expected property name");
+  let type_params = parse_type_params(c, ast, interner, diags);
+  expect_punct(c, diags, Punct.LParen, "expected '(' after property name");
+
+  var has_self = false;
+  var self_region = SymId.invalid();
+  var params: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  if allow_self && token_is_text(&c, c.peek(), "self") {
+    c.advance();
+    expect_punct(c, diags, Punct.Colon, "expected ':' after 'self'");
+    let btok = c.peek();
+    if token_is_text(&c, btok, "Ref") {
+      c.advance();
+    } else {
+      diags.error(btok.span, "expected 'Ref<Self>' for 'self' receiver in property");
+    }
+    expect_punct(c, diags, Punct.Lt, "expected '<' after 'Ref'");
+    if !c.eat_kw(Keyword.SelfType) {
+      diags.error(c.peek().span, "expected 'Self' in receiver type");
+    }
+    if c.eat_punct(Punct.Comma) {
+      self_region = expect_ident(c, interner, diags, "expected region name in receiver type");
+    }
+    if !c.eat_gt() {
+      diags.error(c.peek().span, "expected '>' in receiver type");
+    }
+    has_self = true;
+    c.eat_punct(Punct.Comma);
+  }
+
+  while !c.at_eof() && !c.is_punct(Punct.RParen) {
+    let pspan = c.peek().span;
+    let pname = expect_ident(c, interner, diags, "expected parameter name");
+    if !pname.is_valid() {
+      break;
+    }
+    expect_punct(c, diags, Punct.Colon, "expected ':' after parameter name");
+    var is_borrow = false;
+    var is_mut = false;
+    var region = SymId.invalid();
+    var pty = TypeRefId.invalid();
+    let btok = c.peek();
+    if token_is_text(&c, btok, "Ref") || token_is_text(&c, btok, "Mut") {
+      is_borrow = true;
+      is_mut = token_is_text(&c, btok, "Mut");
+      c.advance();
+      expect_punct(c, diags, Punct.Lt, "expected '<' after borrow type");
+      pty = parse_type_ref(c, ast, interner, diags);
+      if c.eat_punct(Punct.Comma) {
+        region = expect_ident(c, interner, diags, "expected region name in borrow type");
+      }
+      if !c.eat_gt() {
+        diags.error(c.peek().span, "expected '>' in borrow type");
+      }
+    } else {
+      pty = parse_type_ref(c, ast, interner, diags);
+    }
+    params.push(Param {
+      name: pname,
+      ty: pty,
+      is_borrow: is_borrow,
+      is_mut: is_mut,
+      region: region,
+      span: pspan.merge(c.cur_span()),
+    });
+    if !c.eat_punct(Punct.Comma) {
+      break;
+    }
+  }
+  expect_punct(c, diags, Punct.RParen, "expected ')' after property parameters");
+
+  var param_range = Range.empty();
+  with pr = &params {
+    param_range = ast_push_params(ast, pr.as_slice());
+  }
+  Vec.free(params);
+
+  var reqs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  while c.eat_kw(Keyword.Requires) {
+    let e = parse_cond_expr(c, ast, interner, diags);
+    if e.is_valid() {
+      reqs.push(e);
+    }
+  }
+  var req_range = Range.empty();
+  with rr = &reqs {
+    req_range = ast_push_expr_ids(ast, rr.as_slice());
+  }
+  Vec.free(reqs);
+
+  var body = Range.empty();
+  var has_body = false;
+  if c.is_punct(Punct.LBrace) {
+    let saved_ret = c.fn_returns_value;
+    c.fn_returns_value = false;
+    body = parse_block(c, ast, interner, diags);
+    c.fn_returns_value = saved_ret;
+    has_body = true;
+  } else {
+    diags.error(c.peek().span, "expected '{' for property body");
+  }
+
+  return ast.add_fn(FnDecl {
+    name: name,
+    type_params: type_params,
+    params: param_range,
+    effects: Range.empty(),
+    ret_name: SymId.invalid(),
+    ret_type: TypeRefId.invalid(),
+    preconditions: req_range,
+    postconditions: Range.empty(),
+    body: body,
+    has_body: has_body,
+    is_unsafe: false,
+    has_self: has_self,
+    self_mut: false,
+    self_region: self_region,
+    intrinsic: Range.empty(),
+    span: start_span.merge(c.prev_span()),
+  });
+}
+
+fn parse_spec_decl<R1: Region, R2: Region>(
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> DeclId {
+  let start_span = c.advance().span;
+  let target = expect_ident(c, interner, diags, "expected type name after 'spec'");
+  expect_punct(c, diags, Punct.LBrace, "expected '{' in spec declaration");
+  var props: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  while !c.at_eof() && !c.is_punct(Punct.RBrace) {
+    let before = c.pos;
+    if c.is_kw(Keyword.Prop) {
+      let fn_idx = parse_prop_decl(c, ast, interner, diags, true);
+      if fn_idx != 4294967295 {
+        props.push(fn_idx);
+      }
+    } else {
+      diags.error(c.peek().span, "expected 'prop' inside spec block");
+      c.advance();
+    }
+    if c.pos == before {
+      c.advance();
+    }
+  }
+  expect_punct(c, diags, Punct.RBrace, "expected '}' after spec body");
+  var p_range = Range.empty();
+  with pr = &props { p_range = ast_push_u32_ids(ast, pr.as_slice()); }
+  Vec.free(props);
+  return ast.add_decl(Decl {
+    kind: DeclKind.Spec { target: target, props: p_range },
+    span: start_span.merge(c.prev_span()),
   });
 }
 
@@ -1768,8 +1946,20 @@ fn parse_decl<R1: Region, R2: Region>(
     Vec.free(methods);
     return ast.add_decl(Decl {
       kind: DeclKind.Interface { name: name, methods: m_range },
-      span: tok.span.merge(c.cur_span()),
+      span: tok.span.merge(c.prev_span()),
     });
+  }
+
+  if c.is_kw(Keyword.Prop) {
+    let fn_idx = parse_prop_decl(c, ast, interner, diags, false);
+    return ast.add_decl(Decl {
+      kind: DeclKind.Prop { fn_idx: fn_idx },
+      span: tok.span.merge(c.prev_span()),
+    });
+  }
+
+  if token_is_text(&c, tok, "spec") {
+    return parse_spec_decl(c, ast, interner, diags);
   }
 
   diags.error(tok.span, "expected top-level declaration");

@@ -27,9 +27,14 @@ export {
   SourceMap.location,
   SourceMap.free,
   resolve_runtime_path,
+  is_spec_path,
+  derive_spec_path,
+  derive_impl_path,
+  detect_module_root,
   load_program,
   load_program_with_sources,
   load_program_with_c,
+  load_program_with_sources_and_specs,
 }
 
 /// Source provenance for one loaded module in an `Ast`.
@@ -566,8 +571,199 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   return ok;
 }
 
+fn slice_ends_with<R1: Region, R2: Region>(s: Slice<u8, R1>, suffix: Slice<u8, R2>) -> b: bool
+  ensures !b || s.len() >= suffix.len()
+{
+  if s.len() < suffix.len() {
+    return false;
+  }
+  let off = s.len() - suffix.len();
+  return slice_eq(s.slice(off, s.len()), suffix);
+}
+
+fn is_spec_path<R: Region>(path: Slice<u8, R>) -> b: bool
+  ensures !b || path.len() >= 8
+{
+  return slice_ends_with(path, "_spec.hm");
+}
+
+fn derive_spec_path<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) -> bool {
+  out.clear();
+  if path.len() < 3 || !slice_ends_with(path, ".hm") || is_spec_path(path) {
+    return false;
+  }
+  let stem_len = path.len() - 3;
+  let _ = out.push_slice(path.slice(0, stem_len));
+  let _ = out.push_slice("_spec.hm");
+  return true;
+}
+
+fn derive_impl_path<R: Region>(spec_path: Slice<u8, R>, out: Mut<ByteBuffer>) -> bool {
+  out.clear();
+  if spec_path.len() < 8 || !is_spec_path(spec_path) {
+    return false;
+  }
+  let stem_len = spec_path.len() - 8;
+  let _ = out.push_slice(spec_path.slice(0, stem_len));
+  let _ = out.push_slice(".hm");
+  return true;
+}
+
+/// Detect the package root for a submodule whose qualified `import a.b;`
+/// declarations resolve relative to an ancestor directory rather than its
+/// immediate directory.
+fn detect_module_root<R1: Region, R2: Region>(
+  entry_path: Slice<u8, R1>,
+  src: Slice<u8, R2>,
+  out: Mut<ByteBuffer>
+) uses Fs {
+  out.clear();
+  var base_dir = ByteBuffer.new();
+  dir_of_path(entry_path, &!base_dir);
+
+  var pos: usize = 0;
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    let line_start = pos;
+    while pos < src.len() && src.get(pos) != '\n'
+      invariant line_start <= pos && pos <= src.len()
+    {
+      pos = pos + 1;
+    }
+    let line_end = pos;
+    if pos < src.len() {
+      pos = pos + 1;
+    }
+    var s = line_start;
+    while s < line_end && (src.get(s) == ' ' || src.get(s) == '\t')
+      invariant s <= line_end && line_end <= src.len()
+    {
+      s = s + 1;
+    }
+    if line_end - s > 7 && slice_eq(src.slice(s, s + 7), "import ") {
+      var m = s + 7;
+      while m < line_end && (src.get(m) == ' ' || src.get(m) == '\t')
+        invariant m <= line_end && line_end <= src.len()
+      {
+        m = m + 1;
+      }
+      var mend = m;
+      while mend < line_end
+        invariant mend <= line_end && line_end <= src.len()
+      {
+        let ch = src.get(mend);
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '/' || ch == ';' {
+          break;
+        }
+        mend = mend + 1;
+      }
+      if mend > m {
+        let mod_name = src.slice(m, mend);
+        var dot_count: usize = 0;
+        var first_dot: usize = 0;
+        var k: usize = 0;
+        while k < mod_name.len()
+          invariant k <= mod_name.len()
+          invariant first_dot <= mod_name.len()
+        {
+          if mod_name.get(k) == '.' {
+            if dot_count == 0 {
+              first_dot = k;
+            }
+            dot_count = dot_count + 1;
+          }
+          k = k + 1;
+        }
+        if dot_count > 0 && !(first_dot == 3 && mod_name.len() >= 3 && slice_eq(mod_name.slice(0, 3), "std")) {
+          var rel = ByteBuffer.new();
+          var ri: usize = 0;
+          while ri < mod_name.len()
+            invariant ri <= mod_name.len()
+          {
+            let c = mod_name.get(ri);
+            if c == '.' {
+              let _ = rel.push('/');
+            } else {
+              let _ = rel.push(c);
+            }
+            ri = ri + 1;
+          }
+          let _ = rel.push_slice(".hm");
+
+          var direct = ByteBuffer.new();
+          with bd = &base_dir, rr = &rel {
+            let _ = direct.push_slice(bd.as_slice());
+            let _ = direct.push('/');
+            let _ = direct.push_slice(rr.as_slice());
+          }
+          let in_direct = buf_exists(&direct);
+          ByteBuffer.free(direct);
+          if in_direct {
+            ByteBuffer.free(rel);
+            ByteBuffer.free(base_dir);
+            return;
+          }
+
+          var cur = ByteBuffer.new();
+          with bd = &base_dir {
+            let _ = cur.push_slice(bd.as_slice());
+          }
+          var step: u32 = 0;
+          while step < 4 {
+            var parent = ByteBuffer.new();
+            with cr = &cur {
+              dir_of_path(cr.as_slice(), &!parent);
+            }
+            var cand = ByteBuffer.new();
+            with pr = &parent, rr = &rel {
+              let _ = cand.push_slice(pr.as_slice());
+              let _ = cand.push('/');
+              let _ = cand.push_slice(rr.as_slice());
+            }
+            let found = buf_exists(&cand);
+            ByteBuffer.free(cand);
+            if found {
+              with pr = &parent {
+                let _ = out.push_slice(pr.as_slice());
+              }
+              ByteBuffer.free(parent);
+              ByteBuffer.free(cur);
+              ByteBuffer.free(rel);
+              ByteBuffer.free(base_dir);
+              return;
+            }
+            var same = false;
+            with cr = &cur, pr = &parent {
+              same = slice_eq(cr.as_slice(), pr.as_slice());
+            }
+            cur.clear();
+            with pr = &parent {
+              let _ = cur.push_slice(pr.as_slice());
+            }
+            ByteBuffer.free(parent);
+            if same {
+              break;
+            }
+            step = step + 1;
+          }
+          ByteBuffer.free(cur);
+          ByteBuffer.free(rel);
+        }
+      }
+    }
+  }
+  ByteBuffer.free(base_dir);
+}
+
+/// Load prelude, `entry_path` (plus its companion `_spec.hm` or `.hm` file when
+/// `load_specs` is true), and all transitive imports into `ast`, `sources`,
+/// and `c_headers`. Automatically detects the package root when `auto_root` is
+/// true and `entry_path` is a submodule using root-relative imports.
 fn load_program_full<R: Region>(
   entry_path: Slice<u8, R>,
+  load_specs: bool,
+  auto_root: bool,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
@@ -583,11 +779,56 @@ fn load_program_full<R: Region>(
   find_installed_dir(
     "HERMIT_STD", "/std", "/../share/hermit/std", "/../std", "vec.hm", &!std_dir
   );
-  dir_of_path(entry_path, &!entry_dir);
+
+  var impl_buf = ByteBuffer.new();
+  var spec_buf = ByteBuffer.new();
+  var has_impl = false;
+  var has_spec = false;
+  if load_specs && is_spec_path(entry_path) {
+    let _ = spec_buf.push_slice(entry_path);
+    has_spec = true;
+    if derive_impl_path(entry_path, &!impl_buf) && buf_exists(&impl_buf) {
+      has_impl = true;
+    } else {
+      impl_buf.clear();
+    }
+  } else {
+    let _ = impl_buf.push_slice(entry_path);
+    has_impl = true;
+    if load_specs && derive_spec_path(entry_path, &!spec_buf) && buf_exists(&spec_buf) {
+      has_spec = true;
+    } else {
+      spec_buf.clear();
+    }
+  }
+
+  // Auto-detect package root for submodules (e.g. `hermit/compiler/diag.hm`).
+  var root_buf = ByteBuffer.new();
+  if auto_root && has_impl {
+    var probe_src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var read_ok = false;
+    with ib = &impl_buf {
+      read_ok = read_file(ib.as_slice(), &!probe_src);
+    }
+    if read_ok {
+      with ib = &impl_buf, ps = &probe_src {
+        detect_module_root(ib.as_slice(), ps.as_slice(), &!root_buf);
+      }
+    }
+    Vec.free(probe_src);
+  }
+  if !root_buf.is_empty() {
+    with rb = &root_buf {
+      let _ = entry_dir.push_slice(rb.as_slice());
+    }
+  } else {
+    dir_of_path(entry_path, &!entry_dir);
+  }
+  ByteBuffer.free(root_buf);
 
   var loaded: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
   var ok = true;
-  with pr = &prelude_dir, sr = &std_dir, er = &entry_dir {
+  with pr = &prelude_dir, sr = &std_dir, er = &entry_dir, ib = &impl_buf, sb = &spec_buf {
     let ps = pr.as_slice();
     let ss = sr.as_slice();
     let es = er.as_slice();
@@ -595,13 +836,37 @@ fn load_program_full<R: Region>(
     if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
     if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
     if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
-    if ok { ok = load_module_file(entry_path, es, ss, &!loaded, c_headers, ast, interner, diags, sources, true, 0); }
+    if ok && has_impl {
+      ok = load_module_file(ib.as_slice(), es, ss, &!loaded, c_headers, ast, interner, diags, sources, true, 0);
+    }
+    if ok && has_spec {
+      ok = load_module_file(sb.as_slice(), es, ss, &!loaded, c_headers, ast, interner, diags, sources, true, 0);
+    }
   }
 
   Vec.free(loaded);
+  ByteBuffer.free(spec_buf);
+  ByteBuffer.free(impl_buf);
   ByteBuffer.free(entry_dir);
   ByteBuffer.free(std_dir);
   ByteBuffer.free(prelude_dir);
+  return ok;
+}
+
+/// Load prelude, `entry_path` (plus its companion `_spec.hm` or `.hm` file when
+/// `load_specs` is true), and all transitive imports into `ast` and `sources`.
+fn load_program_with_sources_and_specs<R: Region>(
+  entry_path: Slice<u8, R>,
+  load_specs: bool,
+  auto_root: bool,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>
+) uses Fs, Process -> bool {
+  var c_headers = CHeaderList.new();
+  let ok = load_program_full(entry_path, load_specs, auto_root, ast, interner, diags, sources, &!c_headers);
+  CHeaderList.free(c_headers);
   return ok;
 }
 
@@ -614,10 +879,7 @@ fn load_program_with_sources<R: Region>(
   diags: Mut<DiagBag>,
   sources: Mut<SourceMap>
 ) uses Fs, Process -> bool {
-  var c_headers = CHeaderList.new();
-  let ok = load_program_full(entry_path, ast, interner, diags, sources, &!c_headers);
-  CHeaderList.free(c_headers);
-  return ok;
+  return load_program_with_sources_and_specs(entry_path, false, true, ast, interner, diags, sources);
 }
 
 /// Load prelude, `entry_path`, and all transitive imports into `ast`,
@@ -630,7 +892,7 @@ fn load_program_with_c<R: Region>(
   c_headers: Mut<CHeaderList>
 ) uses Fs, Process -> bool {
   var sources = SourceMap.new();
-  let ok = load_program_full(entry_path, ast, interner, diags, &!sources, c_headers);
+  let ok = load_program_full(entry_path, false, false, ast, interner, diags, &!sources, c_headers);
   SourceMap.free(sources);
   return ok;
 }
@@ -648,9 +910,7 @@ fn load_program<R: Region>(
   diags: Mut<DiagBag>
 ) uses Fs, Process -> bool {
   var sources = SourceMap.new();
-  var c_headers = CHeaderList.new();
-  let ok = load_program_full(entry_path, ast, interner, diags, &!sources, &!c_headers);
-  CHeaderList.free(c_headers);
+  let ok = load_program_with_sources_and_specs(entry_path, false, false, ast, interner, diags, &!sources);
   SourceMap.free(sources);
   return ok;
 }
