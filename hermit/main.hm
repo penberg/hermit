@@ -9,7 +9,7 @@ fn print_usage() {
   print("usage: hermit <command> [args]\n");
   print("\n");
   print("commands:\n");
-  print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz] [-I<dir>] [-D<def>] [-L<dir>] [-l<lib>] [--pkg-config <pkg>]\n");
+  print("  build <file.hm> [-o <out>] [--emit-llvm] [--emit-rust] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz] [-I<dir>] [-D<def>] [-L<dir>] [-l<lib>] [--pkg-config <pkg>]\n");
   print("  verify [--z3 <path>] [--timeout <ms>] [--fn <name>] [--all] [--check-overflow] [--dump-smt <dir>] [--json] <file.hm>...\n");
   print("  help\n");
 }
