@@ -1,4 +1,9 @@
 //! `hermit verify` command implementation.
+//!
+//! Verifies contracts (`requires`, `ensures`, `invariant`) via Z3 and checks
+//! `prop` / `spec` declarations (inline or in companion `<module>_spec.hm`
+//! files) using Z3 first and choice-tape PBT with shrinking for any property
+//! Z3 cannot prove.
 
 import std.alloc;
 import std.vec;
@@ -13,6 +18,7 @@ import compiler.loader;
 import verify.z3;
 import verify.result;
 import verify.vcgen;
+import verify.pbt;
 
 export {
   cmd_verify,
@@ -25,10 +31,16 @@ fn print_verify_usage() {
   print("  --z3 <path>        Path to z3 binary (default: z3)\n");
   print("  --timeout <ms>     Z3 timeout per check in ms (default: 5000)\n");
   print("  --fn <name>        Verify only this function or Type.method\n");
+  print("  --prop <name>      Check only this property or Type.prop\n");
+  print("  --seed <n>         Replay PBT with a specific 64-bit seed\n");
+  print("  --runs <n>         Number of PBT runs per property (default: 200)\n");
   print("  --all              Also verify imported modules\n");
+  print("  --no-z3            Skip Z3 contract and property proving\n");
+  print("  --no-pbt           Skip PBT (report unproved properties as UNCHECKED)\n");
+  print("  --runtime <rt.c>   Path to hermit_rt.c for PBT compilation\n");
   print("  --check-overflow   Assert no integer overflow on +, -, *, /\n");
   print("  --dump-smt <dir>   Write .smt2 queries to directory\n");
-  print("  --json             Emit JSON output\n");
+  print("  --json             Emit JSON output (contracts only)\n");
 }
 
 fn parse_u32_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> u32 {
@@ -55,6 +67,28 @@ fn parse_u32_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> u32 {
   }
   ok_out = true;
   return val as u32;
+}
+
+fn parse_u64_slice<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> u64 {
+  if s.is_empty() {
+    ok_out = false;
+    return 0;
+  }
+  var val: u64 = 0;
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      ok_out = false;
+      return 0;
+    }
+    val = val * 10 + ((b - '0') as u64);
+    i = i + 1;
+  }
+  ok_out = true;
+  return val;
 }
 
 fn ensure_dir_exists<R: Region>(dir: Slice<u8, R>) uses Fs, Process -> bool {
@@ -88,16 +122,130 @@ fn ensure_dir_exists<R: Region>(dir: Slice<u8, R>) uses Fs, Process -> bool {
   return status == 0;
 }
 
+fn collect_entry_props<R: Region>(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  interner: Ref<Interner>,
+  prop_filter: Slice<u8, R>,
+  props: Mut<Vec<PropCheckItem, SystemAllocator>>
+) {
+  var di: usize = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let mod_i = sources.module_for_decl(di);
+    let is_entry = mod_i >= 0 && (mod_i as usize) < sources.module_count()
+                && sources.module_at(mod_i as usize).is_entry;
+    if is_entry {
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Spec { target, props as prange } => {
+          var pi: u32 = 0;
+          while pi < prange.len() {
+            if (prange.start() as usize) + (pi as usize) < ast_u32_id_count(ast) {
+              let fidx = ast_u32_id(ast, prange, pi);
+              let item = PropCheckItem {
+                owner: target,
+                fn_idx: fidx,
+                mod_idx: mod_i as usize,
+                z3_status: PROP_Z3_INCONCLUSIVE,
+              };
+              if prop_matches_filter(ast, interner, item, prop_filter) {
+                let _ = props.push(item);
+              }
+            }
+            pi = pi + 1;
+          }
+        }
+        Prop { fn_idx } => {
+          let item = PropCheckItem {
+            owner: SymId.invalid(),
+            fn_idx: fn_idx,
+            mod_idx: mod_i as usize,
+            z3_status: PROP_Z3_INCONCLUSIVE,
+          };
+          if prop_matches_filter(ast, interner, item, prop_filter) {
+            let _ = props.push(item);
+          }
+        }
+        _ => {}
+      }
+    }
+    di = di + 1;
+  }
+}
+
+fn finish_props_for_file(
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  props: Ref<Vec<PropCheckItem, SystemAllocator>>,
+  runs: u64,
+  seed: u64,
+  no_pbt: bool,
+  explicit_runtime: Slice<u8, Static>
+) uses Fs, Process -> i32 {
+  var exit_code: i32 = 0;
+  var pi: usize = 0;
+  while pi < props.len()
+    invariant pi <= props.len()
+  {
+    let item = props.get(pi);
+    if item.z3_status == PROP_Z3_PROVED {
+      var qn = ByteBuffer.new();
+      push_prop_display_name(&!qn, &ast, &interner, item);
+      print("PROVED  ");
+      with qr = &qn { print(qr.as_slice()); }
+      print("\n");
+      ByteBuffer.free(qn);
+    } else if item.z3_status == PROP_Z3_FAILED {
+      exit_code = 1;
+    }
+    pi = pi + 1;
+  }
+
+  if !no_pbt {
+    let pbt_rc = run_pbt_on_props(ast, interner, diags, props, runs, seed, explicit_runtime);
+    if pbt_rc != 0 {
+      exit_code = 1;
+    }
+  } else {
+    var ui: usize = 0;
+    while ui < props.len()
+      invariant ui <= props.len()
+    {
+      let item = props.get(ui);
+      if item.z3_status == PROP_Z3_INCONCLUSIVE {
+        var qn = ByteBuffer.new();
+        push_prop_display_name(&!qn, &ast, &interner, item);
+        print("UNCHECKED  ");
+        with qr = &qn { print(qr.as_slice()); }
+        print(" (PBT disabled)\n");
+        ByteBuffer.free(qn);
+        exit_code = 1;
+      }
+      ui = ui + 1;
+    }
+  }
+  return exit_code;
+}
+
 /// Implement `hermit verify [options] <file.hm>...`.
 fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
   let argc = Process.arg_count();
   var z3_path: Slice<u8, Static> = "z3";
   var timeout_ms: u32 = 5000;
   var fn_filter_str: Slice<u8, Static> = "";
+  var prop_filter_str: Slice<u8, Static> = "";
   var verify_all = false;
   var check_overflow = false;
   var dump_smt_str: Slice<u8, Static> = "";
   var as_json = false;
+  var no_z3 = false;
+  var no_pbt = false;
+  var seed: u64 = 0;
+  var runs: u64 = 200;
+  var explicit_runtime: Slice<u8, Static> = "";
   var files: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
 
   var i = start_idx;
@@ -144,8 +292,70 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 2;
       continue;
     }
+    if slice_eq(arg, "--prop") {
+      if i + 1 >= argc {
+        Vec.free(files);
+        print("hermit verify: missing name after --prop\n");
+        return 2;
+      }
+      prop_filter_str = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--seed") {
+      if i + 1 >= argc {
+        Vec.free(files);
+        print("hermit verify: missing value after --seed\n");
+        return 2;
+      }
+      var ok = false;
+      seed = parse_u64_slice(Process.arg(i + 1), &!ok);
+      if !ok {
+        Vec.free(files);
+        print("hermit verify: invalid --seed value\n");
+        return 2;
+      }
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--runs") {
+      if i + 1 >= argc {
+        Vec.free(files);
+        print("hermit verify: missing value after --runs\n");
+        return 2;
+      }
+      var ok = false;
+      runs = parse_u64_slice(Process.arg(i + 1), &!ok);
+      if !ok || runs == 0 {
+        Vec.free(files);
+        print("hermit verify: invalid --runs value\n");
+        return 2;
+      }
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--runtime") {
+      if i + 1 >= argc {
+        Vec.free(files);
+        print("hermit verify: missing path after --runtime\n");
+        return 2;
+      }
+      explicit_runtime = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
     if slice_eq(arg, "--all") {
       verify_all = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--no-z3") {
+      no_z3 = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--no-pbt") {
+      no_pbt = true;
       i = i + 1;
       continue;
     }
@@ -195,6 +405,46 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     return 2;
   }
 
+  // Fast path when --no-z3 is specified: skip spawning Z3 altogether and run PBT directly.
+  if no_z3 {
+    var interner = Interner.new();
+    var exit_code: i32 = 0;
+    var fi: usize = 0;
+    while fi < files.len()
+      invariant fi <= files.len()
+    {
+      let fpath = files.get(fi);
+      var ast = Ast.new();
+      var diags = DiagBag.new();
+      var sources = SourceMap.new();
+      if !load_program_with_sources_and_specs(fpath, true, true, &!ast, &!interner, &!diags, &!sources) {
+        exit_code = 2;
+      } else {
+        var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+        collect_entry_props(&ast, &sources, &interner, prop_filter_str, &!props);
+        if !props.is_empty() {
+          let prc = finish_props_for_file(
+            &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, explicit_runtime
+          );
+          if prc != 0 {
+            exit_code = 1;
+          }
+        }
+        Vec.free(props);
+      }
+      SourceMap.free(sources);
+      DiagBag.free(diags);
+      Ast.free(ast);
+      if exit_code == 2 {
+        break;
+      }
+      fi = fi + 1;
+    }
+    Interner.free(interner);
+    Vec.free(files);
+    return exit_code;
+  }
+
   var exit_code: i32 = 0;
   match Z3Session.open(z3_path, timeout_ms, record_log) {
     Err => {
@@ -226,7 +476,10 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
         dump_smt_dir: dump_dir,
       };
 
+      let load_specs = !as_json && fn_filter_str.is_empty();
+      let check_contracts = prop_filter_str.is_empty();
       var load_ok = true;
+      var prop_failed = false;
       var first_fn = true;
       var fi: usize = 0;
       while fi < files.len()
@@ -236,10 +489,42 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
         var ast = Ast.new();
         var diags = DiagBag.new();
         var sources = SourceMap.new();
-        if !load_program_with_sources(fpath, &!ast, &!interner, &!diags, &!sources) {
+        if !load_program_with_sources_and_specs(fpath, load_specs, true, &!ast, &!interner, &!diags, &!sources) {
           load_ok = false;
         } else {
-          first_fn = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, first_fn);
+          if check_contracts {
+            first_fn = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, first_fn);
+          }
+          if load_specs {
+            var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+            collect_entry_props(&ast, &sources, &interner, prop_filter_str, &!props);
+            if !props.is_empty() {
+              // Print contract report before per-property status lines when verifying one file.
+              if check_contracts && fi == 0 && files.len() == 1 {
+                var out = ByteBuffer.new();
+                report.format_text(&interner, &!out);
+                with r = &out {
+                  print(r.as_slice());
+                }
+                ByteBuffer.free(out);
+              }
+              first_fn = verify_properties(&ast, &sources, &!interner, &!z3, opts, &!props, first_fn);
+              let prc = finish_props_for_file(
+                &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, explicit_runtime
+              );
+              if prc != 0 {
+                prop_failed = true;
+              }
+            } else if check_contracts && files.len() == 1 && !as_json {
+              var out = ByteBuffer.new();
+              report.format_text(&interner, &!out);
+              with r = &out {
+                print(r.as_slice());
+              }
+              ByteBuffer.free(out);
+            }
+            Vec.free(props);
+          }
         }
         SourceMap.free(sources);
         DiagBag.free(diags);
@@ -255,17 +540,22 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       if !load_ok {
         exit_code = 2;
       } else {
-        var out = ByteBuffer.new();
         if as_json {
+          var out = ByteBuffer.new();
           report.format_json(&interner, &!out);
-        } else {
+          with r = &out {
+            print(r.as_slice());
+          }
+          ByteBuffer.free(out);
+        } else if check_contracts && (!load_specs || files.len() > 1) {
+          var out = ByteBuffer.new();
           report.format_text(&interner, &!out);
+          with r = &out {
+            print(r.as_slice());
+          }
+          ByteBuffer.free(out);
         }
-        with r = &out {
-          print(r.as_slice());
-        }
-        ByteBuffer.free(out);
-        if report.all_proved() {
+        if report.all_proved() && !prop_failed {
           exit_code = 0;
         } else {
           exit_code = 1;
