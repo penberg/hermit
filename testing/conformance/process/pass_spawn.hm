@@ -1,0 +1,61 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+import std.alloc;
+import std.vec;
+import std.process;
+
+fn run_cat() uses Process {
+  var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(argv.push("cat"));
+
+  with a = &argv {
+    match Process.spawn(a.as_slice()) {
+      Ok { child } => {
+        var c = child;
+        assert(c.write_all("hello\n"));
+        var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+        assert(buf.resize(16, 0));
+        var n: i64 = 0;
+        with m = &!buf {
+          var ms = m.as_mut_slice();
+          n = c.read(&!ms);
+          MutSlice.release(ms);
+        }
+        assert(n == 6);
+        with r = &buf {
+          assert(slice_eq(r.as_slice().slice(0, 6), "hello\n"));
+        }
+        Vec.free(buf);
+        let status = Child.wait(c);
+        assert(status == 0);
+      }
+      Err => {
+        assert(false);
+      }
+    }
+  }
+  Vec.free(argv);
+
+  // Missing binary must return Err cleanly.
+  var bad: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(bad.push("hermit_nonexistent_binary_xyz_999"));
+  with b = &bad {
+    match Process.spawn(b.as_slice()) {
+      Ok { child } => {
+        let _ = Child.wait(child);
+        assert(false);
+      }
+      Err => {}
+    }
+  }
+  Vec.free(bad);
+}
+
+fn main() {
+  let proc = SystemProcess.new();
+  with proc: Process {
+    run_cat();
+  }
+  print("ok\n");
+}

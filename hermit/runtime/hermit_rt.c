@@ -248,6 +248,158 @@ cleanup:
   return (int32_t)r;
 }
 
+int32_t hermit_process_spawn(const void *argv_ptr, size_t argv_len,
+                             void *stdin_fd_out, void *stdout_fd_out) {
+  if (argv_len == 0) {
+    fputs("Process.spawn: empty argument list\n", stderr);
+    exit(1);
+  }
+  const hermit_slice_u8 *items = (const hermit_slice_u8 *)argv_ptr;
+  char **cargv = calloc(argv_len + 1, sizeof(char *));
+  if (!cargv) {
+    return -1;
+  }
+  size_t built = 0;
+  for (; built < argv_len; built++) {
+    cargv[built] = hermit_cstr(items[built].ptr, items[built].len);
+    if (!cargv[built]) {
+      for (size_t j = 0; j < built; j++) {
+        free(cargv[j]);
+      }
+      free(cargv);
+      return -1;
+    }
+  }
+  int in_p[2], out_p[2], err_p[2];
+  if (pipe(in_p) < 0) {
+    for (size_t i = 0; i < built; i++) {
+      free(cargv[i]);
+    }
+    free(cargv);
+    return -1;
+  }
+  if (pipe(out_p) < 0) {
+    close(in_p[0]);
+    close(in_p[1]);
+    for (size_t i = 0; i < built; i++) {
+      free(cargv[i]);
+    }
+    free(cargv);
+    return -1;
+  }
+  if (pipe(err_p) < 0) {
+    close(in_p[0]);
+    close(in_p[1]);
+    close(out_p[0]);
+    close(out_p[1]);
+    for (size_t i = 0; i < built; i++) {
+      free(cargv[i]);
+    }
+    free(cargv);
+    return -1;
+  }
+  fcntl(err_p[1], F_SETFD, FD_CLOEXEC);
+  fflush(NULL);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(in_p[0]);
+    close(in_p[1]);
+    close(out_p[0]);
+    close(out_p[1]);
+    close(err_p[0]);
+    close(err_p[1]);
+    for (size_t i = 0; i < built; i++) {
+      free(cargv[i]);
+    }
+    free(cargv);
+    return -1;
+  }
+  if (pid == 0) {
+    close(in_p[1]);
+    close(out_p[0]);
+    close(err_p[0]);
+    if (dup2(in_p[0], STDIN_FILENO) < 0 || dup2(out_p[1], STDOUT_FILENO) < 0) {
+      uint8_t b = 1;
+      ssize_t _w = write(err_p[1], &b, 1);
+      (void)_w;
+      _exit(127);
+    }
+    int dn = open("/dev/null", O_WRONLY);
+    if (dn >= 0) {
+      (void)dup2(dn, STDERR_FILENO);
+      close(dn);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+    execvp(cargv[0], cargv);
+    uint8_t b = 1;
+    ssize_t _w = write(err_p[1], &b, 1);
+    (void)_w;
+    close(err_p[1]);
+    _exit(127);
+  }
+  close(in_p[0]);
+  close(out_p[1]);
+  close(err_p[1]);
+  for (size_t i = 0; i < built; i++) {
+    free(cargv[i]);
+  }
+  free(cargv);
+  uint8_t eb = 0;
+  ssize_t en;
+  do {
+    en = read(err_p[0], &eb, 1);
+  } while (en < 0 && errno == EINTR);
+  close(err_p[0]);
+  if (en > 0) {
+    close(in_p[1]);
+    close(out_p[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    return -1;
+  }
+  *(int32_t *)stdin_fd_out = (int32_t)in_p[1];
+  *(int32_t *)stdout_fd_out = (int32_t)out_p[0];
+  return (int32_t)pid;
+}
+
+int64_t hermit_process_write(int32_t fd, const void *data, size_t len) {
+  void (*old_pipe)(int) = signal(SIGPIPE, SIG_IGN);
+  ssize_t n;
+  do {
+    n = write((int)fd, data, len);
+  } while (n < 0 && errno == EINTR);
+  signal(SIGPIPE, old_pipe);
+  return n < 0 ? -1 : (int64_t)n;
+}
+
+int64_t hermit_process_read(int32_t fd, void *buf, size_t len) {
+  ssize_t n;
+  do {
+    n = read((int)fd, buf, len);
+  } while (n < 0 && errno == EINTR);
+  return n < 0 ? -1 : (int64_t)n;
+}
+
+int32_t hermit_process_wait(int32_t pid, int32_t stdin_fd, int32_t stdout_fd) {
+  if (stdin_fd >= 0) {
+    close((int)stdin_fd);
+  }
+  if (stdout_fd >= 0) {
+    close((int)stdout_fd);
+  }
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid((pid_t)pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited == (pid_t)pid && WIFEXITED(status)) {
+    return (int32_t)WEXITSTATUS(status);
+  }
+  return -1;
+}
+
 _Noreturn void hermit_process_exit(int32_t code) {
   fflush(stdout);
   fflush(stderr);
