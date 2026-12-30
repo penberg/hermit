@@ -1,0 +1,961 @@
+//! Git integration for contract refinement verification (`--since <rev>`).
+//!
+//! Resolves repository roots, validates revisions, discovers changed `.hm`
+//! files relative to a baseline revision, and materializes baseline `.hm`
+//! modules (including companion `_spec.hm` files and transitive imports) into
+//! a private temporary directory cleaned up when the session closes.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.loader;
+
+export {
+  GIT_OPEN_OK,
+  GIT_OPEN_NOT_REPO,
+  GIT_OPEN_BAD_REV,
+  GIT_OPEN_TEMP_ERR,
+  GitSession,
+  GitSession.empty,
+  GitSession.init,
+  GitSession.repo_root_slice,
+  GitSession.temp_root_slice,
+  GitSession.changed_hm_files,
+  GitSession.rel_path_for,
+  GitSession.materialize_for_file,
+  GitSession.close,
+  git_run_capture,
+  git_is_hm_file,
+}
+
+const GIT_OPEN_OK: u8 = 0;
+const GIT_OPEN_NOT_REPO: u8 = 1;
+const GIT_OPEN_BAD_REV: u8 = 2;
+const GIT_OPEN_TEMP_ERR: u8 = 3;
+
+fn trim_trailing_newlines_slice<R: Region>(s: Slice<u8, R>) -> Slice<u8, R> {
+  var end = s.len();
+  while end > 0
+    invariant end <= s.len()
+  {
+    let b = s.get(end - 1);
+    if b == '\n' || b == '\r' {
+      end = end - 1;
+    } else {
+      break;
+    }
+  }
+  return s.slice(0, end);
+}
+
+fn git_is_hm_file<R: Region>(s: Slice<u8, R>) -> bool {
+  if s.len() < 3 {
+    return false;
+  }
+  return slice_eq(s.slice(s.len() - 3, s.len()), ".hm");
+}
+
+fn git_path_dir<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) {
+  out.clear();
+  var i = path.len();
+  while i > 0
+    invariant i <= path.len()
+  {
+    i = i - 1;
+    if path.get(i) == '/' {
+      if i == 0 {
+        let _ = out.push('/');
+      } else {
+        let _ = out.push_slice(path.slice(0, i));
+      }
+      return;
+    }
+  }
+  let _ = out.push('.');
+}
+
+fn git_path_basename<R: Region>(path: Slice<u8, R>) -> Slice<u8, R> {
+  var i = path.len();
+  while i > 0
+    invariant i <= path.len()
+  {
+    i = i - 1;
+    if path.get(i) == '/' {
+      return path.slice(i + 1, path.len());
+    }
+  }
+  return path;
+}
+
+fn git_parent_rel_dir<R: Region>(rel: Slice<u8, R>, out: Mut<ByteBuffer>) -> bool {
+  out.clear();
+  var i = rel.len();
+  while i > 0
+    invariant i <= rel.len()
+  {
+    i = i - 1;
+    if rel.get(i) == '/' {
+      let _ = out.push_slice(rel.slice(0, i));
+      return true;
+    }
+  }
+  return false;
+}
+
+fn sym_list_contains(list: Ref<Vec<SymId, SystemAllocator>>, sym: SymId) -> bool {
+  var i: usize = 0;
+  while i < list.len()
+    invariant i <= list.len()
+  {
+    if list.get(i) == sym {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn sym_list_add(list: Mut<Vec<SymId, SystemAllocator>>, sym: SymId) {
+  if sym.is_valid() && !sym_list_contains(&list, sym) {
+    let _ = list.push(sym);
+  }
+}
+
+/// Spawn `argv`, capture all stdout into `out_bytes`, wait, and return exit status.
+fn git_run_capture<R1: Region, R2: Region>(
+  argv: Slice<Slice<u8, R1>, R2>,
+  out_bytes: Mut<Vec<u8, SystemAllocator>>
+) uses Process -> i32 {
+  match Process.spawn(argv) {
+    Ok { child } => {
+      var ch = child;
+      var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+      if chunk.resize(4096, 0) {
+        while true {
+          var n: i64 = 0;
+          with m = &!chunk {
+            var ms = m.as_mut_slice();
+            n = ch.read(&!ms);
+            MutSlice.release(ms);
+          }
+          if n <= 0 {
+            break;
+          }
+          var k: usize = 0;
+          let un = n as usize;
+          while k < un && k < chunk.len()
+            invariant k <= chunk.len()
+          {
+            let _ = out_bytes.push(chunk.get(k));
+            k = k + 1;
+          }
+        }
+      }
+      Vec.free(chunk);
+      return Child.wait(ch);
+    }
+    Err => {
+      return 127;
+    }
+  }
+}
+
+fn git_run_5<R1: Region, R2: Region, R3: Region, R4: Region, R5: Region>(
+  a0: Slice<u8, R1>,
+  a1: Slice<u8, R2>,
+  a2: Slice<u8, R3>,
+  a3: Slice<u8, R4>,
+  a4: Slice<u8, R5>,
+  out_bytes: Mut<Vec<u8, SystemAllocator>>
+) uses Process -> i32 {
+  var buf = ByteBuffer.new();
+  let s0 = buf.len(); let _ = buf.push_slice(a0); let e0 = buf.len();
+  let s1 = buf.len(); let _ = buf.push_slice(a1); let e1 = buf.len();
+  let s2 = buf.len(); let _ = buf.push_slice(a2); let e2 = buf.len();
+  let s3 = buf.len(); let _ = buf.push_slice(a3); let e3 = buf.len();
+  let s4 = buf.len(); let _ = buf.push_slice(a4); let e4 = buf.len();
+  var rc: i32 = 1;
+  with b = &buf {
+    let raw = b.as_slice();
+    var argv: Vec<Slice<u8, b>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    if s3 <= e3 && e3 <= raw.len() { let _ = argv.push(raw.slice(s3, e3)); }
+    if s4 <= e4 && e4 <= raw.len() { let _ = argv.push(raw.slice(s4, e4)); }
+    with av = &argv {
+      rc = git_run_capture(av.as_slice(), out_bytes);
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(buf);
+  return rc;
+}
+
+fn git_run_6<R1: Region, R2: Region, R3: Region, R4: Region, R5: Region, R6: Region>(
+  a0: Slice<u8, R1>,
+  a1: Slice<u8, R2>,
+  a2: Slice<u8, R3>,
+  a3: Slice<u8, R4>,
+  a4: Slice<u8, R5>,
+  a5: Slice<u8, R6>,
+  out_bytes: Mut<Vec<u8, SystemAllocator>>
+) uses Process -> i32 {
+  var buf = ByteBuffer.new();
+  let s0 = buf.len(); let _ = buf.push_slice(a0); let e0 = buf.len();
+  let s1 = buf.len(); let _ = buf.push_slice(a1); let e1 = buf.len();
+  let s2 = buf.len(); let _ = buf.push_slice(a2); let e2 = buf.len();
+  let s3 = buf.len(); let _ = buf.push_slice(a3); let e3 = buf.len();
+  let s4 = buf.len(); let _ = buf.push_slice(a4); let e4 = buf.len();
+  let s5 = buf.len(); let _ = buf.push_slice(a5); let e5 = buf.len();
+  var rc: i32 = 1;
+  with b = &buf {
+    let raw = b.as_slice();
+    var argv: Vec<Slice<u8, b>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    if s3 <= e3 && e3 <= raw.len() { let _ = argv.push(raw.slice(s3, e3)); }
+    if s4 <= e4 && e4 <= raw.len() { let _ = argv.push(raw.slice(s4, e4)); }
+    if s5 <= e5 && e5 <= raw.len() { let _ = argv.push(raw.slice(s5, e5)); }
+    with av = &argv {
+      rc = git_run_capture(av.as_slice(), out_bytes);
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(buf);
+  return rc;
+}
+
+fn git_mkdir_p<R: Region>(dir: Slice<u8, R>) uses Fs, Process -> bool {
+  if dir.is_empty() || Fs.exists(dir) {
+    return true;
+  }
+  var buf = ByteBuffer.new();
+  let s0 = buf.len(); let _ = buf.push_slice("mkdir"); let e0 = buf.len();
+  let s1 = buf.len(); let _ = buf.push_slice("-p"); let e1 = buf.len();
+  let s2 = buf.len(); let _ = buf.push_slice(dir); let e2 = buf.len();
+  var rc: i32 = 1;
+  with b = &buf {
+    let raw = b.as_slice();
+    var argv: Vec<Slice<u8, b>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      rc = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(buf);
+  return rc == 0;
+}
+
+fn git_mktemp_dir(out_dir: Mut<ByteBuffer>) uses Process -> bool {
+  out_dir.clear();
+  var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var buf = ByteBuffer.new();
+  let s0 = buf.len(); let _ = buf.push_slice("mktemp"); let e0 = buf.len();
+  let s1 = buf.len(); let _ = buf.push_slice("-d"); let e1 = buf.len();
+  let s2 = buf.len(); let _ = buf.push_slice("/tmp/hermit_base.XXXXXX"); let e2 = buf.len();
+  var rc: i32 = 1;
+  with b = &buf {
+    let r = b.as_slice();
+    var argv: Vec<Slice<u8, b>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= r.len() { let _ = argv.push(r.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= r.len() { let _ = argv.push(r.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= r.len() { let _ = argv.push(r.slice(s2, e2)); }
+    with av = &argv {
+      rc = git_run_capture(av.as_slice(), &!raw);
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(buf);
+  if rc != 0 {
+    Vec.free(raw);
+    return false;
+  }
+  with rr = &raw {
+    let _ = out_dir.push_slice(trim_trailing_newlines_slice(rr.as_slice()));
+  }
+  Vec.free(raw);
+  return out_dir.len() > 0;
+}
+
+fn git_rm_temp_dir(dir: Ref<ByteBuffer>) uses Process {
+  var safe = false;
+  with d = &dir {
+    let s = d.as_slice();
+    if s.len() > 17 && slice_eq(s.slice(0, 17), "/tmp/hermit_base.") {
+      safe = true;
+    }
+  }
+  if !safe {
+    return;
+  }
+  var buf = ByteBuffer.new();
+  let s0 = buf.len(); let _ = buf.push_slice("rm"); let e0 = buf.len();
+  let s1 = buf.len(); let _ = buf.push_slice("-rf"); let e1 = buf.len();
+  let s2 = buf.len();
+  with d = &dir {
+    let _ = buf.push_slice(d.as_slice());
+  }
+  let e2 = buf.len();
+  with b = &buf {
+    let r = b.as_slice();
+    var argv: Vec<Slice<u8, b>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= r.len() { let _ = argv.push(r.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= r.len() { let _ = argv.push(r.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= r.len() { let _ = argv.push(r.slice(s2, e2)); }
+    with av = &argv {
+      let _ = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(buf);
+}
+
+/// Scan `import a.b;` declarations in `src`, appending relative `.hm` paths
+/// (e.g. `a/b.hm` or `std/vec.hm`) into `out_imports`.
+fn scan_source_imports<R: Region>(
+  src: Slice<u8, R>,
+  interner: Mut<Interner>,
+  out_imports: Mut<Vec<SymId, SystemAllocator>>
+) {
+  var pos: usize = 0;
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    let line_start = pos;
+    while pos < src.len() && src.get(pos) != '\n'
+      invariant line_start <= pos && pos <= src.len()
+    {
+      pos = pos + 1;
+    }
+    let line_end = pos;
+    if pos < src.len() {
+      pos = pos + 1;
+    }
+    var s = line_start;
+    while s < line_end && (src.get(s) == ' ' || src.get(s) == '\t')
+      invariant s <= line_end && line_end <= src.len()
+    {
+      s = s + 1;
+    }
+    if line_end - s > 7 && slice_eq(src.slice(s, s + 7), "import ") {
+      var m = s + 7;
+      while m < line_end && (src.get(m) == ' ' || src.get(m) == '\t')
+        invariant m <= line_end && line_end <= src.len()
+      {
+        m = m + 1;
+      }
+      var mend = m;
+      while mend < line_end
+        invariant mend <= line_end && line_end <= src.len()
+      {
+        let ch = src.get(mend);
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '/' || ch == ';' || ch == '"' {
+          break;
+        }
+        mend = mend + 1;
+      }
+      if mend > m {
+        let mod_name = src.slice(m, mend);
+        if !slice_eq(mod_name, "unsafe") && !slice_eq(mod_name, "C") {
+          var rel = ByteBuffer.new();
+          var k: usize = 0;
+          while k < mod_name.len()
+            invariant k <= mod_name.len()
+          {
+            let c = mod_name.get(k);
+            if c == '.' {
+              let _ = rel.push('/');
+            } else {
+              let _ = rel.push(c);
+            }
+            k = k + 1;
+          }
+          let _ = rel.push_slice(".hm");
+          var sym = SymId.invalid();
+          with rr = &rel {
+            sym = interner.intern(rr.as_slice());
+          }
+          ByteBuffer.free(rel);
+          sym_list_add(out_imports, sym);
+        }
+      }
+    }
+  }
+}
+
+/// Linear git snapshot session that extracts baseline `.hm` files on demand
+/// into a private temporary directory and deletes it on `close`.
+struct GitSession : Linear {
+  active: bool,
+  repo_root: ByteBuffer,
+  rev: ByteBuffer,
+  temp_root: ByteBuffer,
+  extracted: Vec<SymId, SystemAllocator>,
+  missing: Vec<SymId, SystemAllocator>,
+  prelude_extracted: bool,
+
+  fn empty() -> GitSession {
+    return GitSession {
+      active: false,
+      repo_root: ByteBuffer.new(),
+      rev: ByteBuffer.new(),
+      temp_root: ByteBuffer.new(),
+      extracted: Vec.new(SystemAllocator.new()),
+      missing: Vec.new(SystemAllocator.new()),
+      prelude_extracted: false,
+    };
+  }
+
+  fn init<R1: Region, R2: Region>(self: Mut<Self>, start_dir: Slice<u8, R1>, rev: Slice<u8, R2>) uses Process -> u8 {
+    self.repo_root.clear();
+    self.rev.clear();
+    self.temp_root.clear();
+    self.extracted.clear();
+    self.missing.clear();
+    self.prelude_extracted = false;
+    self.active = false;
+
+    var root_raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let rc_root = git_run_5("git", "-C", start_dir, "rev-parse", "--show-toplevel", &!root_raw);
+    if rc_root != 0 || root_raw.is_empty() {
+      Vec.free(root_raw);
+      return GIT_OPEN_NOT_REPO;
+    }
+    with rr = &root_raw {
+      let _ = self.repo_root.push_slice(trim_trailing_newlines_slice(rr.as_slice()));
+    }
+    Vec.free(root_raw);
+    if self.repo_root.is_empty() {
+      return GIT_OPEN_NOT_REPO;
+    }
+
+    var rev_spec = ByteBuffer.new();
+    let _ = rev_spec.push_slice(rev);
+    let _ = rev_spec.push_slice("^{tree}");
+    var rev_raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var rc_rev: i32 = 1;
+    with rr = &self.repo_root, rs = &rev_spec {
+      rc_rev = git_run_6("git", "-C", rr.as_slice(), "rev-parse", "--verify", rs.as_slice(), &!rev_raw);
+    }
+    Vec.free(rev_raw);
+    ByteBuffer.free(rev_spec);
+    if rc_rev != 0 {
+      self.repo_root.clear();
+      return GIT_OPEN_BAD_REV;
+    }
+
+    if !git_mktemp_dir(&!self.temp_root) {
+      self.repo_root.clear();
+      self.temp_root.clear();
+      return GIT_OPEN_TEMP_ERR;
+    }
+
+    let _ = self.rev.push_slice(rev);
+    self.active = true;
+    return GIT_OPEN_OK;
+  }
+
+  fn repo_root_slice<R: Region>(self: Ref<Self, R>) -> Slice<u8, R> {
+    return self.repo_root.as_slice();
+  }
+
+  fn temp_root_slice<R: Region>(self: Ref<Self, R>) -> Slice<u8, R> {
+    return self.temp_root.as_slice();
+  }
+
+  /// Resolve any filesystem `path` inside this repo to its repo-relative path.
+  fn rel_path_for<R: Region>(self: Ref<Self>, path: Slice<u8, R>, out_rel: Mut<ByteBuffer>) uses Process -> bool {
+    out_rel.clear();
+    var dir = ByteBuffer.new();
+    git_path_dir(path, &!dir);
+    var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var rc: i32 = 1;
+    with dr = &dir {
+      rc = git_run_5("git", "-C", dr.as_slice(), "rev-parse", "--show-prefix", &!raw);
+    }
+    ByteBuffer.free(dir);
+    if rc != 0 {
+      Vec.free(raw);
+      return false;
+    }
+    var prefix = ByteBuffer.new();
+    with rr = &raw {
+      let _ = prefix.push_slice(trim_trailing_newlines_slice(rr.as_slice()));
+    }
+    Vec.free(raw);
+    with pr = &prefix {
+      let _ = out_rel.push_slice(pr.as_slice());
+    }
+    let base = git_path_basename(path);
+    let _ = out_rel.push_slice(base);
+    ByteBuffer.free(prefix);
+    return !out_rel.is_empty();
+  }
+
+  /// Discover `.hm` files modified between `self.rev` and the working tree.
+  /// Maps deleted or modified `*_spec.hm` files onto their companion `.hm`
+  /// file when the companion exists on disk.
+  fn changed_hm_files(
+    self: Ref<Self>,
+    interner: Mut<Interner>,
+    out_paths: Mut<Vec<SymId, SystemAllocator>>
+  ) uses Fs, Process -> bool {
+    var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var rc: i32 = 1;
+    with rr = &self.repo_root, rv = &self.rev {
+      rc = git_run_6("git", "-C", rr.as_slice(), "diff", "--name-only", rv.as_slice(), &!raw);
+    }
+    if rc != 0 {
+      Vec.free(raw);
+      return false;
+    }
+
+    // Check if CWD is at the repo root so we can emit clean relative paths.
+    var cwd_prefix_raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let cwd_rc = git_run_5("git", "-C", ".", "rev-parse", "--show-prefix", &!cwd_prefix_raw);
+    var cwd_prefix = ByteBuffer.new();
+    with cr = &cwd_prefix_raw {
+      let _ = cwd_prefix.push_slice(trim_trailing_newlines_slice(cr.as_slice()));
+    }
+    Vec.free(cwd_prefix_raw);
+    let at_repo_root = cwd_rc == 0 && cwd_prefix.is_empty();
+    ByteBuffer.free(cwd_prefix);
+
+    with ro = &raw {
+      let text = ro.as_slice();
+      var pos: usize = 0;
+      while pos < text.len()
+        invariant pos <= text.len()
+      {
+        let line_start = pos;
+        while pos < text.len() && text.get(pos) != '\n'
+          invariant line_start <= pos && pos <= text.len()
+        {
+          pos = pos + 1;
+        }
+        var line_end = pos;
+        if pos < text.len() {
+          pos = pos + 1;
+        }
+        if line_end > line_start && text.get(line_end - 1) == '\r' {
+          line_end = line_end - 1;
+        }
+        if line_end > line_start {
+          let rel = text.slice(line_start, line_end);
+          if git_is_hm_file(rel) {
+            var target_rel = ByteBuffer.new();
+            var use_target = false;
+            if is_spec_path(rel) {
+              var impl_rel = ByteBuffer.new();
+              if derive_impl_path(rel, &!impl_rel) {
+                var full_impl = ByteBuffer.new();
+                with rr = &self.repo_root, ir = &impl_rel {
+                  let _ = full_impl.push_slice(rr.as_slice());
+                  let _ = full_impl.push('/');
+                  let _ = full_impl.push_slice(ir.as_slice());
+                }
+                var impl_exists = false;
+                with fi = &full_impl {
+                  impl_exists = Fs.exists(fi.as_slice());
+                }
+                ByteBuffer.free(full_impl);
+                if impl_exists {
+                  with ir = &impl_rel {
+                    let _ = target_rel.push_slice(ir.as_slice());
+                  }
+                  use_target = true;
+                }
+              }
+              ByteBuffer.free(impl_rel);
+            }
+            if !use_target {
+              let _ = target_rel.push_slice(rel);
+            }
+
+            var full = ByteBuffer.new();
+            with rr = &self.repo_root, tr = &target_rel {
+              let _ = full.push_slice(rr.as_slice());
+              let _ = full.push('/');
+              let _ = full.push_slice(tr.as_slice());
+            }
+            var exists = false;
+            with f = &full {
+              exists = Fs.exists(f.as_slice());
+            }
+            if exists {
+              var sym = SymId.invalid();
+              if at_repo_root {
+                with tr = &target_rel {
+                  sym = interner.intern(tr.as_slice());
+                }
+              } else {
+                with f = &full {
+                  sym = interner.intern(f.as_slice());
+                }
+              }
+              sym_list_add(out_paths, sym);
+            }
+            ByteBuffer.free(full);
+            ByteBuffer.free(target_rel);
+          }
+        }
+      }
+    }
+    Vec.free(raw);
+    return true;
+  }
+
+  /// Extract a single repo-relative file from `self.rev` into `self.temp_root`.
+  /// Returns `true` if the file exists at `self.rev` (or was already extracted).
+  fn extract_one<R: Region>(
+    self: Mut<Self>,
+    rel_path: Slice<u8, R>,
+    interner: Mut<Interner>,
+    out_bytes: Mut<Vec<u8, SystemAllocator>>,
+    was_cached: Mut<bool>
+  ) uses Fs, Process -> bool {
+    was_cached = false;
+    if rel_path.is_empty() {
+      return false;
+    }
+    let sym = interner.intern(rel_path);
+    if sym_list_contains(&self.extracted, sym) {
+      was_cached = true;
+      return true;
+    }
+    if sym_list_contains(&self.missing, sym) {
+      return false;
+    }
+
+    var spec = ByteBuffer.new();
+    with rv = &self.rev {
+      let _ = spec.push_slice(rv.as_slice());
+    }
+    let _ = spec.push(':');
+    let _ = spec.push_slice(rel_path);
+
+    var rc: i32 = 1;
+    with rr = &self.repo_root, sp = &spec {
+      rc = git_run_5("git", "-C", rr.as_slice(), "show", sp.as_slice(), out_bytes);
+    }
+    ByteBuffer.free(spec);
+    if rc != 0 {
+      sym_list_add(&!self.missing, sym);
+      return false;
+    }
+
+    var dst = ByteBuffer.new();
+    with tr = &self.temp_root {
+      let _ = dst.push_slice(tr.as_slice());
+    }
+    let _ = dst.push('/');
+    let _ = dst.push_slice(rel_path);
+
+    var dst_dir = ByteBuffer.new();
+    with d = &dst {
+      git_path_dir(d.as_slice(), &!dst_dir);
+    }
+    var mk_ok = false;
+    with dd = &dst_dir {
+      mk_ok = git_mkdir_p(dd.as_slice());
+    }
+    ByteBuffer.free(dst_dir);
+    if !mk_ok {
+      ByteBuffer.free(dst);
+      return false;
+    }
+
+    var w_ok = false;
+    with d = &dst, ob = &out_bytes {
+      w_ok = write_file(d.as_slice(), ob.as_slice());
+    }
+    ByteBuffer.free(dst);
+    if !w_ok {
+      return false;
+    }
+    sym_list_add(&!self.extracted, sym);
+    return true;
+  }
+
+  fn ensure_prelude_and_std(self: Mut<Self>, interner: Mut<Interner>) uses Fs, Process {
+    if self.prelude_extracted {
+      return;
+    }
+    self.prelude_extracted = true;
+
+    // Extract prelude/*.hm and std/*.hm from the baseline revision if present.
+    var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var buf = ByteBuffer.new();
+    let s0 = buf.len(); let _ = buf.push_slice("git"); let e0 = buf.len();
+    let s1 = buf.len(); let _ = buf.push_slice("-C"); let e1 = buf.len();
+    let s2 = buf.len();
+    with rr = &self.repo_root { let _ = buf.push_slice(rr.as_slice()); }
+    let e2 = buf.len();
+    let s3 = buf.len(); let _ = buf.push_slice("ls-tree"); let e3 = buf.len();
+    let s4 = buf.len(); let _ = buf.push_slice("-r"); let e4 = buf.len();
+    let s5 = buf.len(); let _ = buf.push_slice("--name-only"); let e5 = buf.len();
+    let s6 = buf.len();
+    with rv = &self.rev { let _ = buf.push_slice(rv.as_slice()); }
+    let e6 = buf.len();
+    let s7 = buf.len(); let _ = buf.push_slice("--"); let e7 = buf.len();
+    let s8 = buf.len(); let _ = buf.push_slice("prelude"); let e8 = buf.len();
+    let s9 = buf.len(); let _ = buf.push_slice("std"); let e9 = buf.len();
+    var rc: i32 = 1;
+    with b = &buf {
+      let r = b.as_slice();
+      var argv: Vec<Slice<u8, b>, SystemAllocator> = Vec.new(SystemAllocator.new());
+      if s0 <= e0 && e0 <= r.len() { let _ = argv.push(r.slice(s0, e0)); }
+      if s1 <= e1 && e1 <= r.len() { let _ = argv.push(r.slice(s1, e1)); }
+      if s2 <= e2 && e2 <= r.len() { let _ = argv.push(r.slice(s2, e2)); }
+      if s3 <= e3 && e3 <= r.len() { let _ = argv.push(r.slice(s3, e3)); }
+      if s4 <= e4 && e4 <= r.len() { let _ = argv.push(r.slice(s4, e4)); }
+      if s5 <= e5 && e5 <= r.len() { let _ = argv.push(r.slice(s5, e5)); }
+      if s6 <= e6 && e6 <= r.len() { let _ = argv.push(r.slice(s6, e6)); }
+      if s7 <= e7 && e7 <= r.len() { let _ = argv.push(r.slice(s7, e7)); }
+      if s8 <= e8 && e8 <= r.len() { let _ = argv.push(r.slice(s8, e8)); }
+      if s9 <= e9 && e9 <= r.len() { let _ = argv.push(r.slice(s9, e9)); }
+      with av = &argv {
+        rc = git_run_capture(av.as_slice(), &!raw);
+      }
+      Vec.free(argv);
+    }
+    ByteBuffer.free(buf);
+    if rc != 0 {
+      Vec.free(raw);
+      return;
+    }
+
+    var paths: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+    with ro = &raw {
+      let text = ro.as_slice();
+      var pos: usize = 0;
+      while pos < text.len()
+        invariant pos <= text.len()
+      {
+        let line_start = pos;
+        while pos < text.len() && text.get(pos) != '\n'
+          invariant line_start <= pos && pos <= text.len()
+        {
+          pos = pos + 1;
+        }
+        var line_end = pos;
+        if pos < text.len() {
+          pos = pos + 1;
+        }
+        if line_end > line_start && text.get(line_end - 1) == '\r' {
+          line_end = line_end - 1;
+        }
+        if line_end > line_start {
+          let p = text.slice(line_start, line_end);
+          if git_is_hm_file(p) {
+            sym_list_add(&!paths, interner.intern(p));
+          }
+        }
+      }
+    }
+    Vec.free(raw);
+
+    var i: usize = 0;
+    while i < paths.len()
+      invariant i <= paths.len()
+    {
+      let psym = paths.get(i);
+      if psym.is_valid() && (psym.index() as usize) < interner.len() {
+        var pcopy = ByteBuffer.new();
+        with it = &interner {
+          let _ = pcopy.push_slice(it.get(psym));
+        }
+        var fbytes: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+        var cached = false;
+        with pc = &pcopy {
+          let _ = self.extract_one(pc.as_slice(), interner, &!fbytes, &!cached);
+        }
+        Vec.free(fbytes);
+        ByteBuffer.free(pcopy);
+      }
+      i = i + 1;
+    }
+    Vec.free(paths);
+  }
+
+  /// Recursively extract `rel_path` and its transitive local imports from `self.rev`.
+  fn extract_recursive<R: Region>(
+    self: Mut<Self>,
+    rel_path: Slice<u8, R>,
+    load_all_specs: bool,
+    interner: Mut<Interner>,
+    depth: u32
+  ) uses Fs, Process -> bool {
+    if depth > 32 {
+      return false;
+    }
+    var src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var was_cached = false;
+    if !self.extract_one(rel_path, interner, &!src, &!was_cached) {
+      Vec.free(src);
+      return false;
+    }
+    if was_cached {
+      Vec.free(src);
+      return true;
+    }
+
+    var imports: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+    with sr = &src {
+      scan_source_imports(sr.as_slice(), interner, &!imports);
+    }
+    Vec.free(src);
+
+    // Try companion _spec.hm for imported modules when `--all` is active.
+    if load_all_specs && !is_spec_path(rel_path) {
+      var spec_rel = ByteBuffer.new();
+      if derive_spec_path(rel_path, &!spec_rel) {
+        with srel = &spec_rel {
+          let _ = self.extract_recursive(srel.as_slice(), false, interner, depth + 1);
+        }
+      }
+      ByteBuffer.free(spec_rel);
+    }
+
+    var i: usize = 0;
+    while i < imports.len()
+      invariant i <= imports.len()
+    {
+      let isym = imports.get(i);
+      if isym.is_valid() && (isym.index() as usize) < interner.len() {
+        var imp_buf = ByteBuffer.new();
+        with it = &interner {
+          let _ = imp_buf.push_slice(it.get(isym));
+        }
+
+        // First try `std/...` directly from repo root, or relative to current file's dir,
+        // then walk up ancestor directories (matching `detect_module_root`).
+        var found = false;
+        var is_std = false;
+        with ib = &imp_buf {
+          let s = ib.as_slice();
+          if s.len() >= 4 && slice_eq(s.slice(0, 4), "std/") {
+            is_std = true;
+          }
+        }
+        if is_std {
+          with ib = &imp_buf {
+            found = self.extract_recursive(ib.as_slice(), load_all_specs, interner, depth + 1);
+          }
+        } else {
+          var cur_dir = ByteBuffer.new();
+          var has_dir = git_parent_rel_dir(rel_path, &!cur_dir);
+          var step: u32 = 0;
+          while step < 5 && !found {
+            var cand = ByteBuffer.new();
+            if has_dir && !cur_dir.is_empty() {
+              with cd = &cur_dir {
+                let _ = cand.push_slice(cd.as_slice());
+              }
+              let _ = cand.push('/');
+            }
+            with ib = &imp_buf {
+              let _ = cand.push_slice(ib.as_slice());
+            }
+            with cr = &cand {
+              found = self.extract_recursive(cr.as_slice(), load_all_specs, interner, depth + 1);
+            }
+            ByteBuffer.free(cand);
+            if !has_dir {
+              break;
+            }
+            var next_dir = ByteBuffer.new();
+            with cd = &cur_dir {
+              has_dir = git_parent_rel_dir(cd.as_slice(), &!next_dir);
+            }
+            cur_dir.clear();
+            with nd = &next_dir {
+              let _ = cur_dir.push_slice(nd.as_slice());
+            }
+            ByteBuffer.free(next_dir);
+            step = step + 1;
+          }
+          ByteBuffer.free(cur_dir);
+        }
+        ByteBuffer.free(imp_buf);
+      }
+      i = i + 1;
+    }
+    Vec.free(imports);
+    return true;
+  }
+
+  /// Materialize the baseline version of `rel_path` (plus companion `_spec.hm`
+  /// or `.hm` and transitive imports) into `self.temp_root`.
+  /// Sets `has_baseline = false` when the file did not exist at `self.rev`.
+  fn materialize_for_file<R: Region>(
+    self: Mut<Self>,
+    rel_path: Slice<u8, R>,
+    load_specs: bool,
+    load_all_specs: bool,
+    interner: Mut<Interner>,
+    out_baseline_path: Mut<ByteBuffer>,
+    has_baseline: Mut<bool>
+  ) uses Fs, Process -> bool {
+    out_baseline_path.clear();
+    has_baseline = false;
+    self.ensure_prelude_and_std(interner);
+
+    let main_ok = self.extract_recursive(rel_path, load_all_specs, interner, 0);
+    if !main_ok {
+      return true;
+    }
+
+    if load_specs {
+      if is_spec_path(rel_path) {
+        var impl_rel = ByteBuffer.new();
+        if derive_impl_path(rel_path, &!impl_rel) {
+          with ir = &impl_rel {
+            let _ = self.extract_recursive(ir.as_slice(), load_all_specs, interner, 0);
+          }
+        }
+        ByteBuffer.free(impl_rel);
+      } else {
+        var spec_rel = ByteBuffer.new();
+        if derive_spec_path(rel_path, &!spec_rel) {
+          with sr = &spec_rel {
+            let _ = self.extract_recursive(sr.as_slice(), false, interner, 0);
+          }
+        }
+        ByteBuffer.free(spec_rel);
+      }
+    }
+
+    with tr = &self.temp_root {
+      let _ = out_baseline_path.push_slice(tr.as_slice());
+    }
+    let _ = out_baseline_path.push('/');
+    let _ = out_baseline_path.push_slice(rel_path);
+    has_baseline = true;
+    return true;
+  }
+
+  fn close(s: GitSession) uses Process {
+    match s {
+      GitSession { active, repo_root, rev, temp_root, extracted, missing, .. } => {
+        if active {
+          git_rm_temp_dir(&temp_root);
+        }
+        ByteBuffer.free(repo_root);
+        ByteBuffer.free(rev);
+        ByteBuffer.free(temp_root);
+        Vec.free(extracted);
+        Vec.free(missing);
+      }
+    }
+  }
+}
