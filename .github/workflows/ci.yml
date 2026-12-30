@@ -61,6 +61,8 @@ jobs:
             testing/conformance/hello/hello.hm \
             -o "$install_prefix/test_hello"
           "$install_prefix/test_hello"
+          "$install_prefix/bin/hermit" verify \
+            "$install_prefix/share/hermit/std/vec.hm"
 
       - name: Run tools unit tests
         run: make test-tools

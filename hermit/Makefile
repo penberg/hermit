@@ -1,5 +1,4 @@
 HC ?= ../hc/hc
-VERIFY ?= ../tools/hermit-verify
 HCFLAGS ?=
 
 .PHONY: all test verify clean
@@ -22,8 +21,8 @@ test: hermit0
 	./test_compiler
 	@rm -f test_compiler
 
-verify:
-	$(VERIFY) --all main.hm
+verify: hermit
+	./hermit verify --all main.hm
 
 clean:
 	rm -f hermit hermit0 test_compiler
