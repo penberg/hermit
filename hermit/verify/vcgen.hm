@@ -18,8 +18,24 @@ import verify.result;
 import verify.index;
 
 export {
+  PROP_Z3_INCONCLUSIVE,
+  PROP_Z3_PROVED,
+  PROP_Z3_FAILED,
+  PropCheckItem,
   VerifyOptions,
   verify_program,
+  verify_properties,
+}
+
+const PROP_Z3_INCONCLUSIVE: u8 = 0;
+const PROP_Z3_PROVED: u8 = 1;
+const PROP_Z3_FAILED: u8 = 2;
+
+struct PropCheckItem : Free {
+  owner: SymId,
+  fn_idx: u32,
+  mod_idx: usize,
+  z3_status: u8,
 }
 
 struct VerifyOptions : Free {
@@ -238,6 +254,7 @@ struct FnCtx : Linear {
   has_inline_guard: bool,
   ob_start: u32,
   ob_count: u32,
+  has_unmodeled: bool,
   // Well-known interned symbols.
   sym_true: SymId,
   sym_false: SymId,
@@ -336,6 +353,7 @@ struct FnCtx : Linear {
       has_inline_guard: false,
       ob_start: ob_start,
       ob_count: 0,
+      has_unmodeled: false,
       sym_true: interner.intern("true"),
       sym_false: interner.intern("false"),
       sym_zero: interner.intern("0"),
@@ -1361,6 +1379,7 @@ fn call_uninterpreted(
   arg_tys: Ref<Vec<SymId, SystemAllocator>>,
   ret_ty: SymId
 ) uses Process -> SymId {
+  ctx.has_unmodeled = true;
   var fbuf = ByteBuffer.new();
   let _ = fbuf.push_slice("fn_");
   if key.is_valid() && (key.index() as usize) < interner.len() {
@@ -1466,6 +1485,7 @@ fn field_access_smt(
     i = i + 1;
   }
   Vec.free(fields);
+  ctx.has_unmodeled = true;
   out_ty = ctx.sym_unknown;
   return fresh_named(ctx, ast, idx, interner, z3, field_name, "_field", ctx.sym_int_sort);
 }
@@ -1902,6 +1922,7 @@ fn encode_expr(
 ) uses Process -> EncResult {
   var pc = pc_in;
   if !expr_id.is_valid() || (expr_id.index() as usize) >= ast.expr_count() {
+    ctx.has_unmodeled = true;
     let s = fresh_sym(ctx, ast, idx, interner, z3, "expr", ctx.sym_int_sort);
     return EncResult { smt: s, ty: ctx.sym_unknown, pc: pc };
   }
@@ -1996,6 +2017,7 @@ fn encode_expr(
         fty = expected_ty;
         rty = expected_ty;
       }
+      ctx.has_unmodeled = true;
       let s = fresh_named(ctx, ast, idx, interner, z3, name, "_unk", fty);
       return EncResult { smt: s, ty: rty, pc: pc };
     }
@@ -2333,6 +2355,7 @@ fn encode_binary(
     } else {
       let r = encode_expr(ctx, ast, sources, idx, interner, z3, report, right, env, pc, check_obs, SymId.invalid(), mutate_env);
       pc = r.pc;
+      ctx.has_unmodeled = true;
       eq_s = fresh_sym(ctx, ast, idx, interner, z3, "eq", ctx.sym_bool);
     }
     Vec.free(mapping);
@@ -2852,6 +2875,7 @@ fn encode_call(
 ) uses Process -> EncResult {
   var pc = pc_in;
   if !callee.is_valid() || (callee.index() as usize) >= ast.expr_count() {
+    ctx.has_unmodeled = true;
     let s = fresh_sym(ctx, ast, idx, interner, z3, "call", ctx.sym_int_sort);
     return EncResult { smt: s, ty: ctx.sym_unknown, pc: pc };
   }
@@ -2915,6 +2939,7 @@ fn encode_call(
           bty = expected_ty;
           fty = expected_ty;
         }
+        ctx.has_unmodeled = true;
         let s = fresh_sym(ctx, ast, idx, interner, z3, "bitcast", fty);
         return EncResult { smt: s, ty: bty, pc: pc };
       }
@@ -2975,6 +3000,7 @@ fn encode_call(
     }
     _ => {
       Vec.free(arg_ids);
+      ctx.has_unmodeled = true;
       let s = fresh_sym(ctx, ast, idx, interner, z3, "call", ctx.sym_int_sort);
       return EncResult { smt: s, ty: ctx.sym_unknown, pc: pc };
     }
@@ -3189,6 +3215,7 @@ fn encode_ptr_instance_method(
       elem_ty = targs.get(0);
     }
     Vec.free(targs);
+    ctx.has_unmodeled = true;
     let res = fresh_sym(ctx, ast, idx, interner, z3, "ptr_read", elem_ty);
     pc = assume_type_constraints(ctx, ast, sources, idx, interner, z3, report, res, elem_ty, pc, true);
     return EncResult { smt: res, ty: elem_ty, pc: pc };
@@ -3607,6 +3634,7 @@ fn apply_function_call(
   let expected_ty = site.expected_ty;
   var pc = pc_in;
   if (callee_fn_idx as usize) >= ast.fn_count() {
+    ctx.has_unmodeled = true;
     let s = fresh_sym(ctx, ast, idx, interner, z3, "call", ctx.sym_int_sort);
     return EncResult { smt: s, ty: ctx.sym_unknown, pc: pc };
   }
@@ -3845,6 +3873,7 @@ fn apply_function_call(
     if callee.self_mut && has_recv && recv_expr.is_valid() {
       let lv = extract_lvalue_chain(ctx, ast, recv_expr);
       if lv.valid && env.contains(lv.root) {
+        ctx.has_unmodeled = true;
         let new_self = fresh_named(ctx, ast, idx, interner, z3, lv.root, "_mut", recv_ty);
         pc = assume_type_constraints(ctx, ast, sources, idx, interner, z3, report, new_self, recv_ty, pc, true);
         let rpos = env.find(lv.root);
@@ -3868,6 +3897,7 @@ fn apply_function_call(
         if p.is_mut {
           let lv = extract_lvalue_chain(ctx, ast, arg_ids.get(mi2));
           if lv.valid && env.contains(lv.root) {
+            ctx.has_unmodeled = true;
             let pty = arg_tys.get(mi2);
             let new_arg = fresh_named(ctx, ast, idx, interner, z3, p.name, "_mut", pty);
             pc = assume_type_constraints(ctx, ast, sources, idx, interner, z3, report, new_arg, pty, pc, true);
@@ -3938,6 +3968,7 @@ fn apply_function_call(
       ret_s = call_uninterpreted(ctx, ast, idx, interner, z3, display_name, &all_smts, &all_tys, ret_ty);
       pc = assume_type_constraints(ctx, ast, sources, idx, interner, z3, report, ret_s, ret_ty, pc, true);
     } else {
+      ctx.has_unmodeled = true;
       ret_s = fresh_named(ctx, ast, idx, interner, z3, callee.name, "_ret", ret_ty);
       pc = assume_type_constraints(ctx, ast, sources, idx, interner, z3, report, ret_s, ret_ty, pc, true);
     }
@@ -4437,6 +4468,7 @@ fn exit_frame(
       let hname = ctx.frame_handlers.get(hidx);
       let pos = env.find(hname);
       if pos >= 0 && (pos as usize) < env.entries.len() {
+        ctx.has_unmodeled = true;
         let bty = env.entries.get(pos as usize).ty;
         let fresh_h = fresh_named(ctx, ast, idx, interner, z3, hname, "_post_with", bty);
         pc = assume_type_constraints(ctx, ast, sources, idx, interner, z3, report, fresh_h, bty, pc, true);
@@ -4942,6 +4974,7 @@ fn walk_while(
     let mname = mutated.get(mi);
     let mpos = loop_env.find(mname);
     if mpos >= 0 && (mpos as usize) < loop_env.entries.len() {
+      ctx.has_unmodeled = true;
       let mty = loop_env.entries.get(mpos as usize).ty;
       let sym = fresh_named(ctx, ast, idx, interner, z3, mname, "_loop", mty);
       pc = assume_type_constraints(ctx, ast, sources, idx, interner, z3, report, sym, mty, pc, true);
@@ -5638,6 +5671,7 @@ fn verify_one_function(
     status: status,
     ob_start: ob_start,
     ob_len: ctx.ob_count,
+    has_unmodeled: ctx.has_unmodeled,
   });
 
   Env.free(env);
@@ -5767,6 +5801,78 @@ fn verify_program(
       }
     }
     ci = ci + 1;
+  }
+
+  ProgramIndex.free(idx);
+  return first_fn;
+}
+
+/// Attempt to prove each `prop` in `props` directly via Z3, reusing the
+/// active `Z3Session`. Sets `z3_status` to `PROP_Z3_PROVED` only when Z3
+/// proves at least one obligation with zero failures/unknowns, `PROP_Z3_FAILED`
+/// only when a failure occurred with no unmodeled approximations (printing the
+/// counterexample), and `PROP_Z3_INCONCLUSIVE` otherwise so PBT runs next.
+fn verify_properties(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  opts: VerifyOptions,
+  props: Mut<Vec<PropCheckItem, SystemAllocator>>,
+  first_fn_in: bool
+) uses Fs, Process -> bool {
+  if props.is_empty() {
+    return first_fn_in;
+  }
+  let idx = ProgramIndex.build(ast, sources, interner);
+  var first_fn = first_fn_in;
+
+  var i: usize = 0;
+  while i < props.len()
+    invariant i <= props.len()
+  {
+    var item = props.get(i);
+    if (item.fn_idx as usize) < ast.fn_count() {
+      let f = ast.fn_decl(item.fn_idx);
+      var owner_idx: i32 = -1;
+      var qbuf = ByteBuffer.new();
+      if item.owner.is_valid() {
+        owner_idx = idx.lookup_type_idx(interner, item.owner);
+        vpush_sym(&!qbuf, &interner, item.owner);
+        let _ = qbuf.push('.');
+      }
+      vpush_sym(&!qbuf, &interner, f.name);
+      let disp = intern_buf(interner, &qbuf);
+      ByteBuffer.free(qbuf);
+
+      var prop_report = VerifyReport.new();
+      verify_one_function(
+        ast, sources, &idx, interner, z3, &!prop_report,
+        item.fn_idx, owner_idx, -1, disp, item.mod_idx,
+        opts.check_overflow, opts.dump_smt_dir, first_fn
+      );
+      first_fn = false;
+
+      if prop_report.fn_count() > 0 {
+        let fr = prop_report.fn_at(0);
+        if fr.status == OB_PROVED && fr.ob_len > 0 {
+          item.z3_status = PROP_Z3_PROVED;
+        } else if fr.status == OB_FAILED && !fr.has_unmodeled {
+          item.z3_status = PROP_Z3_FAILED;
+          var err_out = ByteBuffer.new();
+          prop_report.format_prop_failure(0, &interner, &!err_out);
+          with er = &err_out {
+            print(er.as_slice());
+          }
+          ByteBuffer.free(err_out);
+        } else {
+          item.z3_status = PROP_Z3_INCONCLUSIVE;
+        }
+      }
+      VerifyReport.free(prop_report);
+    }
+    props.set(i, item);
+    i = i + 1;
   }
 
   ProgramIndex.free(idx);

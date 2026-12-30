@@ -24,8 +24,10 @@ export {
   VerifyReport.obligation_at,
   VerifyReport.add_function,
   VerifyReport.fn_count,
+  VerifyReport.fn_at,
   VerifyReport.all_proved,
   VerifyReport.format_text,
+  VerifyReport.format_prop_failure,
   VerifyReport.format_json,
   VerifyReport.free,
   format_ast_expr,
@@ -60,6 +62,7 @@ struct FunctionResult : Free {
   status: u8,
   ob_start: u32,
   ob_len: u32,
+  has_unmodeled: bool,
 }
 
 fn vpush_sym(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
@@ -382,6 +385,54 @@ struct VerifyReport : Linear {
     ensures n == self.functions.len()
   {
     return self.functions.len();
+  }
+
+  fn fn_at(self: Ref<Self>, i: usize) -> FunctionResult
+    requires i < self.functions.len()
+  {
+    return self.functions.get(i);
+  }
+
+  fn format_prop_failure(self: Ref<Self>, fi: usize, interner: Ref<Interner>, out: Mut<ByteBuffer>) {
+    if fi >= self.functions.len() {
+      return;
+    }
+    let fr = self.functions.get(fi);
+    var oi: u32 = 0;
+    while oi < fr.ob_len
+      invariant oi <= fr.ob_len
+    {
+      let idx = (fr.ob_start as usize) + (oi as usize);
+      if idx < self.obligations.len() {
+        let ob = self.obligations.get(idx);
+        if ob.status == OB_FAILED {
+          let _ = out.push_slice("FAILED  ");
+          vpush_sym(out, interner, fr.name);
+          let _ = out.push_slice(" (proved false by Z3)\n  ");
+          vpush_sym(out, interner, ob.message);
+          let _ = out.push('\n');
+          if ob.ce_len > 0 {
+            let _ = out.push_slice("  counterexample:\n");
+            var ci: u32 = 0;
+            while ci < ob.ce_len
+              invariant ci <= ob.ce_len
+            {
+              let cidx = (ob.ce_start as usize) + (ci as usize);
+              if cidx < self.ce_entries.len() {
+                let ce = self.ce_entries.get(cidx);
+                let _ = out.push_slice("    ");
+                vpush_sym(out, interner, ce.label);
+                let _ = out.push_slice(" = ");
+                vpush_sym(out, interner, ce.value);
+                let _ = out.push('\n');
+              }
+              ci = ci + 1;
+            }
+          }
+        }
+      }
+      oi = oi + 1;
+    }
   }
 
   fn all_proved(self: Ref<Self>) -> bool {
