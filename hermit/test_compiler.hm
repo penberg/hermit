@@ -1,5 +1,9 @@
 //! In-memory unit tests for `hermit/compiler/*`.
 
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
 import compiler.span;
 import compiler.buffer;
 import compiler.interner;
@@ -8,6 +12,7 @@ import compiler.token;
 import compiler.lexer;
 import compiler.ast;
 import compiler.parser;
+import compiler.cimport;
 import compiler.llvm;
 
 fn test_span() {
@@ -151,6 +156,227 @@ fn test_mandatory_semicolons() {
   check_parse_ok("import unsafe;\nconst X: i32 = 1;\neffect Clock { fn now() -> u64; }\ninterface Foo { fn bar(self: Ref<Self>) -> i32; }\nstruct S { x: i32, invariant self.x >= 0; }\nfn main() { let x = 1; var y = x; y = 2; while false { break; continue; } }\n", true);
 }
 
+fn ir_contains<R: Region>(hay: Slice<u8, R>, needle: Slice<u8, Static>) -> bool {
+  if needle.is_empty() {
+    return true;
+  }
+  if hay.len() < needle.len() {
+    return false;
+  }
+  let limit = hay.len() - needle.len();
+  var i: usize = 0;
+  while i <= limit {
+    if slice_eq(hay.slice(i, i + needle.len()), needle) {
+      return true;
+    }
+    if i == limit {
+      break;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn test_cimport_stdio_and_llvm() uses Fs, Process {
+  var headers = CHeaderList.new();
+  headers.add("<stdio.h>", ".");
+  headers.add("<stdlib.h>", ".");
+  headers.add("<string.h>", ".");
+  var cflags = ArgList.new();
+  var it = Interner.new();
+  var c_env = CEnv.new();
+
+  assert(load_c_headers(&headers, &cflags, &!it, &!c_env));
+  assert(c_env.lookup_func(it.intern("strlen")) >= 0);
+  assert(c_env.lookup_func(it.intern("fopen")) >= 0);
+  assert(c_env.lookup_func(it.intern("fclose")) >= 0);
+  assert(c_env.lookup_func(it.intern("div")) >= 0);
+  assert(c_env.lookup_record(it.intern("div_t")) >= 0);
+
+  let eof_idx = c_env.lookup_const(it.intern("EOF"));
+  assert(eof_idx >= 0);
+  let eof_c = c_env.const_at(eof_idx as usize);
+  assert(eof_c.kind == CConstKind.Int);
+  assert((eof_c.int_val as i64) < 0);
+  assert(c_env.lookup_const(it.intern("SEEK_END")) >= 0);
+  assert(c_env.lookup_const(it.intern("EXIT_SUCCESS")) >= 0);
+
+  let src = "import C \"<stdio.h>\";\nimport C \"<stdlib.h>\";\nimport C \"<string.h>\";\nfn main() {\n  let n = unsafe C.strlen(\"Hermit\");\n  let d: C.div_t = unsafe C.div(17, 5);\n  let e: C.Int = C.EOF;\n  assert(n == 6 && d.quot == 3 && e < 0);\n}\n";
+  var ast = Ast.new();
+  var diags = DiagBag.new();
+  var ir = ByteBuffer.new();
+
+  assert(parse_source(src, &!ast, &!it, &!diags));
+  assert(emit_llvm_module_with_c(&ast, &!it, &!diags, c_env, &!ir, 0));
+  assert(!diags.has_errors());
+  with r = &ir {
+    let text = r.as_slice();
+    assert(ir_contains(text, "declare i64 @strlen(ptr) nounwind"));
+    assert(ir_contains(text, "declare i64 @div(i32, i32) nounwind"));
+  }
+
+  ByteBuffer.free(ir);
+  DiagBag.free(diags);
+  Ast.free(ast);
+  Interner.free(it);
+  ArgList.free(cflags);
+  CHeaderList.free(headers);
+}
+
+fn test_cimport_local_header() uses Fs, Process {
+  var headers = CHeaderList.new();
+  headers.add("sdl_mock.h", "../testing/conformance/c");
+  var cflags = ArgList.new();
+  var it = Interner.new();
+  var c_env = CEnv.new();
+
+  assert(load_c_headers(&headers, &cflags, &!it, &!c_env));
+  assert(c_env.lookup_func(it.intern("Mock_CreateWindow")) >= 0);
+  assert(c_env.lookup_func(it.intern("Mock_Init")) >= 0);
+  assert(c_env.lookup_func(it.intern("Mock_PollEvent")) >= 0);
+  assert(c_env.lookup_alias(it.intern("Uint32")) >= 0);
+
+  let win_idx = c_env.lookup_record(it.intern("Mock_Window"));
+  assert(win_idx >= 0);
+  assert(c_env.record_at(win_idx as usize).is_opaque);
+
+  let rect_idx = c_env.lookup_record(it.intern("Mock_Rect"));
+  assert(rect_idx >= 0);
+  assert(!c_env.record_at(rect_idx as usize).is_opaque);
+  assert(!c_env.record_at(rect_idx as usize).is_union);
+
+  let ev_idx = c_env.lookup_record(it.intern("Mock_Event"));
+  assert(ev_idx >= 0);
+  assert(c_env.record_at(ev_idx as usize).is_union);
+
+  let vid_idx = c_env.lookup_const(it.intern("MOCK_INIT_VIDEO"));
+  assert(vid_idx >= 0);
+  assert(c_env.const_at(vid_idx as usize).int_val == 0x20);
+
+  let pos_idx = c_env.lookup_const(it.intern("MOCK_WINDOWPOS_CENTERED"));
+  assert(pos_idx >= 0);
+  assert(c_env.const_at(pos_idx as usize).int_val == 0x2FFF0000);
+
+  let kd_idx = c_env.lookup_const(it.intern("MOCK_KEYDOWN"));
+  assert(kd_idx >= 0);
+  assert(c_env.const_at(kd_idx as usize).int_val == 0x300);
+
+  let hint_idx = c_env.lookup_const(it.intern("MOCK_HINT_RENDER"));
+  assert(hint_idx >= 0);
+  assert(c_env.const_at(hint_idx as usize).kind == CConstKind.Str);
+
+  CEnv.free(c_env);
+  Interner.free(it);
+  ArgList.free(cflags);
+  CHeaderList.free(headers);
+}
+
+fn run_args(args: Ref<ArgList>) uses Process -> i32 {
+  var status: i32 = 1;
+  with al = &args {
+    var argv: Vec<Slice<u8, al>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var i: usize = 0;
+    while i < al.len() {
+      argv.push(al.get(i));
+      i = i + 1;
+    }
+    with av = &argv {
+      status = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  return status;
+}
+
+fn run_bin(path: Slice<u8, Static>) uses Process -> i32 {
+  var args = ArgList.new();
+  args.push(path);
+  let rc = run_args(&args);
+  ArgList.free(args);
+  return rc;
+}
+
+fn rm_file(path: Slice<u8, Static>) uses Process {
+  var args = ArgList.new();
+  args.push("rm");
+  args.push("-f");
+  args.push(path);
+  run_args(&args);
+  ArgList.free(args);
+}
+
+fn test_hermit_build_c_e2e() uses Process {
+  // 1. <stdio.h>, <stdlib.h>, <string.h> (functions, structs by value, constants, pointers)
+  var a1 = ArgList.new();
+  a1.push("./hermit0");
+  a1.push("build");
+  a1.push("../testing/conformance/c/pass_header_stdio.hm");
+  a1.push("-o");
+  a1.push("./.test_c_stdio");
+  assert(run_args(&a1) == 0);
+  ArgList.free(a1);
+  assert(run_bin("./.test_c_stdio") == 0);
+  rm_file("./.test_c_stdio");
+
+  // 2. <math.h> with -lm
+  var a2 = ArgList.new();
+  a2.push("./hermit0");
+  a2.push("build");
+  a2.push("../testing/conformance/c/pass_header_math.hm");
+  a2.push("-lm");
+  a2.push("-o");
+  a2.push("./.test_c_math");
+  assert(run_args(&a2) == 0);
+  ArgList.free(a2);
+  assert(run_bin("./.test_c_math") == 0);
+  rm_file("./.test_c_math");
+
+  // 3. C.Bool and C.Str
+  var a3 = ArgList.new();
+  a3.push("./hermit0");
+  a3.push("build");
+  a3.push("../testing/conformance/c/pass_bool_and_str.hm");
+  a3.push("-o");
+  a3.push("./.test_c_bool_str");
+  assert(run_args(&a3) == 0);
+  ArgList.free(a3);
+  assert(run_bin("./.test_c_bool_str") == 0);
+  rm_file("./.test_c_bool_str");
+
+  // 4. Local header + C source (structs, unions, opaque types, macros, enums)
+  var a4 = ArgList.new();
+  a4.push("./hermit0");
+  a4.push("build");
+  a4.push("../testing/conformance/c/pass_sdl_mock.hm");
+  a4.push("../testing/conformance/c/sdl_mock.c");
+  a4.push("-o");
+  a4.push("./.test_c_sdl");
+  assert(run_args(&a4) == 0);
+  ArgList.free(a4);
+  assert(run_bin("./.test_c_sdl") == 0);
+  rm_file("./.test_c_sdl");
+
+  // 5. CLI flags: -I, -D, -L, -l (space-separated)
+  var a5 = ArgList.new();
+  a5.push("./hermit0");
+  a5.push("build");
+  a5.push("../testing/conformance/c/pass_cli_flags.hm");
+  a5.push("-I");
+  a5.push("../testing/conformance/c");
+  a5.push("-D");
+  a5.push("FOO=1");
+  a5.push("-L");
+  a5.push("/usr/lib");
+  a5.push("-l");
+  a5.push("m");
+  a5.push("-o");
+  a5.push("./.test_c_cli");
+  assert(run_args(&a5) == 0);
+  ArgList.free(a5);
+  assert(run_bin("./.test_c_cli") == 0);
+  rm_file("./.test_c_cli");
+}
+
 fn main() {
   test_span();
   test_buffer();
@@ -159,5 +385,12 @@ fn main() {
   test_parse_and_llvm();
   test_return_statements();
   test_mandatory_semicolons();
+  let fs = SystemFs.new();
+  let proc = SystemProcess.new();
+  with fs: Fs, proc: Process {
+    test_cimport_stdio_and_llvm();
+    test_cimport_local_header();
+    test_hermit_build_c_e2e();
+  }
   print("hermit compiler tests passed\n");
 }
