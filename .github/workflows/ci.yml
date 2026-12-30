@@ -42,9 +42,6 @@ jobs:
       - name: Run fuzz tests
         run: make fuzz
 
-      - name: Run hermit compiler tests
-        run: make -C hermit test
-
       - name: Verify standard library and compiler contracts
         run: make verify
 

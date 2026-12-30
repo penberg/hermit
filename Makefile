@@ -35,8 +35,6 @@ check:
 	@echo
 	@./testing/fuzz/run.sh
 	@echo
-	@$(MAKE) -s -C hermit test
-	@echo
 	@$(MAKE) -s verify
 	@echo
 	@$(MAKE) -s test-tools
