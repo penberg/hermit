@@ -1,16 +1,16 @@
 //! `hermit build` command implementation.
 
-import std.alloc
-import std.vec
-import std.fs
-import std.process
-import compiler.span
-import compiler.buffer
-import compiler.interner
-import compiler.diag
-import compiler.ast
-import compiler.loader
-import compiler.llvm
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.ast;
+import compiler.loader;
+import compiler.llvm;
 
 export {
   cmd_build,
@@ -21,12 +21,12 @@ fn print_diagnostics<R1: Region, R2: Region>(
   src: Slice<u8, R2>,
   diags: Ref<DiagBag>
 ) {
-  var buf = ByteBuffer.new()
-  diags.format_all(path, src, &!buf)
+  var buf = ByteBuffer.new();
+  diags.format_all(path, src, &!buf);
   with r = &buf {
-    print(r.as_slice())
+    print(r.as_slice());
   }
-  ByteBuffer.free(buf)
+  ByteBuffer.free(buf);
 }
 
 struct ArgRange : Free {
@@ -39,10 +39,10 @@ fn push_arg<R: Region>(
   ranges: Mut<Vec<ArgRange, SystemAllocator>>,
   s: Slice<u8, R>
 ) {
-  let start = buf.len()
-  buf.push_slice(s)
-  let end = buf.len()
-  ranges.push(ArgRange { start: start, end: end })
+  let start = buf.len();
+  buf.push_slice(s);
+  let end = buf.len();
+  ranges.push(ArgRange { start: start, end: end });
 }
 
 fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
@@ -54,209 +54,209 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
 ) uses Process -> i32 {
   // All arguments here have static or caller-scoped regions; copy into one
   // contiguous ByteBuffer so every arg slice shares one uniform region.
-  var arg_bytes = ByteBuffer.new()
-  var ranges: Vec<ArgRange, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var arg_bytes = ByteBuffer.new();
+  var ranges: Vec<ArgRange, SystemAllocator> = Vec.new(SystemAllocator.new());
 
   // clang builds for the system it runs on, which is the one this compiler
   // was built for. The Darwin linker takes none of the GNU linker options,
   // and Mach-O has no PLT, ELF segments, .eh_frame_hdr, or build ID to tune.
-  var darwin = false
+  var darwin = false;
   match target_os() {
-    Darwin => { darwin = true }
+    Darwin => { darwin = true; }
     Linux  => {}
     Other  => {}
   }
 
-  push_arg(&!arg_bytes, &!ranges, "clang")
-  push_arg(&!arg_bytes, &!ranges, "-x")
-  push_arg(&!arg_bytes, &!ranges, "ir")
-  push_arg(&!arg_bytes, &!ranges, "-")
-  push_arg(&!arg_bytes, &!ranges, "-x")
-  push_arg(&!arg_bytes, &!ranges, "c")
-  push_arg(&!arg_bytes, &!ranges, runtime_path)
-  push_arg(&!arg_bytes, &!ranges, "-Wno-override-module")
-  push_arg(&!arg_bytes, &!ranges, "-fno-ident")
-  push_arg(&!arg_bytes, &!ranges, "-fno-unwind-tables")
-  push_arg(&!arg_bytes, &!ranges, "-fno-asynchronous-unwind-tables")
-  push_arg(&!arg_bytes, &!ranges, "-ffunction-sections")
-  push_arg(&!arg_bytes, &!ranges, "-fdata-sections")
+  push_arg(&!arg_bytes, &!ranges, "clang");
+  push_arg(&!arg_bytes, &!ranges, "-x");
+  push_arg(&!arg_bytes, &!ranges, "ir");
+  push_arg(&!arg_bytes, &!ranges, "-");
+  push_arg(&!arg_bytes, &!ranges, "-x");
+  push_arg(&!arg_bytes, &!ranges, "c");
+  push_arg(&!arg_bytes, &!ranges, runtime_path);
+  push_arg(&!arg_bytes, &!ranges, "-Wno-override-module");
+  push_arg(&!arg_bytes, &!ranges, "-fno-ident");
+  push_arg(&!arg_bytes, &!ranges, "-fno-unwind-tables");
+  push_arg(&!arg_bytes, &!ranges, "-fno-asynchronous-unwind-tables");
+  push_arg(&!arg_bytes, &!ranges, "-ffunction-sections");
+  push_arg(&!arg_bytes, &!ranges, "-fdata-sections");
   if darwin {
-    push_arg(&!arg_bytes, &!ranges, "-Wl,-dead_strip")
+    push_arg(&!arg_bytes, &!ranges, "-Wl,-dead_strip");
   } else {
-    push_arg(&!arg_bytes, &!ranges, "-fno-plt")
-    push_arg(&!arg_bytes, &!ranges, "-Wl,--gc-sections")
-    push_arg(&!arg_bytes, &!ranges, "-Wl,-z,noseparate-code")
-    push_arg(&!arg_bytes, &!ranges, "-Wl,--no-eh-frame-hdr")
-    push_arg(&!arg_bytes, &!ranges, "-Wl,--build-id=none")
+    push_arg(&!arg_bytes, &!ranges, "-fno-plt");
+    push_arg(&!arg_bytes, &!ranges, "-Wl,--gc-sections");
+    push_arg(&!arg_bytes, &!ranges, "-Wl,-z,noseparate-code");
+    push_arg(&!arg_bytes, &!ranges, "-Wl,--no-eh-frame-hdr");
+    push_arg(&!arg_bytes, &!ranges, "-Wl,--build-id=none");
   }
   if !opt_flag.is_empty() {
-    push_arg(&!arg_bytes, &!ranges, opt_flag)
+    push_arg(&!arg_bytes, &!ranges, opt_flag);
   }
   if !slice_eq(opt_flag, "-O0") {
-    push_arg(&!arg_bytes, &!ranges, "-Xclang")
-    push_arg(&!arg_bytes, &!ranges, "-fmerge-functions")
+    push_arg(&!arg_bytes, &!ranges, "-Xclang");
+    push_arg(&!arg_bytes, &!ranges, "-fmerge-functions");
   }
   if slice_eq(opt_flag, "-Os") || slice_eq(opt_flag, "-Oz") {
-    push_arg(&!arg_bytes, &!ranges, "-mllvm")
-    push_arg(&!arg_bytes, &!ranges, "-enable-machine-outliner=always")
+    push_arg(&!arg_bytes, &!ranges, "-mllvm");
+    push_arg(&!arg_bytes, &!ranges, "-enable-machine-outliner=always");
   }
   if strip_syms {
     if darwin {
       // The Darwin linker warns that -s is obsolete. Stripping local
       // symbols with -x gives a binary of the same size.
-      push_arg(&!arg_bytes, &!ranges, "-Wl,-x")
+      push_arg(&!arg_bytes, &!ranges, "-Wl,-x");
     } else {
-      push_arg(&!arg_bytes, &!ranges, "-Wl,-s")
+      push_arg(&!arg_bytes, &!ranges, "-Wl,-s");
     }
   }
-  push_arg(&!arg_bytes, &!ranges, "-o")
-  push_arg(&!arg_bytes, &!ranges, output_path)
+  push_arg(&!arg_bytes, &!ranges, "-o");
+  push_arg(&!arg_bytes, &!ranges, output_path);
 
-  var status: i32 = 1
+  var status: i32 = 1;
   with ab = &arg_bytes {
-    let raw = ab.as_slice()
-    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var i: usize = 0
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var i: usize = 0;
     while i < ranges.len()
       invariant i <= ranges.len()
     {
-      let r = ranges.get(i)
+      let r = ranges.get(i);
       if r.start <= r.end && r.end <= raw.len() {
-        argv.push(raw.slice(r.start, r.end))
+        argv.push(raw.slice(r.start, r.end));
       }
-      i = i + 1
+      i = i + 1;
     }
     with av = &argv {
-      status = Process.run(av.as_slice(), ir)
+      status = Process.run(av.as_slice(), ir);
     }
-    Vec.free(argv)
+    Vec.free(argv);
   }
-  Vec.free(ranges)
-  ByteBuffer.free(arg_bytes)
-  return status
+  Vec.free(ranges);
+  ByteBuffer.free(arg_bytes);
+  return status;
 }
 
 /// Implement `hermit build <input.hm> [-o <out>] [--emit-llvm] [--runtime <path>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]`.
 fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
-  let argc = Process.arg_count()
-  var input_path: Slice<u8, Static> = ""
-  var output_path: Slice<u8, Static> = "a.out"
-  var has_output = false
-  var emit_llvm = false
-  var strip_syms = true
-  var explicit_runtime: Slice<u8, Static> = ""
-  var opt_flag: Slice<u8, Static> = "-Oz"
+  let argc = Process.arg_count();
+  var input_path: Slice<u8, Static> = "";
+  var output_path: Slice<u8, Static> = "a.out";
+  var has_output = false;
+  var emit_llvm = false;
+  var strip_syms = true;
+  var explicit_runtime: Slice<u8, Static> = "";
+  var opt_flag: Slice<u8, Static> = "-Oz";
 
-  var i = start_idx
+  var i = start_idx;
   while i < argc {
-    let arg = Process.arg(i)
+    let arg = Process.arg(i);
     if slice_eq(arg, "-o") {
       if i + 1 >= argc {
-        print("hermit build: missing path after -o\n")
-        return 2
+        print("hermit build: missing path after -o\n");
+        return 2;
       }
-      output_path = Process.arg(i + 1)
-      has_output = true
-      i = i + 2
-      continue
+      output_path = Process.arg(i + 1);
+      has_output = true;
+      i = i + 2;
+      continue;
     }
     if slice_eq(arg, "--emit-llvm") || slice_eq(arg, "-E") {
-      emit_llvm = true
-      i = i + 1
-      continue
+      emit_llvm = true;
+      i = i + 1;
+      continue;
     }
     if slice_eq(arg, "--runtime") {
       if i + 1 >= argc {
-        print("hermit build: missing path after --runtime\n")
-        return 2
+        print("hermit build: missing path after --runtime\n");
+        return 2;
       }
-      explicit_runtime = Process.arg(i + 1)
-      i = i + 2
-      continue
+      explicit_runtime = Process.arg(i + 1);
+      i = i + 2;
+      continue;
     }
     if slice_eq(arg, "--no-strip") {
-      strip_syms = false
-      i = i + 1
-      continue
+      strip_syms = false;
+      i = i + 1;
+      continue;
     }
     if slice_eq(arg, "-O0") || slice_eq(arg, "-O1") || slice_eq(arg, "-O2") || slice_eq(arg, "-O3") || slice_eq(arg, "-Os") || slice_eq(arg, "-Oz") {
-      opt_flag = arg
-      i = i + 1
-      continue
+      opt_flag = arg;
+      i = i + 1;
+      continue;
     }
     if arg.len() > 0 && arg.get(0) == '-' {
-      print("hermit build: unknown option: ")
-      print(arg)
-      print("\n")
-      return 2
+      print("hermit build: unknown option: ");
+      print(arg);
+      print("\n");
+      return 2;
     }
-    input_path = arg
-    i = i + 1
+    input_path = arg;
+    i = i + 1;
   }
 
   if input_path.is_empty() {
-    print("usage: hermit build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]\n")
-    return 2
+    print("usage: hermit build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]\n");
+    return 2;
   }
 
-  var ast = Ast.new()
-  var interner = Interner.new()
-  var diags = DiagBag.new()
-  var ir = ByteBuffer.new()
-  var exit_code: i32 = 0
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  var ir = ByteBuffer.new();
+  var exit_code: i32 = 0;
 
-  var size_level: u32 = 0
+  var size_level: u32 = 0;
   if slice_eq(opt_flag, "-Os") {
-    size_level = 1
+    size_level = 1;
   } else if slice_eq(opt_flag, "-Oz") {
-    size_level = 2
+    size_level = 2;
   }
 
   if !load_program(input_path, &!ast, &!interner, &!diags) {
     // The loader has already reported why, against the module at fault.
-    exit_code = 1
+    exit_code = 1;
   } else if !emit_llvm_module_opt(&ast, &!interner, &!diags, &!ir, size_level) {
-    print_diagnostics(input_path, "", &diags)
-    exit_code = 1
+    print_diagnostics(input_path, "", &diags);
+    exit_code = 1;
   }
 
   if exit_code == 0 {
     with ir_view = &ir {
-      let ir_slice = ir_view.as_slice()
+      let ir_slice = ir_view.as_slice();
       if emit_llvm {
         if has_output {
           if !write_file(output_path, ir_slice) {
-            print("hermit build: failed to write ")
-            print(output_path)
-            print("\n")
-            exit_code = 1
+            print("hermit build: failed to write ");
+            print(output_path);
+            print("\n");
+            exit_code = 1;
           }
         } else {
-          print(ir_slice)
+          print(ir_slice);
         }
       } else {
-        var runtime_buf = ByteBuffer.new()
-        resolve_runtime_path(explicit_runtime, &!runtime_buf)
-        var clang_status: i32 = 1
+        var runtime_buf = ByteBuffer.new();
+        resolve_runtime_path(explicit_runtime, &!runtime_buf);
+        var clang_status: i32 = 1;
         with rt = &runtime_buf {
-          clang_status = invoke_clang(ir_slice, rt.as_slice(), output_path, opt_flag, strip_syms)
+          clang_status = invoke_clang(ir_slice, rt.as_slice(), output_path, opt_flag, strip_syms);
         }
-        ByteBuffer.free(runtime_buf)
+        ByteBuffer.free(runtime_buf);
         if clang_status == 127 {
-          print("hermit build: failed to run clang\n")
+          print("hermit build: failed to run clang\n");
         } else if clang_status < 0 {
-          print("hermit build: clang did not exit normally\n")
+          print("hermit build: clang did not exit normally\n");
         }
         if clang_status != 0 {
-          exit_code = 1
+          exit_code = 1;
         }
       }
     }
   }
 
-  ByteBuffer.free(ir)
-  DiagBag.free(diags)
-  Interner.free(interner)
-  Ast.free(ast)
-  return exit_code
+  ByteBuffer.free(ir);
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+  return exit_code;
 }

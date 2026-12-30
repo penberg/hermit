@@ -1,6 +1,6 @@
 //! Token definitions for the Hermit lexical grammar.
 
-import compiler.span
+import compiler.span;
 
 export {
   Keyword,
@@ -99,57 +99,57 @@ struct Token : Free + Eq {
 
 /// Classify an identifier slice as a reserved keyword or `TokenKind.Ident`.
 fn lookup_keyword<R: Region>(text: Slice<u8, R>) -> TokenKind {
-  let n = text.len()
+  let n = text.len();
   if n == 2 {
-    if slice_eq(text, "fn") { return TokenKind.Kw { kw: Keyword.Fn } }
-    if slice_eq(text, "if") { return TokenKind.Kw { kw: Keyword.If } }
-    if slice_eq(text, "as") { return TokenKind.Kw { kw: Keyword.As } }
-    return TokenKind.Ident
+    if slice_eq(text, "fn") { return TokenKind.Kw { kw: Keyword.Fn }; }
+    if slice_eq(text, "if") { return TokenKind.Kw { kw: Keyword.If }; }
+    if slice_eq(text, "as") { return TokenKind.Kw { kw: Keyword.As }; }
+    return TokenKind.Ident;
   }
   if n == 3 {
-    if slice_eq(text, "let") { return TokenKind.Kw { kw: Keyword.Let } }
-    if slice_eq(text, "var") { return TokenKind.Kw { kw: Keyword.Var } }
-    return TokenKind.Ident
+    if slice_eq(text, "let") { return TokenKind.Kw { kw: Keyword.Let }; }
+    if slice_eq(text, "var") { return TokenKind.Kw { kw: Keyword.Var }; }
+    return TokenKind.Ident;
   }
   if n == 4 {
-    if slice_eq(text, "else") { return TokenKind.Kw { kw: Keyword.Else } }
-    if slice_eq(text, "enum") { return TokenKind.Kw { kw: Keyword.Enum } }
-    if slice_eq(text, "uses") { return TokenKind.Kw { kw: Keyword.Uses } }
-    if slice_eq(text, "with") { return TokenKind.Kw { kw: Keyword.With } }
-    if slice_eq(text, "true") { return TokenKind.Kw { kw: Keyword.True } }
-    if slice_eq(text, "Self") { return TokenKind.Kw { kw: Keyword.SelfType } }
-    return TokenKind.Ident
+    if slice_eq(text, "else") { return TokenKind.Kw { kw: Keyword.Else }; }
+    if slice_eq(text, "enum") { return TokenKind.Kw { kw: Keyword.Enum }; }
+    if slice_eq(text, "uses") { return TokenKind.Kw { kw: Keyword.Uses }; }
+    if slice_eq(text, "with") { return TokenKind.Kw { kw: Keyword.With }; }
+    if slice_eq(text, "true") { return TokenKind.Kw { kw: Keyword.True }; }
+    if slice_eq(text, "Self") { return TokenKind.Kw { kw: Keyword.SelfType }; }
+    return TokenKind.Ident;
   }
   if n == 5 {
-    if slice_eq(text, "while") { return TokenKind.Kw { kw: Keyword.While } }
-    if slice_eq(text, "break") { return TokenKind.Kw { kw: Keyword.Break } }
-    if slice_eq(text, "const") { return TokenKind.Kw { kw: Keyword.Const } }
-    if slice_eq(text, "match") { return TokenKind.Kw { kw: Keyword.Match } }
-    if slice_eq(text, "false") { return TokenKind.Kw { kw: Keyword.False } }
-    return TokenKind.Ident
+    if slice_eq(text, "while") { return TokenKind.Kw { kw: Keyword.While }; }
+    if slice_eq(text, "break") { return TokenKind.Kw { kw: Keyword.Break }; }
+    if slice_eq(text, "const") { return TokenKind.Kw { kw: Keyword.Const }; }
+    if slice_eq(text, "match") { return TokenKind.Kw { kw: Keyword.Match }; }
+    if slice_eq(text, "false") { return TokenKind.Kw { kw: Keyword.False }; }
+    return TokenKind.Ident;
   }
   if n == 6 {
-    if slice_eq(text, "import") { return TokenKind.Kw { kw: Keyword.Import } }
-    if slice_eq(text, "export") { return TokenKind.Kw { kw: Keyword.Export } }
-    if slice_eq(text, "unsafe") { return TokenKind.Kw { kw: Keyword.Unsafe } }
-    if slice_eq(text, "return") { return TokenKind.Kw { kw: Keyword.Return } }
-    if slice_eq(text, "struct") { return TokenKind.Kw { kw: Keyword.Struct } }
-    if slice_eq(text, "effect") { return TokenKind.Kw { kw: Keyword.Effect } }
-    return TokenKind.Ident
+    if slice_eq(text, "import") { return TokenKind.Kw { kw: Keyword.Import }; }
+    if slice_eq(text, "export") { return TokenKind.Kw { kw: Keyword.Export }; }
+    if slice_eq(text, "unsafe") { return TokenKind.Kw { kw: Keyword.Unsafe }; }
+    if slice_eq(text, "return") { return TokenKind.Kw { kw: Keyword.Return }; }
+    if slice_eq(text, "struct") { return TokenKind.Kw { kw: Keyword.Struct }; }
+    if slice_eq(text, "effect") { return TokenKind.Kw { kw: Keyword.Effect }; }
+    return TokenKind.Ident;
   }
   if n == 7 {
-    if slice_eq(text, "ensures") { return TokenKind.Kw { kw: Keyword.Ensures } }
-    return TokenKind.Ident
+    if slice_eq(text, "ensures") { return TokenKind.Kw { kw: Keyword.Ensures }; }
+    return TokenKind.Ident;
   }
   if n == 8 {
-    if slice_eq(text, "continue") { return TokenKind.Kw { kw: Keyword.Continue } }
-    if slice_eq(text, "requires") { return TokenKind.Kw { kw: Keyword.Requires } }
-    return TokenKind.Ident
+    if slice_eq(text, "continue") { return TokenKind.Kw { kw: Keyword.Continue }; }
+    if slice_eq(text, "requires") { return TokenKind.Kw { kw: Keyword.Requires }; }
+    return TokenKind.Ident;
   }
   if n == 9 {
-    if slice_eq(text, "interface") { return TokenKind.Kw { kw: Keyword.Interface } }
-    if slice_eq(text, "invariant") { return TokenKind.Kw { kw: Keyword.Invariant } }
-    return TokenKind.Ident
+    if slice_eq(text, "interface") { return TokenKind.Kw { kw: Keyword.Interface }; }
+    if slice_eq(text, "invariant") { return TokenKind.Kw { kw: Keyword.Invariant }; }
+    return TokenKind.Ident;
   }
-  return TokenKind.Ident
+  return TokenKind.Ident;
 }

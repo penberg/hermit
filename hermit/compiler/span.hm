@@ -24,39 +24,39 @@ struct Span : Free + Eq {
   start: u32,
   end: u32,
 
-  invariant self.start <= self.end
+  invariant self.start <= self.end;
 
   fn new(start: u32, end: u32) -> s: Span
     requires start <= end
     ensures s.start == start
     ensures s.end == end
   {
-    return Span { start: start, end: end }
+    return Span { start: start, end: end };
   }
 
   fn empty(pos: u32) -> s: Span
     ensures s.start == pos
     ensures s.end == pos
   {
-    return Span { start: pos, end: pos }
+    return Span { start: pos, end: pos };
   }
 
   fn start(self: Ref<Self>) -> p: u32
     ensures p == self.start
   {
-    return self.start
+    return self.start;
   }
 
   fn end(self: Ref<Self>) -> p: u32
     ensures p == self.end
   {
-    return self.end
+    return self.end;
   }
 
   fn len(self: Ref<Self>) -> n: u32
     ensures n == self.end - self.start
   {
-    return self.end - self.start
+    return self.end - self.start;
   }
 
   fn merge(self: Ref<Self>, other: Span) -> s: Span
@@ -65,15 +65,15 @@ struct Span : Free + Eq {
     ensures s.end >= self.end
     ensures s.end >= other.end
   {
-    var lo = self.start
+    var lo = self.start;
     if other.start < lo {
-      lo = other.start
+      lo = other.start;
     }
-    var hi = self.end
+    var hi = self.end;
     if other.end > hi {
-      hi = other.end
+      hi = other.end;
     }
-    return Span { start: lo, end: hi }
+    return Span { start: lo, end: hi };
   }
 }
 
@@ -86,39 +86,39 @@ struct Range : Free + Eq {
     ensures r.start == start
     ensures r.len == len
   {
-    return Range { start: start, len: len }
+    return Range { start: start, len: len };
   }
 
   fn empty() -> r: Range
     ensures r.start == 0
     ensures r.len == 0
   {
-    return Range { start: 0, len: 0 }
+    return Range { start: 0, len: 0 };
   }
 
   fn start(self: Ref<Self>) -> s: u32
     ensures s == self.start
   {
-    return self.start
+    return self.start;
   }
 
   fn len(self: Ref<Self>) -> n: u32
     ensures n == self.len
   {
-    return self.len
+    return self.len;
   }
 
   fn end(self: Ref<Self>) -> e: u32
     requires self.len <= 4294967295 - self.start
     ensures e == self.start + self.len
   {
-    return self.start + self.len
+    return self.start + self.len;
   }
 
   fn is_empty(self: Ref<Self>) -> b: bool
     ensures b == (self.len == 0)
   {
-    return self.len == 0
+    return self.len == 0;
   }
 }
 
@@ -130,24 +130,24 @@ struct Location : Free + Eq {
 
 /// Compute the 1-based `(line, column)` for byte offset `offset` in `src`.
 fn source_location<R: Region>(src: Slice<u8, R>, offset: u32) -> Location {
-  var line: u32 = 1
-  var col: u32 = 1
-  var limit: usize = offset as usize
+  var line: u32 = 1;
+  var col: u32 = 1;
+  var limit: usize = offset as usize;
   if limit > src.len() {
-    limit = src.len()
+    limit = src.len();
   }
-  var i: usize = 0
+  var i: usize = 0;
   while i < limit
     invariant i <= limit
     invariant limit <= src.len()
   {
     if src.get(i) == '\n' {
-      line = line + 1
-      col = 1
+      line = line + 1;
+      col = 1;
     } else {
-      col = col + 1
+      col = col + 1;
     }
-    i = i + 1
+    i = i + 1;
   }
-  return Location { line: line, column: col }
+  return Location { line: line, column: col };
 }

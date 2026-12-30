@@ -1,45 +1,45 @@
 //! Entry point for the `hermit` CLI.
 
-import std.fs
-import std.process
-import cmd.build
+import std.fs;
+import std.process;
+import cmd.build;
 
 fn print_usage() {
-  print("usage: hermit <command> [args]\n")
-  print("\n")
-  print("commands:\n")
-  print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]\n")
-  print("  help\n")
+  print("usage: hermit <command> [args]\n");
+  print("\n");
+  print("commands:\n");
+  print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz]\n");
+  print("  help\n");
 }
 
 fn dispatch() uses Fs, Process -> i32 {
-  let argc = Process.arg_count()
+  let argc = Process.arg_count();
   if argc < 2 {
-    print_usage()
-    return 2
+    print_usage();
+    return 2;
   }
-  let sub = Process.arg(1)
+  let sub = Process.arg(1);
   if slice_eq(sub, "build") {
-    return cmd_build(2)
+    return cmd_build(2);
   }
   if slice_eq(sub, "help") || slice_eq(sub, "--help") || slice_eq(sub, "-h") {
-    print_usage()
-    return 0
+    print_usage();
+    return 0;
   }
-  print("hermit: unknown command: ")
-  print(sub)
-  print("\n")
-  print_usage()
-  return 2
+  print("hermit: unknown command: ");
+  print(sub);
+  print("\n");
+  print_usage();
+  return 2;
 }
 
 fn main() {
-  let fs = SystemFs.new()
-  let proc = SystemProcess.new()
+  let fs = SystemFs.new();
+  let proc = SystemProcess.new();
   with fs: Fs, proc: Process {
-    let code = dispatch()
+    let code = dispatch();
     if code != 0 {
-      Process.exit(code)
+      Process.exit(code);
     }
   }
 }
