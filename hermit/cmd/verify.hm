@@ -3,7 +3,8 @@
 //! Verifies contracts (`requires`, `ensures`, `invariant`) via Z3 and checks
 //! `prop` / `spec` declarations (inline or in companion `<module>_spec.hm`
 //! files) using Z3 first and choice-tape PBT with shrinking for any property
-//! Z3 cannot prove.
+//! Z3 cannot prove. Accepts individual `.hm` files or directories (recursively
+//! discovering `.hm` modules inside each directory).
 
 import std.alloc;
 import std.vec;
@@ -25,7 +26,9 @@ export {
 }
 
 fn print_verify_usage() {
-  print("usage: hermit verify [options] <file.hm>...\n");
+  print("usage: hermit verify [options] <path>...\n");
+  print("\n");
+  print("  <path> may be a .hm module file, a _spec.hm file, or a directory.\n");
   print("\n");
   print("options:\n");
   print("  --z3 <path>        Path to z3 binary (default: z3)\n");
@@ -34,7 +37,7 @@ fn print_verify_usage() {
   print("  --prop <name>      Check only this property or Type.prop\n");
   print("  --seed <n>         Replay PBT with a specific 64-bit seed\n");
   print("  --runs <n>         Number of PBT runs per property (default: 200)\n");
-  print("  --all              Also verify imported modules\n");
+  print("  --all              Also verify imported modules and their specs\n");
   print("  --no-z3            Skip Z3 contract and property proving\n");
   print("  --no-pbt           Skip PBT (report unproved properties as UNCHECKED)\n");
   print("  --runtime <rt.c>   Path to hermit_rt.c for PBT compilation\n");
@@ -122,10 +125,268 @@ fn ensure_dir_exists<R: Region>(dir: Slice<u8, R>) uses Fs, Process -> bool {
   return status == 0;
 }
 
-fn collect_entry_props<R: Region>(
+fn ends_with_hm<R: Region>(s: Slice<u8, R>) -> bool {
+  if s.len() < 3 {
+    return false;
+  }
+  return slice_eq(s.slice(s.len() - 3, s.len()), ".hm");
+}
+
+fn is_dir_path<R: Region>(path: Slice<u8, R>) uses Process -> bool {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("test"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-d"); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice(path); let e2 = arg_bytes.len();
+
+  var status: i32 = 1;
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      status = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+  return status == 0;
+}
+
+fn path_has_hidden_or_test_component<R: Region>(path: Slice<u8, R>) -> bool {
+  var seg_start: usize = 0;
+  var i: usize = 0;
+  while i <= path.len()
+    invariant seg_start <= i && i <= path.len()
+  {
+    let at_end = i == path.len();
+    var is_sep = false;
+    if !at_end {
+      is_sep = path.get(i) == '/';
+    }
+    if at_end || is_sep {
+      let seg_len = i - seg_start;
+      if seg_len > 0 {
+        let seg = path.slice(seg_start, i);
+        // Ignore hidden files/dirs (`.foo`), while allowing `.` and `..`.
+        if seg.get(0) == '.' && !slice_eq(seg, ".") && !slice_eq(seg, "..") {
+          return true;
+        }
+        // Skip unit-test executable harnesses (`test_*.hm`) during directory discovery.
+        if at_end && seg_len >= 5 && slice_eq(seg.slice(0, 5), "test_") {
+          return true;
+        }
+      }
+      seg_start = i + 1;
+    }
+    if at_end {
+      break;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn slice_lt<R1: Region, R2: Region>(a: Slice<u8, R1>, b: Slice<u8, R2>) -> bool {
+  var i: usize = 0;
+  while i < a.len() && i < b.len()
+    invariant i <= a.len() && i <= b.len()
+  {
+    let ca = a.get(i);
+    let cb = b.get(i);
+    if ca != cb {
+      return ca < cb;
+    }
+    i = i + 1;
+  }
+  return a.len() < b.len();
+}
+
+fn sym_lt(interner: Ref<Interner>, a: SymId, b: SymId) -> bool {
+  if !a.is_valid() || (a.index() as usize) >= interner.len() {
+    return false;
+  }
+  if !b.is_valid() || (b.index() as usize) >= interner.len() {
+    return false;
+  }
+  var res = false;
+  with it = &interner {
+    res = slice_lt(it.get(a), it.get(b));
+  }
+  return res;
+}
+
+fn sort_sym_paths(interner: Ref<Interner>, paths: Mut<Vec<SymId, SystemAllocator>>) {
+  if paths.len() < 2 {
+    return;
+  }
+  var i: usize = 1;
+  while i < paths.len()
+    invariant i <= paths.len()
+  {
+    let key = paths.get(i);
+    var j = i;
+    while j > 0
+      invariant j <= i && i < paths.len()
+    {
+      let prev = paths.get(j - 1);
+      if sym_lt(interner, key, prev) {
+        paths.set(j, prev);
+        j = j - 1;
+      } else {
+        break;
+      }
+    }
+    paths.set(j, key);
+    i = i + 1;
+  }
+}
+
+fn discover_dir_modules<R: Region>(
+  dir_path: Slice<u8, R>,
+  interner: Mut<Interner>,
+  out_paths: Mut<Vec<SymId, SystemAllocator>>
+) uses Fs, Process {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("find"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice(dir_path); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice("-type"); let e2 = arg_bytes.len();
+  let s3 = arg_bytes.len(); let _ = arg_bytes.push_slice("f"); let e3 = arg_bytes.len();
+  let s4 = arg_bytes.len(); let _ = arg_bytes.push_slice("-name"); let e4 = arg_bytes.len();
+  let s5 = arg_bytes.len(); let _ = arg_bytes.push_slice("*.hm"); let e5 = arg_bytes.len();
+
+  var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    if s3 <= e3 && e3 <= raw.len() { let _ = argv.push(raw.slice(s3, e3)); }
+    if s4 <= e4 && e4 <= raw.len() { let _ = argv.push(raw.slice(s4, e4)); }
+    if s5 <= e5 && e5 <= raw.len() { let _ = argv.push(raw.slice(s5, e5)); }
+    with av = &argv {
+      match Process.spawn(av.as_slice()) {
+        Ok { child } => {
+          var ch = child;
+          var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          if chunk.resize(4096, 0) {
+            while true {
+              var n: i64 = 0;
+              with m = &!chunk {
+                var ms = m.as_mut_slice();
+                n = ch.read(&!ms);
+                MutSlice.release(ms);
+              }
+              if n <= 0 {
+                break;
+              }
+              var k: usize = 0;
+              let un = n as usize;
+              while k < un && k < chunk.len()
+                invariant k <= chunk.len()
+              {
+                let _ = raw_out.push(chunk.get(k));
+                k = k + 1;
+              }
+            }
+          }
+          Vec.free(chunk);
+          let _ = Child.wait(ch);
+        }
+        Err => {}
+      }
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+
+  var found: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with ro = &raw_out {
+    let text = ro.as_slice();
+    var pos: usize = 0;
+    while pos < text.len()
+      invariant pos <= text.len()
+    {
+      let line_start = pos;
+      while pos < text.len() && text.get(pos) != '\n'
+        invariant line_start <= pos && pos <= text.len()
+      {
+        pos = pos + 1;
+      }
+      var line_end = pos;
+      if pos < text.len() {
+        pos = pos + 1;
+      }
+      if line_end > line_start && text.get(line_end - 1) == '\r' {
+        line_end = line_end - 1;
+      }
+      if line_end > line_start {
+        let p = text.slice(line_start, line_end);
+        if !path_has_hidden_or_test_component(p) {
+          var skip = false;
+          if is_spec_path(p) {
+            var impl_buf = ByteBuffer.new();
+            if derive_impl_path(p, &!impl_buf) {
+              with ib = &impl_buf {
+                if Fs.exists(ib.as_slice()) {
+                  skip = true;
+                }
+              }
+            }
+            ByteBuffer.free(impl_buf);
+          }
+          if !skip {
+            let sym = interner.intern(p);
+            if sym.is_valid() {
+              let _ = found.push(sym);
+            }
+          }
+        }
+      }
+    }
+  }
+  Vec.free(raw_out);
+
+  sort_sym_paths(&interner, &!found);
+  var i: usize = 0;
+  while i < found.len()
+    invariant i <= found.len()
+  {
+    let _ = out_paths.push(found.get(i));
+    i = i + 1;
+  }
+  Vec.free(found);
+}
+
+fn expand_input_paths(
+  raw_inputs: Ref<Vec<Slice<u8, Static>, SystemAllocator>>,
+  interner: Mut<Interner>,
+  out_paths: Mut<Vec<SymId, SystemAllocator>>
+) uses Fs, Process {
+  var i: usize = 0;
+  while i < raw_inputs.len()
+    invariant i <= raw_inputs.len()
+  {
+    let arg = raw_inputs.get(i);
+    if !ends_with_hm(arg) && is_dir_path(arg) {
+      discover_dir_modules(arg, interner, out_paths);
+    } else {
+      let sym = interner.intern(arg);
+      if sym.is_valid() {
+        let _ = out_paths.push(sym);
+      }
+    }
+    i = i + 1;
+  }
+}
+
+fn collect_props<R: Region>(
   ast: Ref<Ast>,
   sources: Ref<SourceMap>,
   interner: Ref<Interner>,
+  collect_all: bool,
   prop_filter: Slice<u8, R>,
   props: Mut<Vec<PropCheckItem, SystemAllocator>>
 ) {
@@ -134,9 +395,9 @@ fn collect_entry_props<R: Region>(
     invariant di <= ast.decl_count()
   {
     let mod_i = sources.module_for_decl(di);
-    let is_entry = mod_i >= 0 && (mod_i as usize) < sources.module_count()
-                && sources.module_at(mod_i as usize).is_entry;
-    if is_entry {
+    let in_scope = mod_i >= 0 && (mod_i as usize) < sources.module_count()
+                && (collect_all || sources.module_at(mod_i as usize).is_entry);
+    if in_scope {
       let decl = ast.decl_at(di);
       match decl.kind {
         Spec { target, props as prange } => {
@@ -230,7 +491,7 @@ fn finish_props_for_file(
   return exit_code;
 }
 
-/// Implement `hermit verify [options] <file.hm>...`.
+/// Implement `hermit verify [options] <path>...`.
 fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
   let argc = Process.arg_count();
   var z3_path: Slice<u8, Static> = "z3";
@@ -246,19 +507,19 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
   var seed: u64 = 0;
   var runs: u64 = 200;
   var explicit_runtime: Slice<u8, Static> = "";
-  var files: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var raw_inputs: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
 
   var i = start_idx;
   while i < argc {
     let arg = Process.arg(i);
     if slice_eq(arg, "-h") || slice_eq(arg, "--help") {
-      Vec.free(files);
+      Vec.free(raw_inputs);
       print_verify_usage();
       return 0;
     }
     if slice_eq(arg, "--z3") {
       if i + 1 >= argc {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: missing path after --z3\n");
         return 2;
       }
@@ -268,14 +529,14 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     }
     if slice_eq(arg, "--timeout") {
       if i + 1 >= argc {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: missing value after --timeout\n");
         return 2;
       }
       var ok = false;
       timeout_ms = parse_u32_arg(Process.arg(i + 1), &!ok);
       if !ok {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: invalid --timeout value\n");
         return 2;
       }
@@ -284,7 +545,7 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     }
     if slice_eq(arg, "--fn") {
       if i + 1 >= argc {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: missing name after --fn\n");
         return 2;
       }
@@ -294,7 +555,7 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     }
     if slice_eq(arg, "--prop") {
       if i + 1 >= argc {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: missing name after --prop\n");
         return 2;
       }
@@ -304,14 +565,14 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     }
     if slice_eq(arg, "--seed") {
       if i + 1 >= argc {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: missing value after --seed\n");
         return 2;
       }
       var ok = false;
       seed = parse_u64_slice(Process.arg(i + 1), &!ok);
       if !ok {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: invalid --seed value\n");
         return 2;
       }
@@ -320,14 +581,14 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     }
     if slice_eq(arg, "--runs") {
       if i + 1 >= argc {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: missing value after --runs\n");
         return 2;
       }
       var ok = false;
       runs = parse_u64_slice(Process.arg(i + 1), &!ok);
       if !ok || runs == 0 {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: invalid --runs value\n");
         return 2;
       }
@@ -336,7 +597,7 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     }
     if slice_eq(arg, "--runtime") {
       if i + 1 >= argc {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: missing path after --runtime\n");
         return 2;
       }
@@ -366,7 +627,7 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     }
     if slice_eq(arg, "--dump-smt") {
       if i + 1 >= argc {
-        Vec.free(files);
+        Vec.free(raw_inputs);
         print("hermit verify: missing directory after --dump-smt\n");
         return 2;
       }
@@ -380,28 +641,40 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       continue;
     }
     if arg.len() > 0 && arg.get(0) == '-' {
-      Vec.free(files);
+      Vec.free(raw_inputs);
       print("hermit verify: unknown option: ");
       print(arg);
       print("\n");
       return 2;
     }
-    let _ = files.push(arg);
+    let _ = raw_inputs.push(arg);
     i = i + 1;
   }
 
-  if files.is_empty() {
-    Vec.free(files);
+  if raw_inputs.is_empty() {
+    Vec.free(raw_inputs);
     print_verify_usage();
     return 2;
   }
 
   let record_log = !dump_smt_str.is_empty();
   if record_log && !ensure_dir_exists(dump_smt_str) {
-    Vec.free(files);
+    Vec.free(raw_inputs);
     print("hermit verify: failed to create --dump-smt directory: ");
     print(dump_smt_str);
     print("\n");
+    return 2;
+  }
+
+  var path_interner = Interner.new();
+  var files: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  expand_input_paths(&raw_inputs, &!path_interner, &!files);
+  Vec.free(raw_inputs);
+
+  if files.is_empty() {
+    Vec.free(files);
+    Interner.free(path_interner);
+    print("hermit verify: no .hm files found\n");
     return 2;
   }
 
@@ -413,28 +686,36 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     while fi < files.len()
       invariant fi <= files.len()
     {
-      let fpath = files.get(fi);
-      var ast = Ast.new();
-      var diags = DiagBag.new();
-      var sources = SourceMap.new();
-      if !load_program_with_sources_and_specs(fpath, true, true, &!ast, &!interner, &!diags, &!sources) {
-        exit_code = 2;
-      } else {
-        var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
-        collect_entry_props(&ast, &sources, &interner, prop_filter_str, &!props);
-        if !props.is_empty() {
-          let prc = finish_props_for_file(
-            &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, explicit_runtime
+      let fpath_sym = files.get(fi);
+      if fpath_sym.is_valid() && (fpath_sym.index() as usize) < path_interner.len() {
+        var ast = Ast.new();
+        var diags = DiagBag.new();
+        var sources = SourceMap.new();
+        var ok = false;
+        with pit = &path_interner {
+          ok = load_program_with_sources_and_specs(
+            pit.get(fpath_sym), true, verify_all, true, &!ast, &!interner, &!diags, &!sources
           );
-          if prc != 0 {
-            exit_code = 1;
-          }
         }
-        Vec.free(props);
+        if !ok {
+          exit_code = 2;
+        } else {
+          var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+          collect_props(&ast, &sources, &interner, verify_all, prop_filter_str, &!props);
+          if !props.is_empty() {
+            let prc = finish_props_for_file(
+              &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, explicit_runtime
+            );
+            if prc != 0 {
+              exit_code = 1;
+            }
+          }
+          Vec.free(props);
+        }
+        SourceMap.free(sources);
+        DiagBag.free(diags);
+        Ast.free(ast);
       }
-      SourceMap.free(sources);
-      DiagBag.free(diags);
-      Ast.free(ast);
       if exit_code == 2 {
         break;
       }
@@ -442,6 +723,7 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
     }
     Interner.free(interner);
     Vec.free(files);
+    Interner.free(path_interner);
     return exit_code;
   }
 
@@ -452,6 +734,7 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       print(z3_path);
       print("\n");
       Vec.free(files);
+      Interner.free(path_interner);
       return 2;
     }
     Ok { session } => {
@@ -485,22 +768,43 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
       while fi < files.len()
         invariant fi <= files.len()
       {
-        let fpath = files.get(fi);
-        var ast = Ast.new();
-        var diags = DiagBag.new();
-        var sources = SourceMap.new();
-        if !load_program_with_sources_and_specs(fpath, load_specs, true, &!ast, &!interner, &!diags, &!sources) {
-          load_ok = false;
-        } else {
-          if check_contracts {
-            first_fn = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, first_fn);
+        let fpath_sym = files.get(fi);
+        if fpath_sym.is_valid() && (fpath_sym.index() as usize) < path_interner.len() {
+          var ast = Ast.new();
+          var diags = DiagBag.new();
+          var sources = SourceMap.new();
+          var ok = false;
+          with pit = &path_interner {
+            ok = load_program_with_sources_and_specs(
+              pit.get(fpath_sym), load_specs, verify_all, true, &!ast, &!interner, &!diags, &!sources
+            );
           }
-          if load_specs {
-            var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
-            collect_entry_props(&ast, &sources, &interner, prop_filter_str, &!props);
-            if !props.is_empty() {
-              // Print contract report before per-property status lines when verifying one file.
-              if check_contracts && fi == 0 && files.len() == 1 {
+          if !ok {
+            load_ok = false;
+          } else {
+            if check_contracts {
+              first_fn = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, first_fn);
+            }
+            if load_specs {
+              var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+              collect_props(&ast, &sources, &interner, verify_all, prop_filter_str, &!props);
+              if !props.is_empty() {
+                if check_contracts && fi == 0 && files.len() == 1 {
+                  var out = ByteBuffer.new();
+                  report.format_text(&interner, &!out);
+                  with r = &out {
+                    print(r.as_slice());
+                  }
+                  ByteBuffer.free(out);
+                }
+                first_fn = verify_properties(&ast, &sources, &!interner, &!z3, opts, &!props, first_fn);
+                let prc = finish_props_for_file(
+                  &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, explicit_runtime
+                );
+                if prc != 0 {
+                  prop_failed = true;
+                }
+              } else if check_contracts && files.len() == 1 && !as_json {
                 var out = ByteBuffer.new();
                 report.format_text(&interner, &!out);
                 with r = &out {
@@ -508,27 +812,13 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
                 }
                 ByteBuffer.free(out);
               }
-              first_fn = verify_properties(&ast, &sources, &!interner, &!z3, opts, &!props, first_fn);
-              let prc = finish_props_for_file(
-                &!ast, &!interner, &!diags, &props, runs, seed, no_pbt, explicit_runtime
-              );
-              if prc != 0 {
-                prop_failed = true;
-              }
-            } else if check_contracts && files.len() == 1 && !as_json {
-              var out = ByteBuffer.new();
-              report.format_text(&interner, &!out);
-              with r = &out {
-                print(r.as_slice());
-              }
-              ByteBuffer.free(out);
+              Vec.free(props);
             }
-            Vec.free(props);
           }
+          SourceMap.free(sources);
+          DiagBag.free(diags);
+          Ast.free(ast);
         }
-        SourceMap.free(sources);
-        DiagBag.free(diags);
-        Ast.free(ast);
         if !load_ok {
           break;
         }
@@ -568,5 +858,6 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
   }
 
   Vec.free(files);
+  Interner.free(path_interner);
   return exit_code;
 }

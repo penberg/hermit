@@ -1,9 +1,8 @@
 HC ?= ../hc/hc
 HCFLAGS ?=
 HERMIT_SRCS := main.hm $(filter-out %_spec.hm,$(wildcard cmd/*.hm compiler/*.hm verify/*.hm))
-SPEC_MODULES := $(patsubst %_spec.hm,%.hm,$(sort $(wildcard compiler/*_spec.hm cmd/*_spec.hm verify/*_spec.hm)))
 
-.PHONY: all test verify verify-specs clean
+.PHONY: all test verify clean
 
 all: hermit
 
@@ -24,13 +23,7 @@ test: hermit0
 	@rm -f test_compiler
 
 verify: hermit
-	./hermit verify --all main.hm
-
-verify-specs: hermit
-	@for m in $(SPEC_MODULES); do \
-	  echo "=== $$m ==="; \
-	  ./hermit verify "$$m" || exit 1; \
-	done
+	./hermit verify .
 
 clean:
 	rm -f hermit hermit0 test_compiler

@@ -1144,7 +1144,7 @@ prop source_location_one_based(src: Slice<u8>, offset: u32) {
 }
 ```
 
-Running `hermit verify <file.hm>` checks module contracts and companion `_spec.hm` properties together, reporting each property with an explicit verification status:
+Running `hermit verify <path>` (where `<path>` is a `.hm` module, a `_spec.hm` file, or a directory) checks module contracts and companion `_spec.hm` properties together, reporting each property with an explicit verification status:
 
 - `PROVED`: statically proved for all inputs by Z3 (never reported if Z3 timed out or relied on unmodeled constructs).
 - `TESTED (N runs, seed=S)`: exercised by choice-tape property-based testing over `N` valid inputs satisfying `requires` and struct invariants, with a replayable `--seed S`.

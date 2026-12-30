@@ -1517,6 +1517,61 @@ prop double_even(x: i32) {
             self.assertEqual(proc.returncode, 0, f"{rel}:\n{proc.stdout}\n{proc.stderr}")
             self.assertIn(expected, proc.stdout, f"{rel}:\n{proc.stdout}")
 
+    def test_verify_directory_and_all(self):
+        # 1. Passing a directory recursively discovers modules and checks both
+        #    contracts and companion `*_spec.hm` files.
+        with tempfile.TemporaryDirectory() as td:
+            sub = Path(td) / "sub"
+            sub.mkdir()
+            (Path(td) / "math.hm").write_text(
+                "fn inc(x: i32) -> r: i32 requires x < 100 ensures r == x + 1 { return x + 1; }\n",
+                encoding="utf-8",
+            )
+            (Path(td) / "math_spec.hm").write_text(
+                "prop inc_gt(x: i32) requires x < 100 { assert(inc(x) > x); }\n",
+                encoding="utf-8",
+            )
+            (sub / "util.hm").write_text(
+                "fn count_a<R: Region>(s: Slice<u8, R>) -> usize {\n"
+                "  var n: usize = 0;\n"
+                "  var i: usize = 0;\n"
+                "  while i < s.len() invariant i <= s.len() {\n"
+                "    if s.get(i) == 'a' { n = n + 1; }\n"
+                "    i = i + 1;\n"
+                "  }\n"
+                "  return n;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (sub / "util_spec.hm").write_text(
+                "prop count_a_bounded(s: Slice<u8>) { assert(count_a(s) <= s.len()); }\n",
+                encoding="utf-8",
+            )
+            p_dir = subprocess.run(
+                [str(HERMIT_PATH), "verify", "--seed", "42", "--runs", "50", td],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_dir.returncode, 0, p_dir.stdout + p_dir.stderr)
+            self.assertIn("PROVED  inc_gt", p_dir.stdout)
+            self.assertIn("TESTED  count_a_bounded (50 runs, seed=42)", p_dir.stdout)
+            self.assertIn("verified 2 function(s)", p_dir.stdout)
+
+        # 2. `hermit verify --all hermit/main.hm` checks both contracts and all
+        #    imported modules' companion specs in one pass.
+        p_all = subprocess.run(
+            [str(HERMIT_PATH), "verify", "--all", "--seed", "42", "--runs", "20", str(ROOT / "hermit" / "main.hm")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_all.returncode, 0, p_all.stdout + p_all.stderr)
+        self.assertIn("PROVED  Span.merge_commutative", p_all.stdout)
+        self.assertIn("PROVED  ExprId.valid_iff_not_invalid", p_all.stdout)
+        self.assertIn("TESTED  Interner.rehash_preserves_lookup (20 runs, seed=42)", p_all.stdout)
+        self.assertIn("obligation(s) proved", p_all.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

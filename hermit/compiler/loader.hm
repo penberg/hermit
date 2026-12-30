@@ -763,6 +763,7 @@ fn detect_module_root<R1: Region, R2: Region>(
 fn load_program_full<R: Region>(
   entry_path: Slice<u8, R>,
   load_specs: bool,
+  load_all_specs: bool,
   auto_root: bool,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
@@ -836,11 +837,40 @@ fn load_program_full<R: Region>(
     if ok { ok = load_prelude_file(ps, "allocator.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
     if ok { ok = load_prelude_file(ps, "eq.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
     if ok { ok = load_prelude_file(ps, "slice.hm", es, ss, &!loaded, c_headers, ast, interner, diags, sources); }
+    let prelude_count = loaded.len();
     if ok && has_impl {
       ok = load_module_file(ib.as_slice(), es, ss, &!loaded, c_headers, ast, interner, diags, sources, true, 0);
     }
     if ok && has_spec {
       ok = load_module_file(sb.as_slice(), es, ss, &!loaded, c_headers, ast, interner, diags, sources, true, 0);
+    }
+    if ok && load_specs && load_all_specs {
+      let total_loaded = loaded.len();
+      var li = prelude_count;
+      while li < total_loaded && li < loaded.len() {
+        let mod_sym = loaded.get(li);
+        if mod_sym.is_valid() && (mod_sym.index() as usize) < interner.len() {
+          var sib = ByteBuffer.new();
+          var has_sib = false;
+          with it = &interner {
+            if derive_spec_path(it.get(mod_sym), &!sib) {
+              has_sib = true;
+            }
+          }
+          if has_sib && buf_exists(&sib) {
+            with sib_r = &sib {
+              if !load_module_file(sib_r.as_slice(), es, ss, &!loaded, c_headers, ast, interner, diags, sources, false, 0) {
+                ok = false;
+              }
+            }
+          }
+          ByteBuffer.free(sib);
+        }
+        if !ok {
+          break;
+        }
+        li = li + 1;
+      }
     }
   }
 
@@ -854,10 +884,13 @@ fn load_program_full<R: Region>(
 }
 
 /// Load prelude, `entry_path` (plus its companion `_spec.hm` or `.hm` file when
-/// `load_specs` is true), and all transitive imports into `ast` and `sources`.
+/// `load_specs` is true, and companion `_spec.hm` files for imported modules
+/// when `load_all_specs` is true), and all transitive imports into `ast` and
+/// `sources`.
 fn load_program_with_sources_and_specs<R: Region>(
   entry_path: Slice<u8, R>,
   load_specs: bool,
+  load_all_specs: bool,
   auto_root: bool,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
@@ -865,7 +898,7 @@ fn load_program_with_sources_and_specs<R: Region>(
   sources: Mut<SourceMap>
 ) uses Fs, Process -> bool {
   var c_headers = CHeaderList.new();
-  let ok = load_program_full(entry_path, load_specs, auto_root, ast, interner, diags, sources, &!c_headers);
+  let ok = load_program_full(entry_path, load_specs, load_all_specs, auto_root, ast, interner, diags, sources, &!c_headers);
   CHeaderList.free(c_headers);
   return ok;
 }
@@ -879,7 +912,7 @@ fn load_program_with_sources<R: Region>(
   diags: Mut<DiagBag>,
   sources: Mut<SourceMap>
 ) uses Fs, Process -> bool {
-  return load_program_with_sources_and_specs(entry_path, false, true, ast, interner, diags, sources);
+  return load_program_with_sources_and_specs(entry_path, false, false, true, ast, interner, diags, sources);
 }
 
 /// Load prelude, `entry_path`, and all transitive imports into `ast`,
@@ -892,7 +925,7 @@ fn load_program_with_c<R: Region>(
   c_headers: Mut<CHeaderList>
 ) uses Fs, Process -> bool {
   var sources = SourceMap.new();
-  let ok = load_program_full(entry_path, false, false, ast, interner, diags, &!sources, c_headers);
+  let ok = load_program_full(entry_path, false, false, false, ast, interner, diags, &!sources, c_headers);
   SourceMap.free(sources);
   return ok;
 }
@@ -910,7 +943,7 @@ fn load_program<R: Region>(
   diags: Mut<DiagBag>
 ) uses Fs, Process -> bool {
   var sources = SourceMap.new();
-  let ok = load_program_with_sources_and_specs(entry_path, false, false, ast, interner, diags, &!sources);
+  let ok = load_program_with_sources_and_specs(entry_path, false, false, false, ast, interner, diags, &!sources);
   SourceMap.free(sources);
   return ok;
 }
