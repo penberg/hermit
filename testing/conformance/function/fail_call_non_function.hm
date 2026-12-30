@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: this expression is not a function and cannot be called
+// CHECK: exit=1
+
+fn main() {
+  1(2);
+}
