@@ -14,6 +14,7 @@ import compiler.ast;
 import compiler.parser;
 import compiler.cimport;
 import compiler.llvm;
+import compiler.rust;
 
 fn test_span() {
   let a = Span.new(2, 5);
@@ -377,12 +378,93 @@ fn test_hermit_build_c_e2e() uses Process {
   rm_file("./.test_c_cli");
 }
 
+fn bytes_contains<R: Region>(hay: Slice<u8, R>, needle: Slice<u8, Static>) -> bool {
+  if needle.is_empty() {
+    return true;
+  }
+  if hay.len() < needle.len() {
+    return false;
+  }
+  let limit = hay.len() - needle.len();
+  var i: usize = 0;
+  while i <= limit
+    invariant i <= limit + 1
+  {
+    if slice_eq(hay.slice(i, i + needle.len()), needle) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn test_emit_rust() {
+  let src = "export { add, Pair, Clock, Limiter, Limiter.allow, head }\neffect Clock { fn now() -> u64; }\nstruct Pair : Free + Eq { a: i32, b: i32 }\nstruct Limiter : Free { last: u64, fn allow(self: Mut<Self>) uses Clock -> bool { return Clock.now() > self.last; } }\nfn add(x: i32, y: i32) -> i32 requires x >= 0 { return x + y; }\nfn head<R: Region>(buf: Slice<u8, R>) -> Slice<u8, R> { return buf.slice(0, buf.len()); }\n";
+  var ast = Ast.new();
+  var it = Interner.new();
+  var diags = DiagBag.new();
+  var rs = ByteBuffer.new();
+
+  assert(parse_source(src, &!ast, &!it, &!diags));
+  assert(emit_rust_module(&ast, &it, &!diags, &!rs));
+  assert(!diags.has_errors());
+  with r = &rs {
+    let s = r.as_slice();
+    assert(bytes_contains(s, "mod __hermit_generated"));
+    assert(bytes_contains(s, "pub use __hermit_generated::*;"));
+    assert(bytes_contains(s, "pub trait Clock"));
+    assert(bytes_contains(s, "pub struct Pair"));
+    assert(bytes_contains(s, "pub a: i32,"));
+    assert(bytes_contains(s, "pub struct Limiter"));
+    assert(bytes_contains(s, "last: u64,"));
+    assert(bytes_contains(s, "__eff_Clock: &dyn Clock"));
+    assert(bytes_contains(s, "assert!((x >= 0)"));
+    assert(bytes_contains(s, "(x).wrapping_add(y)"));
+    assert(bytes_contains(s, "pub fn head<'r>(buf: &'r [u8]) -> &'r [u8]"));
+  }
+
+  ByteBuffer.free(rs);
+  DiagBag.free(diags);
+  Interner.free(it);
+  Ast.free(ast);
+}
+
+fn test_hermit_build_rust_e2e() uses Fs, Process {
+  let src = "export { inc, split_first, Split }\nstruct Split<R: Region> : Free { first: u8, rest: Slice<u8, R> }\nfn inc(x: u32) -> u32 { return x + 1; }\nfn split_first<R: Region>(buf: Slice<u8, R>) -> Split<R> requires buf.len() >= 1 { return Split { first: buf.get(0), rest: buf.slice(1, buf.len()) }; }\n";
+  assert(write_file("./.test_emit_rust_in.hm", src));
+
+  var a = ArgList.new();
+  a.push("./hermit0");
+  a.push("build");
+  a.push("--emit-rust");
+  a.push("./.test_emit_rust_in.hm");
+  a.push("-o");
+  a.push("./.test_emit_rust_out.rs");
+  assert(run_args(&a) == 0);
+  ArgList.free(a);
+
+  var out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(read_file("./.test_emit_rust_out.rs", &!out));
+  with o = &out {
+    let s = o.as_slice();
+    assert(bytes_contains(s, "pub struct Split<'r>"));
+    assert(bytes_contains(s, "pub fn inc(x: u32) -> u32"));
+    assert(bytes_contains(s, "pub fn split_first<'r>(buf: &'r [u8]) -> Split<'r>"));
+    assert(bytes_contains(s, "assert!((buf.len() >= 1)"));
+  }
+  Vec.free(out);
+
+  rm_file("./.test_emit_rust_in.hm");
+  rm_file("./.test_emit_rust_out.rs");
+}
+
 fn main() {
   test_span();
   test_buffer();
   test_interner();
   test_lexer();
   test_parse_and_llvm();
+  test_emit_rust();
   test_return_statements();
   test_mandatory_semicolons();
   let fs = SystemFs.new();
@@ -391,6 +473,7 @@ fn main() {
     test_cimport_stdio_and_llvm();
     test_cimport_local_header();
     test_hermit_build_c_e2e();
+    test_hermit_build_rust_e2e();
   }
   print("hermit compiler tests passed\n");
 }
