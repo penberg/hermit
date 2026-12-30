@@ -5,15 +5,15 @@
 // Unbounded type parameter U cannot be forwarded to a Counter-bounded parameter.
 
 interface Counter {
-  fn get(self: Ref<Self>) -> i32
+  fn get(self: Ref<Self>) -> i32;
 }
 
 fn inner<T: Free + Counter>(c: T) -> i32 {
-  return c.get()
+  return c.get();
 }
 
 fn outer<U: Free>(u: U) -> i32 {
-  return inner(u)
+  return inner(u);
 }
 
 fn main() {

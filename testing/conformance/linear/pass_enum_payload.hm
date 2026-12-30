@@ -10,7 +10,7 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
@@ -21,13 +21,13 @@ enum Resource {
 
 fn release(r: Resource) -> i32 {
   match r {
-    Local  { h }  => { return close(h) }
-    Remote { id } => { return id }
+    Local  { h }  => { return close(h); }
+    Remote { id } => { return id; }
   }
 }
 
 fn main() {
-  assert(release(Resource.Local { h: Handle { fd: 42 } }) == 42)
-  assert(release(Resource.Remote { id: 7 }) == 7)
-  print("payload ok\n")
+  assert(release(Resource.Local { h: Handle { fd: 42 } }) == 42);
+  assert(release(Resource.Remote { id: 7 }) == 7);
+  print("payload ok\n");
 }

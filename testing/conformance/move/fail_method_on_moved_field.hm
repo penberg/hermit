@@ -9,7 +9,7 @@ struct Counter : Linear {
   n: i32,
 
   fn get(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 }
 
@@ -18,8 +18,8 @@ struct Holder {
 }
 
 fn main() {
-  let h = Holder { counter: Counter { n: 1 } }
-  let moved = h
-  assert(h.counter.get() == 1)
-  assert(moved.counter.get() == 1)
+  let h = Holder { counter: Counter { n: 1 } };
+  let moved = h;
+  assert(h.counter.get() == 1);
+  assert(moved.counter.get() == 1);
 }

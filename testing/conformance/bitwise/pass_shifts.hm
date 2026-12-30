@@ -8,123 +8,123 @@
 struct Counter {
   n: i32,
   fn next(self: Mut<Self>) -> i32 {
-    self.n = self.n + 1
-    return self.n
+    self.n = self.n + 1;
+    return self.n;
   }
 }
 
 fn main() {
   // Basic unsigned left and right shifts.
-  let u8_v: u8 = 0b0000_0001
-  assert((u8_v << 0) == 1)
-  assert((u8_v << 7) == 128)
-  assert((u8_v << 8) == 0)
-  assert((u8_v << 100) == 0)
-  let u8_hi: u8 = 0x80
-  assert((u8_hi << 1) == 0)
-  assert((u8_hi >> 1) == 0x40)
-  assert((u8_hi >> 7) == 1)
-  assert((u8_hi >> 8) == 0)
-  assert((u8_hi >> 100) == 0)
+  let u8_v: u8 = 0b0000_0001;
+  assert((u8_v << 0) == 1);
+  assert((u8_v << 7) == 128);
+  assert((u8_v << 8) == 0);
+  assert((u8_v << 100) == 0);
+  let u8_hi: u8 = 0x80;
+  assert((u8_hi << 1) == 0);
+  assert((u8_hi >> 1) == 0x40);
+  assert((u8_hi >> 7) == 1);
+  assert((u8_hi >> 8) == 0);
+  assert((u8_hi >> 100) == 0);
 
   // Unsigned u16, u32, u64.
-  let u16_v: u16 = 0x8001
-  assert((u16_v << 1) == 2)
-  assert((u16_v >> 15) == 1)
-  assert((u16_v << 16) == 0)
-  assert((u16_v >> 16) == 0)
+  let u16_v: u16 = 0x8001;
+  assert((u16_v << 1) == 2);
+  assert((u16_v >> 15) == 1);
+  assert((u16_v << 16) == 0);
+  assert((u16_v >> 16) == 0);
 
-  let u32_v: u32 = 1
-  assert((u32_v << 31) == 0x8000_0000)
-  assert((u32_v << 32) == 0)
-  assert(((u32_v << 31) >> 31) == 1)
-  assert(((u32_v << 31) >> 32) == 0)
+  let u32_v: u32 = 1;
+  assert((u32_v << 31) == 0x8000_0000);
+  assert((u32_v << 32) == 0);
+  assert(((u32_v << 31) >> 31) == 1);
+  assert(((u32_v << 31) >> 32) == 0);
 
-  let u64_v: u64 = 1
-  assert((u64_v << 63) == 0x8000_0000_0000_0000)
-  assert((u64_v << 64) == 0)
-  assert((u64_v << 1000) == 0)
-  assert(((u64_v << 63) >> 63) == 1)
-  assert(((u64_v << 63) >> 64) == 0)
+  let u64_v: u64 = 1;
+  assert((u64_v << 63) == 0x8000_0000_0000_0000);
+  assert((u64_v << 64) == 0);
+  assert((u64_v << 1000) == 0);
+  assert(((u64_v << 63) >> 63) == 1);
+  assert(((u64_v << 63) >> 64) == 0);
 
   // Signed left shift wraps / discards high bits (including into sign bit).
-  let i8_one: i8 = 1
-  assert((i8_one << 7) == -128)
-  assert((i8_one << 8) == 0)
-  let i8_neg1: i8 = -1
-  assert((i8_neg1 << 1) == -2)
-  assert((i8_neg1 << 7) == -128)
-  assert((i8_neg1 << 8) == 0)
+  let i8_one: i8 = 1;
+  assert((i8_one << 7) == -128);
+  assert((i8_one << 8) == 0);
+  let i8_neg1: i8 = -1;
+  assert((i8_neg1 << 1) == -2);
+  assert((i8_neg1 << 7) == -128);
+  assert((i8_neg1 << 8) == 0);
 
-  let i32_one: i32 = 1
-  assert((i32_one << 31) == -2147483648)
-  assert((i32_one << 32) == 0)
-  let i32_neg1: i32 = -1
-  assert((i32_neg1 << 1) == -2)
-  assert((i32_neg1 << 32) == 0)
+  let i32_one: i32 = 1;
+  assert((i32_one << 31) == -2147483648);
+  assert((i32_one << 32) == 0);
+  let i32_neg1: i32 = -1;
+  assert((i32_neg1 << 1) == -2);
+  assert((i32_neg1 << 32) == 0);
 
-  let i64_one: i64 = 1
-  let i64_min: i64 = i64_one << 63
-  assert((i64_min >> 63) == -1)
-  assert((i64_min >> 64) == -1)
-  assert((i64_one << 64) == 0)
+  let i64_one: i64 = 1;
+  let i64_min: i64 = i64_one << 63;
+  assert((i64_min >> 63) == -1);
+  assert((i64_min >> 64) == -1);
+  assert((i64_one << 64) == 0);
 
   // Signed right shift is arithmetic (sign-extending).
-  let i8_m8: i8 = -8
-  assert((i8_m8 >> 0) == -8)
-  assert((i8_m8 >> 1) == -4)
-  assert((i8_m8 >> 2) == -2)
-  assert((i8_m8 >> 3) == -1)
-  assert((i8_m8 >> 7) == -1)
-  assert((i8_m8 >> 8) == -1)
-  assert((i8_m8 >> 99) == -1)
-  let i8_min: i8 = -128
-  assert((i8_min >> 1) == -64)
-  assert((i8_min >> 7) == -1)
-  assert((i8_min >> 8) == -1)
-  let i8_pos: i8 = 64
-  assert((i8_pos >> 1) == 32)
-  assert((i8_pos >> 8) == 0)
+  let i8_m8: i8 = -8;
+  assert((i8_m8 >> 0) == -8);
+  assert((i8_m8 >> 1) == -4);
+  assert((i8_m8 >> 2) == -2);
+  assert((i8_m8 >> 3) == -1);
+  assert((i8_m8 >> 7) == -1);
+  assert((i8_m8 >> 8) == -1);
+  assert((i8_m8 >> 99) == -1);
+  let i8_min: i8 = -128;
+  assert((i8_min >> 1) == -64);
+  assert((i8_min >> 7) == -1);
+  assert((i8_min >> 8) == -1);
+  let i8_pos: i8 = 64;
+  assert((i8_pos >> 1) == 32);
+  assert((i8_pos >> 8) == 0);
 
-  assert((-8 >> 1) == -4)
-  let i32_neg: i32 = -16
-  assert((i32_neg >> 2) == -4)
-  assert((i32_neg >> 31) == -1)
-  assert((i32_neg >> 32) == -1)
-  let i32_pos: i32 = 16
-  assert((i32_pos >> 2) == 4)
-  assert((i32_pos >> 32) == 0)
+  assert((-8 >> 1) == -4);
+  let i32_neg: i32 = -16;
+  assert((i32_neg >> 2) == -4);
+  assert((i32_neg >> 31) == -1);
+  assert((i32_neg >> 32) == -1);
+  let i32_pos: i32 = 16;
+  assert((i32_pos >> 2) == 4);
+  assert((i32_pos >> 32) == 0);
 
   // Negative shift counts yield 0 for << and 0/-1 for >>.
-  let neg_shift: i32 = -1
-  let neg_shift8: i8 = -5
-  assert((u8_v << neg_shift) == 0)
-  assert((u8_hi >> neg_shift) == 0)
-  assert((i8_m8 << neg_shift) == 0)
-  assert((i8_m8 >> neg_shift) == -1)
-  assert((i8_pos >> neg_shift) == 0)
-  assert((u64_v << neg_shift8) == 0)
-  assert((i64_min >> neg_shift8) == -1)
+  let neg_shift: i32 = -1;
+  let neg_shift8: i8 = -5;
+  assert((u8_v << neg_shift) == 0);
+  assert((u8_hi >> neg_shift) == 0);
+  assert((i8_m8 << neg_shift) == 0);
+  assert((i8_m8 >> neg_shift) == -1);
+  assert((i8_pos >> neg_shift) == 0);
+  assert((u64_v << neg_shift8) == 0);
+  assert((i64_min >> neg_shift8) == -1);
 
   // Mixed integer types for shift amount; result keeps left operand's type.
-  let shift_u8: u8 = 4
-  let shift_u32: u32 = 2
-  let shift_usize: usize = 3
-  let r64: u64 = u64_v << shift_u8
-  assert(r64 == 16)
-  let r8: u8 = u8_v << shift_u32
-  assert(r8 == 4)
-  let r8_2: u8 = u8_hi >> shift_usize
-  assert(r8_2 == 16)
-  let s_wide: u64 = 1 << shift_u8
-  assert(s_wide == 16)
+  let shift_u8: u8 = 4;
+  let shift_u32: u32 = 2;
+  let shift_usize: usize = 3;
+  let r64: u64 = u64_v << shift_u8;
+  assert(r64 == 16);
+  let r8: u8 = u8_v << shift_u32;
+  assert(r8 == 4);
+  let r8_2: u8 = u8_hi >> shift_usize;
+  assert(r8_2 == 16);
+  let s_wide: u64 = 1 << shift_u8;
+  assert(s_wide == 16);
 
   // Each shift operand is evaluated exactly once.
-  var c = Counter { n: 0 }
-  let res = c.next() << c.next()
+  var c = Counter { n: 0 };
+  let res = c.next() << c.next();
   // First next() returns 1, second returns 2 -> 1 << 2 == 4, counter == 2.
-  assert(res == 4)
-  assert(c.n == 2)
+  assert(res == 4);
+  assert(c.n == 2);
 
-  print("bitwise shifts pass\n")
+  print("bitwise shifts pass\n");
 }

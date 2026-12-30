@@ -5,20 +5,20 @@
 // in it starts fresh every time, and may shadow an outer one.
 
 fn run() -> i32 {
-  let step = 10
-  var total = 0
-  var i = 0
+  let step = 10;
+  var total = 0;
+  var i = 0;
   while i < 3 {
-    let step = i + 1
-    var local = 0
-    local = local + step
-    total = total + local
-    i = i + 1
+    let step = i + 1;
+    var local = 0;
+    local = local + step;
+    total = total + local;
+    i = i + 1;
   }
-  return total + step
+  return total + step;
 }
 
 fn main() {
-  assert(run() == 16)
-  print("while scope per iteration pass\n")
+  assert(run() == 16);
+  print("while scope per iteration pass\n");
 }

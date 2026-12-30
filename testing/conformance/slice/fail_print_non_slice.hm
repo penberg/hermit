@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn main() {
-  print(42)
+  print(42);
 }

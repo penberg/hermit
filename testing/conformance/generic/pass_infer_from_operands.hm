@@ -14,26 +14,26 @@ struct Pair<A, B> {
 }
 
 fn first<A: Free, B: Free>(p: Pair<A, B>) -> A {
-  return p.first
+  return p.first;
 }
 
 fn main() {
   // An integer literal that nothing else determines is an i32.
-  let a = Option.Some { value: 3 }
-  let b: Option<i32> = a
+  let a = Option.Some { value: 3 };
+  let b: Option<i32> = a;
 
-  let small: u8 = 200
-  let c = Pair { first: small, second: true }
-  let d: Pair<u8, bool> = c
-  assert(first(d) == 200)
+  let small: u8 = 200;
+  let c = Pair { first: small, second: true };
+  let d: Pair<u8, bool> = c;
+  assert(first(d) == 200);
 
   // Nested: the inner literal is inferred first.
-  let e = Pair { first: Option.Some { value: small }, second: Pair { first: false, second: 1 } }
-  let f: Pair<Option<u8>, Pair<bool, i32>> = e
-  assert(f.second.second == 1)
+  let e = Pair { first: Option.Some { value: small }, second: Pair { first: false, second: 1 } };
+  let f: Pair<Option<u8>, Pair<bool, i32>> = e;
+  assert(f.second.second == 1);
   match b {
-    None           => { assert(false) }
-    Some { value } => { assert(value == 3) }
+    None           => { assert(false); }
+    Some { value } => { assert(value == 3); }
   }
-  print("infer from operands pass\n")
+  print("infer from operands pass\n");
 }

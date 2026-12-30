@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 // ERROR: an effect cannot be stored in a field.
@@ -12,5 +12,5 @@ struct Holder {
 }
 
 fn main() {
-  print("never reached\n")
+  print("never reached\n");
 }

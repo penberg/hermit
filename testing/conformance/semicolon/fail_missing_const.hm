@@ -1,0 +1,8 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected ';' after const declaration
+// CHECK: exit=1
+
+const LIMIT: i32 = 10
+
+fn main() {
+}

@@ -13,7 +13,7 @@
 //! allocation) handled naturally by `resize` (which allocates, grows, or
 //! shrinks in place) and `free` (which is a no-op on nil memory).
 
-import unsafe
+import unsafe;
 
 export {
   Memory,
@@ -35,7 +35,7 @@ struct Memory : Linear {
   ptr: RawPtr,
   size: usize,
 
-  invariant self.size == 0 || !self.ptr.is_null()
+  invariant self.size == 0 || !self.ptr.is_null();
 
   /// Create the zero-cost nil `Memory` handle (`size() == 0`).
   fn nil() -> m: Memory
@@ -45,14 +45,14 @@ struct Memory : Linear {
     return Memory {
       ptr: RawPtr.null(),
       size: 0,
-    }
+    };
   }
 
   /// Byte length of the allocation (`0` when nil).
   fn size(self: Ref<Self>) -> n: usize
     ensures n == self.size
   {
-    return self.size
+    return self.size;
   }
 
   /// Exchange the allocations held by `self` and `other`.
@@ -66,25 +66,25 @@ struct Memory : Linear {
     ensures other.ptr == old(self.ptr)
     ensures other.size == old(self.size)
   {
-    let self_ptr = self.ptr
-    let self_size = self.size
-    let other_ptr = other.ptr
-    let other_size = other.size
+    let self_ptr = self.ptr;
+    let self_size = self.size;
+    let other_ptr = other.ptr;
+    let other_size = other.size;
     // The size goes to zero before the pointer changes, so the invariant
     // holds between the writes.
-    self.size = 0
-    self.ptr = other_ptr
-    self.size = other_size
-    other.size = 0
-    other.ptr = self_ptr
-    other.size = self_size
+    self.size = 0;
+    self.ptr = other_ptr;
+    self.size = other_size;
+    other.size = 0;
+    other.ptr = self_ptr;
+    other.size = self_size;
   }
 
   /// Borrow the underlying `RawPtr` without consuming `self`.
   unsafe fn as_raw(self: Ref<Self>) -> p: RawPtr
     ensures p == self.ptr
   {
-    return self.ptr
+    return self.ptr;
   }
 
   /// Consume `m` and return its underlying `RawPtr`.
@@ -93,7 +93,7 @@ struct Memory : Linear {
   {
     match m {
       Memory { ptr, .. } => {
-        return ptr
+        return ptr;
       }
     }
   }
@@ -108,12 +108,12 @@ struct Memory : Linear {
     ensures self.ptr == ptr
     ensures self.size == size
   {
-    assert(size == 0 || !ptr.is_null())
+    assert(size == 0 || !ptr.is_null());
     // Keep the invariant after each write: a null `ptr` must never be
     // paired with the old non-zero `size`.
-    self.size = 0
-    self.ptr = ptr
-    self.size = size
+    self.size = 0;
+    self.ptr = ptr;
+    self.size = size;
   }
 }
 
@@ -143,8 +143,8 @@ interface Allocator {
     ensures !ok || mem.size == new_size
     ensures !ok || (align > 0 && mem.ptr.addr() % align == 0)
     ensures ok || mem.size == old(mem.size)
-    ensures ok || mem.ptr == old(mem.ptr)
+    ensures ok || mem.ptr == old(mem.ptr);
 
   /// Release `mem` (no-op when `mem.size() == 0`). Always succeeds.
-  fn free(self: Mut<Self>, mem: Memory)
+  fn free(self: Mut<Self>, mem: Memory);
 }

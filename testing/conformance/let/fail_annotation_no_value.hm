@@ -6,5 +6,5 @@ fn nothing() {
 }
 
 fn main() {
-  let n: i32 = nothing()
+  let n: i32 = nothing();
 }

@@ -4,5 +4,5 @@
 export {}
 
 fn main() {
-  print("export empty pass\n")
+  print("export empty pass\n");
 }

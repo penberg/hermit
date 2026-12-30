@@ -5,13 +5,13 @@
 // Calling an unsafe function inside an `unsafe fn` body still requires `unsafe`
 // at the call site.
 
-import unsafe
+import unsafe;
 
 unsafe fn bad(x: i32) -> u32 {
-  return bitcast(x)
+  return bitcast(x);
 }
 
 fn main() {
-  let y = unsafe bad(-1)
-  assert(y > 0)
+  let y = unsafe bad(-1);
+  assert(y > 0);
 }

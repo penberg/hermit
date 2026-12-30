@@ -2,7 +2,7 @@
 // CHECK: failed to resolve import 'pkg.missing'
 // CHECK: exit=1
 
-import pkg.missing
+import pkg.missing;
 
 fn main() {
 }

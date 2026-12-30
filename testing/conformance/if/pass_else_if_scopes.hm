@@ -5,33 +5,33 @@
 // each other.
 
 fn run(n: i32) -> i32 {
-  var total = 0
-  var i = 0
+  var total = 0;
+  var i = 0;
   while i < n {
-    i = i + 1
+    i = i + 1;
     if i % 15 == 0 {
-      let step = 15
-      total = total + step
+      let step = 15;
+      total = total + step;
     } else if i % 5 == 0 {
-      let step = 5
+      let step = 5;
       if i > 10 {
-        total = total + step * 2
+        total = total + step * 2;
       } else if i > 5 {
-        total = total + step
+        total = total + step;
       }
-      continue
+      continue;
     } else if i % 3 == 0 {
-      let step = 3
-      total = total + step
+      let step = 3;
+      total = total + step;
     } else if i > 16 {
-      break
+      break;
     }
   }
-  return total
+  return total;
 }
 
 fn main() {
   // 3, 6, 9, 12: +3 each; 5: +0; 10: +5; 15: +15; 17: break.
-  assert(run(100) == 32)
-  print("else if scopes pass\n")
+  assert(run(100) == 32);
+  print("else if scopes pass\n");
 }

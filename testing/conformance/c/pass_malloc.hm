@@ -1,28 +1,28 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: c malloc pass
 
-import C "<stdlib.h>"
-import unsafe
+import C "<stdlib.h>";
+import unsafe;
 
 fn main() {
-  let p = unsafe C.malloc(16 as C.SizeT)
-  assert(!p.is_null())
-  unsafe p.write_u8(0, 42)
-  let tail = unsafe p.add(15)
-  unsafe tail.write_u8(0, 99)
+  let p = unsafe C.malloc(16 as C.SizeT);
+  assert(!p.is_null());
+  unsafe p.write_u8(0, 42);
+  let tail = unsafe p.add(15);
+  unsafe tail.write_u8(0, 99);
 
-  let p2 = unsafe C.realloc(p, 32 as C.SizeT)
-  assert(!p2.is_null())
-  assert(unsafe p2.read_u8(0) == 42)
-  assert(unsafe p2.read_u8(15) == 99)
-  unsafe C.free(p2)
+  let p2 = unsafe C.realloc(p, 32 as C.SizeT);
+  assert(!p2.is_null());
+  assert(unsafe p2.read_u8(0) == 42);
+  assert(unsafe p2.read_u8(15) == 99);
+  unsafe C.free(p2);
 
-  let aligned = unsafe C.aligned_alloc(64 as C.SizeT, 64 as C.SizeT)
-  assert(!aligned.is_null())
-  assert(aligned.addr() % 64 == 0)
-  unsafe aligned.write_u8(0, 7)
-  assert(unsafe aligned.read_u8(0) == 7)
-  unsafe C.free(aligned)
+  let aligned = unsafe C.aligned_alloc(64 as C.SizeT, 64 as C.SizeT);
+  assert(!aligned.is_null());
+  assert(aligned.addr() % 64 == 0);
+  unsafe aligned.write_u8(0, 7);
+  assert(unsafe aligned.read_u8(0) == 7);
+  unsafe C.free(aligned);
 
-  print("c malloc pass\n")
+  print("c malloc pass\n");
 }

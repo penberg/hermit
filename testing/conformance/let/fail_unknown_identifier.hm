@@ -5,5 +5,5 @@
 // An identifier in an expression names a binding or a constant.
 
 fn main() {
-  let x = stdout
+  let x = stdout;
 }

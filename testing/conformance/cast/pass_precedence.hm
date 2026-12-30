@@ -5,37 +5,37 @@
 // operators, and casts chain from left to right.
 
 fn main() {
-  let a: u64 = 3
-  let b: u8 = 200
+  let a: u64 = 3;
+  let b: u8 = 200;
 
   // a * (b as u64), not (a * b) as u64.
-  let product: u64 = a * b as u64
-  assert(product == 600)
+  let product: u64 = a * b as u64;
+  assert(product == 600);
 
   // (b as u64) + a.
-  let sum: u64 = b as u64 + a
-  assert(sum == 203)
+  let sum: u64 = b as u64 + a;
+  assert(sum == 203);
 
   // (-x) as u8.
-  let x: i32 = 1
-  let neg: u8 = -x as u8
-  assert(neg == 255)
+  let x: i32 = 1;
+  let neg: u8 = -x as u8;
+  assert(neg == 255);
 
   // (b as u64) as u8, and a cast inside a comparison.
-  let round: u8 = b as u64 as u8
-  assert(round == 200)
-  assert(b as u64 > a)
-  assert(a as u8 < b)
+  let round: u8 = b as u64 as u8;
+  assert(round == 200);
+  assert(b as u64 > a);
+  assert(a as u8 < b);
 
   // Parentheses cast the whole expression: (200 + 100) wraps to 44.
-  let wrapped: u8 = (b as u64 + 100) as u8
-  assert(wrapped == 44)
+  let wrapped: u8 = (b as u64 + 100) as u8;
+  assert(wrapped == 44);
 
   // A cast as an argument and as a condition operand.
-  var steps: u8 = 0
+  var steps: u8 = 0;
   while steps as u64 < a {
-    steps = steps + 1
+    steps = steps + 1;
   }
-  assert(steps == 3)
-  print("cast precedence pass\n")
+  assert(steps == 3);
+  print("cast precedence pass\n");
 }

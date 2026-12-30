@@ -6,11 +6,11 @@ struct Point {
   x: i32,
 
   fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
-    return self.x == other.x
+    return self.x == other.x;
   }
 }
 
 fn main() {
-  let p = Point { x: 0 }
-  assert(p == 0)
+  let p = Point { x: 0 };
+  assert(p == 0);
 }

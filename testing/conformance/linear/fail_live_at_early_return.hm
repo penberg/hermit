@@ -12,19 +12,19 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn run(early: bool) -> i32 {
-  let h = Handle { fd: 3 }
+  let h = Handle { fd: 3 };
   if early {
     // ERROR: h is still live here.
-    return 0
+    return 0;
   }
-  return close(h)
+  return close(h);
 }
 
 fn main() {
-  assert(run(false) == 3)
+  assert(run(false) == 3);
 }

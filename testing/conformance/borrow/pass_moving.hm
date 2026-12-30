@@ -5,11 +5,11 @@ struct Handle : Linear {
   fd: i32,
 
   fn get(self: Ref<Self>) -> i32 {
-    return self.fd
+    return self.fd;
   }
 
   fn set(self: Mut<Self>, fd: i32) {
-    self.fd = fd
+    self.fd = fd;
   }
 }
 
@@ -18,20 +18,20 @@ struct Wrapper {
 }
 
 fn inspect_handle(h: Ref<Handle>) -> i32 {
-  return h.get()
+  return h.get();
 }
 
 fn reset_handle(h: Mut<Handle>, fd: i32) {
-  h.set(fd)
+  h.set(fd);
 }
 
 fn same_fd(a: Ref<Handle>, b: Ref<Handle>) -> bool {
-  return a.get() == b.get()
+  return a.get() == b.get();
 }
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
@@ -41,7 +41,7 @@ enum Mode : Linear {
 }
 
 fn is_busy(m: Ref<Mode>) -> bool {
-  return true
+  return true;
 }
 
 fn finish_mode(m: Mode) {
@@ -52,25 +52,25 @@ fn finish_mode(m: Mode) {
 }
 
 fn main() {
-  var h = Handle { fd: 3 }
-  assert(inspect_handle(&h) == 3)
-  assert(same_fd(&h, &h))
-  reset_handle(&!h, 9)
-  assert(inspect_handle(&h) == 9)
+  var h = Handle { fd: 3 };
+  assert(inspect_handle(&h) == 3);
+  assert(same_fd(&h, &h));
+  reset_handle(&!h, 9);
+  assert(inspect_handle(&h) == 9);
 
-  var w = Wrapper { h: h }
-  assert(inspect_handle(&w.h) == 9)
-  reset_handle(&!w.h, 12)
-  assert(inspect_handle(&w.h) == 12)
+  var w = Wrapper { h: h };
+  assert(inspect_handle(&w.h) == 9);
+  reset_handle(&!w.h, 12);
+  assert(inspect_handle(&w.h) == 12);
   match w {
     Wrapper { h } => {
-      assert(close(h) == 12)
+      assert(close(h) == 12);
     }
   }
 
-  let m = Mode.Busy
-  assert(is_busy(&m))
-  finish_mode(m)
+  let m = Mode.Busy;
+  assert(is_busy(&m));
+  finish_mode(m);
 
-  print("borrow moving pass\n")
+  print("borrow moving pass\n");
 }

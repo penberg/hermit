@@ -1,52 +1,52 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: c header stdio pass
 
-import C "<stdio.h>"
-import C "<stdlib.h>"
-import C "<string.h>"
-import unsafe
+import C "<stdio.h>";
+import C "<stdlib.h>";
+import C "<string.h>";
+import unsafe;
 
 fn main() {
-  let len = unsafe C.strlen("Hermit")
-  assert(len == 6)
-  assert(unsafe C.strcmp("abc", "abc") == 0)
-  assert(unsafe C.strcmp("abc", "abd") < 0)
+  let len = unsafe C.strlen("Hermit");
+  assert(len == 6);
+  assert(unsafe C.strcmp("abc", "abc") == 0);
+  assert(unsafe C.strcmp("abc", "abd") < 0);
 
-  let d: C.div_t = unsafe C.div(17, 5)
-  assert(d.quot == 3)
-  assert(d.rem == 2)
+  let d: C.div_t = unsafe C.div(17, 5);
+  assert(d.quot == 3);
+  assert(d.rem == 2);
 
   // Write and read back a file using <stdio.h> (WAD-style I/O).
-  let path: C.Str = "/tmp/hermit_c_header_stdio_test.bin"
-  let wf = unsafe C.fopen(path, "wb")
-  assert(!wf.is_null())
-  let msg: C.Str = "DOOM"
-  let written = unsafe C.fwrite(msg.to_raw(), 1 as C.SizeT, 4 as C.SizeT, wf)
-  assert(written == 4)
-  assert(unsafe C.fclose(wf) == 0)
+  let path: C.Str = "/tmp/hermit_c_header_stdio_test.bin";
+  let wf = unsafe C.fopen(path, "wb");
+  assert(!wf.is_null());
+  let msg: C.Str = "DOOM";
+  let written = unsafe C.fwrite(msg.to_raw(), 1 as C.SizeT, 4 as C.SizeT, wf);
+  assert(written == 4);
+  assert(unsafe C.fclose(wf) == 0);
 
-  let rf = unsafe C.fopen(path, "rb")
-  assert(!rf.is_null())
-  assert(unsafe C.fseek(rf, 0, C.SEEK_END) == 0)
-  let size = unsafe C.ftell(rf)
-  assert(size == 4)
-  assert(unsafe C.fseek(rf, 0, C.SEEK_SET) == 0)
+  let rf = unsafe C.fopen(path, "rb");
+  assert(!rf.is_null());
+  assert(unsafe C.fseek(rf, 0, C.SEEK_END) == 0);
+  let size = unsafe C.ftell(rf);
+  assert(size == 4);
+  assert(unsafe C.fseek(rf, 0, C.SEEK_SET) == 0);
 
-  let buf = unsafe C.malloc(4 as C.SizeT)
-  assert(!buf.is_null())
-  let nread = unsafe C.fread(buf, 1 as C.SizeT, 4 as C.SizeT, rf)
-  assert(nread == 4)
-  assert(unsafe buf.read_u8(0) == 'D')
-  assert(unsafe buf.read_u8(1) == 'O')
-  assert(unsafe buf.read_u8(2) == 'O')
-  assert(unsafe buf.read_u8(3) == 'M')
-  unsafe C.free(buf)
-  assert(unsafe C.fclose(rf) == 0)
-  assert(unsafe C.remove(path) == 0)
+  let buf = unsafe C.malloc(4 as C.SizeT);
+  assert(!buf.is_null());
+  let nread = unsafe C.fread(buf, 1 as C.SizeT, 4 as C.SizeT, rf);
+  assert(nread == 4);
+  assert(unsafe buf.read_u8(0) == 'D');
+  assert(unsafe buf.read_u8(1) == 'O');
+  assert(unsafe buf.read_u8(2) == 'O');
+  assert(unsafe buf.read_u8(3) == 'M');
+  unsafe C.free(buf);
+  assert(unsafe C.fclose(rf) == 0);
+  assert(unsafe C.remove(path) == 0);
 
-  let eof: C.Int = C.EOF
-  assert(eof < 0)
-  assert(C.EXIT_SUCCESS == 0)
+  let eof: C.Int = C.EOF;
+  assert(eof < 0);
+  assert(C.EXIT_SUCCESS == 0);
 
-  print("c header stdio pass\n")
+  print("c header stdio pass\n");
 }

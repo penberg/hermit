@@ -1,6 +1,6 @@
 // RUN: %hc -E %s >/dev/null
 
-import option
+import option;
 
 export {
   Pair,
@@ -14,6 +14,6 @@ struct Pair<A, B> {
 
 fn first_or<A: Free, B: Free>(p: Pair<Option<A>, B>, fallback: A) -> A {
   match p {
-    Pair { first, .. } => { return or_else(first, fallback) }
+    Pair { first, .. } => { return or_else(first, fallback); }
   }
 }

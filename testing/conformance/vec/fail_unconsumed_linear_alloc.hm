@@ -2,27 +2,27 @@
 // CHECK: Linear value discarded by expression statement
 // CHECK: exit=1
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 struct LinearAlloc : Linear + Allocator {
   inner: SystemAllocator,
 
   fn new() -> LinearAlloc {
-    return LinearAlloc { inner: SystemAllocator.new() }
+    return LinearAlloc { inner: SystemAllocator.new() };
   }
 
   fn resize(self: Ref<Self>, mem: Mut<Memory>, new_size: usize, align: usize) -> bool {
-    return self.inner.resize(mem, new_size, align)
+    return self.inner.resize(mem, new_size, align);
   }
 
   fn free(self: Ref<Self>, mem: Memory) {
-    self.inner.free(mem)
+    self.inner.free(mem);
   }
 }
 
 fn main() {
-  let v: Vec<i32, LinearAlloc> = Vec.new(LinearAlloc.new())
+  let v: Vec<i32, LinearAlloc> = Vec.new(LinearAlloc.new());
   // Ignoring the returned Linear allocator is a compile error.
-  Vec.free(v)
+  Vec.free(v);
 }

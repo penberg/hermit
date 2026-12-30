@@ -2,7 +2,7 @@
 // CHECK: cannot synthesize 'Eq' for 'Sample': field 'v' of type 'C.Double' does not implement 'Eq'
 // CHECK: exit=1
 
-import C
+import C;
 
 struct Sample : Eq {
   v: C.Double,

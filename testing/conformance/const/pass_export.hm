@@ -1,17 +1,17 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: const export pass
 
-import lib
+import lib;
 
-const LOCAL_COMBO: u32 = PUB_DERIVED | (1 << 4)
-const LOCAL_X: i32 = PUB_ORIGIN.x + 1
+const LOCAL_COMBO: u32 = PUB_DERIVED | (1 << 4);
+const LOCAL_X: i32 = PUB_ORIGIN.x + 1;
 
 fn main() {
-  assert(PUB_FLAG == 1)
-  assert(PUB_DERIVED == 9)
-  assert(LOCAL_COMBO == 25)
-  assert(LOCAL_X == 6)
-  assert(PUB_ORIGIN == PubPoint { x: 5, y: 12 })
-  assert(PUB_SECRET.value() == 77)
-  print("const export pass\n")
+  assert(PUB_FLAG == 1);
+  assert(PUB_DERIVED == 9);
+  assert(LOCAL_COMBO == 25);
+  assert(LOCAL_X == 6);
+  assert(PUB_ORIGIN == PubPoint { x: 5, y: 12 });
+  assert(PUB_SECRET.value() == 77);
+  print("const export pass\n");
 }

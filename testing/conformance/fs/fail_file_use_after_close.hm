@@ -1,15 +1,15 @@
 // RUN: ! %hc %s -o %t
 
-import std.fs
+import std.fs;
 
 fn main() {
-  let fs = SystemFs.new()
+  let fs = SystemFs.new();
   with fs: Fs {
     match Fs.open("/tmp/hermit_use_after_close_test", OpenMode.Write) {
       Ok { file } => {
-        var f = file
-        Fs.close(f)
-        f.write("nope")
+        var f = file;
+        Fs.close(f);
+        f.write("nope");
       }
       Err { .. } => {}
     }

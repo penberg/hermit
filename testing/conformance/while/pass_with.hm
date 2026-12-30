@@ -5,48 +5,48 @@
 // may sit inside a loop, and 'break' and 'continue' may leave a 'with' block.
 
 effect Counter {
-  fn bump(by: u64) -> u64
+  fn bump(by: u64) -> u64;
 }
 
 struct Tally {
   sum: u64,
 
   fn bump(self: Mut<Self>, by: u64) -> u64 {
-    self.sum = self.sum + by
-    return self.sum
+    self.sum = self.sum + by;
+    return self.sum;
   }
 }
 
 fn fill(until: u64) uses Counter -> u64 {
-  var steps = 0
+  var steps = 0;
   while Counter.bump(1) < until {
-    steps = steps + 1
+    steps = steps + 1;
   }
-  return steps
+  return steps;
 }
 
 fn main() {
-  var tally = Tally { sum: 0 }
+  var tally = Tally { sum: 0 };
   with tally: Counter {
-    assert(fill(5) == 4)
+    assert(fill(5) == 4);
   }
-  assert(tally.sum == 5)
+  assert(tally.sum == 5);
 
-  var outer = Tally { sum: 0 }
-  var i = 0
+  var outer = Tally { sum: 0 };
+  var i = 0;
   while i < 10 {
-    i = i + 1
+    i = i + 1;
     with outer: Counter {
       if i % 2 == 0 {
-        continue
+        continue;
       }
       if Counter.bump(i) > 8 {
-        break
+        break;
       }
     }
   }
   // 1 + 3 + 5 = 9, which breaks at i = 5.
-  assert(outer.sum == 9)
-  assert(i == 5)
-  print("while with pass\n")
+  assert(outer.sum == 9);
+  assert(i == 5);
+  print("while with pass\n");
 }

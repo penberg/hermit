@@ -2,9 +2,9 @@
 // CHECK: failed to resolve import 'missing_module'
 // CHECK: exit=1
 
-import missing_module
+import missing_module;
 
 fn main() {
-  print("never reached\n")
+  print("never reached\n");
 }
 

@@ -3,26 +3,26 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FixedClock {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
 fn read() uses Clock -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 fn main() {
-  let clock = FixedClock { t: 1 }
+  let clock = FixedClock { t: 1 };
   with clock: Clock {
-    assert(read() == 1)
+    assert(read() == 1);
   }
   // ERROR: the effect is available only inside the block.
-  assert(read() == 1)
+  assert(read() == 1);
 }

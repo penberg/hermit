@@ -8,12 +8,12 @@ struct Pair<A, B> {
 }
 
 fn both<T: Free>(x: T) -> Pair<T, T> {
-  return Pair { first: x, second: x }
+  return Pair { first: x, second: x };
 }
 
 // ERROR: this T is unbounded, so it may be Linear, and 'both' needs Free.
 fn pass<T>(x: T) -> Pair<T, T> {
-  return both(x)
+  return both(x);
 }
 
 fn main() {

@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct Narrow {
@@ -11,13 +11,13 @@ struct Narrow {
 
   // The operation returns u64; this method returns u32.
   fn now(self: Ref<Self>) -> u32 {
-    return self.t
+    return self.t;
   }
 }
 
 fn main() {
-  let narrow = Narrow { t: 1 }
+  let narrow = Narrow { t: 1 };
   with narrow: Clock {
-    assert(Clock.now() == 1)
+    assert(Clock.now() == 1);
   }
 }

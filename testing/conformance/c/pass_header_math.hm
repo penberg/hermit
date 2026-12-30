@@ -1,21 +1,21 @@
 // RUN: %hc %s -lm -o %t && %t
 // CHECK: c header math pass
 
-import C "<math.h>"
-import unsafe
+import C "<math.h>";
+import unsafe;
 
 // Verify Hermit function names do not collide with <math.h> symbols.
 fn log(n: i32) -> i32 {
-  return n + 1
+  return n + 1;
 }
 
 fn main() {
-  let nine: C.Double = 9
-  let root = unsafe C.sqrt(nine)
-  assert(root > 2 && root < 4)
-  let neg: C.Double = -7
-  let pos = unsafe C.fabs(neg)
-  assert(pos > 6 && pos < 8)
-  assert(log(41) == 42)
-  print("c header math pass\n")
+  let nine: C.Double = 9;
+  let root = unsafe C.sqrt(nine);
+  assert(root > 2 && root < 4);
+  let neg: C.Double = -7;
+  let pos = unsafe C.fabs(neg);
+  assert(pos > 6 && pos < 8);
+  assert(log(41) == 42);
+  print("c header math pass\n");
 }

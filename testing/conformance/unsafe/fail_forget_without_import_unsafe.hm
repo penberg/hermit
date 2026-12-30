@@ -7,6 +7,6 @@ struct Handle : Linear {
 }
 
 fn main() {
-  let h = Handle { fd: 1 }
-  forget(h)
+  let h = Handle { fd: 1 };
+  forget(h);
 }

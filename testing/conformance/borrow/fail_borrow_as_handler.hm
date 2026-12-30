@@ -3,24 +3,24 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FakeClock {
   t: u64,
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
 fn run(c: Ref<FakeClock>) -> u64 {
   with c: Clock {
-    return Clock.now()
+    return Clock.now();
   }
 }
 
 fn main() {
-  let c = FakeClock { t: 1 }
-  assert(run(c) == 1)
+  let c = FakeClock { t: 1 };
+  assert(run(c) == 1);
 }

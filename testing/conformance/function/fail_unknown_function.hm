@@ -6,5 +6,5 @@
 // must not reach the C library through the generated code.
 
 fn main() {
-  let p = malloc(16)
+  let p = malloc(16);
 }

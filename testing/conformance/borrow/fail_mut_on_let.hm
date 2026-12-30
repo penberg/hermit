@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 fn inc(n: Mut<i32>) {
-  n = n + 1
+  n = n + 1;
 }
 
 fn main() {
-  let x = 1
-  inc(&!x)
+  let x = 1;
+  inc(&!x);
 }

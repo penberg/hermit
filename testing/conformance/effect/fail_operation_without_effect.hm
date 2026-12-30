@@ -3,14 +3,14 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 // ERROR: read performs Clock.now but does not name Clock.
 fn read() -> u64 {
-  return Clock.now()
+  return Clock.now();
 }
 
 fn main() {
-  assert(read() == 0)
+  assert(read() == 0);
 }

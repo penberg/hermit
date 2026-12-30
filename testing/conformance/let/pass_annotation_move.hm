@@ -10,14 +10,14 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  let h: Handle = Handle { fd: 9 }
-  let owner: Handle = h
-  let fd: i32 = close(owner)
-  assert(fd == 9)
-  print("let annotation move pass\n")
+  let h: Handle = Handle { fd: 9 };
+  let owner: Handle = h;
+  let fd: i32 = close(owner);
+  assert(fd == 9);
+  print("let annotation move pass\n");
 }

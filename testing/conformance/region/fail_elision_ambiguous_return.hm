@@ -7,7 +7,7 @@ struct View<T: Free, R: Region> : Free {
 }
 
 fn pick(a: View<i32>, b: View<i32>) -> View<i32> {
-  return a
+  return a;
 }
 
 fn main() {

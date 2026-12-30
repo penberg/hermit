@@ -3,14 +3,14 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct Bad : Clock {
   t: u32,
 
   fn now(self: Ref<Self>) -> u32 {
-    return self.t
+    return self.t;
   }
 }
 

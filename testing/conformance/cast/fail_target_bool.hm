@@ -3,6 +3,6 @@
 // CHECK: exit=1
 
 fn main() {
-  let n = 1
-  let b: bool = n as bool
+  let n = 1;
+  let b: bool = n as bool;
 }

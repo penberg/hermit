@@ -10,23 +10,23 @@ export {
   PUB_SECRET,
 }
 
-const PRIVATE_BASE: u32 = 1 << 3
-const PUB_FLAG: u32 = 1 << 0
-const PUB_DERIVED: u32 = PRIVATE_BASE | PUB_FLAG
+const PRIVATE_BASE: u32 = 1 << 3;
+const PUB_FLAG: u32 = 1 << 0;
+const PUB_DERIVED: u32 = PRIVATE_BASE | PUB_FLAG;
 
 struct PubPoint : Eq {
   x: i32,
   y: i32,
 }
 
-const PUB_ORIGIN: PubPoint = PubPoint { x: 5, y: 12 }
+const PUB_ORIGIN: PubPoint = PubPoint { x: 5, y: 12 };
 
 struct Secret {
   inner: i32,
 
   fn value(self: Ref<Self>) -> i32 {
-    return self.inner
+    return self.inner;
   }
 }
 
-const PUB_SECRET: Secret = Secret { inner: 77 }
+const PUB_SECRET: Secret = Secret { inner: 77 };

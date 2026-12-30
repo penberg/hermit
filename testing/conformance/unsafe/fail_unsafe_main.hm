@@ -2,7 +2,7 @@
 // CHECK: main function cannot be declared 'unsafe'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 unsafe fn main() {
 }

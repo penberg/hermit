@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Log {
-  fn write(n: u64)
+  fn write(n: u64);
 }
 
 effect Clock {

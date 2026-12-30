@@ -8,7 +8,7 @@ export {
 }
 
 effect E {
-  fn op() -> i32
+  fn op() -> i32;
 }
 
 fn main() {

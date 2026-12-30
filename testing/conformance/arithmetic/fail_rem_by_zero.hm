@@ -5,10 +5,10 @@
 // A zero divisor ends the program with a message; it is not undefined.
 
 fn modulo(a: u32, b: u32) -> u32 {
-  return a % b
+  return a % b;
 }
 
 fn main() {
-  let q = modulo(1, 0)
-  print("never reached\n")
+  let q = modulo(1, 0);
+  print("never reached\n");
 }

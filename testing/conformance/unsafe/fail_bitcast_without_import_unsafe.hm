@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn main() {
-  let x: i32 = -1
-  let y: u32 = bitcast(x)
-  assert(y > 0)
+  let x: i32 = -1;
+  let y: u32 = bitcast(x);
+  assert(y > 0);
 }

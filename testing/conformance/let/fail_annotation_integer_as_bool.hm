@@ -3,6 +3,6 @@
 // CHECK: exit=1
 
 fn main() {
-  let ok: bool = 1
-  assert(ok)
+  let ok: bool = 1;
+  assert(ok);
 }

@@ -5,8 +5,8 @@
 // too.
 
 effect Log {
-  fn write(code: i32)
-  fn count() -> i32
+  fn write(code: i32);
+  fn count() -> i32;
 }
 
 struct MemoryLog {
@@ -14,31 +14,31 @@ struct MemoryLog {
   last: i32,
 
   fn write(self: Mut<Self>, code: i32) {
-    self.n = self.n + 1
-    self.last = code
+    self.n = self.n + 1;
+    self.last = code;
   }
 
   fn count(self: Ref<Self>) -> i32 {
-    return self.n
+    return self.n;
   }
 }
 
 fn work(times: i32) uses Log {
-  var i = 0
+  var i = 0;
   while i < times {
-    i = i + 1
-    Log.write(i * 10)
+    i = i + 1;
+    Log.write(i * 10);
   }
 }
 
 fn main() {
-  var mem = MemoryLog { n: 0, last: 0 }
+  var mem = MemoryLog { n: 0, last: 0 };
   with mem: Log {
-    work(3)
-    Log.write(7)
-    assert(Log.count() == 4)
+    work(3);
+    Log.write(7);
+    assert(Log.count() == 4);
   }
-  assert(mem.n == 4)
-  assert(mem.last == 7)
-  print("effect operation no return type pass\n")
+  assert(mem.n == 4);
+  assert(mem.last == 7);
+  print("effect operation no return type pass\n");
 }

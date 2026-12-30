@@ -12,7 +12,7 @@
 // `if ((a == b))` that hc emits under -Wall -Werror
 // (-Wparentheses-equality). gcc has no such warning.
 
-import unsafe
+import unsafe;
 
 enum Mode : Free + Eq {
   Off,
@@ -20,25 +20,25 @@ enum Mode : Free + Eq {
 }
 
 fn step(m: Mode, divisor: u64) -> u64 {
-  assert(divisor != 0)
-  let tag_str = "ok"
-  assert(tag_str.len() == 2)
+  assert(divisor != 0);
+  let tag_str = "ok";
+  assert(tag_str.len() == 2);
   match m {
     Off => {
-      let bits: u32 = unsafe bitcast(-1 as i32)
-      return (bits >> 16) as u64
+      let bits: u32 = unsafe bitcast(-1 as i32);
+      return (bits >> 16) as u64;
     }
     Running { ticks } => {
-      return (ticks << 1) / divisor
+      return (ticks << 1) / divisor;
     }
   }
 }
 
 fn copy_bytes(dst: RawPtr, src: RawPtr, n: usize) {
-  unsafe RawPtr.copy(dst, src, n)
+  unsafe RawPtr.copy(dst, src, n);
 }
 
 fn read_write_u32(p: Ptr<u32>, v: u32) -> u32 {
-  unsafe p.write(0, v)
-  return unsafe p.read(0)
+  unsafe p.write(0, v);
+  return unsafe p.read(0);
 }

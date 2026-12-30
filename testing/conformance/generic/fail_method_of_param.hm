@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn len<T: Free>(p: T) -> i32 {
-  return p.len()
+  return p.len();
 }
 
 fn main() {

@@ -2,7 +2,7 @@
 // CHECK: constant value -1 cannot initialize unsigned type 'u8'
 // CHECK: exit=1
 
-const X: u8 = -1
+const X: u8 = -1;
 
 fn main() {
 }

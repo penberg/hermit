@@ -6,11 +6,11 @@ struct Point {
   x: i32,
 
   fn add_from(self: Mut<Self>, other: Ref<Point>) {
-    self.x = self.x + other.x
+    self.x = self.x + other.x;
   }
 }
 
 fn main() {
-  var p = Point { x: 1 }
-  p.add_from(&p)
+  var p = Point { x: 1 };
+  p.add_from(&p);
 }

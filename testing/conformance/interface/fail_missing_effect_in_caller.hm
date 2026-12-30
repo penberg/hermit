@@ -5,15 +5,15 @@
 // Calling an interface method declared `uses Clock` requires Clock to be available.
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 interface Source {
-  fn read(self: Ref<Self>) uses Clock -> u64
+  fn read(self: Ref<Self>) uses Clock -> u64;
 }
 
 fn bad<S: Free + Source>(s: S) -> u64 {
-  return s.read()
+  return s.read();
 }
 
 fn main() {

@@ -7,7 +7,7 @@ struct Handle : Linear {
 
 fn consume(h: Handle) -> bool {
   match h {
-    Handle { fd } => { return fd >= 0 }
+    Handle { fd } => { return fd >= 0; }
   }
 }
 
@@ -15,7 +15,7 @@ fn bad(h: Handle) -> i32
   requires consume(h)
 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 

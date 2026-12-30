@@ -2,8 +2,8 @@
 // CHECK: integer overflow in const division
 // CHECK: exit=1
 
-const MIN_I32: i32 = -2147483648
-const X: i32 = MIN_I32 / -1
+const MIN_I32: i32 = -2147483648;
+const X: i32 = MIN_I32 / -1;
 
 fn main() {
 }

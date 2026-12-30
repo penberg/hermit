@@ -7,15 +7,15 @@ enum Option<T> {
 }
 
 interface Default {
-  fn default() -> Self
+  fn default() -> Self;
 }
 
 interface Same {
-  fn same(self: Ref<Self>, other: Ref<Self>) -> bool
+  fn same(self: Ref<Self>, other: Ref<Self>) -> bool;
 }
 
 interface Wrappable {
-  fn wrap(self: Ref<Self>) -> Option<Self>
+  fn wrap(self: Ref<Self>) -> Option<Self>;
 }
 
 struct Point {
@@ -23,16 +23,16 @@ struct Point {
   y: i32,
 
   fn default() -> Self {
-    return Point { x: 0, y: 0 }
+    return Point { x: 0, y: 0 };
   }
 
   fn same(self: Ref<Self>, other: Ref<Self>) -> bool {
-    return self.x == other.x && self.y == other.y
+    return self.x == other.x && self.y == other.y;
   }
 
   fn wrap(self: Ref<Self>) -> Option<Self> {
-    let copy: Self = self
-    return Option.Some { value: copy }
+    let copy: Self = self;
+    return Option.Some { value: copy };
   }
 }
 
@@ -41,7 +41,7 @@ struct Tag {
 
   // Naming the concrete type explicitly also satisfies `Self`.
   fn same(self: Ref<Self>, other: Ref<Tag>) -> bool {
-    return self.id == other.id
+    return self.id == other.id;
   }
 }
 
@@ -50,44 +50,44 @@ struct Pair<A: Free + Same, B: Free + Same> {
   second: B,
 
   fn same(self: Ref<Self>, other: Ref<Self>) -> bool {
-    return self.first.same(&other.first) && self.second.same(&other.second)
+    return self.first.same(&other.first) && self.second.same(&other.second);
   }
 }
 
 fn is_default<T: Free + Default + Same>(x: Ref<T>) -> bool {
-  let d = T.default()
-  return x.same(&d)
+  let d = T.default();
+  return x.same(&d);
 }
 
 fn same_pair<T: Same>(a: Ref<T>, b: Ref<T>) -> bool {
-  return a.same(b)
+  return a.same(b);
 }
 
 fn wrap_one<T: Free + Wrappable>(x: Ref<T>) -> Option<T> {
-  return x.wrap()
+  return x.wrap();
 }
 
 fn main() {
-  let p0 = Point.default()
-  let p1 = Point { x: 1, y: 2 }
-  assert(is_default(&p0))
-  assert(!is_default(&p1))
-  assert(same_pair(&p0, &Point { x: 0, y: 0 }))
-  assert(!same_pair(&p0, &p1))
+  let p0 = Point.default();
+  let p1 = Point { x: 1, y: 2 };
+  assert(is_default(&p0));
+  assert(!is_default(&p1));
+  assert(same_pair(&p0, &Point { x: 0, y: 0 }));
+  assert(!same_pair(&p0, &p1));
 
   match wrap_one(&p1) {
-    None => { assert(false) }
-    Some { value } => { assert(same_pair(&value, &p1)) }
+    None => { assert(false); }
+    Some { value } => { assert(same_pair(&value, &p1)); }
   }
 
-  assert(same_pair(&Tag { id: 7 }, &Tag { id: 7 }))
-  assert(!same_pair(&Tag { id: 7 }, &Tag { id: 8 }))
+  assert(same_pair(&Tag { id: 7 }, &Tag { id: 7 }));
+  assert(!same_pair(&Tag { id: 7 }, &Tag { id: 8 }));
 
-  let a: Pair<Point, Tag> = Pair { first: p1, second: Tag { id: 3 } }
-  let b: Pair<Point, Tag> = Pair { first: Point { x: 1, y: 2 }, second: Tag { id: 3 } }
-  let c: Pair<Point, Tag> = Pair { first: p0, second: Tag { id: 3 } }
-  assert(same_pair(&a, &b))
-  assert(!same_pair(&a, &c))
+  let a: Pair<Point, Tag> = Pair { first: p1, second: Tag { id: 3 } };
+  let b: Pair<Point, Tag> = Pair { first: Point { x: 1, y: 2 }, second: Tag { id: 3 } };
+  let c: Pair<Point, Tag> = Pair { first: p0, second: Tag { id: 3 } };
+  assert(same_pair(&a, &b));
+  assert(!same_pair(&a, &c));
 
-  print("interface Self pass\n")
+  print("interface Self pass\n");
 }

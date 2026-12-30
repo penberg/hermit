@@ -5,15 +5,15 @@
 // unannotated binding initialized from an integer literal is an 'i32'.
 
 fn main() {
-  let n = 7
-  let copy: i32 = n
-  let n: u64 = 5000000000
-  let wide: u64 = n
-  var flag: bool = false
+  let n = 7;
+  let copy: i32 = n;
+  let n: u64 = 5000000000;
+  let wide: u64 = n;
+  var flag: bool = false;
   if wide > 4294967295 {
-    flag = true
+    flag = true;
   }
-  assert(copy == 7)
-  assert(flag)
-  print("let annotation shadow pass\n")
+  assert(copy == 7);
+  assert(flag);
+  print("let annotation shadow pass\n");
 }

@@ -15,21 +15,21 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn take(o: Option<Handle>, n: i32) -> i32 {
   match o {
-    None           => { return n }
-    Some { value } => { return close(value) + n }
+    None           => { return n; }
+    Some { value } => { return close(value) + n; }
   }
 }
 
 fn give(o: Option<i32>, h: Handle) -> i32 {
   match o {
-    None           => { return close(h) }
-    Some { value } => { return close(h) + value }
+    None           => { return close(h); }
+    Some { value } => { return close(h) + value; }
   }
 }
 
@@ -40,17 +40,17 @@ struct Both {
 
 fn main() {
   // The first argument reads h, and then the second moves it.
-  let h = Handle { fd: 3 }
-  assert(give(Option.Some { value: h.fd }, h) == 6)
+  let h = Handle { fd: 3 };
+  assert(give(Option.Some { value: h.fd }, h) == 6);
 
-  let g = Handle { fd: 4 }
-  let b = Both { o: Option.Some { value: g.fd }, h: g }
+  let g = Handle { fd: 4 };
+  let b = Both { o: Option.Some { value: g.fd }, h: g };
   match b {
-    Both { o, h } => { assert(give(o, h) == 8) }
+    Both { o, h } => { assert(give(o, h) == 8); }
   }
 
   // A generic operand moves a binding that nothing reads afterwards.
-  let k = Handle { fd: 5 }
-  assert(take(Option.Some { value: k }, 1) == 6)
-  print("argument order pass\n")
+  let k = Handle { fd: 5 };
+  assert(take(Option.Some { value: k }, 1) == 6);
+  print("argument order pass\n");
 }

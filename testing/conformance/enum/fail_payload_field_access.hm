@@ -11,7 +11,7 @@ enum U {
 }
 
 fn main() {
-  let u = U.B { n: 4096, m: 64 }
-  let s: Slice<u8, Static> = u.payload.A.p
-  print(s)
+  let u = U.B { n: 4096, m: 64 };
+  let s: Slice<u8, Static> = u.payload.A.p;
+  print(s);
 }

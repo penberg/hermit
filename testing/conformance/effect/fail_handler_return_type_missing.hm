@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct Silent {
@@ -15,8 +15,8 @@ struct Silent {
 }
 
 fn main() {
-  let s = Silent { n: 0 }
+  let s = Silent { n: 0 };
   with s: Clock {
-    assert(Clock.now() == 0)
+    assert(Clock.now() == 0);
   }
 }

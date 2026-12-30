@@ -10,26 +10,26 @@ enum Step {
 
 fn step(i: i32) -> Step {
   if i == 5 {
-    return Step.Stop
+    return Step.Stop;
   }
   if i % 2 == 0 {
-    return Step.Skip
+    return Step.Skip;
   }
-  return Step.Go
+  return Step.Go;
 }
 
 fn main() {
-  var i = 0
-  var taken = 0
+  var i = 0;
+  var taken = 0;
   while true {
     match step(i) {
-      Go => { taken = taken + 1 }
+      Go => { taken = taken + 1; }
       Skip => { }
-      _ => { break }
+      _ => { break; }
     }
-    i = i + 1
+    i = i + 1;
   }
-  assert(i == 5)
-  assert(taken == 2)
-  print("ok\n")
+  assert(i == 5);
+  assert(taken == 2);
+  print("ok\n");
 }

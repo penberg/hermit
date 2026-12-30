@@ -10,23 +10,23 @@ enum Result {
 
   fn from_status(n: i32) -> Result {
     if n < 0 {
-      return Result.Err { code: n }
+      return Result.Err { code: n };
     }
-    return Result.Ok { value: n }
+    return Result.Ok { value: n };
   }
 }
 
 fn payload(r: Result) -> i32 {
   match r {
-    Ok  { value } => { return value }
-    Err { code }  => { return code }
+    Ok  { value } => { return value; }
+    Err { code }  => { return code; }
   }
 }
 
 fn main() {
-  let ok = Result.from_status(42)
-  let err = Result.from_status(-7)
-  assert(payload(ok) == 42)
-  assert(payload(err) == -7)
-  print("enum type method pass\n")
+  let ok = Result.from_status(42);
+  let err = Result.from_status(-7);
+  assert(payload(ok) == 42);
+  assert(payload(err) == -7);
+  print("enum type method pass\n");
 }

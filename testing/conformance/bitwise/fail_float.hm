@@ -2,10 +2,10 @@
 // CHECK: operator '|' cannot be applied to a value of type 'C.Float'
 // CHECK: exit=1
 
-import C
+import C;
 
 fn main() {
-  let a: C.Float = 1
-  let b: C.Float = 2
-  let c = a | b
+  let a: C.Float = 1;
+  let b: C.Float = 2;
+  let c = a | b;
 }

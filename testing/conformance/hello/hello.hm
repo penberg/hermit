@@ -2,5 +2,5 @@
 // CHECK: hello, world!
 
 fn main() {
-  print("hello, world!\n") 
+  print("hello, world!\n"); 
 }

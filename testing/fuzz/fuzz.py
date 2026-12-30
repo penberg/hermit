@@ -352,7 +352,7 @@ class ProgramGenerator:
         body = [self._gen_statement(scope, available_callables, available_idents)
                 for _ in range(stmt_count)]
         if name == "main" and self.rng.random() < 0.35:
-            body.append("if false { return }")
+            body.append("if false { return; }")
         return FunctionSpec(name=name, body=body)
 
     def _gen_const_int_expr(self, earlier: list[str], depth: int = 0) -> str:
@@ -439,24 +439,24 @@ class ProgramGenerator:
                 if m.has_self and m.self_mut:
                     field = self.rng.choice(s.fields)
                     lines.append(f"  fn {m.name}(self: Mut<Self>) -> u64 {{")
-                    lines.append(f"    self.{field} = self.{field} + 1")
-                    lines.append(f"    return self.{field}")
+                    lines.append(f"    self.{field} = self.{field} + 1;")
+                    lines.append(f"    return self.{field};")
                     lines.append("  }")
                 elif m.has_self:
                     lines.append(f"  fn {m.name}(self: Ref<Self>) -> u64 {{")
                     if s.fields:
-                        lines.append(f"    return self.{self.rng.choice(s.fields)}")
+                        lines.append(f"    return self.{self.rng.choice(s.fields)};")
                     else:
-                        lines.append("    return 0")
+                        lines.append("    return 0;")
                     lines.append("  }")
                 else:
                     lines.append(f"  fn {m.name}() -> u64 {{")
-                    lines.append("    return 0")
+                    lines.append("    return 0;")
                     lines.append("  }")
             lines.append("}")
             lines.append("")
         for c in self.consts:
-            lines.append(f"const {c.name}: {c.ty} = {c.expr}")
+            lines.append(f"const {c.name}: {c.ty} = {c.expr};")
         if self.consts:
             lines.append("")
         for fn in funcs:
@@ -468,7 +468,7 @@ class ProgramGenerator:
                 lines.append(f"  {stmt}")
             if fn.name != "main":
                 # A function with a return type returns on every path.
-                lines.append("  return 0")
+                lines.append("  return 0;")
             lines.append("}")
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"

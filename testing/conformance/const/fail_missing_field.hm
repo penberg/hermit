@@ -7,7 +7,7 @@ struct Point {
   y: i32,
 }
 
-const P: Point = Point { x: 1 }
+const P: Point = Point { x: 1 };
 
 fn main() {
 }

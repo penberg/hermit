@@ -15,17 +15,17 @@ enum Color {
 
 struct Palette {
   fn Red() -> i32 {
-    return 7
+    return 7;
   }
 }
 
 fn main() {
-  let c = Color.Red
-  let n = Palette.Red()
-  assert(n == 7)
+  let c = Color.Red;
+  let n = Palette.Red();
+  assert(n == 7);
   match c {
-    Red   => { assert(n == 7) }
-    Green => { print("never reached\n") }
+    Red   => { assert(n == 7); }
+    Green => { print("never reached\n"); }
   }
-  print("mangling pass\n")
+  print("mangling pass\n");
 }

@@ -10,18 +10,18 @@ struct Handle : Linear {
 
   fn give(self: Ref<Self>) -> i32 {
     // ERROR: cannot move borrowed self into take().
-    return take(self)
+    return take(self);
   }
 }
 
 fn take(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  let h = Handle { fd: 1 }
-  assert(h.give() == 1)
-  let _ = take(h)
+  let h = Handle { fd: 1 };
+  assert(h.give() == 1);
+  let _ = take(h);
 }

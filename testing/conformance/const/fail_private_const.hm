@@ -2,9 +2,9 @@
 // CHECK: const 'PRIVATE_BASE' is not exported from its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn main() {
-  let x = PRIVATE_BASE
-  assert(x == 8)
+  let x = PRIVATE_BASE;
+  assert(x == 8);
 }

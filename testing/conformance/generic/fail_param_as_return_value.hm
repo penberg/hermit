@@ -4,7 +4,7 @@
 
 // ERROR: a value of type parameter T is not a bool.
 fn truth<T: Free>(x: T) -> bool {
-  return x
+  return x;
 }
 
 fn main() {

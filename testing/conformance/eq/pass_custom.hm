@@ -6,7 +6,7 @@ struct Point {
   y: i32,
 
   fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
-    return self.x == other.x && self.y == other.y
+    return self.x == other.x && self.y == other.y;
   }
 }
 
@@ -15,7 +15,7 @@ struct Rational {
   den: i32,
 
   fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
-    return self.num * other.den == other.num * self.den
+    return self.num * other.den == other.num * self.den;
   }
 }
 
@@ -27,14 +27,14 @@ enum Option<T: Free + Eq> {
     match self {
       None => {
         match other {
-          None => { return true }
-          Some { .. } => { return false }
+          None => { return true; }
+          Some { .. } => { return false; }
         }
       }
       Some { value } => {
         match other {
-          None => { return false }
-          Some { value as other_value } => { return value == other_value }
+          None => { return false; }
+          Some { value as other_value } => { return value == other_value; }
         }
       }
     }
@@ -42,33 +42,33 @@ enum Option<T: Free + Eq> {
 }
 
 fn main() {
-  let p1 = Point { x: 1, y: 2 }
-  let p2 = Point { x: 1, y: 2 }
-  let p3 = Point { x: 1, y: 3 }
-  assert(p1 == p2)
-  assert(!(p1 != p2))
-  assert(p1 != p3)
-  assert(!(p1 == p3))
-  assert(p1.eq(&p2))
+  let p1 = Point { x: 1, y: 2 };
+  let p2 = Point { x: 1, y: 2 };
+  let p3 = Point { x: 1, y: 3 };
+  assert(p1 == p2);
+  assert(!(p1 != p2));
+  assert(p1 != p3);
+  assert(!(p1 == p3));
+  assert(p1.eq(&p2));
 
-  let same = p1 == p2
-  let diff = p1 != p2
-  assert(same != diff)
+  let same = p1 == p2;
+  let diff = p1 != p2;
+  assert(same != diff);
 
-  let half = Rational { num: 1, den: 2 }
-  let two_quarters = Rational { num: 2, den: 4 }
-  let third = Rational { num: 1, den: 3 }
-  assert(half == two_quarters)
-  assert(half != third)
+  let half = Rational { num: 1, den: 2 };
+  let two_quarters = Rational { num: 2, den: 4 };
+  let third = Rational { num: 1, den: 3 };
+  assert(half == two_quarters);
+  assert(half != third);
 
-  let some1: Option<i32> = Option.Some { value: 7 }
-  let some2: Option<i32> = Option.Some { value: 7 }
-  let none: Option<i32> = Option.None
-  assert(some1 == some2)
-  assert(some1 != Option.None)
-  assert(Option.None != some1)
-  assert(none == Option.None)
-  assert(Option.None == none)
+  let some1: Option<i32> = Option.Some { value: 7 };
+  let some2: Option<i32> = Option.Some { value: 7 };
+  let none: Option<i32> = Option.None;
+  assert(some1 == some2);
+  assert(some1 != Option.None);
+  assert(Option.None != some1);
+  assert(none == Option.None);
+  assert(Option.None == none);
 
-  print("eq custom pass\n")
+  print("eq custom pass\n");
 }

@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 fn narrow(n: u64) -> u8 {
-  var count: u8 = n
-  return count
+  var count: u8 = n;
+  return count;
 }
 
 fn main() {
-  assert(narrow(1) == 1)
+  assert(narrow(1) == 1);
 }

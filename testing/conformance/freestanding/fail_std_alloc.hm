@@ -2,8 +2,8 @@
 // CHECK: cannot import hosted module 'std.alloc' in --freestanding mode
 // CHECK: exit=1
 
-import std.alloc
+import std.alloc;
 
 fn kmain() {
-  let _ = SystemAllocator.new()
+  let _ = SystemAllocator.new();
 }

@@ -1,30 +1,30 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: ok
 
-import std.alloc
-import std.vec
-import std.process
+import std.alloc;
+import std.vec;
+import std.process;
 
 struct FakeProcess {
   exited_code: i32,
   runs: u32,
 
   fn arg_count(self: Ref<Self>) -> usize {
-    return 2
+    return 2;
   }
 
   fn arg(self: Ref<Self>, index: usize) -> Slice<u8, Static> {
     if index == 0 {
-      return "doom"
+      return "doom";
     }
-    return "-iwad"
+    return "-iwad";
   }
 
   fn env<R: Region>(self: Ref<Self>, name: Slice<u8, R>) -> EnvResult {
     if slice_eq(name, "DOOMWADDIR") {
-      return EnvResult.Found { value: "/wads" }
+      return EnvResult.Found { value: "/wads" };
     }
-    return EnvResult.NotSet
+    return EnvResult.NotSet;
   }
 
   fn run<R1: Region, R2: Region, R3: Region>(
@@ -32,39 +32,39 @@ struct FakeProcess {
     argv: Slice<Slice<u8, R1>, R2>,
     input: Slice<u8, R3>
   ) -> i32 {
-    self.runs = self.runs + 1
-    return (argv.len() + input.len()) as i32
+    self.runs = self.runs + 1;
+    return (argv.len() + input.len()) as i32;
   }
 
   fn exit(self: Mut<Self>, code: i32) {
-    self.exited_code = code
+    self.exited_code = code;
   }
 }
 
 fn cli_driver() uses Process -> i32 {
-  assert(Process.arg_count() == 2)
-  assert(slice_eq(Process.arg(1), "-iwad"))
+  assert(Process.arg_count() == 2);
+  assert(slice_eq(Process.arg(1), "-iwad"));
   match Process.env("DOOMWADDIR") {
-    Found { value } => { assert(slice_eq(value, "/wads")) }
-    NotSet          => { assert(false) }
+    Found { value } => { assert(slice_eq(value, "/wads")); }
+    NotSet          => { assert(false); }
   }
-  var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(argv.push("cc"))
-  var res: i32 = 0
+  var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(argv.push("cc"));
+  var res: i32 = 0;
   with a = &argv {
-    res = Process.run(a.as_slice(), "int main(){}")
+    res = Process.run(a.as_slice(), "int main(){}");
   }
-  Vec.free(argv)
-  Process.exit(7)
-  return res
+  Vec.free(argv);
+  Process.exit(7);
+  return res;
 }
 
 fn main() {
-  var fake = FakeProcess { exited_code: 0, runs: 0 }
+  var fake = FakeProcess { exited_code: 0, runs: 0 };
   with fake: Process {
-    assert(cli_driver() == 13)
+    assert(cli_driver() == 13);
   }
-  assert(fake.runs == 1)
-  assert(fake.exited_code == 7)
-  print("ok\n")
+  assert(fake.runs == 1);
+  assert(fake.exited_code == 7);
+  print("ok\n");
 }

@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 // All modules share one namespace.
-import util
+import util;
 
 fn inc(x: u64) -> u64 {
-  return x + 2
+  return x + 2;
 }
 
 fn main() {

@@ -14,45 +14,45 @@ struct Log {
   n: i32,
 
   fn note(self: Mut<Self>, limit: i32) {
-    var i = 0
+    var i = 0;
     while true {
-      i = i + 1
+      i = i + 1;
       if i > limit {
-        return
+        return;
       }
-      self.n = self.n + 1
+      self.n = self.n + 1;
     }
   }
 
   fn step(self: Mut<Self>, s: Step) {
     match s {
-      Go => { self.n = self.n + 100 }
-      Halt => { return }
+      Go => { self.n = self.n + 100; }
+      Halt => { return; }
     }
-    self.n = self.n + 1
+    self.n = self.n + 1;
   }
 }
 
 fn guard(stop: bool) {
   if stop {
-    return
+    return;
   }
-  print("before\n")
+  print("before\n");
 }
 
 fn main() {
-  guard(true)
-  guard(false)
-  var log = Log { n: 0 }
-  log.note(3)
-  assert(log.n == 3)
-  log.step(Step.Halt)
-  assert(log.n == 3)
-  log.step(Step.Go)
-  assert(log.n == 104)
-  print("bare return pass\n")
+  guard(true);
+  guard(false);
+  var log = Log { n: 0 };
+  log.note(3);
+  assert(log.n == 3);
+  log.step(Step.Halt);
+  assert(log.n == 3);
+  log.step(Step.Go);
+  assert(log.n == 104);
+  print("bare return pass\n");
   if log.n == 104 {
-    return
+    return;
   }
-  print("never reached\n")
+  print("never reached\n");
 }

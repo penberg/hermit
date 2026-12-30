@@ -10,23 +10,23 @@ struct Cell : Linear {
   v: i32,
 
   fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
-    return View { val: self.v }
+    return View { val: self.v };
   }
 
   fn close(c: Cell) -> i32 {
     match c {
-      Cell { v } => { return v }
+      Cell { v } => { return v; }
     }
   }
 }
 
 fn bad() -> View<i32, Static> {
-  let c = Cell { v: 1 }
+  let c = Cell { v: 1 };
   with r = &c {
-    return r.view()
+    return r.view();
   }
 }
 
 fn main() {
-  let _ = bad()
+  let _ = bad();
 }

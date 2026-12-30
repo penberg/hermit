@@ -5,26 +5,26 @@ struct Counter {
   n: i32,
 
   fn bump(self: Mut<Self>) -> i32 {
-    self.n = self.n + 1
-    return self.n
+    self.n = self.n + 1;
+    return self.n;
   }
 
   fn drain(self: Mut<Self>) -> i32 {
-    var steps = 0
+    var steps = 0;
     while self.n > 0 {
-      self.n = self.n - 1
-      steps = steps + 1
+      self.n = self.n - 1;
+      steps = steps + 1;
     }
-    return steps
+    return steps;
   }
 }
 
 fn main() {
-  var c = Counter { n: 0 }
+  var c = Counter { n: 0 };
   while c.bump() < 5 {
   }
-  assert(c.n == 5)
-  assert(c.drain() == 5)
-  assert(c.n == 0)
-  print("while method pass\n")
+  assert(c.n == 5);
+  assert(c.drain() == 5);
+  assert(c.n == 0);
+  print("while method pass\n");
 }

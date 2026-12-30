@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 fn helper() -> i32 {
-  return 42
+  return 42;
 }
 
-const X: i32 = helper()
+const X: i32 = helper();
 
 fn main() {
 }

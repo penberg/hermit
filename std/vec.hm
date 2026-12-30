@@ -1,4 +1,4 @@
-import unsafe
+import unsafe;
 
 export {
   Vec,
@@ -41,31 +41,31 @@ fn vec_grow<A: Allocator>(
   ensures !res.ok || (res.cap >= len && res.cap - len >= additional)
   ensures additional > cap - len || (res.ok && res.cap == cap)
 {
-  let max_usize: usize = -1 as usize
+  let max_usize: usize = -1 as usize;
   if additional > max_usize - len {
-    return GrowResult { ok: false, cap: cap }
+    return GrowResult { ok: false, cap: cap };
   }
-  let needed = len + additional
+  let needed = len + additional;
   if needed <= cap {
-    return GrowResult { ok: true, cap: cap }
+    return GrowResult { ok: true, cap: cap };
   }
 
-  var new_cap: usize = 4
+  var new_cap: usize = 4;
   if cap > 0 {
     if cap > max_usize / 2 {
-      new_cap = needed
+      new_cap = needed;
     } else {
-      new_cap = cap * 2
+      new_cap = cap * 2;
     }
   }
   if new_cap < needed {
-    new_cap = needed
+    new_cap = needed;
   }
 
   if elem_size > 0 && new_cap > max_usize / elem_size {
-    return GrowResult { ok: false, cap: cap }
+    return GrowResult { ok: false, cap: cap };
   }
-  let new_bytes = new_cap * elem_size
+  let new_bytes = new_cap * elem_size;
 
   // Resize in place, so that the allocator moves the block only when it
   // must and copies it itself (`realloc`). This trusts `Allocator.resize`
@@ -73,15 +73,15 @@ fn vec_grow<A: Allocator>(
   // requires: an allocator that loses them breaks the vector. The size and
   // alignment of the block are still checked here.
   if elem_align == 0 {
-    return GrowResult { ok: false, cap: cap }
+    return GrowResult { ok: false, cap: cap };
   }
   if !alloc.resize(mem, new_bytes, elem_align) {
-    return GrowResult { ok: false, cap: cap }
+    return GrowResult { ok: false, cap: cap };
   }
-  assert(mem.size() >= new_bytes)
-  let ptr = unsafe mem.as_raw()
-  assert(ptr.addr() % elem_align == 0)
-  return GrowResult { ok: true, cap: new_cap }
+  assert(mem.size() >= new_bytes);
+  let ptr = unsafe mem.as_raw();
+  assert(ptr.addr() % elem_align == 0);
+  return GrowResult { ok: true, cap: new_cap };
 }
 
 // Growable contiguous array owning its `A: Allocator` and `Memory`.
@@ -99,7 +99,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
   len: usize,
   cap: usize,
 
-  invariant self.len <= self.cap
+  invariant self.len <= self.cap;
 
   fn new(alloc: A) -> v: Vec<T, A>
     ensures v.len == 0
@@ -110,25 +110,25 @@ struct Vec<T: Free, A: Allocator> : Linear {
       mem: Memory.nil(),
       len: 0,
       cap: 0,
-    }
+    };
   }
 
   fn len(self: Ref<Self>) -> n: usize
     ensures n == self.len
   {
-    return self.len
+    return self.len;
   }
 
   fn capacity(self: Ref<Self>) -> n: usize
     ensures n == self.cap
   {
-    return self.cap
+    return self.cap;
   }
 
   fn is_empty(self: Ref<Self>) -> b: bool
     ensures b == (self.len == 0)
   {
-    return self.len == 0
+    return self.len == 0;
   }
 
   fn reserve(self: Mut<Self>, additional: usize) -> ok: bool
@@ -136,7 +136,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     ensures !ok || self.cap - self.len >= additional
     ensures additional > old(self.cap) - old(self.len) || (ok && self.cap == old(self.cap))
   {
-    let null_ptr: Ptr<T> = Ptr.null()
+    let null_ptr: Ptr<T> = Ptr.null();
     let res = vec_grow(
       &!self.alloc,
       &!self.mem,
@@ -145,12 +145,12 @@ struct Vec<T: Free, A: Allocator> : Linear {
       additional,
       null_ptr.elem_size(),
       null_ptr.elem_align()
-    )
+    );
     if !res.ok {
-      return false
+      return false;
     }
-    self.cap = res.cap
-    return true
+    self.cap = res.cap;
+    return true;
   }
 
   fn push(self: Mut<Self>, value: T) -> ok: bool
@@ -159,13 +159,13 @@ struct Vec<T: Free, A: Allocator> : Linear {
   {
     if self.len == self.cap {
       if !self.reserve(1) {
-        return false
+        return false;
       }
     }
-    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
-    unsafe p.write(self.len, value)
-    self.len = self.len + 1
-    return true
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    unsafe p.write(self.len, value);
+    self.len = self.len + 1;
+    return true;
   }
 
   fn pop(self: Mut<Self>) -> T
@@ -173,18 +173,18 @@ struct Vec<T: Free, A: Allocator> : Linear {
     ensures self.len == old(self.len) - 1
     ensures self.cap == old(self.cap)
   {
-    assert(self.len > 0)
-    self.len = self.len - 1
-    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
-    return unsafe p.read(self.len)
+    assert(self.len > 0);
+    self.len = self.len - 1;
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe p.read(self.len);
   }
 
   fn get(self: Ref<Self>, index: usize) -> T
     requires index < self.len
   {
-    assert(index < self.len)
-    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
-    return unsafe p.read(index)
+    assert(index < self.len);
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe p.read(index);
   }
 
   fn set(self: Mut<Self>, index: usize, value: T)
@@ -192,9 +192,9 @@ struct Vec<T: Free, A: Allocator> : Linear {
     ensures self.len == old(self.len)
     ensures self.cap == old(self.cap)
   {
-    assert(index < self.len)
-    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
-    unsafe p.write(index, value)
+    assert(index < self.len);
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    unsafe p.write(index, value);
   }
 
   fn resize(self: Mut<Self>, new_len: usize, value: T) -> ok: bool
@@ -202,22 +202,22 @@ struct Vec<T: Free, A: Allocator> : Linear {
     ensures ok || self.len == old(self.len)
   {
     if new_len <= self.len {
-      self.len = new_len
-      return true
+      self.len = new_len;
+      return true;
     }
     if !self.reserve(new_len - self.len) {
-      return false
+      return false;
     }
-    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
-    var i = self.len
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    var i = self.len;
     while i < new_len
       invariant i <= new_len
     {
-      unsafe p.write(i, value)
-      i = i + 1
+      unsafe p.write(i, value);
+      i = i + 1;
     }
-    self.len = new_len
-    return true
+    self.len = new_len;
+    return true;
   }
 
   fn truncate(self: Mut<Self>, new_len: usize)
@@ -227,7 +227,7 @@ struct Vec<T: Free, A: Allocator> : Linear {
     ensures self.cap == old(self.cap)
   {
     if new_len < self.len {
-      self.len = new_len
+      self.len = new_len;
     }
   }
 
@@ -235,38 +235,38 @@ struct Vec<T: Free, A: Allocator> : Linear {
     ensures self.len == 0
     ensures self.cap == old(self.cap)
   {
-    self.len = 0
+    self.len = 0;
   }
 
   fn as_slice<R: Region>(self: Ref<Self, R>) -> s: Slice<T, R>
     ensures s.len() == self.len
   {
-    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
-    return unsafe Slice.from_raw_parts(p, self.len)
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe Slice.from_raw_parts(p, self.len);
   }
 
   fn as_mut_slice<R: Region>(self: Mut<Self, R>) -> s: MutSlice<T, R>
     ensures s.len() == self.len
   {
-    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
-    return unsafe MutSlice.from_raw_parts(p, self.len)
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe MutSlice.from_raw_parts(p, self.len);
   }
 
   fn as_ptr(self: Mut<Self>) -> Ptr<T> {
-    return Ptr.from_raw(unsafe self.mem.as_raw())
+    return Ptr.from_raw(unsafe self.mem.as_raw());
   }
 
   fn as_const_ptr(self: Ref<Self>) -> ConstPtr<T> {
-    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw())
-    return p.as_const()
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return p.as_const();
   }
 
   fn free(v: Vec<T, A>) -> A {
     match v {
       Vec { alloc, mem, .. } => {
-        var a = alloc
-        a.free(mem)
-        return a
+        var a = alloc;
+        a.free(mem);
+        return a;
       }
     }
   }

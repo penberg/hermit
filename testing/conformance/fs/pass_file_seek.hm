@@ -1,97 +1,97 @@
 // RUN: %hc %s -o %t && (cd %T && %t)
 // CHECK: ok
 
-import std.alloc
-import std.vec
-import std.fs
+import std.alloc;
+import std.vec;
+import std.fs;
 
 // Exercises WAD-style binary random-access seek + read into caller buffers
 // using File methods and binary data containing zero bytes.
 fn main() {
-  let fs = SystemFs.new()
-  let path = "wad.bin"
+  let fs = SystemFs.new();
+  let path = "wad.bin";
 
-  var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(raw.push('I'))
-  assert(raw.push('W'))
-  assert(raw.push('A'))
-  assert(raw.push('D'))
-  assert(raw.push(0))
-  assert(raw.push(255))
-  assert(raw.push(42))
-  assert(raw.push(99))
+  var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(raw.push('I'));
+  assert(raw.push('W'));
+  assert(raw.push('A'));
+  assert(raw.push('D'));
+  assert(raw.push(0));
+  assert(raw.push(255));
+  assert(raw.push(42));
+  assert(raw.push(99));
 
   with fs: Fs {
     // Write binary payload via File.write + File.close.
     match Fs.open(path, OpenMode.Write) {
       Ok { file } => {
-        var f = file
+        var f = file;
         with v = &raw {
-          assert(write_all(&!f, v.as_slice()))
+          assert(write_all(&!f, v.as_slice()));
         }
-        assert(File.close(f))
+        assert(File.close(f));
       }
       Err { .. } => {
-        assert(false)
+        assert(false);
       }
     }
 
     // Open read-only, query size with SeekFrom.End, then seek + read lumps.
     match Fs.open(path, OpenMode.Read) {
       Ok { file } => {
-        var f = file
+        var f = file;
         match f.seek(0, SeekFrom.End) {
-          Ok { pos } => { assert(pos == 8) }
-          Err { .. } => { assert(false) }
+          Ok { pos } => { assert(pos == 8); }
+          Err { .. } => { assert(false); }
         }
 
         // Seek to offset 4 and read 4 bytes.
         match f.seek(4, SeekFrom.Start) {
-          Ok { pos } => { assert(pos == 4) }
-          Err { .. } => { assert(false) }
+          Ok { pos } => { assert(pos == 4); }
+          Err { .. } => { assert(false); }
         }
 
-        var lump: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-        assert(lump.resize(4, 0))
+        var lump: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+        assert(lump.resize(4, 0));
         with m = &!lump {
-          var s = m.as_mut_slice()
+          var s = m.as_mut_slice();
           match f.read(&!s) {
-            Ok { count } => { assert(count == 4) }
-            Err { .. } => { assert(false) }
+            Ok { count } => { assert(count == 4); }
+            Err { .. } => { assert(false); }
           }
-          MutSlice.release(s)
+          MutSlice.release(s);
         }
-        assert(lump.get(0) == 0)
-        assert(lump.get(1) == 255)
-        assert(lump.get(2) == 42)
-        assert(lump.get(3) == 99)
+        assert(lump.get(0) == 0);
+        assert(lump.get(1) == 255);
+        assert(lump.get(2) == 42);
+        assert(lump.get(3) == 99);
 
         // Seek relative to current position (-6 -> offset 2) and read 2 bytes.
         match f.seek(-6, SeekFrom.Current) {
-          Ok { pos } => { assert(pos == 2) }
-          Err { .. } => { assert(false) }
+          Ok { pos } => { assert(pos == 2); }
+          Err { .. } => { assert(false); }
         }
-        lump.truncate(2)
+        lump.truncate(2);
         with m = &!lump {
-          var s = m.as_mut_slice()
+          var s = m.as_mut_slice();
           match f.read(&!s) {
-            Ok { count } => { assert(count == 2) }
-            Err { .. } => { assert(false) }
+            Ok { count } => { assert(count == 2); }
+            Err { .. } => { assert(false); }
           }
-          MutSlice.release(s)
+          MutSlice.release(s);
         }
-        assert(lump.get(0) == 'A')
-        assert(lump.get(1) == 'D')
+        assert(lump.get(0) == 'A');
+        assert(lump.get(1) == 'D');
 
-        Vec.free(lump)
-        assert(File.close(f))
+        Vec.free(lump);
+        assert(File.close(f));
       }
       Err { .. } => {
-        assert(false)
+        assert(false);
       }
     }
   }
 
-  Vec.free(raw)
-  print("ok\n")
+  Vec.free(raw);
+  print("ok\n");
 }

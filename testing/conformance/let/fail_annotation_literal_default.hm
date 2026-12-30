@@ -4,7 +4,7 @@
 
 fn main() {
   // An unannotated binding initialized from an integer literal is an i32.
-  let n = 7
-  let wide: u64 = n
-  assert(wide == 7)
+  let n = 7;
+  let wide: u64 = n;
+  assert(wide == 7);
 }

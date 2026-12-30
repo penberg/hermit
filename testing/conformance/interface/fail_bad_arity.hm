@@ -3,11 +3,11 @@
 // CHECK: exit=1
 
 interface Adder {
-  fn add(self: Ref<Self>, x: i32) -> i32
+  fn add(self: Ref<Self>, x: i32) -> i32;
 }
 
 fn bad<A: Free + Adder>(a: A) -> i32 {
-  return a.add(1, 2)
+  return a.add(1, 2);
 }
 
 fn main() {

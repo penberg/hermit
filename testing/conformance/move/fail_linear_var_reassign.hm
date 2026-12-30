@@ -11,8 +11,8 @@ struct Handle : Linear {
 }
 
 fn main() {
-  var h = Handle { fd: 1 }
+  var h = Handle { fd: 1 };
   // ERROR: cannot reassign a Linear var.
-  h = Handle { fd: 2 }
-  assert(h.fd == 2)
+  h = Handle { fd: 2 };
+  assert(h.fd == 2);
 }

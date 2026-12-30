@@ -10,18 +10,18 @@ struct Cell {
   v: i32,
 
   fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
-    return View { val: self.v }
+    return View { val: self.v };
   }
 
   fn set(self: Mut<Self>, v: i32) {
-    self.v = v
+    self.v = v;
   }
 }
 
 fn main() {
-  var c = Cell { v: 1 }
+  var c = Cell { v: 1 };
   with m = &!c {
-    let v1 = m.view()
-    m.set(2)
+    let v1 = m.view();
+    m.set(2);
   }
 }

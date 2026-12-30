@@ -6,7 +6,7 @@
 //! `SystemProcess.new()` at their entry point with `with proc: Process { ... }`,
 //! and tests can supply a deterministic mock handler.
 
-import unsafe
+import unsafe;
 
 export {
   EnvResult,
@@ -22,14 +22,14 @@ export {
   SystemProcess.exit,
 }
 
-unsafe fn host_process_arg_count() -> usize = intrinsic("host_process_arg_count")
-unsafe fn host_process_arg_ptr(index: usize) -> RawPtr = intrinsic("host_process_arg_ptr")
-unsafe fn host_process_arg_len(index: usize) -> usize = intrinsic("host_process_arg_len")
-unsafe fn host_process_env_ptr(name: RawPtr, name_len: usize) -> RawPtr = intrinsic("host_process_env_ptr")
-unsafe fn host_process_env_len(val: RawPtr) -> usize = intrinsic("host_process_env_len")
-unsafe fn host_process_run(argv_ptr: RawPtr, argv_len: usize, input_ptr: RawPtr, input_len: usize) -> i32 = intrinsic("host_process_run")
-unsafe fn host_process_exit(code: i32) = intrinsic("host_process_exit")
-unsafe fn host_process_os() -> u32 = intrinsic("host_process_os")
+unsafe fn host_process_arg_count() -> usize = intrinsic("host_process_arg_count");
+unsafe fn host_process_arg_ptr(index: usize) -> RawPtr = intrinsic("host_process_arg_ptr");
+unsafe fn host_process_arg_len(index: usize) -> usize = intrinsic("host_process_arg_len");
+unsafe fn host_process_env_ptr(name: RawPtr, name_len: usize) -> RawPtr = intrinsic("host_process_env_ptr");
+unsafe fn host_process_env_len(val: RawPtr) -> usize = intrinsic("host_process_env_len");
+unsafe fn host_process_run(argv_ptr: RawPtr, argv_len: usize, input_ptr: RawPtr, input_len: usize) -> i32 = intrinsic("host_process_run");
+unsafe fn host_process_exit(code: i32) = intrinsic("host_process_exit");
+unsafe fn host_process_os() -> u32 = intrinsic("host_process_os");
 
 /// Operating system a program is compiled for.
 enum Os : Free {
@@ -41,14 +41,14 @@ enum Os : Free {
 /// Operating system this program is compiled for. It is fixed when the
 /// program is built, so it is a plain function and not a `Process` operation.
 fn target_os() -> Os {
-  let code = unsafe host_process_os()
+  let code = unsafe host_process_os();
   if code == 1 {
-    return Os.Linux
+    return Os.Linux;
   }
   if code == 2 {
-    return Os.Darwin
+    return Os.Darwin;
   }
-  return Os.Other
+  return Os.Other;
 }
 
 /// Outcome of `Process.env`. Distinguishes unset variables from empty values.
@@ -60,14 +60,14 @@ enum EnvResult : Free {
 /// Process effect.
 effect Process {
   /// Number of command-line arguments (including argv[0]).
-  fn arg_count() -> usize
+  fn arg_count() -> usize;
 
   /// Return the `index`-th command-line argument as a static byte slice.
   /// Aborts if `index >= Process.arg_count()`.
-  fn arg(index: usize) -> Slice<u8, Static>
+  fn arg(index: usize) -> Slice<u8, Static>;
 
   /// Look up the environment variable `name`.
-  fn env<R: Region>(name: Slice<u8, R>) -> EnvResult
+  fn env<R: Region>(name: Slice<u8, R>) -> EnvResult;
 
   /// Run the program `argv[0]` (searched via PATH) with arguments `argv`,
   /// writing `input` to its standard input. Waits for completion and returns
@@ -76,38 +76,38 @@ effect Process {
   fn run<R1: Region, R2: Region, R3: Region>(
     argv: Slice<Slice<u8, R1>, R2>,
     input: Slice<u8, R3>
-  ) -> i32
+  ) -> i32;
 
   /// Flush standard streams and terminate the process with status `code`.
-  fn exit(code: i32)
+  fn exit(code: i32);
 }
 
 /// Stateless host `Process` handler backed by POSIX process APIs.
 struct SystemProcess : Process {
   fn new() -> SystemProcess {
-    return SystemProcess {}
+    return SystemProcess {};
   }
 
   fn arg_count(self: Ref<Self>) -> usize {
-    return unsafe host_process_arg_count()
+    return unsafe host_process_arg_count();
   }
 
   fn arg(self: Ref<Self>, index: usize) -> Slice<u8, Static> {
-    let raw = unsafe host_process_arg_ptr(index)
-    let len = unsafe host_process_arg_len(index)
-    return unsafe Slice.from_raw_parts(Ptr.from_raw(raw), len)
+    let raw = unsafe host_process_arg_ptr(index);
+    let len = unsafe host_process_arg_len(index);
+    return unsafe Slice.from_raw_parts(Ptr.from_raw(raw), len);
   }
 
   fn env<R: Region>(self: Ref<Self>, name: Slice<u8, R>) -> EnvResult {
-    let p = unsafe name.as_ptr()
-    let val = unsafe host_process_env_ptr(p.to_raw(), name.len())
+    let p = unsafe name.as_ptr();
+    let val = unsafe host_process_env_ptr(p.to_raw(), name.len());
     if val.is_null() {
-      return EnvResult.NotSet
+      return EnvResult.NotSet;
     }
-    let len = unsafe host_process_env_len(val)
+    let len = unsafe host_process_env_len(val);
     return EnvResult.Found {
       value: unsafe Slice.from_raw_parts(Ptr.from_raw(val), len),
-    }
+    };
   }
 
   fn run<R1: Region, R2: Region, R3: Region>(
@@ -115,12 +115,12 @@ struct SystemProcess : Process {
     argv: Slice<Slice<u8, R1>, R2>,
     input: Slice<u8, R3>
   ) -> i32 {
-    let ap = unsafe argv.as_ptr()
-    let ip = unsafe input.as_ptr()
-    return unsafe host_process_run(ap.to_raw(), argv.len(), ip.to_raw(), input.len())
+    let ap = unsafe argv.as_ptr();
+    let ip = unsafe input.as_ptr();
+    return unsafe host_process_run(ap.to_raw(), argv.len(), ip.to_raw(), input.len());
   }
 
   fn exit(self: Ref<Self>, code: i32) {
-    unsafe host_process_exit(code)
+    unsafe host_process_exit(code);
   }
 }

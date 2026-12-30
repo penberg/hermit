@@ -6,21 +6,21 @@
 // when checking the generic declaration, even if instantiated with a `&self` type.
 
 interface Generator {
-  fn next(self: Mut<Self>) -> i32
+  fn next(self: Mut<Self>) -> i32;
 }
 
 struct Constant {
   v: i32,
 
   fn next(self: Ref<Self>) -> i32 {
-    return self.v
+    return self.v;
   }
 }
 
 fn bad<G: Free + Generator>(g: G) -> i32 {
-  return g.next()
+  return g.next();
 }
 
 fn main() {
-  assert(bad(Constant { v: 1 }) == 1)
+  assert(bad(Constant { v: 1 }) == 1);
 }

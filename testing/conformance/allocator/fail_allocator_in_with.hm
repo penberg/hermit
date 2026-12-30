@@ -2,10 +2,10 @@
 // CHECK: 'Allocator' is an interface, not an effect
 // CHECK: exit=1
 
-import std.alloc
+import std.alloc;
 
 fn main() {
-  let sys = SystemAllocator.new()
+  let sys = SystemAllocator.new();
   with sys: Allocator {
   }
 }

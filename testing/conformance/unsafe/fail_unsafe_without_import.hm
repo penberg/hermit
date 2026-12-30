@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 unsafe fn danger() -> i32 {
-  return 42
+  return 42;
 }
 
 fn main() {
-  let x = unsafe danger()
-  assert(x == 42)
+  let x = unsafe danger();
+  assert(x == 42);
 }

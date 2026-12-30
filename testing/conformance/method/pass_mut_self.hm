@@ -5,20 +5,20 @@ struct Counter {
   count: i32,
 
   fn zero() -> Counter {
-    return Counter { count: 0 }
+    return Counter { count: 0 };
   }
 
   fn increment(self: Mut<Self>) -> i32 {
-    self.count = self.count + 1
-    return self.count
+    self.count = self.count + 1;
+    return self.count;
   }
 }
 
 fn main() {
-  var c = Counter.zero()
-  assert(c.increment() == 1)
-  assert(c.increment() == 2)
-  assert(c.increment() == 3)
-  assert(c.count == 3)
-  print("mut self pass\n")
+  var c = Counter.zero();
+  assert(c.increment() == 1);
+  assert(c.increment() == 2);
+  assert(c.increment() == 3);
+  assert(c.count == 3);
+  print("mut self pass\n");
 }

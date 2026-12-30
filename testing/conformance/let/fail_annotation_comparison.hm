@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn main() {
-  let a = 1
-  let less: i32 = a < 2
-  assert(less == 1)
+  let a = 1;
+  let less: i32 = a < 2;
+  assert(less == 1);
 }

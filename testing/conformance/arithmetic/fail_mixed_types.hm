@@ -6,7 +6,7 @@
 // 'u64' has no type, so it cannot be given one by an annotation.
 
 fn main() {
-  let a: i32 = 5
-  let b: u64 = 7
-  let z: bool = a + b
+  let a: i32 = 5;
+  let b: u64 = 7;
+  let z: bool = a + b;
 }

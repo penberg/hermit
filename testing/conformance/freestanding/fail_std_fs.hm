@@ -2,8 +2,8 @@
 // CHECK: cannot import hosted module 'std.fs' in --freestanding mode
 // CHECK: exit=1
 
-import std.fs
+import std.fs;
 
 fn kmain() {
-  let _ = SystemFs.new()
+  let _ = SystemFs.new();
 }

@@ -12,7 +12,7 @@ enum Shape {
 }
 
 fn main() {
-  let Shape = 5
-  let s = Shape.Circle { radius: 5 }
-  print("never reached\n")
+  let Shape = 5;
+  let s = Shape.Circle { radius: 5 };
+  print("never reached\n");
 }

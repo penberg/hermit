@@ -10,8 +10,8 @@ struct Point {
 }
 
 fn main() {
-  let p = Point { x: 3, y: 4 }
+  let p = Point { x: 3, y: 4 };
   match p {
-    Pair { x, y } => { assert(x + y == 7) }
+    Pair { x, y } => { assert(x + y == 7); }
   }
 }

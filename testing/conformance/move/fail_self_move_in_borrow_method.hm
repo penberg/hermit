@@ -11,16 +11,16 @@ struct Handle : Linear {
 
   fn steal(self: Ref<Self>) -> i32 {
     // ERROR: cannot move out of borrowed `self`.
-    let stolen = self
+    let stolen = self;
     match stolen {
-      Handle { fd } => { return fd }
+      Handle { fd } => { return fd; }
     }
   }
 }
 
 fn main() {
-  let h = Handle { fd: 7 }
-  assert(h.steal() == 7)
+  let h = Handle { fd: 7 };
+  assert(h.steal() == 7);
   match h {
     Handle { .. } => {}
   }

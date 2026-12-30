@@ -16,8 +16,8 @@ struct Wrapper {
 }
 
 fn main() {
-  let w = Wrapper { h: Handle { fd: 1 }, tag: 9 }
-  let v = w
+  let w = Wrapper { h: Handle { fd: 1 }, tag: 9 };
+  let v = w;
   // ERROR: w was moved into v; Wrapper is Linear by inference.
-  let u = w
+  let u = w;
 }

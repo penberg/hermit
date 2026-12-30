@@ -10,11 +10,11 @@ struct Cell {
   v: i32,
 
   fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
-    return View { val: self.v }
+    return View { val: self.v };
   }
 }
 
 fn main() {
-  let c = Cell { v: 1 }
-  let v = c.view()
+  let c = Cell { v: 1 };
+  let v = c.view();
 }

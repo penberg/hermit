@@ -5,23 +5,23 @@
 // block may run zero times.
 
 fn count(from: i32, to: i32) -> i32 {
-  var n = 0
-  var i = from
+  var n = 0;
+  var i = from;
   while i < to {
-    n = n + 1
-    i = i + 1
+    n = n + 1;
+    i = i + 1;
   }
-  return n
+  return n;
 }
 
 fn main() {
-  assert(count(5, 5) == 0)
-  assert(count(9, 2) == 0)
-  var ran = false
+  assert(count(5, 5) == 0);
+  assert(count(9, 2) == 0);
+  var ran = false;
   while false {
-    ran = true
+    ran = true;
   }
-  assert(!ran)
-  assert(count(2, 9) == 7)
-  print("while zero iterations pass\n")
+  assert(!ran);
+  assert(count(2, 9) == 7);
+  print("while zero iterations pass\n");
 }

@@ -3,11 +3,11 @@
 // CHECK: exit=1
 
 interface Counter {
-  fn get(self: Ref<Self>) -> i32
+  fn get(self: Ref<Self>) -> i32;
 }
 
 fn bad(c: Counter) -> i32 {
-  return 0
+  return 0;
 }
 
 fn main() {

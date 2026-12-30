@@ -3,32 +3,32 @@
 // CHECK: exit=1
 
 effect Fs {
-  fn read(block: u64) -> u64
+  fn read(block: u64) -> u64;
 }
 
 effect Net {
-  fn send(value: u64) -> u64
+  fn send(value: u64) -> u64;
 }
 
 struct FakeHost {
   n: u64,
 
   fn read(self: Ref<Self>, block: u64) -> u64 {
-    return block
+    return block;
   }
 
   fn send(self: Ref<Self>, value: u64) -> u64 {
-    return value
+    return value;
   }
 }
 
 fn main() {
-  let host = FakeHost { n: 0 }
+  let host = FakeHost { n: 0 };
   with host: Fs {
     // ERROR: naming the handler in a nested 'with' is a reference to it.
     // One binding handles two effects only in a single 'with' statement.
     with host: Net {
-      assert(Net.send(Fs.read(1)) == 1)
+      assert(Net.send(Fs.read(1)) == 1);
     }
   }
 }

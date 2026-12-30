@@ -6,7 +6,7 @@ struct Handle : Linear {
   fd: i32,
 }
 
-const H: Handle = Handle { fd: 1 }
+const H: Handle = Handle { fd: 1 };
 
 fn main() {
 }

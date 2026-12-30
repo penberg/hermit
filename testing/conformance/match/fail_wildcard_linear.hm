@@ -8,7 +8,7 @@ enum Tok: Linear {
 }
 
 fn main() {
-  let t = Tok.Held
+  let t = Tok.Held;
   match t {
     _ => { }
   }

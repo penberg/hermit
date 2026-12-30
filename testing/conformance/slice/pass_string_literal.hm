@@ -9,30 +9,30 @@ struct Diagnostic {
 
 fn label(flag: bool) -> Slice<u8, Static> {
   if flag {
-    return "hermit crab"
+    return "hermit crab";
   }
-  return "other"
+  return "other";
 }
 
 fn main() {
-  let empty = ""
-  assert(empty.len() == 0)
-  assert(empty.is_empty())
+  let empty = "";
+  assert(empty.len() == 0);
+  assert(empty.is_empty());
 
-  let s: Slice<u8, Static> = label(true)
-  assert(s.len() == 11)
-  assert(!s.is_empty())
-  assert(s.get(0) == 'h')
-  assert(s.get(10) == 'b')
+  let s: Slice<u8, Static> = label(true);
+  assert(s.len() == 11);
+  assert(!s.is_empty());
+  assert(s.get(0) == 'h');
+  assert(s.get(10) == 'b');
 
-  let head = s.slice(0, 6)
-  let tail = s.slice(7, 11)
-  assert(slice_eq(head, "hermit"))
-  assert(slice_eq(tail, "crab"))
-  assert(!slice_eq(head, tail))
+  let head = s.slice(0, 6);
+  let tail = s.slice(7, 11);
+  assert(slice_eq(head, "hermit"));
+  assert(slice_eq(tail, "crab"));
+  assert(!slice_eq(head, tail));
 
-  let d = Diagnostic { msg: s, line: 42 }
-  print(d.msg)
-  print("\n")
-  print("string literal slice pass\n")
+  let d = Diagnostic { msg: s, line: 42 };
+  print(d.msg);
+  print("\n");
+  print("string literal slice pass\n");
 }

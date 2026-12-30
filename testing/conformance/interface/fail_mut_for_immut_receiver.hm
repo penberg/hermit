@@ -5,22 +5,22 @@
 // A `&!self` method cannot satisfy an interface method requiring `&self`.
 
 interface Reader {
-  fn get(self: Ref<Self>) -> i32
+  fn get(self: Ref<Self>) -> i32;
 }
 
 struct MutOnly {
   n: i32,
 
   fn get(self: Mut<Self>) -> i32 {
-    self.n = self.n + 1
-    return self.n
+    self.n = self.n + 1;
+    return self.n;
   }
 }
 
 fn read<R: Free + Reader>(r: R) -> i32 {
-  return r.get()
+  return r.get();
 }
 
 fn main() {
-  assert(read(MutOnly { n: 0 }) == 1)
+  assert(read(MutOnly { n: 0 }) == 1);
 }

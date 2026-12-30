@@ -8,10 +8,10 @@ struct Point {
 }
 
 fn make() -> Point {
-  return Point { x: 1, y: 2 }
+  return Point { x: 1, y: 2 };
 }
 
 fn main() {
-  make().x = 99
-  print("never reached\n")
+  make().x = 99;
+  print("never reached\n");
 }

@@ -10,6 +10,6 @@ enum Color {
 }
 
 fn main() {
-  var c = Color.Red
-  c.tag = 7
+  var c = Color.Red;
+  c.tag = 7;
 }

@@ -6,13 +6,13 @@ struct Cell {
   v: i32,
 
   fn set(self: Mut<Self>, v: i32) {
-    self.v = v
+    self.v = v;
   }
 }
 
 fn main() {
-  var c = Cell { v: 1 }
+  var c = Cell { v: 1 };
   with r = &c {
-    c.set(2)
+    c.set(2);
   }
 }

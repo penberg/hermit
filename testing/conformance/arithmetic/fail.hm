@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn main() {
-  assert(!(1 + 2 - 4))
+  assert(!(1 + 2 - 4));
 }

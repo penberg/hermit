@@ -8,11 +8,11 @@ enum Option<T> {
 }
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn is_none(o: Option<Clock>) -> bool {
-  return false
+  return false;
 }
 
 fn main() {

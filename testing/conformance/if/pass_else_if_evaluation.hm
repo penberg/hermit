@@ -7,24 +7,24 @@ struct Probe {
   calls: i32,
 
   fn is(self: Mut<Self>, want: bool) -> bool {
-    self.calls = self.calls + 1
-    return want
+    self.calls = self.calls + 1;
+    return want;
   }
 }
 
 fn main() {
-  var p = Probe { calls: 0 }
-  var taken = 0
+  var p = Probe { calls: 0 };
+  var taken = 0;
   if p.is(false) {
-    taken = 1
+    taken = 1;
   } else if p.is(true) {
-    taken = 2
+    taken = 2;
   } else if p.is(true) {
-    taken = 3
+    taken = 3;
   } else {
-    taken = 4
+    taken = 4;
   }
-  assert(taken == 2)
-  assert(p.calls == 2)
-  print("else if evaluation pass\n")
+  assert(taken == 2);
+  assert(p.calls == 2);
+  print("else if evaluation pass\n");
 }

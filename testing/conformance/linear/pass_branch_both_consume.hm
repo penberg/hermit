@@ -10,19 +10,19 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  let h = Handle { fd: 9 }
-  let cond = true
+  let h = Handle { fd: 9 };
+  let cond = true;
   if cond {
-    assert(close(h) == 9)
+    assert(close(h) == 9);
   } else {
     match h {
-      Handle { .. } => { print("nope\n") }
+      Handle { .. } => { print("nope\n"); }
     }
   }
-  print("branch ok\n")
+  print("branch ok\n");
 }

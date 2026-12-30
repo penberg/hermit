@@ -11,14 +11,14 @@ struct Handle : Linear {
 
 fn eat(h: Handle) -> bool {
   match h {
-    Handle { fd } => { return fd == 1 }
+    Handle { fd } => { return fd == 1; }
   }
 }
 
 fn main() {
-  let h = Handle { fd: 1 }
-  let c = true
+  let h = Handle { fd: 1 };
+  let c = true;
   if c && eat(h) {
-    print("done\n")
+    print("done\n");
   }
 }

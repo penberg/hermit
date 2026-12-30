@@ -3,14 +3,14 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 // ERROR: an effect clause is exact; pure never uses Clock.
 fn pure(x: u64) uses Clock -> u64 {
-  return x + 1
+  return x + 1;
 }
 
 fn main() {
-  print("never reached\n")
+  print("never reached\n");
 }

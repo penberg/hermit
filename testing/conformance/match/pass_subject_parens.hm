@@ -13,21 +13,21 @@ enum Shape {
 
 fn area_x3(s: Shape) -> i32 {
   match s {
-    Circle    { radius }        => { return 3 * radius * radius }
-    Rectangle { width, height } => { return width * height }
+    Circle    { radius }        => { return 3 * radius * radius; }
+    Rectangle { width, height } => { return width * height; }
   }
 }
 
 fn direct() -> i32 {
   match (Shape.Circle { radius: 4 }) {
-    Circle    { radius }        => { return 3 * radius * radius }
-    Rectangle { width, height } => { return width * height }
+    Circle    { radius }        => { return 3 * radius * radius; }
+    Rectangle { width, height } => { return width * height; }
   }
 }
 
 fn main() {
-  let s = Shape.Rectangle { width: 5, height: 6 }
-  assert(area_x3(s) == 30)
-  assert(direct() == 48)
-  print("subject parens pass\n")
+  let s = Shape.Rectangle { width: 5, height: 6 };
+  assert(area_x3(s) == 30);
+  assert(direct() == 48);
+  print("subject parens pass\n");
 }

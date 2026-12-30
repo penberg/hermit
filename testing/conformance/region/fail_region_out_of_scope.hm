@@ -7,8 +7,8 @@ struct View<T: Free, R: Region> : Free {
 }
 
 fn main() {
-  let x = 1
+  let x = 1;
   with r = &x {
   }
-  let v: View<i32, r> = View { val: 1 }
+  let v: View<i32, r> = View { val: 1 };
 }

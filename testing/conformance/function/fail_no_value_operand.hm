@@ -6,6 +6,6 @@ fn nothing() {
 }
 
 fn main() {
-  var x = 1
-  x = 1 + nothing()
+  var x = 1;
+  x = 1 + nothing();
 }

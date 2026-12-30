@@ -4,13 +4,13 @@
 // RUN: echo "c header ok"
 // CHECK: c header ok
 
-import C "freestanding_hw.h"
-import unsafe
+import C "freestanding_hw.h";
+import unsafe;
 
 fn verify_boot(flags: u32) -> u32 {
   let info = C.hw_boot_info_t {
     magic: C.HW_MAGIC as u32,
     flags: flags,
-  }
-  return unsafe C.hw_checksum(info)
+  };
+  return unsafe C.hw_checksum(info);
 }

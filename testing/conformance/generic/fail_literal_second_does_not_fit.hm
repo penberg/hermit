@@ -9,5 +9,5 @@ struct Two<T> {
 
 fn main() {
   // ERROR: every literal takes the inferred type argument, not only the first.
-  let t: Two<u8> = Two { a: 1, b: 300 }
+  let t: Two<u8> = Two { a: 1, b: 300 };
 }

@@ -2,7 +2,7 @@
 // CHECK: 'unsafe' must precede a function or method call
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
   let x = unsafe 42

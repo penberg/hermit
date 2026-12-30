@@ -12,5 +12,5 @@ struct Size {
 
 fn main() {
   // ERROR: types are distinguished by name, not by shape.
-  let p: Point = Size { x: 1 }
+  let p: Point = Size { x: 1 };
 }

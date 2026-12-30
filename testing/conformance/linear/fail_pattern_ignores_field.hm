@@ -15,9 +15,9 @@ struct Owner {
 }
 
 fn main() {
-  let o = Owner { h: Handle { fd: 3 }, tag: 1 }
+  let o = Owner { h: Handle { fd: 3 }, tag: 1 };
   match o {
     // ERROR: the pattern drops o.h on the floor.
-    Owner { tag, .. } => { assert(tag == 1) }
+    Owner { tag, .. } => { assert(tag == 1); }
   }
 }

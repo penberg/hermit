@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 effect Counter {
-  fn bump(by: u64) -> u64
+  fn bump(by: u64) -> u64;
 }
 
 struct Wrong {
@@ -11,13 +11,13 @@ struct Wrong {
 
   // The operation takes a u64; this method takes an i32.
   fn bump(self: Ref<Self>, by: i32) -> u64 {
-    return self.sum
+    return self.sum;
   }
 }
 
 fn main() {
-  let wrong = Wrong { sum: 0 }
+  let wrong = Wrong { sum: 0 };
   with wrong: Counter {
-    assert(Counter.bump(1) == 0)
+    assert(Counter.bump(1) == 0);
   }
 }

@@ -3,14 +3,14 @@
 // CHECK: exit=1
 
 effect Log {
-  fn write(code: i32)
+  fn write(code: i32);
 }
 
 fn work() uses Log -> i32 {
   // ERROR: the operation returns no value.
-  return Log.write(1)
+  return Log.write(1);
 }
 
 fn main() {
-  print("never reached\n")
+  print("never reached\n");
 }

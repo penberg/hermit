@@ -2,8 +2,8 @@
 // CHECK: is unsafe
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let s: Slice<u8, Static> = Slice.from_raw_parts(Ptr.null(), 0)
+  let s: Slice<u8, Static> = Slice.from_raw_parts(Ptr.null(), 0);
 }

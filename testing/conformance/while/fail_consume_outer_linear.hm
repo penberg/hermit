@@ -8,16 +8,16 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  let h = Handle { fd: 1 }
-  var i = 0
+  let h = Handle { fd: 1 };
+  var i = 0;
   while i < 1 {
     // ERROR: the block may run zero times, leaving h unconsumed.
-    close(h)
-    i = i + 1
+    close(h);
+    i = i + 1;
   }
 }

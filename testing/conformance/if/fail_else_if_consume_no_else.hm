@@ -8,22 +8,22 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn route(h: Handle, n: i32) -> i32 {
-  var out = 0
+  var out = 0;
   // ERROR: the chain has no final 'else', so its last 'if' is one without
   // an else, and h is left unconsumed when every condition is zero.
   if n == 0 {
-    out = close(h)
+    out = close(h);
   } else if n == 1 {
-    out = close(h)
+    out = close(h);
   }
-  return out
+  return out;
 }
 
 fn main() {
-  assert(route(Handle { fd: 1 }, 0) == 1)
+  assert(route(Handle { fd: 1 }, 0) == 1);
 }

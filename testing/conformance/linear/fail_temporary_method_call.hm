@@ -9,15 +9,15 @@ struct Handle : Linear {
   fd: i32,
 
   fn number(self: Ref<Self>) -> i32 {
-    return self.fd
+    return self.fd;
   }
 }
 
 fn make() -> Handle {
-  return Handle { fd: 3 }
+  return Handle { fd: 3 };
 }
 
 fn main() {
   // ERROR: the Handle returned by make() is discarded.
-  assert(make().number() == 3)
+  assert(make().number() == 3);
 }

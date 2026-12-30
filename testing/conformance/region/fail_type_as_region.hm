@@ -7,5 +7,5 @@ struct View<T: Free, R: Region> : Free {
 }
 
 fn main() {
-  let v: View<i32, i32> = View { val: 1 }
+  let v: View<i32, i32> = View { val: 1 };
 }

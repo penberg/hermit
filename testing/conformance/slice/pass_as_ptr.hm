@@ -1,28 +1,28 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: ok
 
-import unsafe
-import std.alloc
-import std.vec
+import unsafe;
+import std.alloc;
+import std.vec;
 
 fn main() {
-  let s = "abc"
-  let p = unsafe s.as_ptr()
-  assert(!p.is_null())
-  assert(unsafe p.read(0) == 'a')
-  assert(unsafe p.read(2) == 'c')
+  let s = "abc";
+  let p = unsafe s.as_ptr();
+  assert(!p.is_null());
+  assert(unsafe p.read(0) == 'a');
+  assert(unsafe p.read(2) == 'c');
 
-  var v: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(v.push('x'))
-  assert(v.push('y'))
+  var v: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(v.push('x'));
+  assert(v.push('y'));
   with m = &!v {
-    var ms = m.as_mut_slice()
-    let mp = unsafe ms.as_ptr()
-    assert(!mp.is_null())
-    unsafe mp.write(1, 'z')
-    MutSlice.release(ms)
+    var ms = m.as_mut_slice();
+    let mp = unsafe ms.as_ptr();
+    assert(!mp.is_null());
+    unsafe mp.write(1, 'z');
+    MutSlice.release(ms);
   }
-  assert(v.get(0) == 'x' && v.get(1) == 'z')
-  Vec.free(v)
-  print("ok\n")
+  assert(v.get(0) == 'x' && v.get(1) == 'z');
+  Vec.free(v);
+  print("ok\n");
 }

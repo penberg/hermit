@@ -11,6 +11,6 @@ struct Handle : Linear {
 
 fn main() {
   // ERROR: h is never consumed.
-  let h = Handle { fd: 3 }
-  assert(h.fd == 3)
+  let h = Handle { fd: 3 };
+  assert(h.fd == 3);
 }

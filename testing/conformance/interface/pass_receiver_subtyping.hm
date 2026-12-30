@@ -5,14 +5,14 @@
 // implementations can keep `&self` while stateful ones use `&!self`.
 
 interface Generator {
-  fn next(self: Mut<Self>) -> i32
+  fn next(self: Mut<Self>) -> i32;
 }
 
 struct Constant {
   value: i32,
 
   fn next(self: Ref<Self>) -> i32 {
-    return self.value
+    return self.value;
   }
 }
 
@@ -20,22 +20,22 @@ struct Sequence {
   current: i32,
 
   fn next(self: Mut<Self>) -> i32 {
-    let out = self.current
-    self.current = self.current + 1
-    return out
+    let out = self.current;
+    self.current = self.current + 1;
+    return out;
   }
 }
 
 fn take_three<G: Free + Generator>(g: G) -> i32 {
-  var gen = g
-  let a = gen.next()
-  let b = gen.next()
-  let c = gen.next()
-  return a + b + c
+  var gen = g;
+  let a = gen.next();
+  let b = gen.next();
+  let c = gen.next();
+  return a + b + c;
 }
 
 fn main() {
-  assert(take_three(Constant { value: 7 }) == 21)
-  assert(take_three(Sequence { current: 10 }) == 33)
-  print("interface receiver subtyping pass\n")
+  assert(take_three(Constant { value: 7 }) == 21);
+  assert(take_three(Sequence { current: 10 }) == 33);
+  print("interface receiver subtyping pass\n");
 }

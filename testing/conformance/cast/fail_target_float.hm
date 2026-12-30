@@ -2,9 +2,9 @@
 // CHECK: cannot cast to 'C.Double': a cast converts between integer types
 // CHECK: exit=1
 
-import C
+import C;
 
 fn main() {
-  let n = 1
-  let d = n as C.Double
+  let n = 1;
+  let d = n as C.Double;
 }

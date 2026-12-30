@@ -13,5 +13,5 @@ enum Maybe<T: Free> {
 
 fn main() {
   // ERROR: Maybe accepts only Free types.
-  let m: Maybe<Handle> = Maybe.Nothing
+  let m: Maybe<Handle> = Maybe.Nothing;
 }

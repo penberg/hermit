@@ -7,17 +7,17 @@ struct Range {
   lo: i32,
   hi: i32,
 
-  invariant self.lo <= self.hi
+  invariant self.lo <= self.hi;
 
   fn new(lo: i32, hi: i32) -> r: Range
     requires lo <= hi
     ensures r.lo == lo && r.hi == hi
   {
-    return Range { lo: lo, hi: hi }
+    return Range { lo: lo, hi: hi };
   }
 }
 
 fn main() {
-  let r = Range.new(1, 5)
-  assert(r.lo == 1)
+  let r = Range.new(1, 5);
+  assert(r.lo == 1);
 }

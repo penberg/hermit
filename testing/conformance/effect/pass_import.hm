@@ -4,13 +4,13 @@
 // Effects, their handlers, and functions that use them cross module
 // boundaries like any other declaration.
 
-import clock
+import clock;
 
 fn main() {
-  let fixed = FixedClock.new(41)
+  let fixed = FixedClock.new(41);
   with fixed: Clock {
-    assert(tick() == 42)
-    assert(Clock.now() == 41)
+    assert(tick() == 42);
+    assert(Clock.now() == 41);
   }
-  print("effect import pass\n")
+  print("effect import pass\n");
 }

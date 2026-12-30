@@ -4,7 +4,7 @@
 
 // `pkg.bad_sibling` tries to import its sibling `shapes` by bare name,
 // which must fail because every module resolves imports from the root.
-import pkg.bad_sibling
+import pkg.bad_sibling;
 
 fn main() {
 }

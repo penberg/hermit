@@ -3,13 +3,13 @@
 // CHECK: exit=1
 
 fn takes(n: i32) -> i32 {
-  return n
+  return n;
 }
 
 // ERROR: nothing is known of T, so a value of it is not an i32. The
 // declaration is checked once, though nothing instantiates it.
 fn ret<T: Free>(x: T) -> i32 {
-  return takes(x)
+  return takes(x);
 }
 
 fn main() {

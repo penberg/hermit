@@ -6,10 +6,10 @@
 
 fn pick(c: bool) -> i32 {
   if c {
-    return 1
+    return 1;
   }
 }
 
 fn main() {
-  assert(pick(true) == 1)
+  assert(pick(true) == 1);
 }

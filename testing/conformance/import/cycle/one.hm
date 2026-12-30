@@ -2,8 +2,8 @@
 // CHECK: circular import detected
 // CHECK: exit=1
 
-import cycle.two
+import cycle.two;
 
 fn one() -> i32 {
-  return 1
+  return 1;
 }

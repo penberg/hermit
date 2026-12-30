@@ -3,13 +3,13 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 fn read() uses Clock -> u64 {
-  return Clock.now(1)
+  return Clock.now(1);
 }
 
 fn main() {
-  print("never reached\n")
+  print("never reached\n");
 }

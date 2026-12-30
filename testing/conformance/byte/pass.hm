@@ -3,17 +3,17 @@
 
 // A byte literal is an integer literal with the value of the byte.
 fn main() {
-  assert('a' == 97)
-  assert('A' == 65)
-  assert('0' == 48)
-  assert(' ' == 32)
-  assert('z' - 'a' == 25)
-  let b: u8 = 'x'
-  assert(b == 120)
-  let n = 'a'
-  let wide: i32 = n
-  assert(wide == 97)
-  let big: u64 = 'a'
-  assert(big == 97)
-  print("ok\n")
+  assert('a' == 97);
+  assert('A' == 65);
+  assert('0' == 48);
+  assert(' ' == 32);
+  assert('z' - 'a' == 25);
+  let b: u8 = 'x';
+  assert(b == 120);
+  let n = 'a';
+  let wide: i32 = n;
+  assert(wide == 97);
+  let big: u64 = 'a';
+  assert(big == 97);
+  print("ok\n");
 }

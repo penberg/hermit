@@ -2,9 +2,9 @@
 // CHECK: call to 'RawPtr.from_addr' is unsafe; call it with 'unsafe'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let p = RawPtr.from_addr(0x1000)
-  assert(!p.is_null())
+  let p = RawPtr.from_addr(0x1000);
+  assert(!p.is_null());
 }

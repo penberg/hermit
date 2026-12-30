@@ -17,13 +17,13 @@ struct Leaf {
 }
 
 fn index_of<T: Free>(id: Id<T>) -> u32 {
-  return id.index
+  return id.index;
 }
 
 fn main() {
-  let t: Id<Tree> = Id { index: 3 }
-  let l: Id<Leaf> = Id { index: 4 }
-  assert(index_of(t) == 3)
-  assert(index_of(l) == 4)
-  print("phantom parameter pass\n")
+  let t: Id<Tree> = Id { index: 3 };
+  let l: Id<Leaf> = Id { index: 4 };
+  assert(index_of(t) == 3);
+  assert(index_of(l) == 4);
+  print("phantom parameter pass\n");
 }

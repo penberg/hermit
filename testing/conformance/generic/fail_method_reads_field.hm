@@ -7,7 +7,7 @@ struct Cell<T> {
 
   // ERROR: a field of moving type is not read through a borrow.
   fn get(self: Ref<Self>) -> T {
-    return self.value
+    return self.value;
   }
 }
 

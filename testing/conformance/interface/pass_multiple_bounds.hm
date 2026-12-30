@@ -2,16 +2,16 @@
 // CHECK: interface multiple bounds pass
 
 interface Readable {
-  fn value(self: Ref<Self>) -> i32
+  fn value(self: Ref<Self>) -> i32;
 }
 
 interface Writable {
-  fn value(self: Mut<Self>) -> i32
-  fn set(self: Mut<Self>, v: i32)
+  fn value(self: Mut<Self>) -> i32;
+  fn set(self: Mut<Self>, v: i32);
 }
 
 interface Labelled {
-  fn tag(self: Ref<Self>) -> i32
+  fn tag(self: Ref<Self>) -> i32;
 }
 
 struct Cell {
@@ -19,38 +19,38 @@ struct Cell {
   t: i32,
 
   fn value(self: Ref<Self>) -> i32 {
-    return self.v
+    return self.v;
   }
 
   fn set(self: Mut<Self>, v: i32) {
-    self.v = v
+    self.v = v;
   }
 
   fn tag(self: Ref<Self>) -> i32 {
-    return self.t
+    return self.t;
   }
 }
 
 // Universe bound before and after interface bounds; overlapping `value`
 // method where Readable guarantees `&self` so `c.value()` works on a `let`.
 fn inspect<T: Free + Readable + Writable + Labelled>(c: T) -> i32 {
-  let a = c.value()
-  let t = c.tag()
-  var copy = c
-  copy.set(a + t)
-  return copy.value()
+  let a = c.value();
+  let t = c.tag();
+  var copy = c;
+  copy.set(a + t);
+  return copy.value();
 }
 
 fn reset_and_read<T: Writable + Free>(x: T) -> i32 {
-  var m = x
-  let old = m.value()
-  m.set(0)
-  return old + m.value()
+  var m = x;
+  let old = m.value();
+  m.set(0);
+  return old + m.value();
 }
 
 fn main() {
-  let c = Cell { v: 10, t: 5 }
-  assert(inspect(c) == 15)
-  assert(reset_and_read(c) == 10)
-  print("interface multiple bounds pass\n")
+  let c = Cell { v: 10, t: 5 };
+  assert(inspect(c) == 15);
+  assert(reset_and_read(c) == 10);
+  print("interface multiple bounds pass\n");
 }

@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 interface Counter {
-  fn get(self: Ref<Self>) -> i32
+  fn get(self: Ref<Self>) -> i32;
 }
 
 struct Box<T> {
@@ -11,7 +11,7 @@ struct Box<T> {
 }
 
 fn bad(b: Box<Counter>) {
-  let _b = b
+  let _b = b;
 }
 
 fn main() {

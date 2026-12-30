@@ -2,7 +2,7 @@
 // CHECK: unknown C ABI type
 // CHECK: exit=1
 
-import C
+import C;
 
 fn bad(x: C.NotAType) -> u64 {
   return x

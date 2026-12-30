@@ -2,10 +2,10 @@
 // CHECK: cannot cast a value of type 'RawPtr'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let p = RawPtr.null()
-  let n = p as usize
-  assert(n == 0)
+  let p = RawPtr.null();
+  let n = p as usize;
+  assert(n == 0);
 }

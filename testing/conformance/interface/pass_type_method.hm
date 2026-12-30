@@ -2,12 +2,12 @@
 // CHECK: interface type method pass
 
 interface Coded {
-  fn code() -> i32
+  fn code() -> i32;
 }
 
 struct Alpha {
   fn code() -> i32 {
-    return 11
+    return 11;
   }
 }
 
@@ -16,13 +16,13 @@ struct Pair<A, B> {
   second: B,
 
   fn code() -> i32 {
-    return 22
+    return 22;
   }
 }
 
 struct Holder<T: Coded> {
   fn get_code(self: Ref<Self>) -> i32 {
-    return T.code()
+    return T.code();
   }
 }
 
@@ -30,39 +30,39 @@ struct Shadow {
   v: i32,
 
   fn code(self: Ref<Self>) -> i32 {
-    return self.v
+    return self.v;
   }
 }
 
 fn read_code<T: Free + Coded>(x: T) -> i32 {
-  let _unused = x
-  return T.code()
+  let _unused = x;
+  return T.code();
 }
 
 // Local binding named `T` shadows type parameter `T` inside its block.
 fn with_shadow<T: Free + Coded>(x: T) -> i32 {
-  let _unused = x
-  var sum = T.code()
+  let _unused = x;
+  var sum = T.code();
   if true {
-    let T = Shadow { v: 100 }
-    sum = sum + T.code()
+    let T = Shadow { v: 100 };
+    sum = sum + T.code();
   }
-  return sum + T.code()
+  return sum + T.code();
 }
 
 fn main() {
-  let a = Alpha {}
-  assert(read_code(a) == 11)
-  assert(with_shadow(a) == 122)
+  let a = Alpha {};
+  assert(read_code(a) == 11);
+  assert(with_shadow(a) == 122);
 
-  let p: Pair<i32, bool> = Pair { first: 1, second: true }
-  assert(read_code(p) == 22)
+  let p: Pair<i32, bool> = Pair { first: 1, second: true };
+  assert(read_code(p) == 22);
 
-  let h: Holder<Alpha> = Holder {}
-  assert(h.get_code() == 11)
+  let h: Holder<Alpha> = Holder {};
+  assert(h.get_code() == 11);
 
-  let hp: Holder<Pair<i32, bool>> = Holder {}
-  assert(hp.get_code() == 22)
+  let hp: Holder<Pair<i32, bool>> = Holder {};
+  assert(hp.get_code() == 22);
 
-  print("interface type method pass\n")
+  print("interface type method pass\n");
 }

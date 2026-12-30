@@ -8,7 +8,7 @@ enum Option<T> {
 }
 
 fn main() {
-  let a = Option.Some { value: 3 }
+  let a = Option.Some { value: 3 };
   // ERROR: the annotation gives T as u8, the operand as Option<i32>.
-  let d: Option<u8> = Option.Some { value: a }
+  let d: Option<u8> = Option.Some { value: a };
 }

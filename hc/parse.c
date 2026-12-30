@@ -1811,12 +1811,9 @@ static struct statement *parse_binding(struct parser *parser, int stmt_type, con
 		parse_error(parser, NULL, "expected initializer expression");
 	}
 
-	struct token token;
-	if (!parser_peek(parser, &token)) {
-		return stmt;
-	}
-	if (token_is_op(&token, ";")) {
-		parser_next(parser, &token);
+	struct token semi;
+	if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+		parse_error(parser, &semi, "expected ';' after binding declaration");
 	}
 
 	return stmt;
@@ -1831,18 +1828,13 @@ static struct statement *parse_return_statement(struct parser *parser)
 	struct token token;
 
 	if (!parser->fn_returns_value) {
-		/*
-		 * No value to return. Statements have no terminator, so an
-		 * expression after `return` would read as its value; requiring
-		 * the `return` to end its block rules that out.
-		 */
 		stmt->return_statement.expr = NULL;
-		if (parser_peek(parser, &token) && token_is_op(&token, ";")) {
-			parser_next(parser, &token);
-		}
-		if (!parser_peek(parser, &token) || !token_is_op(&token, "}")) {
+		if (!parser_next(parser, &token) || !token_is_op(&token, ";")) {
+			if (token_is_op(&token, "}") || token.type == TOKEN_EOF) {
+				parse_error(parser, &token, "expected ';' after 'return'");
+			}
 			parse_error(parser, &token,
-			            "expected '}' after 'return': a function without a return type returns no value, and 'return' must end its block");
+			            "expected ';' after 'return': a function without a return type returns no value");
 		}
 		return stmt;
 	}
@@ -1857,11 +1849,8 @@ static struct statement *parse_return_statement(struct parser *parser)
 		parse_error(parser, NULL, "expected expression");
 	}
 
-	if (!parser_peek(parser, &token)) {
-		return stmt;
-	}
-	if (token_is_op(&token, ";")) {
-		parser_next(parser, &token);
+	if (!parser_next(parser, &token) || !token_is_op(&token, ";")) {
+		parse_error(parser, &token, "expected ';' after return statement");
 	}
 
 	return stmt;
@@ -1959,7 +1948,7 @@ static struct statement *parse_while_statement(struct parser *parser)
 	return stmt;
 }
 
-/* break-stmt ::= 'break' and continue-stmt ::= 'continue' */
+/* break-stmt ::= 'break' ';' and continue-stmt ::= 'continue' ';' */
 static struct statement *parse_loop_exit(struct parser *parser, struct token *keyword, int stmt_type)
 {
 	if (parser->loop_depth == 0) {
@@ -1972,8 +1961,10 @@ static struct statement *parse_loop_exit(struct parser *parser, struct token *ke
 	stmt->next = NULL;
 
 	struct token semi;
-	if (parser_peek(parser, &semi) && token_is_op(&semi, ";")) {
-		parser_next(parser, &semi);
+	if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+		parse_error(parser, &semi,
+		            stmt_type == STMT_BREAK ? "expected ';' after 'break'"
+		                                    : "expected ';' after 'continue'");
 	}
 	return stmt;
 }
@@ -2340,8 +2331,8 @@ static struct statement *parse_statement(struct parser *parser)
 		stmt->assign_statement.line = eq_line;
 
 		struct token semi;
-		if (parser_peek(parser, &semi) && token_is_op(&semi, ";")) {
-			parser_next(parser, &semi);
+		if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+			parse_error(parser, &semi, "expected ';' after assignment");
 		}
 		return stmt;
 	}
@@ -2353,12 +2344,9 @@ static struct statement *parse_statement(struct parser *parser)
 	stmt->column = expr->column;
 	stmt->expression_statement.expr = expr;
 
-	struct token token;
-	if (!parser_peek(parser, &token)) {
-		return stmt;
-	}
-	if (token_is_op(&token, ";")) {
-		parser_next(parser, &token);
+	struct token semi;
+	if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+		parse_error(parser, &semi, "expected ';' after expression");
 	}
 
 	return stmt;
@@ -2789,6 +2777,10 @@ static struct function_decl *parse_function(struct parser *parser, bool is_unsaf
 	}
 
 	if (parse_optional_intrinsic(parser, func->intrinsic, sizeof(func->intrinsic))) {
+		struct token semi;
+		if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+			parse_error(parser, &semi, "expected ';' after intrinsic declaration");
+		}
 		return func;
 	}
 
@@ -2876,6 +2868,10 @@ static struct function_decl *parse_method(struct parser *parser, const char *typ
 	}
 
 	if (parse_optional_intrinsic(parser, func->intrinsic, sizeof(func->intrinsic))) {
+		struct token semi;
+		if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+			parse_error(parser, &semi, "expected ';' after intrinsic declaration");
+		}
 		return func;
 	}
 
@@ -2981,6 +2977,10 @@ static struct effect_decl *parse_effect_decl(struct parser *parser)
 		parse_contract_clauses(parser, op, false);
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {
 			parse_error(parser, &peek, "an operation has no body");
+		}
+		struct token semi;
+		if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+			parse_error(parser, &semi, "expected ';' after operation declaration");
 		}
 
 		if (e->nr_operations >= MAX_OPERATIONS) {
@@ -3105,6 +3105,10 @@ static struct interface_decl *parse_interface_decl(struct parser *parser)
 		parse_contract_clauses(parser, m, false);
 		if (parser_peek(parser, &peek) && token_is_op(&peek, "{")) {
 			parse_error(parser, &peek, "an interface method has no body");
+		}
+		struct token semi;
+		if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+			parse_error(parser, &semi, "expected ';' after interface method declaration");
 		}
 
 		if (iface->nr_methods >= MAX_METHODS) {
@@ -3292,6 +3296,10 @@ static struct type_decl *parse_struct_decl(struct parser *parser)
 			parser->in_contract = saved_in_contract;
 			if (!inv) {
 				parse_error(parser, &tok, "expected expression after 'invariant'");
+			}
+			struct token semi;
+			if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+				parse_error(parser, &semi, "expected ';' after invariant declaration");
 			}
 			t->invariants[t->nr_invariants++] = inv;
 			fields_done = true;
@@ -3602,9 +3610,9 @@ static struct const_decl *parse_const_decl(struct parser *parser)
 		parse_error(parser, NULL, "expected initializer expression in const declaration");
 	}
 
-	struct token maybe_semi;
-	if (parser_peek(parser, &maybe_semi) && token_is_op(&maybe_semi, ";")) {
-		parser_next(parser, &maybe_semi);
+	struct token semi;
+	if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+		parse_error(parser, &semi, "expected ';' after const declaration");
 	}
 
 	return cd;
@@ -3761,8 +3769,8 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 					            "'unsafe' is a built-in namespace and cannot have submodules");
 				}
 				mod->import_unsafe = true;
-				if (parser_peek(&parser, &maybe_semi) && token_is_op(&maybe_semi, ";")) {
-					parser_next(&parser, &maybe_semi);
+				if (!parser_next(&parser, &maybe_semi) || !token_is_op(&maybe_semi, ";")) {
+					parse_error(&parser, &maybe_semi, "expected ';' after import declaration");
 				}
 				continue;
 			}
@@ -3809,11 +3817,8 @@ static struct module *parse_with_mode(struct stream *stream, bool is_prelude)
 				module__add_import(mod, dotted);
 			}
 
-			if (!parser_peek(&parser, &maybe_semi)) {
-				continue;
-			}
-			if (token_is_op(&maybe_semi, ";")) {
-				parser_next(&parser, &maybe_semi);
+			if (!parser_next(&parser, &maybe_semi) || !token_is_op(&maybe_semi, ";")) {
+				parse_error(&parser, &maybe_semi, "expected ';' after import declaration");
 			}
 			continue;
 		}

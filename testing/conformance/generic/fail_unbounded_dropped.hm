@@ -7,5 +7,5 @@ fn lose<T>(x: T) {
 }
 
 fn main() {
-  lose(1)
+  lose(1);
 }

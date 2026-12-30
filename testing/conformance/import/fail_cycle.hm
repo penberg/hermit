@@ -2,7 +2,7 @@
 // CHECK: circular import detected
 // CHECK: exit=1
 
-import cycle.one
+import cycle.one;
 
 fn main() {
 }

@@ -10,11 +10,11 @@ struct Handle : Linear {
 }
 
 fn make() -> Handle {
-  return Handle { fd: 3 }
+  return Handle { fd: 3 };
 }
 
 fn main() {
   // ERROR: the Handle returned by make() is discarded.
-  let n = make().fd
-  assert(n == 3)
+  let n = make().fd;
+  assert(n == 3);
 }

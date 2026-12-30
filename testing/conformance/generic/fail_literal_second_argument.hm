@@ -3,10 +3,10 @@
 // CHECK: exit=1
 
 fn pick<T: Free>(a: T, b: T) -> T {
-  return a
+  return a;
 }
 
 fn main() {
   // ERROR: the second argument is a u8 as well, and 300 is not one.
-  let x: u8 = pick(1, 300)
+  let x: u8 = pick(1, 300);
 }

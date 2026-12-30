@@ -15,5 +15,5 @@ struct Bad : Free {
 }
 
 fn main() {
-  print("never\n")
+  print("never\n");
 }

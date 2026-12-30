@@ -6,14 +6,14 @@ struct Handle : Linear {
   fd: i32,
 
   fn eq(self: Ref<Self>, other: Ref<Self>) -> bool {
-    return self.fd == other.fd
+    return self.fd == other.fd;
   }
 }
 
 fn make() -> Handle {
-  return Handle { fd: 1 }
+  return Handle { fd: 1 };
 }
 
 fn main() {
-  assert(make() == make())
+  assert(make() == make());
 }

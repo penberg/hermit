@@ -2,9 +2,9 @@
 // CHECK: variadic C function 'C.printf' is not supported
 // CHECK: exit=1
 
-import C "<stdio.h>"
-import unsafe
+import C "<stdio.h>";
+import unsafe;
 
 fn main() {
-  unsafe C.printf("hi\n")
+  unsafe C.printf("hi\n");
 }

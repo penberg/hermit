@@ -6,9 +6,9 @@ fn nothing() {
 }
 
 fn id(x: i32) -> i32 {
-  return x
+  return x;
 }
 
 fn main() {
-  assert(id(nothing()) == 0)
+  assert(id(nothing()) == 0);
 }

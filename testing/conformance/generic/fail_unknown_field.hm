@@ -8,5 +8,5 @@ struct Pair<A, B> {
 }
 
 fn main() {
-  let p = Pair { first: 1, second: 2, third: 3 }
+  let p = Pair { first: 1, second: 2, third: 3 };
 }

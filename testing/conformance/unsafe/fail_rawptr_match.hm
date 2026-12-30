@@ -2,10 +2,10 @@
 // CHECK: cannot match on opaque intrinsic type 'RawPtr'
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let p = RawPtr.null()
+  let p = RawPtr.null();
   match p {
     RawPtr { .. } => {}
   }

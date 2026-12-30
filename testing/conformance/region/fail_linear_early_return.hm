@@ -7,18 +7,18 @@ struct Cell : Linear {
 
   fn close(c: Cell) -> i32 {
     match c {
-      Cell { v } => { return v }
+      Cell { v } => { return v; }
     }
   }
 }
 
 fn bad() -> i32 {
-  let c = Cell { v: 1 }
+  let c = Cell { v: 1 };
   with r = &c {
-    return 0
+    return 0;
   }
 }
 
 fn main() {
-  let _ = bad()
+  let _ = bad();
 }

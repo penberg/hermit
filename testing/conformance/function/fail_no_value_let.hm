@@ -7,5 +7,5 @@ fn nothing() {
 
 fn main() {
   // ERROR: nothing() has no value to bind.
-  let x = nothing()
+  let x = nothing();
 }

@@ -6,18 +6,18 @@ struct Counter {
   count: i32,
 
   fn bump(self: Mut<Self>) -> i32 {
-    self.count = self.count + 1
-    return self.count
+    self.count = self.count + 1;
+    return self.count;
   }
 
   fn bad(self: Ref<Self>) -> i32 {
     // Calling a &!self method through an immutable &self chain.
-    return self.bump()
+    return self.bump();
   }
 }
 
 fn main() {
-  var c = Counter { count: 0 }
-  c.bad()
-  print("never reached\n")
+  var c = Counter { count: 0 };
+  c.bad();
+  print("never reached\n");
 }

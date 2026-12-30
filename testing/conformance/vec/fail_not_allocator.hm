@@ -2,11 +2,11 @@
 // CHECK: Allocator
 // CHECK: exit=1
 
-import std.vec
+import std.vec;
 
 struct NotAnAlloc {}
 
 fn main() {
-  let v: Vec<i32, NotAnAlloc> = Vec.new(NotAnAlloc {})
-  Vec.free(v)
+  let v: Vec<i32, NotAnAlloc> = Vec.new(NotAnAlloc {});
+  Vec.free(v);
 }

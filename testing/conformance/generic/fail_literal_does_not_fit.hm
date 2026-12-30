@@ -9,5 +9,5 @@ enum Option<T> {
 
 fn main() {
   // ERROR: the literal takes the inferred type argument, and must fit.
-  let b: Option<u8> = Option.Some { value: 300 }
+  let b: Option<u8> = Option.Some { value: 300 };
 }

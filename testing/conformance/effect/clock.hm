@@ -9,21 +9,21 @@ export {
 }
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct FixedClock {
   t: u64,
 
   fn new(t: u64) -> FixedClock {
-    return FixedClock { t: t }
+    return FixedClock { t: t };
   }
 
   fn now(self: Ref<Self>) -> u64 {
-    return self.t
+    return self.t;
   }
 }
 
 fn tick() uses Clock -> u64 {
-  return Clock.now() + 1
+  return Clock.now() + 1;
 }

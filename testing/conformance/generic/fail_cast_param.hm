@@ -3,7 +3,7 @@
 // CHECK: exit=1
 
 fn widen<T: Free>(x: T) -> u64 {
-  return x as u64
+  return x as u64;
 }
 
 fn main() {

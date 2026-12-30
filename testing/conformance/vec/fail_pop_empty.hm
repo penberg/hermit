@@ -2,12 +2,12 @@
 // CHECK: assertion failed
 // CHECK: exit=1
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 fn main() {
-  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
-  let bad = xs.pop()
-  assert(bad == 0)
-  Vec.free(xs)
+  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let bad = xs.pop();
+  assert(bad == 0);
+  Vec.free(xs);
 }

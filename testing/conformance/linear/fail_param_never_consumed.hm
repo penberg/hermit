@@ -11,10 +11,10 @@ struct Handle : Linear {
 
 fn peek(h: Handle) -> i32 {
   // ERROR: h is still live here.
-  return h.fd
+  return h.fd;
 }
 
 fn main() {
-  let h = Handle { fd: 3 }
-  assert(peek(h) == 3)
+  let h = Handle { fd: 3 };
+  assert(peek(h) == 3);
 }

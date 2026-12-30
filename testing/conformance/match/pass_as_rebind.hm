@@ -9,11 +9,11 @@ enum Pair {
 // test fails if `as` does not actually rename the binding.
 fn swap_sum(p: Pair) -> i32 {
   match p {
-    Same { x as a, y as b } => { return b - a }
+    Same { x as a, y as b } => { return b - a; }
   }
 }
 
 fn main() {
-  assert(swap_sum(Pair.Same { x: 3, y: 10 }) == 7)
-  print("as rebind pass\n")
+  assert(swap_sum(Pair.Same { x: 3, y: 10 }) == 7);
+  print("as rebind pass\n");
 }

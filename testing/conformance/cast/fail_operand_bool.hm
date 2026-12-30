@@ -3,6 +3,6 @@
 // CHECK: exit=1
 
 fn main() {
-  let yes = true
-  let n: i32 = yes as i32
+  let yes = true;
+  let n: i32 = yes as i32;
 }

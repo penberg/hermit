@@ -6,50 +6,50 @@
 
 fn main() {
   // Bitwise operators bind tighter than comparisons (unlike C).
-  let flags: u32 = 0b1010
-  assert(flags & 0b0010 == 0b0010)
-  assert(flags & 0b0100 == 0)
-  assert(flags | 0b0100 == 0b1110)
-  assert(flags ^ 0b1111 == 0b0101)
-  assert(flags & 0b0010 != 0 && flags | 0b0001 == 0b1011)
+  let flags: u32 = 0b1010;
+  assert(flags & 0b0010 == 0b0010);
+  assert(flags & 0b0100 == 0);
+  assert(flags | 0b0100 == 0b1110);
+  assert(flags ^ 0b1111 == 0b0101);
+  assert(flags & 0b0010 != 0 && flags | 0b0001 == 0b1011);
 
   // Works directly in if/while conditions without extra parentheses.
-  var hit = 0
+  var hit = 0;
   if flags & 0b1000 == 0b1000 {
-    hit = 1
+    hit = 1;
   }
-  assert(hit == 1)
+  assert(hit == 1);
 
   // Precedence among |, ^, &, << >>, + -, * / %.
   // 1 | 2 ^ 3 & 6  ==  1 | (2 ^ (3 & 6))  ==  1 | (2 ^ 2)  ==  1 | 0  ==  1.
-  assert((1 | 2 ^ 3 & 6) == 1)
+  assert((1 | 2 ^ 3 & 6) == 1);
   // 1 << 2 + 1  ==  1 << (2 + 1)  ==  8.
-  assert((1 << 2 + 1) == 8)
+  assert((1 << 2 + 1) == 8);
   // 3 + 1 << 2  ==  (3 + 1) << 2  ==  16.
-  assert((3 + 1 << 2) == 16)
+  assert((3 + 1 << 2) == 16);
   // 8 & 1 << 3  ==  8 & (1 << 3)  ==  8.
-  assert((8 & 1 << 3) == 8)
+  assert((8 & 1 << 3) == 8);
   // 16 >> 1 + 1 ==  16 >> (1 + 1) ==  4.
-  assert((16 >> 1 + 1) == 4)
+  assert((16 >> 1 + 1) == 4);
 
   // Left-associativity of shifts.
   // 1 << 4 >> 2 << 1  ==  (((1 << 4) >> 2) << 1)  ==  8.
-  assert((1 << 4 >> 2 << 1) == 8)
+  assert((1 << 4 >> 2 << 1) == 8);
 
   // Unary ~ binds tighter than 'as', which binds tighter than binary ops.
-  let small: u8 = 0x0f
+  let small: u8 = 0x0f;
   // (~small) as u32 == 0xf0 (240), NOT ~(small as u32) == 0xfffffff0.
-  let widened: u32 = ~small as u32
-  assert(widened == 0xf0)
+  let widened: u32 = ~small as u32;
+  assert(widened == 0xf0);
   // (small as u32) << 8 == 0x0f00.
-  let shifted: u32 = small as u32 << 8
-  assert(shifted == 0x0f00)
+  let shifted: u32 = small as u32 << 8;
+  assert(shifted == 0x0f00);
 
   // Chained unary operators.
-  let x: i32 = 5
-  assert(~~x == 5)
-  assert(-~x == 6)
-  assert(~-x == 4)
+  let x: i32 = 5;
+  assert(~~x == 5);
+  assert(-~x == 6);
+  assert(~-x == 4);
 
-  print("bitwise precedence pass\n")
+  print("bitwise precedence pass\n");
 }

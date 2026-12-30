@@ -6,18 +6,18 @@
 
 struct Unit {
   fn answer() -> i32 {
-    return 42
+    return 42;
   }
 }
 
 fn check(u: Unit) -> i32 {
   match u {
-    Unit {} => { return Unit.answer() }
+    Unit {} => { return Unit.answer(); }
   }
 }
 
 fn main() {
-  let u = Unit {}
-  assert(check(u) == 42)
-  print("empty struct match pass\n")
+  let u = Unit {};
+  assert(check(u) == 42);
+  print("empty struct match pass\n");
 }

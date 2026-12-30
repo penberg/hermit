@@ -5,7 +5,7 @@
 
 fn main() {
   if true {
-    return
+    return;
   }
-  assert(false)
+  assert(false);
 }

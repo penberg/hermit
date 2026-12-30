@@ -2,11 +2,11 @@
 // CHECK: type 'HiddenHandler' cannot handle effect 'Clock': method 'HiddenHandler.now' is not exported from its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn main() {
-  let h = HiddenHandler.new(7)
+  let h = HiddenHandler.new(7);
   with h: Clock {
-    assert(Clock.now() == 7)
+    assert(Clock.now() == 7);
   }
 }

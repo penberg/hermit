@@ -2,14 +2,14 @@
 // CHECK: is bounded by Free
 // CHECK: exit=1
 
-import std.alloc
-import std.vec
+import std.alloc;
+import std.vec;
 
 struct Handle : Linear {
   fd: i32,
 }
 
 fn main() {
-  let v: Vec<Handle, SystemAllocator> = Vec.new(SystemAllocator.new())
-  Vec.free(v)
+  let v: Vec<Handle, SystemAllocator> = Vec.new(SystemAllocator.new());
+  Vec.free(v);
 }

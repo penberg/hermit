@@ -8,19 +8,19 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn main() {
-  var i = 0
+  var i = 0;
   while i < 3 {
-    i = i + 1
-    let h = Handle { fd: i }
+    i = i + 1;
+    let h = Handle { fd: i };
     if i == 2 {
       // ERROR: continue leaves the block with h unconsumed.
-      continue
+      continue;
     }
-    close(h)
+    close(h);
   }
 }

@@ -1,14 +1,14 @@
 // RUN: ! %hc %s -o %t
 
-import std.fs
+import std.fs;
 
 fn check_exists() -> bool {
-  return Fs.exists("foo")
+  return Fs.exists("foo");
 }
 
 fn main() {
-  let fs = SystemFs.new()
+  let fs = SystemFs.new();
   with fs: Fs {
-    assert(check_exists())
+    assert(check_exists());
   }
 }

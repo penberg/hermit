@@ -14,8 +14,8 @@ struct Owner : Linear {
 }
 
 fn main() {
-  let o = Owner { h: Handle { fd: 4 } }
+  let o = Owner { h: Handle { fd: 4 } };
   // ERROR: o.h is a Linear field; cannot project by `.`.
-  let h = o.h
-  assert(h.fd == 4)
+  let h = o.h;
+  assert(h.fd == 4);
 }

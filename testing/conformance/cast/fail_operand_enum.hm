@@ -8,5 +8,5 @@ enum Light {
 }
 
 fn main() {
-  let n: i32 = Light.Red as i32
+  let n: i32 = Light.Red as i32;
 }

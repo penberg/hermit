@@ -2,6 +2,6 @@
 // CHECK: assertion failed
 
 fn main() {
-  let s = "abc"
-  let _ = s.get(3)
+  let s = "abc";
+  let _ = s.get(3);
 }

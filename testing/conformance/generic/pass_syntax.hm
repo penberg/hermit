@@ -16,29 +16,29 @@ struct Pair<A, B> {
 
 fn pick<A: Free, B: Free,>(p: Pair<A, B>, T: A) -> A {
   // A local may have the name of a type parameter; the two do not mix.
-  let A = T
-  let copy: Pair<A, B>= p
+  let A = T;
+  let copy: Pair<A, B>= p;
   if false {
-    return A
+    return A;
   }
-  return copy.first
+  return copy.first;
 }
 
 fn x_is_some(x: Option<Option<i32>>) -> bool {
   match x {
-    None       => { return false }
-    Some { .. } => { return true }
+    None       => { return false; }
+    Some { .. } => { return true; }
   }
 }
 
 fn main() {
-  let x: Option<Option<i32>>= Option.Some { value: Option.None }
-  let n: u8 = 3
-  let limit: u64 = 5
+  let x: Option<Option<i32>>= Option.Some { value: Option.None };
+  let n: u8 = 3;
+  let limit: u64 = 5;
   // The type after 'as' takes no type arguments: this is a comparison.
-  assert(n as u64 < limit)
-  let p: Pair<bool, u8> = Pair { first: true, second: n }
-  assert(pick(p, false))
-  assert(x_is_some(x))
-  print("generic syntax pass\n")
+  assert(n as u64 < limit);
+  let p: Pair<bool, u8> = Pair { first: true, second: n };
+  assert(pick(p, false));
+  assert(x_is_some(x));
+  print("generic syntax pass\n");
 }

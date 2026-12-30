@@ -2,10 +2,10 @@
 // CHECK: bitcast requires types of equal size
 // CHECK: exit=1
 
-import unsafe
+import unsafe;
 
 fn main() {
-  let x: i32 = 42
-  let y: u64 = unsafe bitcast(x)
-  assert(y == 42)
+  let x: i32 = 42;
+  let y: u64 = unsafe bitcast(x);
+  assert(y == 42);
 }

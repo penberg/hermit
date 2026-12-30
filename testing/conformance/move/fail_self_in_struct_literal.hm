@@ -10,7 +10,7 @@ struct Handle : Linear {
 
   fn wrap(self: Ref<Self>) -> Box {
     // ERROR: cannot move borrowed self into a Linear field.
-    return Box { inner: self }
+    return Box { inner: self };
   }
 }
 
@@ -19,8 +19,8 @@ struct Box : Linear {
 }
 
 fn main() {
-  let h = Handle { fd: 1 }
-  let b = h.wrap()
+  let h = Handle { fd: 1 };
+  let b = h.wrap();
   match h {
     Handle { .. } => {}
   }

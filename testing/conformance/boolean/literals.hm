@@ -2,7 +2,7 @@
 // CHECK: boolean literals ok
 
 fn main() {
-  true
-  false
-  print("boolean literals ok\n")
+  true;
+  false;
+  print("boolean literals ok\n");
 }

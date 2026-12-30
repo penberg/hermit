@@ -10,18 +10,18 @@ struct Cell {
   v: i32,
 
   fn view<R: Region>(self: Ref<Self, R>) -> View<i32, R> {
-    return View { val: self.v }
+    return View { val: self.v };
   }
 }
 
 fn main() {
-  let a = Cell { v: 1 }
-  let b = Cell { v: 2 }
+  let a = Cell { v: 1 };
+  let b = Cell { v: 2 };
   with r = &a {
-    var v: View<i32, r> = r.view()
+    var v: View<i32, r> = r.view();
     with r = &b {
       // Inner `r` shadows outer `r`; assigning inner View into outer `v` must fail!
-      v = r.view()
+      v = r.view();
     }
   }
 }

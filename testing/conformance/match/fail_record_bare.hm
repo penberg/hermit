@@ -14,12 +14,12 @@ enum Shape {
 
 fn area_x3(s: Shape) -> i32 {
   match s {
-    Circle    => { return 0 }
-    Rectangle => { return 0 }
+    Circle    => { return 0; }
+    Rectangle => { return 0; }
   }
 }
 
 fn main() {
-  assert(area_x3(Shape.Circle { radius: 1 }) == 0)
-  print("never reached\n")
+  assert(area_x3(Shape.Circle { radius: 1 }) == 0);
+  print("never reached\n");
 }

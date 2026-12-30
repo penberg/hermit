@@ -11,9 +11,9 @@ struct Sprite {
   hp: i32,
 
   fn translate(self: Mut<Self>, dx: i32, dy: i32) -> i32 {
-    self.pos.x = self.pos.x + dx
-    self.pos.y = self.pos.y + dy
-    return self.pos.x + self.pos.y
+    self.pos.x = self.pos.x + dx;
+    self.pos.y = self.pos.y + dy;
+    return self.pos.x + self.pos.y;
   }
 }
 
@@ -21,10 +21,10 @@ fn main() {
   var s = Sprite {
     pos: Point { x: 10, y: 20 },
     hp: 100,
-  }
-  assert(s.translate(3, 4) == 37)
-  assert(s.pos.x == 13)
-  assert(s.pos.y == 24)
-  assert(s.hp == 100)
-  print("mut self chain pass\n")
+  };
+  assert(s.translate(3, 4) == 37);
+  assert(s.pos.x == 13);
+  assert(s.pos.y == 24);
+  assert(s.hp == 100);
+  print("mut self chain pass\n");
 }

@@ -3,12 +3,12 @@
 // CHECK: exit=1
 
 fn first<U: Free>(u: U, n: i32) -> U {
-  return u
+  return u;
 }
 
 // ERROR: the second parameter of `first` is an i32 whatever U is.
 fn call<T: Free>(x: T) -> T {
-  return first(x, x)
+  return first(x, x);
 }
 
 fn main() {

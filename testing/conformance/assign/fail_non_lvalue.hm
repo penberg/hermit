@@ -4,6 +4,6 @@
 
 fn main() {
   // The LHS is an integer literal — not an lvalue.
-  42 = 99
-  print("never reached\n")
+  42 = 99;
+  print("never reached\n");
 }

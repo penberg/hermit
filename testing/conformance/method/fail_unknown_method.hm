@@ -9,6 +9,6 @@ struct Point {
 }
 
 fn main() {
-  let p = Point { x: 1 }
-  p.nope()
+  let p = Point { x: 1 };
+  p.nope();
 }

@@ -2,13 +2,13 @@
 // CHECK: method 'PartialImpl.len' is not exported from its defining module
 // CHECK: exit=1
 
-import lib
+import lib;
 
 fn measure<M: Free + Measurable>(m: M) -> i32 {
-  return m.len()
+  return m.len();
 }
 
 fn main() {
-  let p = PartialImpl.new(9)
-  assert(measure(p) == 9)
+  let p = PartialImpl.new(9);
+  assert(measure(p) == 9);
 }

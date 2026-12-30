@@ -10,23 +10,23 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn find(h: Handle, target: i32) -> i32 {
-  var i = 0
+  var i = 0;
   while i < 10 {
     if i == target {
-      return close(h) + i
+      return close(h) + i;
     }
-    i = i + 1
+    i = i + 1;
   }
-  return close(h)
+  return close(h);
 }
 
 fn main() {
-  assert(find(Handle { fd: 100 }, 3) == 103)
-  assert(find(Handle { fd: 100 }, 50) == 100)
-  print("while consume and return pass\n")
+  assert(find(Handle { fd: 100 }, 3) == 103);
+  assert(find(Handle { fd: 100 }, 50) == 100);
+  print("while consume and return pass\n");
 }

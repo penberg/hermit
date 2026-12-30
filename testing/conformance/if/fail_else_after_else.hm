@@ -4,9 +4,9 @@
 
 fn main() {
   if false {
-    print("a\n")
+    print("a\n");
   } else {
-    print("b\n")
+    print("b\n");
   } else if true {
     print("c\n")
   }

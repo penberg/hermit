@@ -3,20 +3,20 @@
 // CHECK: exit=1
 
 effect Clock {
-  fn now() -> u64
+  fn now() -> u64;
 }
 
 struct Fixed<T: Free> {
   at: T,
 
   fn now(self: Ref<Self>) -> T {
-    return self.at
+    return self.at;
   }
 }
 
 fn main() {
   // ERROR: Fixed<u8>.now returns u8, and Clock.now returns u64.
-  let f: Fixed<u8> = Fixed { at: 1 }
+  let f: Fixed<u8> = Fixed { at: 1 };
   with f: Clock {
   }
 }

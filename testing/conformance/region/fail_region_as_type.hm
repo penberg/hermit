@@ -3,5 +3,5 @@
 // CHECK: exit=1
 
 fn main() {
-  let x: Static = 1
+  let x: Static = 1;
 }

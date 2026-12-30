@@ -10,20 +10,20 @@ struct Handle : Linear {
 
 fn close(h: Handle) -> i32 {
   match h {
-    Handle { fd } => { return fd }
+    Handle { fd } => { return fd; }
   }
 }
 
 fn run(early: bool) -> i32 {
-  let h = Handle { fd: 3 }
+  let h = Handle { fd: 3 };
   if early {
-    return close(h) + 100
+    return close(h) + 100;
   }
-  return close(h)
+  return close(h);
 }
 
 fn main() {
-  assert(run(true) == 103)
-  assert(run(false) == 3)
-  print("early return ok\n")
+  assert(run(true) == 103);
+  assert(run(false) == 3);
+  print("early return ok\n");
 }

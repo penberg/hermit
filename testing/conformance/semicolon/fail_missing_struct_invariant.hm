@@ -1,0 +1,12 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected ';' after invariant declaration
+// CHECK: exit=1
+
+struct Counter {
+  value: i32,
+
+  invariant self.value >= 0
+}
+
+fn main() {
+}

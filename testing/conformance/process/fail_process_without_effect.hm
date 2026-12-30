@@ -1,14 +1,14 @@
 // RUN: ! %hc %s -o %t
 
-import std.process
+import std.process;
 
 fn count_args() -> usize {
-  return Process.arg_count()
+  return Process.arg_count();
 }
 
 fn main() {
-  let proc = SystemProcess.new()
+  let proc = SystemProcess.new();
   with proc: Process {
-    assert(count_args() >= 1)
+    assert(count_args() >= 1);
   }
 }

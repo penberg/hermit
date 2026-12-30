@@ -12,15 +12,15 @@ enum Resource : Linear {
   fn fd(self: Ref<Self>) -> i32 {
     // ERROR: cannot match-consume borrowed self.
     match self {
-      Local  { fd } => { return fd }
-      Remote { id } => { return id }
+      Local  { fd } => { return fd; }
+      Remote { id } => { return id; }
     }
   }
 }
 
 fn main() {
-  let r = Resource.Local { fd: 1 }
-  assert(r.fd() == 1)
+  let r = Resource.Local { fd: 1 };
+  assert(r.fd() == 1);
   match r {
     Local  { .. } => {}
     Remote { .. } => {}

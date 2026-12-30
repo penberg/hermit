@@ -2,49 +2,49 @@
 // CHECK: piped through cat
 // CHECK: statuses ok
 
-import std.alloc
-import std.vec
-import std.process
+import std.alloc;
+import std.vec;
+import std.process;
 
 fn sh(script: Slice<u8, Static>) uses Process -> i32 {
-  var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
-  assert(argv.push("sh"))
-  assert(argv.push("-c"))
-  assert(argv.push(script))
-  var status: i32 = 0
+  var argv: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(argv.push("sh"));
+  assert(argv.push("-c"));
+  assert(argv.push(script));
+  var status: i32 = 0;
   with a = &argv {
-    status = Process.run(a.as_slice(), "")
+    status = Process.run(a.as_slice(), "");
   }
-  Vec.free(argv)
-  return status
+  Vec.free(argv);
+  return status;
 }
 
 fn main() {
-  let proc = SystemProcess.new()
+  let proc = SystemProcess.new();
   with proc: Process {
     // Input is written to the child's standard input.
-    var cat: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(cat.push("cat"))
+    var cat: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(cat.push("cat"));
     with a = &cat {
-      assert(Process.run(a.as_slice(), "piped through cat\n") == 0)
+      assert(Process.run(a.as_slice(), "piped through cat\n") == 0);
     }
-    Vec.free(cat)
+    Vec.free(cat);
 
-    assert(sh("exit 0") == 0)
-    assert(sh("exit 3") == 3)
+    assert(sh("exit 0") == 0);
+    assert(sh("exit 3") == 3);
     // A child that exits without reading its stdin is not an error.
-    assert(sh("true") == 0)
+    assert(sh("true") == 0);
 
     // Missing executable reports 127.
-    var missing: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new())
-    assert(missing.push("hermit-test-no-such-program"))
+    var missing: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(missing.push("hermit-test-no-such-program"));
     with a = &missing {
-      assert(Process.run(a.as_slice(), "") == 127)
+      assert(Process.run(a.as_slice(), "") == 127);
     }
-    Vec.free(missing)
+    Vec.free(missing);
 
     // A child killed by a signal reports -1.
-    assert(sh("kill -9 $$") == -1)
+    assert(sh("kill -9 $$") == -1);
   }
-  print("statuses ok\n")
+  print("statuses ok\n");
 }

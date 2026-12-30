@@ -4,10 +4,10 @@
 
 fn bump(small: u8) -> u64 {
   // ERROR: the literal takes the type of 'small', so the sum is a u8.
-  let next: u64 = small + 1
-  return next
+  let next: u64 = small + 1;
+  return next;
 }
 
 fn main() {
-  assert(bump(1) == 2)
+  assert(bump(1) == 2);
 }

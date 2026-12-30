@@ -9,8 +9,8 @@ struct Point {
 }
 
 fn main() {
-  let p = Point { x: 1 }
+  let p = Point { x: 1 };
   match p {
-    Point { z, .. } => { assert(z == 1) }
+    Point { z, .. } => { assert(z == 1); }
   }
 }

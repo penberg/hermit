@@ -1,7 +1,7 @@
 // RUN: %hc %s -o %t && %t
 // CHECK: const ptr pass
 
-import unsafe
+import unsafe;
 
 struct Pair {
   a: i32,
@@ -9,39 +9,39 @@ struct Pair {
 }
 
 fn main() {
-  var x: i32 = 41
-  let mp = Ptr.of(&!x)
-  assert(!mp.is_null())
-  assert(unsafe mp.read(0) == 41)
-  unsafe mp.write(0, 42)
-  assert(x == 42)
+  var x: i32 = 41;
+  let mp = Ptr.of(&!x);
+  assert(!mp.is_null());
+  assert(unsafe mp.read(0) == 41);
+  unsafe mp.write(0, 42);
+  assert(x == 42);
 
-  let cp = mp.as_const()
-  assert(unsafe cp.read(0) == 42)
-  assert(cp == ConstPtr.of(&x))
+  let cp = mp.as_const();
+  assert(unsafe cp.read(0) == 42);
+  assert(cp == ConstPtr.of(&x));
 
-  let p = Pair { a: 10, b: 32 }
-  let pp = ConstPtr.of(&p)
-  let copy = unsafe pp.read(0)
-  assert(copy.a + copy.b == 42)
+  let p = Pair { a: 10, b: 32 };
+  let pp = ConstPtr.of(&p);
+  let copy = unsafe pp.read(0);
+  assert(copy.a + copy.b == 42);
 
-  let cr = cp.to_raw()
-  assert(!cr.is_null())
-  let cp2: ConstPtr<i32> = ConstPtr.from_raw(cr)
-  assert(unsafe cp2.read(0) == 42)
+  let cr = cp.to_raw();
+  assert(!cr.is_null());
+  let cp2: ConstPtr<i32> = ConstPtr.from_raw(cr);
+  assert(unsafe cp2.read(0) == 42);
 
-  let mp2 = unsafe cp2.cast_mut()
-  unsafe mp2.write(0, 99)
-  assert(x == 99)
+  let mp2 = unsafe cp2.cast_mut();
+  unsafe mp2.write(0, 99);
+  assert(x == 99);
 
-  let r: RawPtr = mp2.to_raw()
-  let cr2 = r.as_const()
-  assert(cr2 == ConstRawPtr.from_raw(r))
-  assert(unsafe cr2.cast_mut() == r)
+  let r: RawPtr = mp2.to_raw();
+  let cr2 = r.as_const();
+  assert(cr2 == ConstRawPtr.from_raw(r));
+  assert(unsafe cr2.cast_mut() == r);
 
-  let np: ConstPtr<i32> = ConstPtr.null()
-  assert(np.is_null())
-  assert(ConstRawPtr.null().is_null())
+  let np: ConstPtr<i32> = ConstPtr.null();
+  assert(np.is_null());
+  assert(ConstRawPtr.null().is_null());
 
-  print("const ptr pass\n")
+  print("const ptr pass\n");
 }
