@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: method 'Counter.from' takes 1 argument(s), but 2 given
+// CHECK: exit=1
+
+struct Counter {
+  value: i32,
+
+  fn from(start: i32) -> Counter {
+    return Counter { value: start };
+  }
+}
+
+fn main() {
+  let x = Counter.from(1, 2);
+}

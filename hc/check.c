@@ -2977,10 +2977,12 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 		}
 		if (fn) {
-			if (strict_args && expr->call_expression.argc != fn->nr_params) {
+			if (expr->call_expression.argc != fn->nr_params) {
+				char rbuf[MAX_TYPE_NAME];
 				check_error(c, expr->line, expr->column,
 				            "method '%s.%s' takes %d argument(s), but %d given",
-				            recv_name, member, fn->nr_params,
+				            display_type_name(rbuf, sizeof(rbuf), recv_name),
+				            member, fn->nr_params,
 				            expr->call_expression.argc);
 			}
 			if (fn->has_self && fn->self_mut) {
@@ -3081,6 +3083,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			snprintf(callee->ident_expression.name, sizeof(callee->ident_expression.name),
 			         "%s", name);
 			args_done = true;
+		} else if (fn && expr->call_expression.argc != fn->nr_params) {
+			check_error(c, expr->line, expr->column,
+			            "'%s' takes %d argument(s), but %d given",
+			            fn->name, fn->nr_params, expr->call_expression.argc);
 		}
 		snprintf(call_name, sizeof(call_name), "%s", callee->ident_expression.name);
 	} else if (!is_print) {
@@ -3124,11 +3130,6 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		/* Instance method with region parameters (such as `as_slice<R: Region>`). */
 		struct inference inf;
 		infer_init(&inf, call_name, fn->type_params, fn->nr_type_params);
-		if (expr->call_expression.argc != fn->nr_params) {
-			check_error(c, expr->line, expr->column,
-			            "method '%s' takes %d argument(s), but %d given",
-			            call_name, fn->nr_params, expr->call_expression.argc);
-		}
 		if (fn->self_region[0]) {
 			const char *recv_reg = extract_expr_region(c, method_recv);
 			if (!recv_reg) {
