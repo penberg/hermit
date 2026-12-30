@@ -23,6 +23,46 @@ export {
   PROP_Z3_FAILED,
   PropCheckItem,
   VerifyOptions,
+  EncResult,
+  Env,
+  Env.new,
+  Env.len,
+  Env.find,
+  Env.contains,
+  Env.set,
+  Env.remove,
+  Env.clone_env,
+  Env.replace_from,
+  Env.free,
+  FnCtx,
+  FnCtx.new,
+  FnCtx.set_pure_contract_mode,
+  FnCtx.set_no_inline_calls,
+  FnCtx.set_uf_prefix,
+  FnCtx.add_changed_fun,
+  FnCtx.add_type_param,
+  FnCtx.set_self_type_name,
+  FnCtx.set_old_env,
+  FnCtx.sym_true_id,
+  FnCtx.sym_false_id,
+  FnCtx.sym_bool_id,
+  FnCtx.sym_void_id,
+  FnCtx.sym_self_id,
+  FnCtx.free,
+  intern_buf,
+  send_buf,
+  init_preamble,
+  and_bool,
+  not_bool,
+  ensure_sort,
+  fresh_sym,
+  fresh_named,
+  range_constraint,
+  assume_type_constraints,
+  extract_counterexample,
+  encode_expr,
+  single_return_expr,
+  filter_matches,
   verify_program,
   verify_properties,
 }
@@ -255,6 +295,9 @@ struct FnCtx : Linear {
   ob_start: u32,
   ob_count: u32,
   has_unmodeled: bool,
+  pure_contract_mode: bool,
+  no_inline_calls: bool,
+  uf_prefix: SymId,
   // Well-known interned symbols.
   sym_true: SymId,
   sym_false: SymId,
@@ -279,6 +322,7 @@ struct FnCtx : Linear {
   type_params: Vec<SymId, SystemAllocator>,
   declared_datatypes: Vec<SymId, SystemAllocator>,
   declared_funs: Vec<SymId, SystemAllocator>,
+  changed_funs: Vec<SymId, SystemAllocator>,
   inlining_stack: Vec<u32, SystemAllocator>,
   // Saved state for `old(...)`, lexical frames, and loops.
   old_env: Env,
@@ -354,6 +398,9 @@ struct FnCtx : Linear {
       ob_start: ob_start,
       ob_count: 0,
       has_unmodeled: false,
+      pure_contract_mode: false,
+      no_inline_calls: false,
+      uf_prefix: SymId.invalid(),
       sym_true: interner.intern("true"),
       sym_false: interner.intern("false"),
       sym_zero: interner.intern("0"),
@@ -376,6 +423,7 @@ struct FnCtx : Linear {
       type_params: tparams,
       declared_datatypes: Vec.new(SystemAllocator.new()),
       declared_funs: Vec.new(SystemAllocator.new()),
+      changed_funs: Vec.new(SystemAllocator.new()),
       inlining_stack: Vec.new(SystemAllocator.new()),
       old_env: Env.new(),
       frames: Vec.new(SystemAllocator.new()),
@@ -389,16 +437,65 @@ struct FnCtx : Linear {
     };
   }
 
+  fn set_pure_contract_mode(self: Mut<Self>, enabled: bool) {
+    self.pure_contract_mode = enabled;
+  }
+
+  fn set_no_inline_calls(self: Mut<Self>, enabled: bool) {
+    self.no_inline_calls = enabled;
+  }
+
+  fn set_uf_prefix(self: Mut<Self>, prefix: SymId) {
+    self.uf_prefix = prefix;
+  }
+
+  fn add_changed_fun(self: Mut<Self>, name: SymId) {
+    sym_set_add(&!self.changed_funs, name);
+  }
+
+  fn add_type_param(self: Mut<Self>, name: SymId) {
+    sym_set_add(&!self.type_params, name);
+  }
+
+  fn set_self_type_name(self: Mut<Self>, name: SymId) {
+    self.self_type_name = name;
+  }
+
+  fn set_old_env(self: Mut<Self>, env: Ref<Env>) {
+    self.old_env.replace_from(env);
+  }
+
+  fn sym_true_id(self: Ref<Self>) -> SymId {
+    return self.sym_true;
+  }
+
+  fn sym_false_id(self: Ref<Self>) -> SymId {
+    return self.sym_false;
+  }
+
+  fn sym_bool_id(self: Ref<Self>) -> SymId {
+    return self.sym_bool;
+  }
+
+  fn sym_void_id(self: Ref<Self>) -> SymId {
+    return self.sym_void;
+  }
+
+  fn sym_self_id(self: Ref<Self>) -> SymId {
+    return self.sym_self;
+  }
+
   fn free(c: FnCtx) {
     match c {
       FnCtx {
-        type_params, declared_datatypes, declared_funs, inlining_stack,
+        type_params, declared_datatypes, declared_funs, changed_funs, inlining_stack,
         old_env, frames, frame_saved, frame_muts, frame_handlers, chains,
         loops, breaks, break_envs, ..
       } => {
         Vec.free(type_params);
         Vec.free(declared_datatypes);
         Vec.free(declared_funs);
+        Vec.free(changed_funs);
         Vec.free(inlining_stack);
         Env.free(old_env);
         Vec.free(frames);
@@ -1381,7 +1478,11 @@ fn call_uninterpreted(
 ) uses Process -> SymId {
   ctx.has_unmodeled = true;
   var fbuf = ByteBuffer.new();
-  let _ = fbuf.push_slice("fn_");
+  if ctx.uf_prefix.is_valid() && sym_set_contains(&ctx.changed_funs, key) {
+    vpush_sym(&!fbuf, &interner, ctx.uf_prefix);
+  } else {
+    let _ = fbuf.push_slice("fn_");
+  }
   if key.is_valid() && (key.index() as usize) < interner.len() {
     with it = &interner {
       smt_ident(it.get(key), &!fbuf);
@@ -3818,7 +3919,7 @@ fn apply_function_call(
 
   // 2. If pure single-return function, inline directly (unless recursive).
   let sret = single_return_expr(ast, callee_fn_idx);
-  if sret.is_valid() && !u32_vec_contains(&ctx.inlining_stack, callee_fn_idx) {
+  if !ctx.no_inline_calls && sret.is_valid() && !u32_vec_contains(&ctx.inlining_stack, callee_fn_idx) {
     let _ = ctx.inlining_stack.push(callee_fn_idx);
     ctx.has_inline_guard = true;
     ctx.inline_guard = guard;
@@ -3961,7 +4062,7 @@ fn apply_function_call(
     am_i = am_i + 1;
   }
 
-  let is_pure = !callee.self_mut && !has_mut_param && callee.effects.len() == 0 && !callee.is_unsafe && !any_mem;
+  let is_pure = !callee.self_mut && !has_mut_param && callee.effects.len() == 0 && !callee.is_unsafe && (ctx.pure_contract_mode || !any_mem);
   var ret_s = ctx.sym_zero;
   if ret_ty != ctx.sym_void {
     if is_pure {
@@ -3977,7 +4078,7 @@ fn apply_function_call(
   Vec.free(all_smts);
 
   // 5. Assume callee's `ensures`.
-  if callee.postconditions.len() > 0 {
+  if !ctx.no_inline_calls && callee.postconditions.len() > 0 {
     if ret_ty != ctx.sym_void && callee.ret_name.is_valid() {
       post_env.set(callee.ret_name, ret_s, ret_ty);
     }

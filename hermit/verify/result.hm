@@ -28,6 +28,7 @@ export {
   VerifyReport.all_proved,
   VerifyReport.format_text,
   VerifyReport.format_failures_range,
+  VerifyReport.format_refinement_failures_range,
   VerifyReport.format_prop_failure,
   VerifyReport.format_json,
   VerifyReport.free,
@@ -496,6 +497,78 @@ struct VerifyReport : Linear {
             let _ = out.push(':');
             let _ = out.push_u64(ob.column as u64);
             let _ = out.push_slice(": warning: solver returned unknown for ");
+            vpush_sym(out, interner, ob.message);
+            let _ = out.push_slice(" in `");
+            vpush_sym(out, interner, fr.name);
+            let _ = out.push_slice("`\n");
+          }
+        }
+        oi = oi + 1;
+      }
+      fi = fi + 1;
+    }
+  }
+
+  fn format_refinement_failures_range(
+    self: Ref<Self>,
+    fn_start: usize,
+    fn_end: usize,
+    interner: Ref<Interner>,
+    out: Mut<ByteBuffer>
+  ) {
+    if fn_start > self.functions.len() {
+      return;
+    }
+    var fi = fn_start;
+    while fi < fn_end && fi < self.functions.len()
+      invariant fi <= self.functions.len()
+    {
+      let fr = self.functions.get(fi);
+      var oi: u32 = 0;
+      while oi < fr.ob_len
+        invariant oi <= fr.ob_len
+      {
+        let idx = (fr.ob_start as usize) + (oi as usize);
+        if idx < self.obligations.len() {
+          let ob = self.obligations.get(idx);
+          if ob.status == OB_FAILED {
+            let _ = out.push_slice("     ");
+            vpush_sym(out, interner, ob.path);
+            let _ = out.push(':');
+            let _ = out.push_u64(ob.line as u64);
+            let _ = out.push(':');
+            let _ = out.push_u64(ob.column as u64);
+            let _ = out.push_slice(": error: contract weakened: ");
+            vpush_sym(out, interner, ob.message);
+            let _ = out.push_slice(" in `");
+            vpush_sym(out, interner, fr.name);
+            let _ = out.push_slice("`\n");
+            if ob.ce_len > 0 {
+              let _ = out.push_slice("       counterexample:\n");
+              var ci: u32 = 0;
+              while ci < ob.ce_len
+                invariant ci <= ob.ce_len
+              {
+                let cidx = (ob.ce_start as usize) + (ci as usize);
+                if cidx < self.ce_entries.len() {
+                  let ce = self.ce_entries.get(cidx);
+                  let _ = out.push_slice("         ");
+                  vpush_sym(out, interner, ce.label);
+                  let _ = out.push_slice(" = ");
+                  vpush_sym(out, interner, ce.value);
+                  let _ = out.push('\n');
+                }
+                ci = ci + 1;
+              }
+            }
+          } else if ob.status == OB_UNKNOWN {
+            let _ = out.push_slice("     ");
+            vpush_sym(out, interner, ob.path);
+            let _ = out.push(':');
+            let _ = out.push_u64(ob.line as u64);
+            let _ = out.push(':');
+            let _ = out.push_u64(ob.column as u64);
+            let _ = out.push_slice(": warning: solver returned unknown for contract refinement: ");
             vpush_sym(out, interner, ob.message);
             let _ = out.push_slice(" in `");
             vpush_sym(out, interner, fr.name);

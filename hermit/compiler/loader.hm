@@ -35,6 +35,7 @@ export {
   load_program_with_sources,
   load_program_with_c,
   load_program_with_sources_and_specs,
+  load_program_from_root,
 }
 
 /// Source provenance for one loaded module in an `Ast`.
@@ -760,8 +761,9 @@ fn detect_module_root<R1: Region, R2: Region>(
 /// `load_specs` is true), and all transitive imports into `ast`, `sources`,
 /// and `c_headers`. Automatically detects the package root when `auto_root` is
 /// true and `entry_path` is a submodule using root-relative imports.
-fn load_program_full<R: Region>(
-  entry_path: Slice<u8, R>,
+fn load_program_full<R1: Region, R2: Region>(
+  entry_path: Slice<u8, R1>,
+  root_override: Slice<u8, R2>,
   load_specs: bool,
   load_all_specs: bool,
   auto_root: bool,
@@ -774,12 +776,22 @@ fn load_program_full<R: Region>(
   var prelude_dir = ByteBuffer.new();
   var std_dir = ByteBuffer.new();
   var entry_dir = ByteBuffer.new();
-  find_installed_dir(
-    "HERMIT_PRELUDE", "/prelude", "/../share/hermit/prelude", "/../prelude", "slice.hm", &!prelude_dir
-  );
-  find_installed_dir(
-    "HERMIT_STD", "/std", "/../share/hermit/std", "/../std", "vec.hm", &!std_dir
-  );
+  var got_prelude = false;
+  var got_std = false;
+  if !root_override.is_empty() {
+    got_prelude = try_dir_probe(root_override, "/prelude", "slice.hm", &!prelude_dir);
+    got_std = try_dir_probe(root_override, "/std", "vec.hm", &!std_dir);
+  }
+  if !got_prelude {
+    find_installed_dir(
+      "HERMIT_PRELUDE", "/prelude", "/../share/hermit/prelude", "/../prelude", "slice.hm", &!prelude_dir
+    );
+  }
+  if !got_std {
+    find_installed_dir(
+      "HERMIT_STD", "/std", "/../share/hermit/std", "/../std", "vec.hm", &!std_dir
+    );
+  }
 
   var impl_buf = ByteBuffer.new();
   var spec_buf = ByteBuffer.new();
@@ -887,6 +899,25 @@ fn load_program_full<R: Region>(
 /// `load_specs` is true, and companion `_spec.hm` files for imported modules
 /// when `load_all_specs` is true), and all transitive imports into `ast` and
 /// `sources`.
+fn load_program_from_root<R1: Region, R2: Region>(
+  entry_path: Slice<u8, R1>,
+  root_override: Slice<u8, R2>,
+  load_specs: bool,
+  load_all_specs: bool,
+  auto_root: bool,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>
+) uses Fs, Process -> bool {
+  var c_headers = CHeaderList.new();
+  let ok = load_program_full(
+    entry_path, root_override, load_specs, load_all_specs, auto_root, ast, interner, diags, sources, &!c_headers
+  );
+  CHeaderList.free(c_headers);
+  return ok;
+}
+
 fn load_program_with_sources_and_specs<R: Region>(
   entry_path: Slice<u8, R>,
   load_specs: bool,
@@ -897,10 +928,9 @@ fn load_program_with_sources_and_specs<R: Region>(
   diags: Mut<DiagBag>,
   sources: Mut<SourceMap>
 ) uses Fs, Process -> bool {
-  var c_headers = CHeaderList.new();
-  let ok = load_program_full(entry_path, load_specs, load_all_specs, auto_root, ast, interner, diags, sources, &!c_headers);
-  CHeaderList.free(c_headers);
-  return ok;
+  return load_program_from_root(
+    entry_path, "", load_specs, load_all_specs, auto_root, ast, interner, diags, sources
+  );
 }
 
 /// Load prelude, `entry_path`, and all transitive imports into `ast`,
@@ -925,7 +955,7 @@ fn load_program_with_c<R: Region>(
   c_headers: Mut<CHeaderList>
 ) uses Fs, Process -> bool {
   var sources = SourceMap.new();
-  let ok = load_program_full(entry_path, false, false, false, ast, interner, diags, &!sources, c_headers);
+  let ok = load_program_full(entry_path, "", false, false, false, ast, interner, diags, &!sources, c_headers);
   SourceMap.free(sources);
   return ok;
 }
