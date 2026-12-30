@@ -7,7 +7,7 @@ effect Clock {
 }
 
 fn main() {
-  with missing: Clock {
+  with missing as Clock {
     assert(Clock.now() == 0);
   }
 }

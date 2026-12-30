@@ -53,7 +53,7 @@ fn finish() {
 
 fn main() {
   let tick = OneTick {};
-  with tick: Tick {
+  with tick as Tick {
     assert(compute(LIMIT) == 8);
   }
   var c = Counter { value: 3 };

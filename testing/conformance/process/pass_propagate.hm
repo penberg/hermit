@@ -25,7 +25,7 @@ fn copy_from_args() uses Fs, Process -> bool {
 fn main() {
   let fs = SystemFs.new();
   let proc = SystemProcess.new();
-  with fs: Fs, proc: Process {
+  with fs as Fs, proc as Process {
     if !copy_from_args() {
       Process.exit(1);
     }

@@ -5556,6 +5556,12 @@ fn emit_with_handler_vtable(
   });
 }
 
+struct ResolvedHandler : Free {
+  ptr_reg: u32,
+  ty: u32,
+  effects: Range,
+}
+
 fn emit_with_stmt(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
@@ -5567,6 +5573,63 @@ fn emit_with_stmt(
 ) {
   let saved_locals = e.locals.len();
   let saved_effs = e.active_effects.len();
+
+  // Evaluate handler expressions in the outer scope before any new handlers
+  // or borrows become active.
+  var resolved: Vec<ResolvedHandler, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var hi: u32 = 0;
+  while hi < handlers.len()
+    invariant hi <= handlers.len()
+  {
+    if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
+      let hb = ast_handler(ast, handlers, hi);
+      if hb.expr.is_valid() && (hb.expr.index() as usize) < ast.expr_count() {
+        var is_local = false;
+        var local_name = SymId.invalid();
+        match ast.expr(hb.expr).kind {
+          Ident { name } => {
+            is_local = true;
+            local_name = name;
+          }
+          _ => {}
+        }
+        var lidx: i64 = -1;
+        if is_local {
+          lidx = lookup_local(&e, local_name);
+        }
+        if lidx >= 0 {
+          let lslot = e.locals.get(lidx as usize);
+          let hptr = e.fresh_reg();
+          if lslot.is_ptr {
+            e.body.push_slice("  %v");
+            e.body.push_u64(hptr as u64);
+            e.body.push_slice(" = load ptr, ptr %slot.");
+            e.body.push_u64(lslot.slot_id as u64);
+            e.body.push('\n');
+          } else {
+            e.body.push_slice("  %v");
+            e.body.push_u64(hptr as u64);
+            e.body.push_slice(" = getelementptr i8, ptr %slot.");
+            e.body.push_u64(lslot.slot_id as u64);
+            e.body.push_slice(", i64 0\n");
+          }
+          resolved.push(ResolvedHandler { ptr_reg: hptr, ty: lslot.ty, effects: hb.effects });
+        } else {
+          let v = emit_expr(e, ast, interner, diags, hb.expr, TY_INVALID);
+          let slot = emit_alloca_slot(e, v.ty);
+          emit_store_slot(e, slot, v);
+          let hptr = e.fresh_reg();
+          e.body.push_slice("  %v");
+          e.body.push_u64(hptr as u64);
+          e.body.push_slice(" = getelementptr i8, ptr %slot.");
+          e.body.push_u64(slot as u64);
+          e.body.push_slice(", i64 0\n");
+          resolved.push(ResolvedHandler { ptr_reg: hptr, ty: v.ty, effects: hb.effects });
+        }
+      }
+    }
+    hi = hi + 1;
+  }
 
   var bi: u32 = 0;
   while bi < borrows.len()
@@ -5586,42 +5649,46 @@ fn emit_with_stmt(
     bi = bi + 1;
   }
 
-  var hi: u32 = 0;
-  while hi < handlers.len()
-    invariant hi <= handlers.len()
+  var ri: usize = 0;
+  while ri < resolved.len()
+    invariant ri <= resolved.len()
   {
-    if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
-      let hb = ast_handler(ast, handlers, hi);
-      let lidx = lookup_local(&e, hb.binding);
-      if lidx >= 0 {
-        let lslot = e.locals.get(lidx as usize);
-        let hptr = e.fresh_reg();
-        if lslot.is_ptr {
-          e.body.push_slice("  %v");
-          e.body.push_u64(hptr as u64);
-          e.body.push_slice(" = load ptr, ptr %slot.");
-          e.body.push_u64(lslot.slot_id as u64);
-          e.body.push('\n');
-        } else {
-          e.body.push_slice("  %v");
-          e.body.push_u64(hptr as u64);
-          e.body.push_slice(" = getelementptr i8, ptr %slot.");
-          e.body.push_u64(lslot.slot_id as u64);
-          e.body.push_slice(", i64 0\n");
+    let rh = resolved.get(ri);
+    if rh.effects.len() > 0 {
+      var ei: u32 = 0;
+      while ei < rh.effects.len()
+        invariant ei <= rh.effects.len()
+      {
+        if (rh.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+          emit_with_handler_vtable(e, ast, interner, rh.ptr_reg, rh.ty, ast_sym_id(ast, rh.effects, ei));
         }
-        var ei: u32 = 0;
-        while ei < hb.effects.len()
-          invariant ei <= hb.effects.len()
+        ei = ei + 1;
+      }
+    } else {
+      let hinfo = e.ty_info(rh.ty);
+      if (hinfo.decl_idx as usize) < ast.decl_count() {
+        var conf_list = Range.empty();
+        match ast.decl_at(hinfo.decl_idx as usize).kind {
+          Struct { conformances, .. } => { conf_list = conformances; }
+          Enum { conformances, .. } => { conf_list = conformances; }
+          _ => {}
+        }
+        var ci: u32 = 0;
+        while ci < conf_list.len()
         {
-          if (hb.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
-            emit_with_handler_vtable(e, ast, interner, hptr, lslot.ty, ast_sym_id(ast, hb.effects, ei));
+          if (conf_list.start() as usize) + (ci as usize) < ast_sym_id_count(ast) {
+            let cname = ast_sym_id(ast, conf_list, ci);
+            if lookup_effect_decl(&e, cname) >= 0 {
+              emit_with_handler_vtable(e, ast, interner, rh.ptr_reg, rh.ty, cname);
+            }
           }
-          ei = ei + 1;
+          ci = ci + 1;
         }
       }
     }
-    hi = hi + 1;
+    ri = ri + 1;
   }
+  Vec.free(resolved);
 
   emit_block(e, ast, interner, diags, body);
   e.active_effects.truncate(saved_effs);

@@ -55,7 +55,7 @@ fn main() {
   assert(buf.push('b'));
   assert(buf.push('c'));
 
-  with sink: ByteSink {
+  with sink as ByteSink {
     with v = &buf {
       let s = v.as_slice();
       assert(emit_both(s) == 5);

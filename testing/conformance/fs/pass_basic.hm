@@ -9,7 +9,7 @@ fn main() {
   let fs = SystemFs.new();
   let path = "data.txt";
 
-  with fs: Fs {
+  with fs as Fs {
     assert(!Fs.exists(path));
 
     let payload = "line one\nline two\n";

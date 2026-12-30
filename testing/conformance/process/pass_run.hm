@@ -21,7 +21,7 @@ fn sh(script: Slice<u8, Static>) uses Process -> i32 {
 
 fn main() {
   let proc = SystemProcess.new();
-  with proc: Process {
+  with proc as Process {
     // Input is written to the child's standard input.
     var cat: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
     assert(cat.push("cat"));

@@ -82,18 +82,18 @@ fn main() {
   assert(fake == same);
   assert(FakeClock.finish(same) == 0);
 
-  with fake: Clock {
+  with fake {
     assert(elapsed(40) == 60);
   }
   assert(FakeClock.finish(fake) == 1);
 
   let mode = ClockMode.Fixed { t: 42 };
-  with mode: Clock {
+  with mode {
     assert(Clock.now() == 42);
   }
 
   var host = Host { reads: 0, sent: 0 };
-  with host: Fs + Net {
+  with host {
     assert(sync(3) == 6);
     assert(sync(4) == 14);
   }
@@ -101,7 +101,7 @@ fn main() {
   assert(host.sent == 14);
 
   let tagged: TaggedClock<bool> = TaggedClock { tag: true, t: 77 };
-  with tagged: Clock {
+  with tagged {
     assert(Clock.now() == 77);
   }
 

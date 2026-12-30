@@ -1,0 +1,22 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type 'StructuralClock' does not declare any effects; add ': Effect' to its declaration or specify 'as Effect' in 'with'
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64;
+}
+
+struct StructuralClock {
+  t: u64,
+
+  fn now(self: Ref<Self>) -> u64 {
+    return self.t;
+  }
+}
+
+fn main() {
+  let fake = StructuralClock { t: 1 };
+  with fake {
+    assert(Clock.now() == 1);
+  }
+}

@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: expected ':' or '=' after name in 'with' statement
+// CHECK: 'Clock' is an effect, not a handler value; pass a handler expression such as 'with my_handler' or 'with my_handler as Clock'
 // CHECK: exit=1
 
 effect Clock {
@@ -8,6 +8,6 @@ effect Clock {
 
 fn main() {
   with Clock {
-    assert(Clock.now() == 0)
+    assert(Clock.now() == 0);
   }
 }

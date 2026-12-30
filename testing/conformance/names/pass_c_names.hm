@@ -67,7 +67,7 @@ fn main() {
   assert(printf(Kind.union { long: 5 }) == 5);
   assert(printf(Kind.static) == 0);
   let h = Handler { errno: 2 };
-  with h: Io {
+  with h as Io {
     assert(use_effect() == 42);
   }
   let d = double { x: 3 };

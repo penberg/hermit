@@ -4,7 +4,7 @@ import std.fs;
 
 fn main() {
   let fs = SystemFs.new();
-  with fs: Fs {
+  with fs as Fs {
     // Compile error: OpenResult is virally Linear and cannot be discarded.
     Fs.open("hermit_discard_test", OpenMode.Read);
   }

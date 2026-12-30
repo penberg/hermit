@@ -82,7 +82,7 @@ fn cli_driver() uses Process -> i32 {
 
 fn main() {
   var fake = FakeProcess { exited_code: 0, runs: 0 };
-  with fake: Process {
+  with fake as Process {
     assert(cli_driver() == 13);
   }
   assert(fake.runs == 1);

@@ -352,10 +352,17 @@ struct match_statement {
 	struct type_ref result_type;
 };
 
-/* One `binding: Effect` pair of a `with` statement. */
+/* One `expr` or `expr as E1 + ...` handler item of a `with` statement. */
 struct handler_binding {
-	char effect[MAX_IDENT_LEN];
-	char binding[MAX_IDENT_LEN];
+	struct expression *expr;
+	bool explicit_effects;
+	int nr_effects;
+	char effects[MAX_EFFECTS][MAX_IDENT_LEN];
+	int effect_lines[MAX_EFFECTS];
+	int effect_columns[MAX_EFFECTS];
+	/* Set by the checker: resolved handler type and whether `expr` borrows a binding. */
+	struct type_ref type;
+	bool is_binding;
 	int line;
 	int column;
 };

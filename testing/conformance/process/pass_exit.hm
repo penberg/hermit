@@ -10,7 +10,7 @@ fn stop(code: i32) uses Process {
 
 fn main() {
   let proc = SystemProcess.new();
-  with proc: Process {
+  with proc as Process {
     // Output written before Process.exit is flushed.
     print("before\n");
     stop(3);

@@ -17,7 +17,7 @@ struct FakeClock {
 const CLOCK: FakeClock = FakeClock { t: 100 };
 
 fn main() {
-  with CLOCK: Clock {
+  with CLOCK as Clock {
     assert(Clock.now() == 100);
   }
 }

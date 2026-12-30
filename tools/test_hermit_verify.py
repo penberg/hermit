@@ -474,7 +474,7 @@ fn f() -> r: i32
   while true
     invariant h.n == 0
   {
-    with h: Log {
+    with h as Log {
       Log.put(5);
       break;
     }

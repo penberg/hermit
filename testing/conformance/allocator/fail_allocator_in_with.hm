@@ -6,6 +6,6 @@ import std.alloc;
 
 fn main() {
   let sys = SystemAllocator.new();
-  with sys: Allocator {
+  with sys as Allocator {
   }
 }

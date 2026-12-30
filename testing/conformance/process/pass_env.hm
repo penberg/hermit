@@ -5,7 +5,7 @@ import std.process;
 
 fn main() {
   let proc = SystemProcess.new();
-  with proc: Process {
+  with proc as Process {
     match Process.env("HERMIT_TEST_VAR") {
       Found { value } => { assert(slice_eq(value, "hello")); }
       NotSet          => { assert(false); }

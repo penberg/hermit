@@ -18,7 +18,7 @@ struct FakeClock {
 
 // ERROR: a value parameter is not mutable.
 fn run(fake: FakeClock) -> u64 {
-  with fake: Clock {
+  with fake as Clock {
     return Clock.now();
   }
 }

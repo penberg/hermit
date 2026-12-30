@@ -1628,11 +1628,11 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 	}
 	if (c->is_main) {
 		check_error(c, line, column,
-		            "%s '%s' uses effect '%s', which is not available in 'main'; handle it with 'with ...: %s'",
+		            "%s '%s' uses effect '%s', which is not available in 'main'; handle it with 'with ... as %s'",
 		            what, name, effect, effect);
 	}
 	check_error(c, line, column,
-	            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or handle it with 'with ...: %s'",
+	            "%s '%s' uses effect '%s', which is not available in '%s'; add 'uses %s' to its signature or handle it with 'with ... as %s'",
 	            what, name, effect, c->func->name, effect, effect);
 }
 
@@ -4796,107 +4796,205 @@ static void check_while(struct checker *c, struct statement *stmt)
 }
 
 /*
- * `with b: E1 + E2, ... { block }`: each `b` must be a handler for each `E`
- * listed after it. Inside the block the effects are available and the handler
- * bindings are inaccessible by name, so each handler has one user at a time.
+ * `with expr [as E1 + E2], ... { block }`: each handler item supplies a
+ * handler expression (either borrowing an existing binding or evaluating a
+ * non-Linear temporary) for its declared or explicitly listed effects. Inside
+ * the block the effects are available and borrowed handler bindings are
+ * inaccessible by name.
  */
 static void check_with(struct checker *c, struct with_statement *w)
 {
 	struct binding *bindings[MAX_EFFECTS];
 	struct borrow_place borrow_places[MAX_EFFECTS];
 	int nr_borrow_places = 0;
+	int nr_added_effects = 0;
 
 	for (int i = 0; i < w->nr_handlers; i++) {
 		struct handler_binding *h = &w->handlers[i];
+		struct binding *b = NULL;
+		const char *label = NULL;
 
-		struct effect_decl *effect = module__lookup_effect(c->mod, h->effect);
-		if (!effect) {
-			if (module__lookup_interface(c->mod, h->effect)) {
-				check_error(c, h->line, h->column,
-				            "'%s' is an interface, not an effect", h->effect);
+		if (h->expr->type == EXPR_IDENT) {
+			const char *name = h->expr->ident_expression.name;
+			label = name;
+			if (strcmp(name, "self") == 0) {
+				check_error(c, h->line, h->column, "'self' cannot be used as a handler");
 			}
-			if (module__lookup_const(c->mod, h->effect)) {
+			b = lookup_binding(c, name);
+			if (b && b->is_borrow) {
 				check_error(c, h->line, h->column,
-				            "'%s' is a const, not an effect", h->effect);
+				            "borrowed binding '%s' cannot be used as a handler", name);
 			}
-			check_error(c, h->line, h->column, "unknown effect '%s'", h->effect);
+			if (!b) {
+				if (module__lookup_effect(c->mod, name)) {
+					check_error(c, h->line, h->column,
+					            "'%s' is an effect, not a handler value; pass a handler expression such as 'with my_handler' or 'with my_handler as %s'",
+					            name, name);
+				}
+				if (module__lookup_interface(c->mod, name)) {
+					check_error(c, h->line, h->column,
+					            "'%s' is an interface, not a handler value", name);
+				}
+				if (lookup_type(c, name)) {
+					check_error(c, h->line, h->column,
+					            "'%s' is a type, not a handler value; construct a value such as '%s.new()'",
+					            name, name);
+				}
+				if (module__lookup_const(c->mod, name)) {
+					check_error(c, h->line, h->column,
+					            "const '%s' cannot be used as a handler; bind it to a local variable first",
+					            name);
+				}
+				check_error(c, h->line, h->column,
+				            "unknown binding '%s' in 'with' statement; a handler must be a local binding, parameter, or expression",
+				            name);
+			}
+			if (b->handling > 0) {
+				check_error(c, h->line, h->column,
+				            "'%s' is in use as a handler and cannot be accessed inside the 'with' block",
+				            name);
+			}
+			if (b->borrow_mut > 0) {
+				check_error(c, h->line, h->column,
+				            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
+				            name);
+			}
+			if (binding_is_tracked(c, b) && b->is_consumed) {
+				check_error(c, h->line, h->column, "use of moved value '%s'", name);
+			}
+			h->is_binding = true;
+			h->type = b->type;
+		} else {
+			if (h->expr->type == EXPR_BORROW) {
+				check_error(c, h->line, h->column,
+				            "cannot use a borrow expression as a handler; pass the binding directly");
+			}
+			h->type = check_expr(c, h->expr);
+			if (type_universe(c, &h->type) == UNIV_LINEAR) {
+				check_error(c, h->line, h->column,
+				            "temporary handler of Linear type '%s' cannot be used directly in 'with'; bind it to a local variable so it can be consumed after the block",
+				            type_ref_name(&h->type));
+			}
+			h->is_binding = false;
 		}
-		check_effect_visible(c, effect, h->line, h->column);
 
-		struct binding *b = lookup_binding(c, h->binding);
-		if (strcmp(h->binding, "self") == 0) {
-			check_error(c, h->line, h->column, "'self' cannot be used as a handler");
-		}
-		if (b && b->is_borrow) {
-			check_error(c, h->line, h->column,
-			            "borrowed binding '%s' cannot be used as a handler", h->binding);
-		}
-		if (!b) {
-			if (module__lookup_const(c->mod, h->binding)) {
+		struct type_decl *t = h->type.primitive == TYPE_STRUCT
+		                          ? lookup_type(c, h->type.struct_name) : NULL;
+
+		if (!h->explicit_effects) {
+			if (!t) {
+				if (label) {
+					check_error(c, h->line, h->column,
+					            "'%s' cannot be used as a handler: a handler must be a struct or enum value",
+					            label);
+				}
 				check_error(c, h->line, h->column,
-				            "const '%s' cannot be used as a handler; bind it to a local variable first",
-				            h->binding);
+				            "handler in 'with' statement must be a struct or enum value");
 			}
-			check_error(c, h->line, h->column,
-			            "unknown binding '%s' in 'with' statement; a handler must be a local binding or parameter",
-			            h->binding);
-		}
-		if (b->handling > 0) {
-			check_error(c, h->line, h->column,
-			            "'%s' is in use as a handler and cannot be accessed inside the 'with' block",
-			            h->binding);
-		}
-		if (b->borrow_mut > 0) {
-			check_error(c, h->line, h->column,
-			            "'%s' is mutably borrowed by 'with' and cannot be accessed inside the block",
-			            h->binding);
-		}
-		if (binding_is_tracked(c, b) && b->is_consumed) {
-			check_error(c, h->line, h->column, "use of moved value '%s'", h->binding);
-		}
-
-		struct type_decl *t = b->type.primitive == TYPE_STRUCT
-		                          ? lookup_type(c, b->type.struct_name) : NULL;
-		if (!t) {
-			check_error(c, h->line, h->column,
-			            "'%s' cannot handle effect '%s': a handler must be a struct or enum value",
-			            h->binding, effect->name);
-		}
-
-		char missing[512] = "";
-		const char *mut_op = NULL;
-		for (int j = 0; j < effect->nr_operations; j++) {
-			struct function_decl *op = effect->operations[j];
-			struct function_decl *m = type_decl__handler_method(t, op);
-			if (!m) {
-				size_t len = strlen(missing);
-				snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
-				         len ? ", " : "", op->name);
-			} else if (!c->in_instance && !same_module(c->path, t->path) && !m->exported) {
+			struct type_decl *decl = t->generic ? t->generic : t;
+			h->nr_effects = 0;
+			for (int k = 0; k < decl->nr_interfaces; k++) {
+				const char *iname = decl->interfaces[k];
+				if (module__lookup_effect(c->mod, iname)) {
+					if (h->nr_effects >= MAX_EFFECTS) {
+						check_error(c, h->line, h->column,
+						            "too many effects in 'with' statement");
+					}
+					int idx = h->nr_effects++;
+					snprintf(h->effects[idx], sizeof(h->effects[idx]), "%s", iname);
+					h->effect_lines[idx] = h->line;
+					h->effect_columns[idx] = h->column;
+				}
+			}
+			if (h->nr_effects == 0) {
 				check_error(c, h->line, h->column,
-				            "type '%s' cannot handle effect '%s': method '%s.%s' is not exported from its defining module",
-				            t->generic ? t->generic->name : t->name, effect->name,
-				            t->generic ? t->generic->name : t->name, m->name);
-			} else if (m->self_mut && !mut_op) {
-				mut_op = op->name;
+				            "type '%s' does not declare any effects; add ': Effect' to its declaration or specify 'as Effect' in 'with'",
+				            t->name);
 			}
 		}
-		if (missing[0]) {
-			check_error(c, h->line, h->column,
-			            "type '%s' is not a handler for effect '%s': no matching method for operation %s",
-			            t->name, effect->name, missing);
+
+		for (int ei = 0; ei < h->nr_effects; ei++) {
+			const char *ename = h->effects[ei];
+			int eline = h->effect_lines[ei];
+			int ecol = h->effect_columns[ei];
+
+			struct effect_decl *effect = module__lookup_effect(c->mod, ename);
+			if (!effect) {
+				if (module__lookup_interface(c->mod, ename)) {
+					check_error(c, eline, ecol,
+					            "'%s' is an interface, not an effect", ename);
+				}
+				if (module__lookup_const(c->mod, ename)) {
+					check_error(c, eline, ecol,
+					            "'%s' is a const, not an effect", ename);
+				}
+				check_error(c, eline, ecol, "unknown effect '%s'", ename);
+			}
+			check_effect_visible(c, effect, eline, ecol);
+
+			for (int pi = 0; pi < i; pi++) {
+				for (int pj = 0; pj < w->handlers[pi].nr_effects; pj++) {
+					if (strcmp(w->handlers[pi].effects[pj], effect->name) == 0) {
+						check_error(c, eline, ecol,
+						            "effect '%s' is named twice in 'with' statement",
+						            effect->name);
+					}
+				}
+			}
+
+			if (!t) {
+				if (label) {
+					check_error(c, eline, ecol,
+					            "'%s' cannot handle effect '%s': a handler must be a struct or enum value",
+					            label, effect->name);
+				}
+				check_error(c, eline, ecol,
+				            "handler for effect '%s' must be a struct or enum value",
+				            effect->name);
+			}
+
+			char missing[512] = "";
+			const char *mut_op = NULL;
+			for (int j = 0; j < effect->nr_operations; j++) {
+				struct function_decl *op = effect->operations[j];
+				struct function_decl *m = type_decl__handler_method(t, op);
+				if (!m) {
+					size_t len = strlen(missing);
+					snprintf(missing + len, sizeof(missing) - len, "%s'%s'",
+					         len ? ", " : "", op->name);
+				} else if (!c->in_instance && !same_module(c->path, t->path) && !m->exported) {
+					check_error(c, eline, ecol,
+					            "type '%s' cannot handle effect '%s': method '%s.%s' is not exported from its defining module",
+					            t->generic ? t->generic->name : t->name, effect->name,
+					            t->generic ? t->generic->name : t->name, m->name);
+				} else if (m->self_mut && !mut_op) {
+					mut_op = op->name;
+				}
+			}
+			if (missing[0]) {
+				check_error(c, eline, ecol,
+				            "type '%s' is not a handler for effect '%s': no matching method for operation %s",
+				            t->name, effect->name, missing);
+			}
+			if (b) {
+				if (mut_op && !b->is_var) {
+					check_error(c, eline, ecol,
+					            "handler '%s' must be a 'var' binding: operation '%s.%s' is implemented by a 'Mut<Self>' method",
+					            label, effect->name, mut_op);
+				}
+				if (mut_op && b->borrow_shared > 0) {
+					check_error(c, eline, ecol,
+					            "cannot use '%s' as a mutable handler while it is borrowed by 'with'",
+					            label);
+				}
+			}
+			nr_added_effects++;
 		}
-		if (mut_op && !b->is_var) {
-			check_error(c, h->line, h->column,
-			            "handler '%s' must be a 'var' binding: operation '%s.%s' is implemented by a 'Mut<Self>' method",
-			            h->binding, effect->name, mut_op);
-		}
-		if (mut_op && b->borrow_shared > 0) {
-			check_error(c, h->line, h->column,
-			            "cannot use '%s' as a mutable handler while it is borrowed by 'with'",
-			            h->binding);
-		}
+
 		bindings[i] = b;
+		if (b) {
+			b->handling++;
+		}
 	}
 
 	/* Check regional borrow items: `r = &target` / `m = &!target`. */
@@ -4913,6 +5011,13 @@ static void check_with(struct checker *c, struct with_statement *w)
 			check_error(c, bb->target->line, bb->target->column,
 			            "unknown binding '%s' in 'with' borrow",
 			            root_expr->type == EXPR_IDENT ? root_expr->ident_expression.name : "");
+		}
+		for (int j = 0; j < w->nr_handlers; j++) {
+			if (bindings[j] && bindings[j] == root) {
+				check_error(c, bb->target->line, bb->target->column,
+				            "cannot both handle an effect with and borrow '%s' in the same 'with' statement",
+				            root->name);
+			}
 		}
 		if (root->handling > 0) {
 			check_error(c, bb->target->line, bb->target->column,
@@ -4954,13 +5059,6 @@ static void check_with(struct checker *c, struct with_statement *w)
 				            root->name);
 			}
 		}
-		for (int j = 0; j < w->nr_handlers; j++) {
-			if (bindings[j] == root) {
-				check_error(c, bb->target->line, bb->target->column,
-				            "cannot both handle an effect with and borrow '%s' in the same 'with' statement",
-				            root->name);
-			}
-		}
 		struct borrow_place p = {0};
 		if (extract_borrow_place(c, bb->target, &p)) {
 			p.is_mut = bb->is_mut;
@@ -4978,12 +5076,13 @@ static void check_with(struct checker *c, struct with_statement *w)
 		borrow_roots[i] = root;
 	}
 
-	if (c->nr_handled + w->nr_handlers > MAX_HANDLED) {
+	if (c->nr_handled + nr_added_effects > MAX_HANDLED) {
 		error("'with' statements nested too deeply");
 	}
 	for (int i = 0; i < w->nr_handlers; i++) {
-		bindings[i]->handling++;
-		c->handled[c->nr_handled++] = w->handlers[i].effect;
+		for (int ei = 0; ei < w->handlers[i].nr_effects; ei++) {
+			c->handled[c->nr_handled++] = w->handlers[i].effects[ei];
+		}
 	}
 	for (int i = 0; i < w->nr_borrows; i++) {
 		if (w->borrows[i].is_mut) {
@@ -5020,9 +5119,11 @@ static void check_with(struct checker *c, struct with_statement *w)
 		}
 	}
 	for (int i = 0; i < w->nr_handlers; i++) {
-		bindings[i]->handling--;
+		if (bindings[i]) {
+			bindings[i]->handling--;
+		}
 	}
-	c->nr_handled -= w->nr_handlers;
+	c->nr_handled -= nr_added_effects;
 }
 
 static void check_not_effect_type(struct checker *c, const char *path,

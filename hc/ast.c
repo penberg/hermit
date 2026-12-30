@@ -591,6 +591,9 @@ void statement__delete(struct statement *stmt)
 		}
 		break;
 	case STMT_WITH:
+		for (int i = 0; i < stmt->with_statement.nr_handlers; i++) {
+			expression__delete(stmt->with_statement.handlers[i].expr);
+		}
 		for (int i = 0; i < stmt->with_statement.nr_borrows; i++) {
 			expression__delete(stmt->with_statement.borrows[i].target);
 		}

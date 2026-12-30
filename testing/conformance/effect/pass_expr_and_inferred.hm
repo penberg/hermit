@@ -1,0 +1,142 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: effect expr and inferred pass
+//
+// `with` accepts handler expressions directly, infers effects from a type's
+// declared `: Effect` conformances, and allows `as Effect` for structural
+// handlers or subsets.
+
+effect Clock {
+  fn now() -> u64;
+}
+
+effect Fs {
+  fn read(block: u64) -> u64;
+}
+
+effect Net {
+  fn send(value: u64) -> u64;
+}
+
+struct FakeClock : Clock {
+  t: u64,
+  calls: u32,
+
+  fn new(t: u64) -> FakeClock {
+    return FakeClock { t: t, calls: 0 };
+  }
+
+  fn now(self: Mut<Self>) -> u64 {
+    self.calls = self.calls + 1;
+    return self.t;
+  }
+}
+
+enum ClockMode : Clock {
+  Zero,
+  Fixed { t: u64 },
+
+  fn now(self: Ref<Self>) -> u64 {
+    match self {
+      Zero => { return 0; }
+      Fixed { t } => { return t; }
+    }
+  }
+}
+
+struct Host : Fs + Net {
+  reads: u64,
+  sent: u64,
+
+  fn new() -> Host {
+    return Host { reads: 0, sent: 0 };
+  }
+
+  fn read(self: Mut<Self>, block: u64) -> u64 {
+    self.reads = self.reads + 1;
+    return block + self.reads;
+  }
+
+  fn send(self: Mut<Self>, value: u64) -> u64 {
+    self.sent = self.sent + value + self.reads;
+    return self.sent;
+  }
+}
+
+struct StructuralClock {
+  t: u64,
+
+  fn now(self: Ref<Self>) -> u64 {
+    return self.t;
+  }
+}
+
+struct Box {
+  val: u64,
+
+  fn get<R: Region>(self: Ref<Self, R>) -> u64 {
+    return self.val;
+  }
+}
+
+fn make_shifted_clock() uses Clock -> FakeClock {
+  return FakeClock.new(Clock.now() + 5);
+}
+
+fn main() {
+  // Temporary factory expression with inferred effect.
+  with FakeClock.new(42) {
+    assert(Clock.now() == 42);
+    assert(Clock.now() == 42);
+  }
+
+  // Parenthesized struct literal temporary (supports Mut<Self> operations).
+  with (FakeClock { t: 99, calls: 0 }) {
+    assert(Clock.now() == 99);
+  }
+
+  // Unit and payload enum expressions.
+  with ClockMode.Zero {
+    assert(Clock.now() == 0);
+  }
+  with (ClockMode.Fixed { t: 17 }) {
+    assert(Clock.now() == 17);
+  }
+
+  // Multi-effect temporary is evaluated once and shared across its effects.
+  with Host.new() {
+    let a = Fs.read(10);
+    assert(a == 11);
+    let b = Net.send(a);
+    // self.reads was incremented by Fs.read to 1 on the same temporary.
+    assert(b == 12);
+  }
+
+  // Explicit `as` selects a subset of declared effects.
+  var host = Host.new();
+  with host as Fs {
+    assert(Fs.read(5) == 6);
+  }
+  assert(host.reads == 1);
+  assert(host.sent == 0);
+
+  // Structural handler uses explicit `as`.
+  with (StructuralClock { t: 123 }) as Clock {
+    assert(Clock.now() == 123);
+  }
+
+  // Handler expression evaluates in the outer effect scope before shadowing.
+  with FakeClock.new(10) {
+    with make_shifted_clock() {
+      assert(Clock.now() == 15);
+    }
+    assert(Clock.now() == 10);
+  }
+
+  // Handler expression combined with regional borrow.
+  let b = Box { val: 7 };
+  with FakeClock.new(30), r = &b {
+    assert(Clock.now() + r.get() == 37);
+  }
+
+  print("effect expr and inferred pass\n");
+}

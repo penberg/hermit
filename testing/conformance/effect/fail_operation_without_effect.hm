@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: operation 'Clock.now' uses effect 'Clock', which is not available in 'read'; add 'uses Clock' to its signature or handle it with 'with ...: Clock'
+// CHECK: operation 'Clock.now' uses effect 'Clock', which is not available in 'read'; add 'uses Clock' to its signature or handle it with 'with ... as Clock'
 // CHECK: exit=1
 
 effect Clock {

@@ -447,6 +447,14 @@ static struct statement *statement__clone(const struct statement *stmt, struct s
 		break;
 	case STMT_WITH: {
 		int saved_shadowed = s->nr_shadowed;
+		for (int i = 0; i < c->with_statement.nr_handlers; i++) {
+			struct handler_binding *ch = &c->with_statement.handlers[i];
+			ch->expr = expression__clone(stmt->with_statement.handlers[i].expr, s);
+			subst_type(&ch->type, s);
+			if (!ch->explicit_effects) {
+				ch->nr_effects = 0;
+			}
+		}
 		for (int i = 0; i < c->with_statement.nr_borrows; i++) {
 			c->with_statement.borrows[i].target =
 				expression__clone(stmt->with_statement.borrows[i].target, s);
@@ -811,6 +819,10 @@ static void rename_statements(struct lowering *l, struct statement *stmt)
 			rename_match(l, &stmt->match_statement);
 			break;
 		case STMT_WITH:
+			for (int i = 0; i < stmt->with_statement.nr_handlers; i++) {
+				rename_expression(l, stmt->with_statement.handlers[i].expr);
+				rename_type(l, &stmt->with_statement.handlers[i].type);
+			}
 			for (int i = 0; i < stmt->with_statement.nr_borrows; i++) {
 				rename_expression(l, stmt->with_statement.borrows[i].target);
 				rename_type(l, &stmt->with_statement.borrows[i].type);

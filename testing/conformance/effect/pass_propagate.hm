@@ -43,7 +43,7 @@ struct Timer {
 
 fn main() {
   let clock = FixedClock { t: 7 };
-  with clock: Clock {
+  with clock as Clock {
     assert(leaf() == 7);
     assert(middle(3) == 10);
     var timer = Timer.fresh();

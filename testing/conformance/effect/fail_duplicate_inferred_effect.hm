@@ -1,0 +1,23 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: effect 'Clock' is named twice in 'with' statement
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64;
+}
+
+struct FakeClock : Clock {
+  t: u64,
+
+  fn now(self: Ref<Self>) -> u64 {
+    return self.t;
+  }
+}
+
+fn main() {
+  let a = FakeClock { t: 1 };
+  let b = FakeClock { t: 2 };
+  with a, b {
+    assert(Clock.now() == 1);
+  }
+}

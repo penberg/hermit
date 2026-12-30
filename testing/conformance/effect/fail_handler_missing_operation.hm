@@ -19,7 +19,7 @@ struct Half {
 fn main() {
   var half = Half { sum: 0 };
   // ERROR: Half has no method for the operation 'total'.
-  with half: Counter {
+  with half as Counter {
     assert(Counter.bump(1) == 1);
   }
 }

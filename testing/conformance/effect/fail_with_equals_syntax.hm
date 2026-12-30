@@ -1,5 +1,5 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: expected '&' after '=' in 'with' statement; for an effect handler write 'with binding: Effect'
+// CHECK: expected '&' after '=' in 'with' statement; for an effect handler write 'with expr' or 'with expr as Effect'
 // CHECK: exit=1
 
 effect Clock {

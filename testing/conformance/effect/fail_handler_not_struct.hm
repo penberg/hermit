@@ -8,7 +8,7 @@ effect Clock {
 
 fn main() {
   let n = 1;
-  with n: Clock {
+  with n as Clock {
     assert(Clock.now() == 0);
   }
 }

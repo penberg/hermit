@@ -18,7 +18,7 @@ struct FakeClock {
 
 fn main() {
   var fake = FakeClock { t: 1, calls: 0 };
-  with fake: Clock {
+  with fake as Clock {
     // ERROR: assigning through the handler binding is a reference to it.
     fake.t = 2;
     assert(Clock.now() == 2);

@@ -27,7 +27,7 @@ fn fill(until: u64) uses Counter -> u64 {
 
 fn main() {
   var tally = Tally { sum: 0 };
-  with tally: Counter {
+  with tally as Counter {
     assert(fill(5) == 4);
   }
   assert(tally.sum == 5);
@@ -36,7 +36,7 @@ fn main() {
   var i = 0;
   while i < 10 {
     i = i + 1;
-    with outer: Counter {
+    with outer as Counter {
       if i % 2 == 0 {
         continue;
       }

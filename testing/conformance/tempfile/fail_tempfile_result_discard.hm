@@ -7,7 +7,7 @@ import std.tempfile;
 fn main() {
   let fs = SystemFs.new();
   let proc = SystemProcess.new();
-  with fs: Fs, proc: Process {
+  with fs as Fs, proc as Process {
     // Compile error: TempFileResult is virally Linear and cannot be discarded.
     TempFile.create("discard_");
   }
