@@ -10,7 +10,7 @@ fn print_usage() {
   print("\n");
   print("commands:\n");
   print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz] [-I<dir>] [-D<def>] [-L<dir>] [-l<lib>] [--pkg-config <pkg>]\n");
-  print("  verify [--z3 <path>] [--timeout <ms>] [--fn <name>] [--prop <name>] [--seed <n>] [--runs <n>] [--all] [--no-z3] [--no-pbt] [--runtime <rt.c>] [--check-overflow] [--dump-smt <dir>] [--json] <path>...\n");
+  print("  verify [--z3 <path>] [--timeout <ms>] [--fn <name>] [--prop <name>] [--seed <n>] [--runs <n>] [--all] [--no-z3] [--no-pbt] [--runtime <rt.c>] [--check-overflow] [--since <rev>] [--baseline <path>] [--diff-only] [--dump-smt <dir>] [--json] [<path>...]\n");
   print("  help\n");
 }
 
