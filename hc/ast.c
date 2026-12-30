@@ -583,7 +583,11 @@ void statement__delete(struct statement *stmt)
 	case STMT_MATCH:
 		expression__delete(stmt->match_statement.subject);
 		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
-			statement_list__delete(stmt->match_statement.arms[i].body);
+			if (stmt->match_statement.arms[i].is_expr) {
+				expression__delete(stmt->match_statement.arms[i].expr);
+			} else {
+				statement_list__delete(stmt->match_statement.arms[i].body);
+			}
 		}
 		break;
 	case STMT_WITH:
@@ -650,6 +654,19 @@ void expression__delete(struct expression *expr)
 		break;
 	case EXPR_FIELD_ACCESS:
 		expression__delete(expr->field_access_expression.object);
+		break;
+	case EXPR_MATCH:
+		if (expr->match_expression) {
+			expression__delete(expr->match_expression->subject);
+			for (int i = 0; i < expr->match_expression->nr_arms; i++) {
+				if (expr->match_expression->arms[i].is_expr) {
+					expression__delete(expr->match_expression->arms[i].expr);
+				} else {
+					statement_list__delete(expr->match_expression->arms[i].body);
+				}
+			}
+			free(expr->match_expression);
+		}
 		break;
 	case EXPR_OLD:
 		expression__delete(expr->old_expression.operand);

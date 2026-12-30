@@ -271,6 +271,35 @@ static void subst_type(struct type_ref *ty, const struct subst *s)
 }
 
 static struct statement *statement_list__clone(const struct statement *stmt, struct subst *s);
+static struct expression *expression__clone(const struct expression *expr, const struct subst *s);
+
+static void match_statement__clone_into(struct match_statement *dst,
+                                        const struct match_statement *src,
+                                        struct subst *s)
+{
+	*dst = *src;
+	dst->subject = expression__clone(src->subject, s);
+	if (dst->has_result) {
+		subst_type(&dst->result_type, s);
+	}
+	for (int i = 0; i < dst->nr_arms; i++) {
+		struct match_arm *arm = &dst->arms[i];
+		if (strchr(arm->variant_name, '<')) {
+			subst_name(arm->variant_name, sizeof(arm->variant_name),
+			           s->params, s->args, s->n);
+		}
+		int saved_shadowed = s->nr_shadowed;
+		for (int j = 0; j < arm->nr_bindings; j++) {
+			subst_push_shadow(s, arm->bindings[j].binding_name);
+		}
+		if (arm->is_expr) {
+			arm->expr = expression__clone(src->arms[i].expr, s);
+		} else {
+			arm->body = statement_list__clone(src->arms[i].body, s);
+		}
+		s->nr_shadowed = saved_shadowed;
+	}
+}
 
 static struct expression *expression__clone(const struct expression *expr, const struct subst *s)
 {
@@ -352,6 +381,16 @@ static struct expression *expression__clone(const struct expression *expr, const
 		c->field_access_expression.object =
 			expression__clone(expr->field_access_expression.object, s);
 		break;
+	case EXPR_MATCH:
+		if (expr->match_expression) {
+			struct subst local_s = *s;
+			c->match_expression = calloc(1, sizeof(*c->match_expression));
+			if (!c->match_expression) {
+				error("out of memory");
+			}
+			match_statement__clone_into(c->match_expression, expr->match_expression, &local_s);
+		}
+		break;
 	case EXPR_OLD:
 		c->old_expression.operand = expression__clone(expr->old_expression.operand, s);
 		break;
@@ -404,20 +443,7 @@ static struct statement *statement__clone(const struct statement *stmt, struct s
 	case STMT_CONTINUE:
 		break;
 	case STMT_MATCH:
-		c->match_statement.subject = expression__clone(stmt->match_statement.subject, s);
-		for (int i = 0; i < c->match_statement.nr_arms; i++) {
-			struct match_arm *arm = &c->match_statement.arms[i];
-			if (strchr(arm->variant_name, '<')) {
-				subst_name(arm->variant_name, sizeof(arm->variant_name),
-				           s->params, s->args, s->n);
-			}
-			int saved_shadowed = s->nr_shadowed;
-			for (int j = 0; j < arm->nr_bindings; j++) {
-				subst_push_shadow(s, arm->bindings[j].binding_name);
-			}
-			arm->body = statement_list__clone(stmt->match_statement.arms[i].body, s);
-			s->nr_shadowed = saved_shadowed;
-		}
+		match_statement__clone_into(&c->match_statement, &stmt->match_statement, s);
 		break;
 	case STMT_WITH: {
 		int saved_shadowed = s->nr_shadowed;
@@ -661,6 +687,24 @@ static void rename_type_if_known(struct lowering *l, struct type_ref *ty)
 }
 
 static void rename_statements(struct lowering *l, struct statement *stmt);
+static void rename_expression(struct lowering *l, struct expression *expr);
+
+static void rename_match(struct lowering *l, struct match_statement *m)
+{
+	rename_expression(l, m->subject);
+	if (m->has_result) {
+		rename_type(l, &m->result_type);
+	}
+	for (int i = 0; i < m->nr_arms; i++) {
+		struct match_arm *arm = &m->arms[i];
+		rename_name(l, arm->variant_name, sizeof(arm->variant_name));
+		if (arm->is_expr) {
+			rename_expression(l, arm->expr);
+		} else {
+			rename_statements(l, arm->body);
+		}
+	}
+}
 
 static void rename_expression(struct lowering *l, struct expression *expr)
 {
@@ -722,6 +766,11 @@ static void rename_expression(struct lowering *l, struct expression *expr)
 		}
 		rename_expression(l, expr->field_access_expression.object);
 		break;
+	case EXPR_MATCH:
+		if (expr->match_expression) {
+			rename_match(l, expr->match_expression);
+		}
+		break;
 	case EXPR_OLD:
 		rename_expression(l, expr->old_expression.operand);
 		break;
@@ -759,12 +808,7 @@ static void rename_statements(struct lowering *l, struct statement *stmt)
 		case STMT_CONTINUE:
 			break;
 		case STMT_MATCH:
-			rename_expression(l, stmt->match_statement.subject);
-			for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
-				struct match_arm *arm = &stmt->match_statement.arms[i];
-				rename_name(l, arm->variant_name, sizeof(arm->variant_name));
-				rename_statements(l, arm->body);
-			}
+			rename_match(l, &stmt->match_statement);
 			break;
 		case STMT_WITH:
 			for (int i = 0; i < stmt->with_statement.nr_borrows; i++) {

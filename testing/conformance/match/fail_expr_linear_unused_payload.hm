@@ -1,0 +1,20 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 'tok' is never consumed
+// CHECK: exit=1
+
+struct Token : Linear {
+  id: i32,
+}
+
+enum MaybeToken : Linear {
+  Some { tok: Token },
+  None,
+}
+
+fn main() {
+  let m = MaybeToken.Some { tok: Token { id: 1 } };
+  let x = match m {
+    Some { tok } => 1,
+    None => 0,
+  };
+}

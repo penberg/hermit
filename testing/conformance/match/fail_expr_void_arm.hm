@@ -1,0 +1,17 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: this call returns no value and cannot be used as one
+// CHECK: exit=1
+
+enum Flag {
+  On,
+  Off,
+}
+
+fn noop() {}
+
+fn main() {
+  let x = match Flag.On {
+    On => noop(),
+    Off => noop(),
+  };
+}

@@ -1,0 +1,23 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear value discarded by match arm
+// CHECK: exit=1
+
+struct Token : Linear {
+  id: i32,
+}
+
+enum Flag {
+  On,
+  Off,
+}
+
+fn make() -> Token {
+  return Token { id: 1 };
+}
+
+fn main() {
+  match Flag.On {
+    On => make(),
+    Off => make(),
+  }
+}

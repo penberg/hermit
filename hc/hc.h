@@ -144,8 +144,11 @@ enum expression_type {
 	EXPR_STRUCT_LITERAL,
 	EXPR_ENUM_CONSTRUCTOR,
 	EXPR_FIELD_ACCESS,
+	EXPR_MATCH,
 	EXPR_OLD,
 };
+
+struct match_statement;
 
 struct old_expression {
 	struct expression *operand;
@@ -260,6 +263,7 @@ struct expression {
 		struct struct_literal_expression struct_literal_expression;
 		struct enum_constructor_expression enum_constructor_expression;
 		struct field_access_expression field_access_expression;
+		struct match_statement *match_expression;
 		struct old_expression old_expression;
 	};
 };
@@ -331,13 +335,21 @@ struct match_arm {
 	bool has_rest;
 	int nr_bindings;
 	struct field_binding bindings[MAX_FIELDS];
+	bool is_expr;
+	struct expression *expr;
 	struct statement *body;
+	int line;
+	int column;
 };
 
 struct match_statement {
 	struct expression *subject;
 	int nr_arms;
 	struct match_arm arms[MAX_VARIANTS];
+	/* Set by the checker when used as a value-yielding expression. */
+	bool has_result;
+	bool all_diverge;
+	struct type_ref result_type;
 };
 
 /* One `binding: Effect` pair of a `with` statement. */

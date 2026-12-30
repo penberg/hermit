@@ -1,0 +1,64 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: match expr linear pass
+
+struct Token : Linear {
+  id: i32,
+}
+
+enum MaybeToken : Linear {
+  Some { tok: Token },
+  None,
+}
+
+enum Choice {
+  First,
+  Second,
+}
+
+fn drop_token(t: Token) -> i32 {
+  return match t { Token { id } => id };
+}
+
+fn unwrap_or(m: MaybeToken, fallback: Token) -> Token {
+  return match m {
+    Some { tok } => {
+      let _ = drop_token(fallback);
+      tok;
+    }
+    None => fallback,
+  };
+}
+
+fn pick_or_return(m: MaybeToken, extra: Token) -> i32 {
+  let t = match m {
+    Some { tok } => tok,
+    None => {
+      let id = drop_token(extra);
+      return id + 100;
+    }
+  };
+  return drop_token(t) + drop_token(extra);
+}
+
+fn consume_both_arms(c: Choice, t: Token) -> Token {
+  return match c {
+    First => t,
+    Second => t,
+  };
+}
+
+fn main() {
+  let t1 = unwrap_or(MaybeToken.Some { tok: Token { id: 7 } }, Token { id: 99 });
+  assert(drop_token(t1) == 7);
+
+  let t2 = unwrap_or(MaybeToken.None, Token { id: 99 });
+  assert(drop_token(t2) == 99);
+
+  assert(pick_or_return(MaybeToken.Some { tok: Token { id: 3 } }, Token { id: 4 }) == 7);
+  assert(pick_or_return(MaybeToken.None, Token { id: 5 }) == 105);
+
+  let t3 = consume_both_arms(Choice.First, Token { id: 42 });
+  assert(drop_token(t3) == 42);
+
+  print("match expr linear pass\n");
+}

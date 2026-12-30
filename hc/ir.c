@@ -49,6 +49,49 @@ static const char *ir_universe_name(enum universe u)
 static void dump_expr(const struct expression *e, FILE *out);
 static void dump_stmt_list(const struct statement *stmt, FILE *out);
 
+static void dump_match_body(const struct match_statement *m, FILE *out)
+{
+	fputs("\"kind\":\"match\",\"subject\":", out);
+	dump_expr(m->subject, out);
+	if (m->has_result) {
+		fputs(",\"result_type\":", out);
+		json_string(out, ir_type_name(&m->result_type));
+	}
+	fputs(",\"arms\":[", out);
+	for (int i = 0; i < m->nr_arms; i++) {
+		const struct match_arm *arm = &m->arms[i];
+		if (i > 0) {
+			fputc(',', out);
+		}
+		fputs("{\"variant\":", out);
+		json_string(out, arm->variant_name);
+		fprintf(out, ",\"has_bindings\":%s,\"has_rest\":%s,\"is_expr\":%s,\"bindings\":[",
+		        arm->has_bindings ? "true" : "false",
+		        arm->has_rest ? "true" : "false",
+		        arm->is_expr ? "true" : "false");
+		for (int j = 0; j < arm->nr_bindings; j++) {
+			if (j > 0) {
+				fputc(',', out);
+			}
+			fputs("{\"field\":", out);
+			json_string(out, arm->bindings[j].field_name);
+			fputs(",\"binding\":", out);
+			json_string(out, arm->bindings[j].binding_name);
+			fputc('}', out);
+		}
+		if (arm->is_expr) {
+			fputs("],\"expr\":", out);
+			dump_expr(arm->expr, out);
+			fputs(",\"body\":[]}", out);
+		} else {
+			fputs("],\"body\":", out);
+			dump_stmt_list(arm->body, out);
+			fputc('}', out);
+		}
+	}
+	fputc(']', out);
+}
+
 static void dump_expr_array(struct expression *const *exprs, int n, FILE *out)
 {
 	fputc('[', out);
@@ -170,6 +213,11 @@ static void dump_expr(const struct expression *e, FILE *out)
 		fputs(",\"field\":", out);
 		json_string(out, e->field_access_expression.field_name);
 		break;
+	case EXPR_MATCH:
+		if (e->match_expression) {
+			dump_match_body(e->match_expression, out);
+		}
+		break;
 	case EXPR_OLD:
 		fputs("\"kind\":\"old\",\"operand\":", out);
 		dump_expr(e->old_expression.operand, out);
@@ -225,34 +273,7 @@ static void dump_stmt(const struct statement *s, FILE *out)
 		fputs("\"kind\":\"continue\"", out);
 		break;
 	case STMT_MATCH:
-		fputs("\"kind\":\"match\",\"subject\":", out);
-		dump_expr(s->match_statement.subject, out);
-		fputs(",\"arms\":[", out);
-		for (int i = 0; i < s->match_statement.nr_arms; i++) {
-			const struct match_arm *arm = &s->match_statement.arms[i];
-			if (i > 0) {
-				fputc(',', out);
-			}
-			fputs("{\"variant\":", out);
-			json_string(out, arm->variant_name);
-			fprintf(out, ",\"has_bindings\":%s,\"has_rest\":%s,\"bindings\":[",
-			        arm->has_bindings ? "true" : "false",
-			        arm->has_rest ? "true" : "false");
-			for (int j = 0; j < arm->nr_bindings; j++) {
-				if (j > 0) {
-					fputc(',', out);
-				}
-				fputs("{\"field\":", out);
-				json_string(out, arm->bindings[j].field_name);
-				fputs(",\"binding\":", out);
-				json_string(out, arm->bindings[j].binding_name);
-				fputc('}', out);
-			}
-			fputs("],\"body\":", out);
-			dump_stmt_list(arm->body, out);
-			fputc('}', out);
-		}
-		fputc(']', out);
+		dump_match_body(&s->match_statement, out);
 		break;
 	case STMT_WITH:
 		fputs("\"kind\":\"with\",\"handlers\":[", out);

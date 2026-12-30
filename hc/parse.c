@@ -1069,6 +1069,9 @@ static struct expression *parse_struct_literal(struct parser *parser,
 	return expr;
 }
 
+static struct statement *parse_block(struct parser *parser);
+static void parse_match_body(struct parser *parser, struct match_statement *m);
+
 static struct expression *parse_primary(struct parser *parser)
 {
 	struct token token;
@@ -1083,6 +1086,23 @@ static struct expression *parse_primary(struct parser *parser)
 			expr->line = token.line;
 			expr->column = token.column;
 			expr->bool_expression.value = strcmp(token.value, "true") == 0;
+			return expr;
+		}
+		if (strcmp(token.value, "match") == 0) {
+			if (parser->expr_nesting >= MAX_NESTING) {
+				parse_error(parser, &token, "expression is nested too deeply");
+			}
+			struct expression *expr = expression__new();
+			expr->type = EXPR_MATCH;
+			expr->line = token.line;
+			expr->column = token.column;
+			expr->match_expression = calloc(1, sizeof(*expr->match_expression));
+			if (!expr->match_expression) {
+				error("out of memory");
+			}
+			parser->expr_nesting++;
+			parse_match_body(parser, expr->match_expression);
+			parser->expr_nesting--;
 			return expr;
 		}
 		if (is_reserved_ident(token.value)) {
@@ -1725,6 +1745,16 @@ static bool expression_too_deep(struct expression *root)
 				kids[nr_kids++] = f.expr->enum_constructor_expression.fields[i].value;
 			}
 			break;
+		case EXPR_MATCH:
+			if (f.expr->match_expression) {
+				kids[nr_kids++] = f.expr->match_expression->subject;
+				for (int i = 0; i < f.expr->match_expression->nr_arms; i++) {
+					if (f.expr->match_expression->arms[i].is_expr) {
+						kids[nr_kids++] = f.expr->match_expression->arms[i].expr;
+					}
+				}
+			}
+			break;
 		case EXPR_OLD:
 			kids[nr_kids++] = f.expr->old_expression.operand;
 			break;
@@ -1969,17 +1999,13 @@ static struct statement *parse_loop_exit(struct parser *parser, struct token *ke
 	return stmt;
 }
 
-static struct statement *parse_match_statement(struct parser *parser)
+static void parse_match_body(struct parser *parser, struct match_statement *m)
 {
-	struct statement *stmt = statement__new();
-	stmt->type = STMT_MATCH;
-	stmt->next = NULL;
-
 	bool saved_no_struct_literal = parser->no_struct_literal;
 	parser->no_struct_literal = true;
-	stmt->match_statement.subject = parse_expression(parser);
+	m->subject = parse_expression(parser);
 	parser->no_struct_literal = saved_no_struct_literal;
-	if (!stmt->match_statement.subject) {
+	if (!m->subject) {
 		parse_error(parser, NULL, "expected match subject expression");
 	}
 
@@ -1988,7 +2014,7 @@ static struct statement *parse_match_statement(struct parser *parser)
 		parse_error(parser, &open, "expected '{' after match subject");
 	}
 
-	stmt->match_statement.nr_arms = 0;
+	m->nr_arms = 0;
 
 	while (1) {
 		struct token tok;
@@ -2004,12 +2030,14 @@ static struct statement *parse_match_statement(struct parser *parser)
 		if (is_reserved_ident(tok.value)) {
 			parse_error(parser, &tok, "invalid variant name");
 		}
-		if (stmt->match_statement.nr_arms >= MAX_VARIANTS) {
+		if (m->nr_arms >= MAX_VARIANTS) {
 			parse_error(parser, &tok, "too many match arms");
 		}
 
-		struct match_arm *arm = &stmt->match_statement.arms[stmt->match_statement.nr_arms];
+		struct match_arm *arm = &m->arms[m->nr_arms];
 		memset(arm, 0, sizeof(*arm));
+		arm->line = tok.line;
+		arm->column = tok.column;
 		copy_str(arm->variant_name, sizeof(arm->variant_name), tok.value);
 
 		struct token after_name;
@@ -2116,14 +2144,50 @@ static struct statement *parse_match_statement(struct parser *parser)
 			parse_error(parser, &arrow, "expected '=>' in match arm");
 		}
 
-		arm->body = parse_block(parser);
-		stmt->match_statement.nr_arms++;
+		struct token body_peek;
+		if (!parser_peek(parser, &body_peek)) {
+			parse_error(parser, NULL, "expected expression or block in match arm");
+		}
+		if (token_is_op(&body_peek, "{")) {
+			arm->is_expr = false;
+			arm->body = parse_block(parser);
+			struct token maybe_comma;
+			if (parser_peek(parser, &maybe_comma) && token_is_op(&maybe_comma, ",")) {
+				parser_next(parser, &maybe_comma);
+			}
+		} else {
+			arm->is_expr = true;
+			bool arm_saved_no_struct = parser->no_struct_literal;
+			parser->no_struct_literal = false;
+			arm->expr = parse_expression(parser);
+			parser->no_struct_literal = arm_saved_no_struct;
+			if (!arm->expr) {
+				parse_error(parser, &body_peek, "expected expression in match arm");
+			}
+			struct token sep;
+			if (!parser_peek(parser, &sep)) {
+				parse_error(parser, NULL, "expected ',' or '}' after match arm expression");
+			}
+			if (token_is_op(&sep, ",")) {
+				parser_next(parser, &sep);
+			} else if (!token_is_op(&sep, "}")) {
+				parse_error(parser, &sep, "expected ',' or '}' after match arm expression");
+			}
+		}
+		m->nr_arms++;
 	}
 
-	if (stmt->match_statement.nr_arms == 0) {
+	if (m->nr_arms == 0) {
 		parse_error(parser, &open, "match must have at least one arm");
 	}
+}
 
+static struct statement *parse_match_statement(struct parser *parser)
+{
+	struct statement *stmt = statement__new();
+	stmt->type = STMT_MATCH;
+	stmt->next = NULL;
+	parse_match_body(parser, &stmt->match_statement);
 	return stmt;
 }
 
