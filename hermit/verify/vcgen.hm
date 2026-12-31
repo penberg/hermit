@@ -2103,6 +2103,12 @@ fn encode_expr(
         enum_name, variant, fields, env, pc, check_obs, expected_ty, mutate_env
       );
     }
+    Match { subject, arms } => {
+      return encode_match_expr(
+        ctx, ast, sources, idx, interner, z3, report,
+        subject, arms, env, pc, check_obs, expected_ty, mutate_env
+      );
+    }
     Call { callee, args, .. } => {
       return encode_call(
         ctx, ast, sources, idx, interner, z3, report,
@@ -4087,7 +4093,11 @@ fn collect_mutated_roots(
             {
               if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
                 let arm = ast_match_arm(ast, arms, ai);
-                collect_mutated_roots(ctx, ast, idx, interner, z3, arm.body, env, out);
+                if arm.is_expr {
+                  collect_mutated_in_expr(ctx, ast, idx, interner, z3, arm.expr, env, out);
+                } else {
+                  collect_mutated_roots(ctx, ast, idx, interner, z3, arm.body, env, out);
+                }
               }
               ai = ai + 1;
             }
@@ -4246,6 +4256,23 @@ fn collect_mutated_in_expr(
           collect_mutated_in_expr(ctx, ast, idx, interner, z3, ast_field_init(ast, fields, i).value, env, out);
         }
         i = i + 1;
+      }
+    }
+    Match { subject, arms } => {
+      collect_mutated_in_expr(ctx, ast, idx, interner, z3, subject, env, out);
+      var ai: u32 = 0;
+      while ai < arms.len()
+        invariant ai <= arms.len()
+      {
+        if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+          let arm = ast_match_arm(ast, arms, ai);
+          if arm.is_expr {
+            collect_mutated_in_expr(ctx, ast, idx, interner, z3, arm.expr, env, out);
+          } else {
+            collect_mutated_roots(ctx, ast, idx, interner, z3, arm.body, env, out);
+          }
+        }
+        ai = ai + 1;
       }
     }
     _ => {}
@@ -5160,7 +5187,13 @@ fn walk_match_arm(
     span: arm.span,
   });
 
-  var out_pc = walk_block(ctx, ast, sources, idx, interner, z3, report, arm.body, arm_env, pc_in);
+  var out_pc = pc_in;
+  if arm.is_expr {
+    let r = encode_expr(ctx, ast, sources, idx, interner, z3, report, arm.expr, arm_env, pc_in, true, SymId.invalid(), true);
+    out_pc = r.pc;
+  } else {
+    out_pc = walk_block(ctx, ast, sources, idx, interner, z3, report, arm.body, arm_env, pc_in);
+  }
 
   if frame_idx < ctx.frames.len() {
     let frame = ctx.frames.get(frame_idx);
@@ -5169,6 +5202,457 @@ fn walk_match_arm(
     ctx.frame_saved.truncate(saved_base as usize);
   }
   return out_pc;
+}
+
+struct MatchArmVal : Free {
+  has_val: bool,
+  smt: SymId,
+  ty: SymId,
+  pc: SymId,
+}
+
+fn eval_match_expr_arm(
+  ctx: Mut<FnCtx>,
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  idx: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  report: Mut<VerifyReport>,
+  arm: MatchArm,
+  outer_env: Ref<Env>,
+  arm_env: Mut<Env>,
+  pc_in: SymId,
+  expected_ty: SymId,
+  check_obs: bool,
+  mutate_env: bool
+) uses Process -> MatchArmVal {
+  let saved_base = ctx.frame_saved.len() as u32;
+  var saved_len: u32 = 0;
+  var i: u32 = 0;
+  while i < arm.bindings.len()
+    invariant i <= arm.bindings.len()
+  {
+    if (arm.bindings.start() as usize) + (i as usize) < ast_field_binding_count(ast) {
+      let fb = ast_field_binding(ast, arm.bindings, i);
+      var bname = fb.field;
+      if fb.binding.is_valid() {
+        bname = fb.binding;
+      }
+      let opos = outer_env.find(bname);
+      if opos >= 0 && (opos as usize) < outer_env.entries.len() {
+        let oe = outer_env.entries.get(opos as usize);
+        let _ = ctx.frame_saved.push(SavedBinding {
+          name: bname,
+          had_prev: true,
+          prev_smt: oe.smt,
+          prev_ty: oe.ty,
+        });
+      } else {
+        let _ = ctx.frame_saved.push(SavedBinding {
+          name: bname,
+          had_prev: false,
+          prev_smt: SymId.invalid(),
+          prev_ty: SymId.invalid(),
+        });
+      }
+      saved_len = saved_len + 1;
+    }
+    i = i + 1;
+  }
+
+  let frame_idx = ctx.frames.len();
+  let _ = ctx.frames.push(ScopeFrame {
+    kind: FRAME_MATCH,
+    saved_start: saved_base,
+    saved_len: saved_len,
+    mut_start: 0,
+    mut_len: 0,
+    handler_start: 0,
+    handler_len: 0,
+    span: arm.span,
+  });
+
+  var has_val = false;
+  var val_smt = SymId.invalid();
+  var val_ty = expected_ty;
+  var out_pc = pc_in;
+
+  if arm.is_expr {
+    let r = encode_expr(
+      ctx, ast, sources, idx, interner, z3, report,
+      arm.expr, arm_env, pc_in, check_obs, expected_ty, mutate_env
+    );
+    has_val = true;
+    val_smt = r.smt;
+    val_ty = r.ty;
+    out_pc = r.pc;
+  } else if arm.body.len() == 0 {
+    out_pc = pc_in;
+  } else {
+    let last_off = arm.body.len() - 1;
+    var prefix_done = false;
+    var last_is_tail = false;
+    if (arm.body.start() as usize) + (last_off as usize) < ast.stmt_id_count() {
+      let last_sid = ast_stmt_id(ast, arm.body, last_off);
+      if last_sid.is_valid() && (last_sid.index() as usize) < ast.stmt_count() {
+        let st = ast.stmt(last_sid);
+        match st.kind {
+          Expr { .. } => { last_is_tail = true; }
+          Match { .. } => { last_is_tail = true; }
+          _ => {}
+        }
+      }
+    }
+    if last_is_tail {
+      let prefix_range = Range.new(arm.body.start(), last_off);
+      let mid_pc = walk_block(ctx, ast, sources, idx, interner, z3, report, prefix_range, arm_env, pc_in);
+      prefix_done = true;
+      if mid_pc == ctx.sym_false {
+        out_pc = ctx.sym_false;
+      } else if (arm.body.start() as usize) + (last_off as usize) < ast.stmt_id_count() {
+        let last_sid = ast_stmt_id(ast, arm.body, last_off);
+        if last_sid.is_valid() && (last_sid.index() as usize) < ast.stmt_count() {
+          let st = ast.stmt(last_sid);
+          match st.kind {
+            Expr { expr } => {
+              let r = encode_expr(
+                ctx, ast, sources, idx, interner, z3, report,
+                expr, arm_env, mid_pc, check_obs, expected_ty, mutate_env
+              );
+              has_val = true;
+              val_smt = r.smt;
+              val_ty = r.ty;
+              out_pc = r.pc;
+            }
+            Match { subject, arms } => {
+              let r = encode_match_expr(
+                ctx, ast, sources, idx, interner, z3, report,
+                subject, arms, arm_env, mid_pc, check_obs, expected_ty, mutate_env
+              );
+              has_val = true;
+              val_smt = r.smt;
+              val_ty = r.ty;
+              out_pc = r.pc;
+            }
+            _ => {
+              out_pc = mid_pc;
+            }
+          }
+        }
+      }
+    }
+    if !prefix_done {
+      out_pc = walk_block(ctx, ast, sources, idx, interner, z3, report, arm.body, arm_env, pc_in);
+    }
+  }
+
+  if frame_idx < ctx.frames.len() {
+    let frame = ctx.frames.get(frame_idx);
+    ctx.frames.truncate(frame_idx);
+    out_pc = exit_frame(ctx, ast, sources, idx, interner, z3, report, frame, arm_env, out_pc);
+    ctx.frame_saved.truncate(saved_base as usize);
+  }
+  return MatchArmVal { has_val: has_val, smt: val_smt, ty: val_ty, pc: out_pc };
+}
+
+fn encode_match_expr(
+  ctx: Mut<FnCtx>,
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  idx: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  z3: Mut<Z3Session>,
+  report: Mut<VerifyReport>,
+  subject: ExprId,
+  arms: Range,
+  env: Mut<Env>,
+  pc_in: SymId,
+  check_obs: bool,
+  expected_ty: SymId,
+  mutate_env: bool
+) uses Process -> EncResult {
+  let subj = encode_expr(
+    ctx, ast, sources, idx, interner, z3, report,
+    subject, env, pc_in, check_obs, SymId.invalid(), mutate_env
+  );
+  let pc = subj.pc;
+  let tidx = idx.lookup_type_idx(interner, subj.ty);
+  let sname = ensure_sort(ctx, ast, idx, interner, z3, subj.ty);
+
+  var res_ty = expected_ty;
+
+  // Struct destructuring match expression.
+  if tidx >= 0 && (tidx as usize) < idx.type_count() && !idx.type_at(tidx as usize).is_enum {
+    if arms.len() == 0 || (arms.start() as usize) >= ast_match_arm_count(ast) {
+      var fallback_ty = res_ty;
+      if !fallback_ty.is_valid() {
+        fallback_ty = ctx.sym_int_sort;
+      }
+      let f = fresh_sym(ctx, ast, idx, interner, z3, "match_empty", fallback_ty);
+      return EncResult { smt: f, ty: fallback_ty, pc: pc };
+    }
+    let arm = ast_match_arm(ast, arms, 0);
+    var arm_env = env.clone_env();
+    var fields: Vec<FieldTypeEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+    idx.struct_fields(ast, interner, subj.ty, &!fields);
+
+    var bi: u32 = 0;
+    while bi < arm.bindings.len()
+      invariant bi <= arm.bindings.len()
+    {
+      if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+        let fb = ast_field_binding(ast, arm.bindings, bi);
+        var bname = fb.field;
+        if fb.binding.is_valid() {
+          bname = fb.binding;
+        }
+        var fty = ctx.sym_int_sort;
+        var fi: usize = 0;
+        while fi < fields.len()
+          invariant fi <= fields.len()
+        {
+          if fields.get(fi).name == fb.field {
+            fty = fields.get(fi).ty;
+            break;
+          }
+          fi = fi + 1;
+        }
+        var abuf = ByteBuffer.new();
+        let _ = abuf.push('(');
+        vpush_sym(&!abuf, &interner, sname);
+        let _ = abuf.push_slice("__");
+        if fb.field.is_valid() && (fb.field.index() as usize) < interner.len() {
+          with it = &interner {
+            smt_ident(it.get(fb.field), &!abuf);
+          }
+        }
+        let _ = abuf.push(' ');
+        vpush_sym(&!abuf, &interner, subj.smt);
+        let _ = abuf.push(')');
+        let acc = intern_buf(interner, &abuf);
+        ByteBuffer.free(abuf);
+        arm_env.set(bname, acc, fty);
+      }
+      bi = bi + 1;
+    }
+    Vec.free(fields);
+
+    let r = eval_match_expr_arm(
+      ctx, ast, sources, idx, interner, z3, report,
+      arm, &env, &!arm_env, pc, res_ty, check_obs, mutate_env
+    );
+    if mutate_env {
+      env.replace_from(&arm_env);
+    }
+    Env.free(arm_env);
+    var out_ty = res_ty;
+    if !out_ty.is_valid() {
+      out_ty = r.ty;
+    }
+    if !out_ty.is_valid() {
+      out_ty = ctx.sym_int_sort;
+    }
+    if !r.has_val {
+      let f = fresh_sym(ctx, ast, idx, interner, z3, "match_div", out_ty);
+      return EncResult { smt: f, ty: out_ty, pc: r.pc };
+    }
+    return EncResult { smt: r.smt, ty: out_ty, pc: r.pc };
+  }
+
+  // Enum match expression.
+  var covered: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var live_guards: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var live_vals: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var has_merged = false;
+  var merged_env = Env.new();
+  var merged_pc = ctx.sym_false;
+
+  var ai: u32 = 0;
+  while ai < arms.len()
+    invariant ai <= arms.len()
+  {
+    if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+      let arm = ast_match_arm(ast, arms, ai);
+      var arm_guard = pc;
+      if arm.is_wildcard {
+        if !covered.is_empty() {
+          var obuf = ByteBuffer.new();
+          let _ = obuf.push_slice("(not (or");
+          var ci: usize = 0;
+          while ci < covered.len()
+            invariant ci <= covered.len()
+          {
+            let _ = obuf.push(' ');
+            vpush_sym(&!obuf, &interner, covered.get(ci));
+            ci = ci + 1;
+          }
+          let _ = obuf.push_slice("))");
+          let not_cov = intern_buf(interner, &obuf);
+          ByteBuffer.free(obuf);
+          arm_guard = and_bool(&ctx, interner, pc, not_cov);
+        }
+      } else {
+        var vc_buf = ByteBuffer.new();
+        vpush_sym(&!vc_buf, &interner, sname);
+        let _ = vc_buf.push_slice("__");
+        if arm.variant.is_valid() && (arm.variant.index() as usize) < interner.len() {
+          with it = &interner {
+            smt_ident(it.get(arm.variant), &!vc_buf);
+          }
+        }
+        let vc = intern_buf(interner, &vc_buf);
+        ByteBuffer.free(vc_buf);
+
+        var ibuf = ByteBuffer.new();
+        let _ = ibuf.push_slice("((_ is ");
+        vpush_sym(&!ibuf, &interner, vc);
+        let _ = ibuf.push_slice(") ");
+        vpush_sym(&!ibuf, &interner, subj.smt);
+        let _ = ibuf.push(')');
+        let is_var = intern_buf(interner, &ibuf);
+        ByteBuffer.free(ibuf);
+        let _ = covered.push(is_var);
+        arm_guard = and_bool(&ctx, interner, pc, is_var);
+      }
+
+      var arm_env = env.clone_env();
+      if !arm.is_wildcard {
+        var vfields: Vec<FieldTypeEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+        idx.enum_variant_fields(ast, interner, subj.ty, arm.variant, &!vfields);
+
+        var vc_buf = ByteBuffer.new();
+        vpush_sym(&!vc_buf, &interner, sname);
+        let _ = vc_buf.push_slice("__");
+        if arm.variant.is_valid() && (arm.variant.index() as usize) < interner.len() {
+          with it = &interner {
+            smt_ident(it.get(arm.variant), &!vc_buf);
+          }
+        }
+        let vc = intern_buf(interner, &vc_buf);
+        ByteBuffer.free(vc_buf);
+
+        var bi: u32 = 0;
+        while bi < arm.bindings.len()
+          invariant bi <= arm.bindings.len()
+        {
+          if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+            let fb = ast_field_binding(ast, arm.bindings, bi);
+            var bname = fb.field;
+            if fb.binding.is_valid() {
+              bname = fb.binding;
+            }
+            var fty = ctx.sym_int_sort;
+            var fi: usize = 0;
+            while fi < vfields.len()
+              invariant fi <= vfields.len()
+            {
+              if vfields.get(fi).name == fb.field {
+                fty = vfields.get(fi).ty;
+                break;
+              }
+              fi = fi + 1;
+            }
+            var abuf = ByteBuffer.new();
+            let _ = abuf.push('(');
+            vpush_sym(&!abuf, &interner, vc);
+            let _ = abuf.push_slice("__");
+            if fb.field.is_valid() && (fb.field.index() as usize) < interner.len() {
+              with it = &interner {
+                smt_ident(it.get(fb.field), &!abuf);
+              }
+            }
+            let _ = abuf.push(' ');
+            vpush_sym(&!abuf, &interner, subj.smt);
+            let _ = abuf.push(')');
+            let acc = intern_buf(interner, &abuf);
+            ByteBuffer.free(abuf);
+            let rc = range_constraint(ctx, ast, idx, interner, z3, acc, fty);
+            if rc.is_valid() {
+              arm_guard = and_bool(&ctx, interner, arm_guard, rc);
+            }
+            arm_env.set(bname, acc, fty);
+          }
+          bi = bi + 1;
+        }
+        Vec.free(vfields);
+      }
+
+      let r = eval_match_expr_arm(
+        ctx, ast, sources, idx, interner, z3, report,
+        arm, &env, &!arm_env, arm_guard, res_ty, check_obs, mutate_env
+      );
+      if r.pc != ctx.sym_false && r.has_val {
+        let _ = live_guards.push(arm_guard);
+        let _ = live_vals.push(r.smt);
+        if (!res_ty.is_valid() || res_ty == ctx.sym_int_lit) && r.ty.is_valid() && r.ty != ctx.sym_int_lit {
+          res_ty = r.ty;
+        }
+      }
+      if !has_merged {
+        merged_env.replace_from(&arm_env);
+        merged_pc = r.pc;
+        has_merged = true;
+      } else {
+        var next_pc = merged_pc;
+        let next_env = merge_envs(
+          ctx, ast, idx, interner, z3, arm_guard, &arm_env, r.pc, &merged_env, merged_pc, &env, &!next_pc
+        );
+        merged_env.replace_from(&next_env);
+        merged_pc = next_pc;
+        Env.free(next_env);
+      }
+      Env.free(arm_env);
+    }
+    ai = ai + 1;
+  }
+
+  Vec.free(covered);
+  if has_merged {
+    if mutate_env {
+      env.replace_from(&merged_env);
+    }
+  } else {
+    merged_pc = pc;
+  }
+  Env.free(merged_env);
+
+  if !res_ty.is_valid() || res_ty == ctx.sym_int_lit {
+    res_ty = ctx.sym_i32;
+  }
+
+  let n_live = live_vals.len();
+  if n_live == 0 {
+    Vec.free(live_guards);
+    Vec.free(live_vals);
+    let f = fresh_sym(ctx, ast, idx, interner, z3, "match_div", res_ty);
+    return EncResult { smt: f, ty: res_ty, pc: ctx.sym_false };
+  }
+
+  var acc = live_vals.get(n_live - 1);
+  if n_live > 1 {
+    var li = n_live - 1;
+    while li > 0
+      invariant li <= n_live - 1
+    {
+      li = li - 1;
+      if li < live_guards.len() && li < live_vals.len() {
+        var ibuf = ByteBuffer.new();
+        let _ = ibuf.push_slice("(ite ");
+        vpush_sym(&!ibuf, &interner, live_guards.get(li));
+        let _ = ibuf.push(' ');
+        vpush_sym(&!ibuf, &interner, live_vals.get(li));
+        let _ = ibuf.push(' ');
+        vpush_sym(&!ibuf, &interner, acc);
+        let _ = ibuf.push(')');
+        acc = intern_buf(interner, &ibuf);
+        ByteBuffer.free(ibuf);
+      }
+    }
+  }
+  Vec.free(live_guards);
+  Vec.free(live_vals);
+  return EncResult { smt: acc, ty: res_ty, pc: merged_pc };
 }
 
 fn walk_match(

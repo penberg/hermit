@@ -754,6 +754,9 @@ fn emit_ptr_alloca_slot(e: Mut<Emitter>) -> u32 {
 }
 
 fn emit_store_slot(e: Mut<Emitter>, slot: u32, v: Val) {
+  if e.terminated {
+    return;
+  }
   let info = e.ty_info(v.ty);
   if info.kind == TyKind.Void {
     return;
@@ -765,6 +768,22 @@ fn emit_store_slot(e: Mut<Emitter>, slot: u32, v: Val) {
   e.body.push_slice(", ptr %slot.");
   e.body.push_u64(slot as u64);
   e.body.push('\n');
+}
+
+fn emit_load_slot(e: Mut<Emitter>, slot: u32, ty: u32) -> Val {
+  let info = e.ty_info(ty);
+  if info.kind == TyKind.Void {
+    return val_undef(TY_VOID);
+  }
+  let r = e.fresh_reg();
+  e.body.push_slice("  %v");
+  e.body.push_u64(r as u64);
+  e.body.push_slice(" = load ");
+  emit_ty_body(e, ty);
+  e.body.push_slice(", ptr %slot.");
+  e.body.push_u64(slot as u64);
+  e.body.push('\n');
+  return val_reg(ty, r);
 }
 
 fn emit_load_ptr(e: Mut<Emitter>, ptr_reg: u32, ty: u32) -> Val {
@@ -784,6 +803,9 @@ fn emit_load_ptr(e: Mut<Emitter>, ptr_reg: u32, ty: u32) -> Val {
 }
 
 fn emit_store_ptr(e: Mut<Emitter>, ptr_reg: u32, v: Val) {
+  if e.terminated {
+    return;
+  }
   let info = e.ty_info(v.ty);
   if info.kind == TyKind.Void {
     return;
@@ -4973,6 +4995,9 @@ fn emit_expr(
       }
       return emit_enum_ctor(e, ast, interner, diags, enum_name, variant, fields, expected_ty);
     }
+    Match { subject, arms } => {
+      return emit_match_expr(e, ast, interner, diags, subject, arms, expected_ty);
+    }
     Old { operand } => {
       return emit_expr(e, ast, interner, diags, operand, expected_ty);
     }
@@ -4983,22 +5008,104 @@ fn emit_expr(
 
 // ---- Statements & Control Flow ----
 
-fn emit_match_struct(
+fn emit_match_arm_stmt(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
-  subj_val: Val,
-  arms: Range
+  arm: MatchArm
 ) {
-  let sp = emit_spill_to_ptr(e, subj_val);
-  let sty = subj_val.ty;
-  let info = e.ty_info(sty);
-  if arms.len() == 0 || (arms.start() as usize) >= ast_match_arm_count(ast) {
-    return;
+  if arm.is_expr {
+    emit_expr(e, ast, interner, diags, arm.expr, TY_INVALID);
+  } else {
+    emit_block(e, ast, interner, diags, arm.body);
   }
-  let arm = ast_match_arm(ast, arms, 0);
-  let saved_locals = e.locals.len();
+}
+
+fn match_arm_is_untyped(ast: Ref<Ast>, arm: MatchArm) -> bool {
+  if arm.is_expr {
+    return expr_is_untyped(ast, arm.expr, 0);
+  }
+  if arm.body.len() == 0 {
+    return false;
+  }
+  let last_off = arm.body.len() - 1;
+  if (arm.body.start() as usize) + (last_off as usize) >= ast.stmt_id_count() {
+    return false;
+  }
+  let last_sid = ast_stmt_id(ast, arm.body, last_off);
+  if !last_sid.is_valid() || (last_sid.index() as usize) >= ast.stmt_count() {
+    return false;
+  }
+  let st = ast.stmt(last_sid);
+  match st.kind {
+    Expr { expr } => { return expr_is_untyped(ast, expr, 0); }
+    _ => { return false; }
+  }
+  return false;
+}
+
+fn emit_match_arm_val(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  arm: MatchArm,
+  expected_ty: u32
+) -> Val {
+  if arm.is_expr {
+    return emit_expr(e, ast, interner, diags, arm.expr, expected_ty);
+  }
+  if arm.body.len() == 0 {
+    return val_undef(TY_VOID);
+  }
+  let last_off = arm.body.len() - 1;
+  var i: u32 = 0;
+  while i < last_off
+    invariant i <= last_off
+  {
+    if e.terminated {
+      return val_undef(TY_VOID);
+    }
+    if (arm.body.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      emit_stmt(e, ast, interner, diags, ast_stmt_id(ast, arm.body, i));
+    }
+    i = i + 1;
+  }
+  if e.terminated {
+    return val_undef(TY_VOID);
+  }
+  if (arm.body.start() as usize) + (last_off as usize) >= ast.stmt_id_count() {
+    return val_undef(TY_VOID);
+  }
+  let last_sid = ast_stmt_id(ast, arm.body, last_off);
+  if !last_sid.is_valid() || (last_sid.index() as usize) >= ast.stmt_count() {
+    return val_undef(TY_VOID);
+  }
+  let st = ast.stmt(last_sid);
+  match st.kind {
+    Expr { expr } => {
+      return emit_expr(e, ast, interner, diags, expr, expected_ty);
+    }
+    Match { subject, arms } => {
+      return emit_match_expr(e, ast, interner, diags, subject, arms, expected_ty);
+    }
+    _ => {
+      emit_stmt(e, ast, interner, diags, last_sid);
+      return val_undef(TY_VOID);
+    }
+  }
+  return val_undef(TY_VOID);
+}
+
+fn emit_match_struct_bindings(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  sp: u32,
+  sty: u32,
+  arm: MatchArm
+) {
+  let info = e.ty_info(sty);
   var bi: u32 = 0;
   while bi < arm.bindings.len()
     invariant bi <= arm.bindings.len()
@@ -5029,8 +5136,112 @@ fn emit_match_struct(
     }
     bi = bi + 1;
   }
-  emit_block(e, ast, interner, diags, arm.body);
+}
+
+fn emit_match_enum_bindings(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  sp: u32,
+  ety: u32,
+  arm: MatchArm
+) {
+  let info = e.ty_info(ety);
+  if !arm.is_wildcard && info.kind == TyKind.EnumUnion && arm.bindings.len() > 0 {
+    let vidx = lookup_enum_variant(&e, ety, arm.variant);
+    if vidx >= 0 {
+      let v_pool = (info.variants_start as usize) + (vidx as usize);
+      if v_pool < e.ty_variants.len() {
+        let tv = e.ty_variants.get(v_pool);
+        let pay = e.fresh_reg();
+        e.body.push_slice("  %v");
+        e.body.push_u64(pay as u64);
+        e.body.push_slice(" = getelementptr ");
+        emit_ty_body(e, ety);
+        e.body.push_slice(", ptr %v");
+        e.body.push_u64(sp as u64);
+        e.body.push_slice(", i32 0, i32 1\n");
+
+        var bi: u32 = 0;
+        while bi < arm.bindings.len()
+          invariant bi <= arm.bindings.len()
+        {
+          if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+            let fb = ast_field_binding(ast, arm.bindings, bi);
+            var fk: u32 = 0;
+            while fk < tv.fields_len
+              invariant fk <= tv.fields_len
+            {
+              let f_pool = (tv.fields_start as usize) + (fk as usize);
+              if f_pool < e.ty_fields.len() && e.ty_fields.get(f_pool).name == fb.field {
+                let fty = e.ty_fields.get(f_pool).ty;
+                let fgep = e.fresh_reg();
+                e.body.push_slice("  %v");
+                e.body.push_u64(fgep as u64);
+                e.body.push_slice(" = getelementptr %V.");
+                e.body.push_u64(ety as u64);
+                e.body.push('.');
+                e.body.push_u64(vidx as u64);
+                e.body.push_slice(", ptr %v");
+                e.body.push_u64(pay as u64);
+                e.body.push_slice(", i32 0, i32 ");
+                e.body.push_u64(fk as u64);
+                e.body.push('\n');
+                let fval = emit_load_ptr(e, fgep, fty);
+                let slot = emit_alloca_slot(e, fty);
+                emit_store_slot(e, slot, fval);
+                e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: false });
+                break;
+              }
+              fk = fk + 1;
+            }
+          }
+          bi = bi + 1;
+        }
+      }
+    }
+  }
+}
+
+fn emit_match_struct(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  subj_val: Val,
+  arms: Range
+) {
+  let sp = emit_spill_to_ptr(e, subj_val);
+  let sty = subj_val.ty;
+  if arms.len() == 0 || (arms.start() as usize) >= ast_match_arm_count(ast) {
+    return;
+  }
+  let arm = ast_match_arm(ast, arms, 0);
+  let saved_locals = e.locals.len();
+  emit_match_struct_bindings(e, ast, sp, sty, arm);
+  emit_match_arm_stmt(e, ast, interner, diags, arm);
   e.locals.truncate(saved_locals);
+}
+
+fn emit_match_struct_expr(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  subj_val: Val,
+  arms: Range,
+  expected_ty: u32
+) -> Val {
+  let sp = emit_spill_to_ptr(e, subj_val);
+  let sty = subj_val.ty;
+  if arms.len() == 0 || (arms.start() as usize) >= ast_match_arm_count(ast) {
+    return val_undef(TY_VOID);
+  }
+  let arm = ast_match_arm(ast, arms, 0);
+  let saved_locals = e.locals.len();
+  emit_match_struct_bindings(e, ast, sp, sty, arm);
+  let res = emit_match_arm_val(e, ast, interner, diags, arm, expected_ty);
+  e.locals.truncate(saved_locals);
+  return res;
 }
 
 fn emit_match_enum(
@@ -5111,61 +5322,8 @@ fn emit_match_enum(
       let arm = ast_match_arm(ast, arms, ai);
       emit_label(e, arm_bbs.get(ai as usize));
       let saved_locals = e.locals.len();
-      if !arm.is_wildcard && info.kind == TyKind.EnumUnion && arm.bindings.len() > 0 {
-        let vidx = lookup_enum_variant(&e, ety, arm.variant);
-        if vidx >= 0 {
-          let v_pool = (info.variants_start as usize) + (vidx as usize);
-          if v_pool < e.ty_variants.len() {
-            let tv = e.ty_variants.get(v_pool);
-            let pay = e.fresh_reg();
-            e.body.push_slice("  %v");
-            e.body.push_u64(pay as u64);
-            e.body.push_slice(" = getelementptr ");
-            emit_ty_body(e, ety);
-            e.body.push_slice(", ptr %v");
-            e.body.push_u64(sp as u64);
-            e.body.push_slice(", i32 0, i32 1\n");
-
-            var bi: u32 = 0;
-            while bi < arm.bindings.len()
-              invariant bi <= arm.bindings.len()
-            {
-              if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
-                let fb = ast_field_binding(ast, arm.bindings, bi);
-                var fk: u32 = 0;
-                while fk < tv.fields_len
-                  invariant fk <= tv.fields_len
-                {
-                  let f_pool = (tv.fields_start as usize) + (fk as usize);
-                  if f_pool < e.ty_fields.len() && e.ty_fields.get(f_pool).name == fb.field {
-                    let fty = e.ty_fields.get(f_pool).ty;
-                    let fgep = e.fresh_reg();
-                    e.body.push_slice("  %v");
-                    e.body.push_u64(fgep as u64);
-                    e.body.push_slice(" = getelementptr %V.");
-                    e.body.push_u64(ety as u64);
-                    e.body.push('.');
-                    e.body.push_u64(vidx as u64);
-                    e.body.push_slice(", ptr %v");
-                    e.body.push_u64(pay as u64);
-                    e.body.push_slice(", i32 0, i32 ");
-                    e.body.push_u64(fk as u64);
-                    e.body.push('\n');
-                    let fval = emit_load_ptr(e, fgep, fty);
-                    let slot = emit_alloca_slot(e, fty);
-                    emit_store_slot(e, slot, fval);
-                    e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: false });
-                    break;
-                  }
-                  fk = fk + 1;
-                }
-              }
-              bi = bi + 1;
-            }
-          }
-        }
-      }
-      emit_block(e, ast, interner, diags, arm.body);
+      emit_match_enum_bindings(e, ast, sp, ety, arm);
+      emit_match_arm_stmt(e, ast, interner, diags, arm);
       e.locals.truncate(saved_locals);
       emit_br(e, end_bb);
     }
@@ -5174,6 +5332,168 @@ fn emit_match_enum(
 
   Vec.free(arm_bbs);
   emit_label(e, end_bb);
+}
+
+fn emit_match_enum_expr(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  subj_val: Val,
+  arms: Range,
+  expected_ty: u32
+) -> Val {
+  let ety = subj_val.ty;
+  let info = e.ty_info(ety);
+  var sp: u32 = 0;
+  var tag_val = subj_val;
+  if info.kind == TyKind.EnumUnion {
+    sp = emit_spill_to_ptr(e, subj_val);
+    let tr = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(tr as u64);
+    e.body.push_slice(" = load i32, ptr %v");
+    e.body.push_u64(sp as u64);
+    e.body.push('\n');
+    tag_val = val_reg(TY_I32, tr);
+  }
+
+  let end_bb = e.fresh_bb();
+  var arm_bbs: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var default_bb = end_bb;
+  var ai: u32 = 0;
+  while ai < arms.len()
+    invariant ai <= arms.len()
+  {
+    let bb = e.fresh_bb();
+    arm_bbs.push(bb);
+    if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+      let arm = ast_match_arm(ast, arms, ai);
+      if arm.is_wildcard {
+        default_bb = bb;
+      }
+    }
+    ai = ai + 1;
+  }
+
+  if !e.terminated {
+    e.body.push_slice("  switch i32 ");
+    emit_val_body(e, tag_val);
+    e.body.push_slice(", label %bb");
+    e.body.push_u64(default_bb as u64);
+    e.body.push_slice(" [\n");
+    ai = 0;
+    while ai < arms.len() && (ai as usize) < arm_bbs.len()
+      invariant ai <= arms.len()
+    {
+      if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+        let arm = ast_match_arm(ast, arms, ai);
+        if !arm.is_wildcard {
+          let vidx = lookup_enum_variant(&e, ety, arm.variant);
+          if vidx >= 0 {
+            e.body.push_slice("    i32 ");
+            e.body.push_u64(vidx as u64);
+            e.body.push_slice(", label %bb");
+            e.body.push_u64(arm_bbs.get(ai as usize) as u64);
+            e.body.push('\n');
+          }
+        }
+      }
+      ai = ai + 1;
+    }
+    e.body.push_slice("  ]\n");
+    e.terminated = true;
+  }
+
+  var res_ty = expected_ty;
+  var has_res_slot = false;
+  var res_slot: u32 = 0;
+  var any_live = false;
+  if res_ty != TY_INVALID && res_ty != TY_VOID {
+    res_slot = emit_alloca_slot(e, res_ty);
+    has_res_slot = true;
+  }
+
+  // Emit non-untyped arms first when expected_ty is unknown so a concrete arm
+  // fixes the result type before untyped integer literal arms are emitted.
+  var nr_passes: u32 = 1;
+  if expected_ty == TY_INVALID {
+    nr_passes = 2;
+  }
+  var pass: u32 = 0;
+  while pass < nr_passes
+    invariant pass <= nr_passes
+  {
+    ai = 0;
+    while ai < arms.len() && (ai as usize) < arm_bbs.len()
+      invariant ai <= arms.len()
+    {
+      if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+        let arm = ast_match_arm(ast, arms, ai);
+        let untyped = match_arm_is_untyped(ast, arm);
+        let take = nr_passes == 1 || (pass == 0 && !untyped) || (pass == 1 && untyped);
+        if take {
+          emit_label(e, arm_bbs.get(ai as usize));
+          let saved_locals = e.locals.len();
+          emit_match_enum_bindings(e, ast, sp, ety, arm);
+          let raw_v = emit_match_arm_val(e, ast, interner, diags, arm, res_ty);
+          e.locals.truncate(saved_locals);
+          if !e.terminated {
+            any_live = true;
+            if res_ty == TY_INVALID || res_ty == TY_VOID {
+              res_ty = raw_v.ty;
+            }
+            if !has_res_slot && res_ty != TY_INVALID && res_ty != TY_VOID {
+              res_slot = emit_alloca_slot(e, res_ty);
+              has_res_slot = true;
+            }
+            if has_res_slot {
+              let v = emit_coerce(e, raw_v, res_ty);
+              emit_store_slot(e, res_slot, v);
+            }
+            emit_br(e, end_bb);
+          }
+        }
+      }
+      ai = ai + 1;
+    }
+    pass = pass + 1;
+  }
+
+  Vec.free(arm_bbs);
+  if any_live {
+    emit_label(e, end_bb);
+    if has_res_slot {
+      return emit_load_slot(e, res_slot, res_ty);
+    }
+    return val_undef(TY_VOID);
+  }
+  if default_bb == end_bb {
+    emit_label(e, end_bb);
+    e.body.push_slice("  unreachable\n");
+    e.terminated = true;
+  }
+  if res_ty == TY_INVALID {
+    return val_undef(TY_I32);
+  }
+  return val_undef(res_ty);
+}
+
+fn emit_match_expr(
+  e: Mut<Emitter>,
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  subject: ExprId,
+  arms: Range,
+  expected_ty: u32
+) -> Val {
+  let sv = emit_expr(e, ast, interner, diags, subject, TY_INVALID);
+  let sinfo = e.ty_info(sv.ty);
+  if sinfo.kind == TyKind.Struct {
+    return emit_match_struct_expr(e, ast, interner, diags, sv, arms, expected_ty);
+  }
+  return emit_match_enum_expr(e, ast, interner, diags, sv, arms, expected_ty);
 }
 
 fn emit_with_handler_vtable(
@@ -5336,6 +5656,9 @@ fn emit_stmt(
         exp_ty = resolve_type_ref(e, ast, interner, ty);
       }
       let raw_v = emit_expr(e, ast, interner, diags, init, exp_ty);
+      if e.terminated {
+        return;
+      }
       var final_ty = raw_v.ty;
       if exp_ty != TY_INVALID {
         final_ty = exp_ty;
@@ -5351,6 +5674,9 @@ fn emit_stmt(
         exp_ty = resolve_type_ref(e, ast, interner, ty);
       }
       let raw_v = emit_expr(e, ast, interner, diags, init, exp_ty);
+      if e.terminated {
+        return;
+      }
       var final_ty = raw_v.ty;
       if exp_ty != TY_INVALID {
         final_ty = exp_ty;
@@ -5364,6 +5690,9 @@ fn emit_stmt(
       let addr = emit_lvalue_ptr(e, ast, interner, diags, lhs);
       if addr.ok {
         let raw_rv = emit_expr(e, ast, interner, diags, rhs, addr.ty);
+        if e.terminated {
+          return;
+        }
         let rv = emit_coerce(e, raw_rv, addr.ty);
         emit_store_ptr(e, addr.reg, rv);
       }
@@ -5440,6 +5769,9 @@ fn emit_stmt(
         e.body.push_slice("  ret void\n");
       } else {
         let raw_rv = emit_expr(e, ast, interner, diags, value, e.cur_ret_ty);
+        if e.terminated {
+          return;
+        }
         let rv = emit_coerce(e, raw_rv, e.cur_ret_ty);
         e.body.push_slice("  ret ");
         emit_ty_body(e, e.cur_ret_ty);

@@ -406,6 +406,33 @@ fn render_expr(ast: Ref<Ast>, interner: Ref<Interner>, id: ExprId, out: Mut<Byte
         let _ = out.push(')');
       }
     }
+    Match { subject, arms } => {
+      let _ = out.push_slice("(match ");
+      render_expr(ast, interner, subject, out);
+      let _ = out.push_slice(" { ");
+      var i: u32 = 0;
+      while i < arms.len()
+        invariant i <= arms.len()
+      {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (arms.start() as usize) + (i as usize) < ast_match_arm_count(ast) {
+          let arm = ast_match_arm(ast, arms, i);
+          if arm.is_wildcard {
+            let _ = out.push('_');
+          } else {
+            diff_push_sym(interner, arm.variant, out);
+          }
+          let _ = out.push_slice(" => ");
+          if arm.is_expr {
+            render_expr(ast, interner, arm.expr, out);
+          } else {
+            let _ = out.push_slice("{ ... }");
+          }
+        }
+        i = i + 1;
+      }
+      let _ = out.push_slice(" })");
+    }
     Old { operand } => {
       let _ = out.push_slice("old(");
       render_expr(ast, interner, operand, out);

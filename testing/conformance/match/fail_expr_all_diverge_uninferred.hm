@@ -1,0 +1,20 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot infer type of match expression because every arm diverges
+// CHECK: exit=1
+
+enum Flag {
+  On,
+  Off,
+}
+
+fn f(fl: Flag) -> i32 {
+  let x = match fl {
+    On => { return 1; }
+    Off => { return 2; }
+  };
+  return 0;
+}
+
+fn main() {
+  let _ = f(Flag.On);
+}

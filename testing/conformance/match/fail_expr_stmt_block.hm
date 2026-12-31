@@ -1,0 +1,17 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: match expression arm block must end with an expression or diverge
+// CHECK: exit=1
+
+enum Flag {
+  On,
+  Off,
+}
+
+fn main() {
+  let x = match Flag.On {
+    On => {
+      let y = 1;
+    }
+    Off => 2,
+  };
+}

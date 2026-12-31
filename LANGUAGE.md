@@ -92,7 +92,7 @@ A value of `Linear` type has one owner at a time and must be _consumed_ exactly 
 - `return e` — moves the value of `e` out of the function.
 - A function call `f(e₁, ..., eₙ)` — for each by-value parameter slot of `Linear` type, moves the corresponding argument into the slot. A borrowed parameter (`Ref<T>` or `Mut<T>`) borrows its argument without consuming it.
 - A struct literal or enum constructor — moves each field initializer of `Linear` type into the new value.
-- `match e { ... }` — destructures `e`; each payload binding owns its field, and `e` itself is no longer accessible after the statement.
+- `match e { ... }` — destructures `e`; each payload binding owns its field, and `e` itself is no longer accessible after the `match`. In a `match` expression, yielding a `Linear` value from an arm moves it out as the result of the `match`.
 
 **Source-name invalidation.** When a consuming operation reads a value of `Linear` type through a name, that name becomes inaccessible for the rest of its scope. Any subsequent reference to the name is a compile error.
 
@@ -1365,10 +1365,19 @@ A `match` statement destructures a value of enum or struct type:
 
 ```
 match-stmt ::=
-  'match' expression '{' match-arm+ '}'
+  'match' expression '{' match-arms '}'
+
+match-arms ::=
+  match-arm
+  match-arm-item match-arms
+
+match-arm-item ::=
+  match-pattern '=>' block ','?
+  match-pattern '=>' expression ','
 
 match-arm ::=
-  match-pattern '=>' block
+  match-pattern '=>' block ','?
+  match-pattern '=>' expression ','?
 
 match-pattern ::=
   identifier
@@ -1389,11 +1398,13 @@ field-binding ::=
   identifier 'as' identifier
 ```
 
+An arm body is either a block (`pattern => { ... }`) or an expression (`pattern => expression`). After an expression arm, a `,` is required if another arm follows and optional before the closing `}`. After a block arm, `,` is optional.
+
 The subject expression must have enum or struct type. For an enum subject, each arm matches one variant of the enum and binds the named payload fields as local variables in the arm body. The pattern `C { f1, f2 }` binds the variant's fields under their declared names; the pattern `C { f1 as x }` binds `f1` under the new name `x`.
 
 A pattern for a _unit_ variant is the bare variant name, written without braces. A pattern for a _record_ variant must use braces. To bind a strict subset of a record variant's fields, the pattern must end with `..`; the pattern `C { .. }` matches the variant while ignoring all fields. Omitting `..` when fields are unbound is an error.
 
-A `match` statement on an enum is _exhaustive_: every variant of the subject's enum type must be matched by exactly one arm. An arm either names a variant or is the _wildcard arm_, whose pattern is `_`. The wildcard arm matches every variant that no other arm names. It must be the last arm, it takes no braces, and it binds nothing:
+A `match` on an enum is _exhaustive_: every variant of the subject's enum type must be matched by exactly one arm. An arm either names a variant or is the _wildcard arm_, whose pattern is `_`. The wildcard arm matches every variant that no other arm names. It must be the last arm, it takes no braces, and it binds nothing:
 
 ```hermit
 fn is_weekend(d: Day) -> bool {
@@ -1417,7 +1428,9 @@ fn sum(p: Point) -> i32 {
 }
 ```
 
-If the subject has `Linear` type, the `match` consumes it: each payload binding owns its field, and the subject is no longer accessible after the statement. Leaving a `Linear` field unbound is a compile error. See [Move semantics](#move-semantics).
+In statement position, an expression arm evaluates its expression and discards the value, just like an [expression statement](#expression-statement); discarding a `Linear` value is a compile error. A `match` may also appear in expression position to yield a value; see [Match expression](#match-expression).
+
+If the subject has `Linear` type, the `match` consumes it: each payload binding owns its field, and the subject is no longer accessible after the `match`. Leaving a `Linear` field unbound is a compile error. See [Move semantics](#move-semantics).
 
 For example:
 
@@ -1591,6 +1604,7 @@ primary-expr ::=
   identifier
   enum-constructor
   struct-literal
+  match-expr
   string-literal
   bool-literal
   integer-literal
@@ -1777,6 +1791,56 @@ enum-constructor ::=
 ```
 
 For a unit variant, no field initializer list is given (`Direction.North`). For a record variant, the field initializer list has the same form as a struct literal (`Shape.Circle { radius: 5 }`). A constructor of a generic enum names the enum without type arguments; they are inferred, as described under [Inference of type arguments](#inference-of-type-arguments).
+
+### Match expression
+
+A `match` expression destructures an enum or struct value and yields the value of the matched arm:
+
+```
+match-expr ::=
+  'match' expression '{' match-arms '}'
+```
+
+It follows the same pattern, exhaustiveness, wildcard, and destructuring rules as a [match statement](#match-statement). Each arm has either an expression body (`pattern => expression`) or a block body (`pattern => { ... }`). After an expression arm, `,` is required if another arm follows and optional before `}`; after a block arm, `,` is optional.
+
+```hermit
+let darwin = match target_os() { Darwin => true, _ => false };
+```
+
+In a `match` expression, every arm either _yields a value_ or _diverges_:
+
+- An expression arm yields the value of its expression (unless that expression is itself a `match` whose every arm diverges).
+- A block arm whose body terminates (ends in `return`, `break`, `continue`, or a terminating `if`/`match`/`with`) diverges and does not constrain the result type of the `match`.
+- A non-terminating block arm yields the value of its final statement, which must be an expression statement or a value-yielding `match`. An empty block or a block ending in another kind of statement is a compile error.
+
+All non-diverging arms must yield compatible types:
+
+- When the surrounding context supplies an expected type (for example, an annotated `let`/`var`, a `return`, an assignment, or a function argument), every non-diverging arm is checked against that type, and the `match` expression has that type.
+- Otherwise, the type is inferred from the non-diverging arms. Integer literal arms unify with a concrete integer type from another arm (checking that every literal fits), or default to `i32` when every non-diverging arm is an integer literal. Generic constructors and calls that require an expected type infer it from the other arms. Arms of different types are a compile error; convert explicitly with `as`.
+- A call to a function without a return type (`void`) is not a valid arm value.
+- If every arm diverges, the `match` expression takes the expected type from context; without an expected type it is a compile error.
+
+```hermit
+fn area(s: Shape) -> i32 {
+  return match s {
+    Circle { radius } => {
+      let r2 = radius * radius;
+      3 * r2;
+    }
+    Rectangle { width, height } => width * height,
+  };
+}
+
+fn unwrap_or_return(o: Option<i32>) -> i32 {
+  let v = match o {
+    Some { value } => value,
+    None => { return -1; }
+  };
+  return v + 1;
+}
+```
+
+The [move semantics](#move-semantics) rules for subject consumption, payload bindings, and branch consistency apply unchanged. When a `match` expression yields a `Linear` value, each non-diverging arm moves its yielded value out as the result of the `match`, consuming any `Linear` binding yielded by the arm. A `match` expression is not permitted in a `const` initializer, and block arms are not permitted inside a contract expression.
 
 ## Standard Library
 
@@ -2214,10 +2278,22 @@ continue-stmt ::=
   'continue' ';'
 
 match-stmt ::=
-  'match' expression '{' match-arm+ '}'
+  'match' expression '{' match-arms '}'
+
+match-expr ::=
+  'match' expression '{' match-arms '}'
+
+match-arms ::=
+  match-arm
+  match-arm-item match-arms
+
+match-arm-item ::=
+  match-pattern '=>' block ','?
+  match-pattern '=>' expression ','
 
 match-arm ::=
-  match-pattern '=>' block
+  match-pattern '=>' block ','?
+  match-pattern '=>' expression ','?
 
 match-pattern ::=
   identifier
@@ -2341,6 +2417,7 @@ primary-expr ::=
   identifier
   enum-constructor
   struct-literal
+  match-expr
   string-literal
   bool-literal
   integer-literal

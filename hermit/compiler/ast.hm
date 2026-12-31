@@ -265,6 +265,7 @@ enum ExprKind : Free + Eq {
   Field { object: ExprId, field: SymId },
   StructLit { type_name: SymId, fields: Range },
   EnumCtor { enum_name: SymId, variant: SymId, fields: Range, has_fields: bool },
+  Match { subject: ExprId, arms: Range },
   Old { operand: ExprId },
 }
 
@@ -284,8 +285,10 @@ struct MatchArm : Free + Eq {
   is_wildcard: bool,
   has_bindings: bool,
   has_rest: bool,
+  is_expr: bool,
   bindings: Range,
   body: Range,
+  expr: ExprId,
   span: Span,
 }
 

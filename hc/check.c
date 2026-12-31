@@ -1211,6 +1211,80 @@ static bool snap_lookup(const struct snap *s, struct binding *b, bool fallback)
 }
 
 static bool body_terminates(struct statement *stmt);
+static bool body_breaks(struct statement *stmt);
+
+static bool expr_breaks(struct expression *expr)
+{
+	if (!expr) {
+		return false;
+	}
+	switch (expr->type) {
+	case EXPR_UNARY:
+		return expr_breaks(expr->unary_expression.operand);
+	case EXPR_BORROW:
+		return expr_breaks(expr->borrow_expression.operand);
+	case EXPR_CAST:
+		return expr_breaks(expr->cast_expression.operand);
+	case EXPR_BINARY:
+		return expr_breaks(expr->binary_expression.left) ||
+		       expr_breaks(expr->binary_expression.right);
+	case EXPR_FIELD_ACCESS:
+		return expr_breaks(expr->field_access_expression.object);
+	case EXPR_CALL:
+		if (expr_breaks(expr->call_expression.callee)) {
+			return true;
+		}
+		for (int i = 0; i < expr->call_expression.argc; i++) {
+			if (expr_breaks(expr->call_expression.args[i])) {
+				return true;
+			}
+		}
+		return false;
+	case EXPR_STRUCT_LITERAL:
+		for (int i = 0; i < expr->struct_literal_expression.nr_fields; i++) {
+			if (expr_breaks(expr->struct_literal_expression.fields[i].value)) {
+				return true;
+			}
+		}
+		return false;
+	case EXPR_ENUM_CONSTRUCTOR:
+		for (int i = 0; i < expr->enum_constructor_expression.nr_fields; i++) {
+			if (expr_breaks(expr->enum_constructor_expression.fields[i].value)) {
+				return true;
+			}
+		}
+		return false;
+	case EXPR_MATCH: {
+		struct match_statement *m = expr->match_expression;
+		if (!m) {
+			return false;
+		}
+		if (expr_breaks(m->subject)) {
+			return true;
+		}
+		for (int i = 0; i < m->nr_arms; i++) {
+			if (m->arms[i].is_expr) {
+				if (expr_breaks(m->arms[i].expr)) {
+					return true;
+				}
+			} else if (body_breaks(m->arms[i].body)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case EXPR_OLD:
+		return expr_breaks(expr->old_expression.operand);
+	default:
+		return false;
+	}
+}
+
+static bool expr_terminates(struct expression *expr)
+{
+	return expr && expr->type == EXPR_MATCH && expr->match_expression &&
+	       expr->match_expression->all_diverge;
+}
 
 static bool stmt_terminates(struct statement *stmt)
 {
@@ -1238,12 +1312,18 @@ static bool stmt_terminates(struct statement *stmt)
 			return false;
 		}
 		for (int i = 0; i < m->nr_arms; i++) {
-			if (!body_terminates(m->arms[i].body)) {
+			if (m->arms[i].is_expr) {
+				if (!expr_terminates(m->arms[i].expr)) {
+					return false;
+				}
+			} else if (!body_terminates(m->arms[i].body)) {
 				return false;
 			}
 		}
 		return true;
 	}
+	case STMT_EXPRESSION:
+		return expr_terminates(stmt->expression_statement.expr);
 	default:
 		return false;
 	}
@@ -1266,9 +1346,37 @@ static bool body_breaks(struct statement *stmt)
 		switch (stmt->type) {
 		case STMT_BREAK:
 			return true;
+		case STMT_LET:
+		case STMT_VAR:
+			if (expr_breaks(stmt->binding_statement.initializer)) {
+				return true;
+			}
+			break;
+		case STMT_ASSIGN:
+			if (expr_breaks(stmt->assign_statement.lhs) ||
+			    expr_breaks(stmt->assign_statement.rhs)) {
+				return true;
+			}
+			break;
+		case STMT_RETURN:
+			if (expr_breaks(stmt->return_statement.expr)) {
+				return true;
+			}
+			break;
+		case STMT_EXPRESSION:
+			if (expr_breaks(stmt->expression_statement.expr)) {
+				return true;
+			}
+			break;
 		case STMT_IF:
-			if (body_breaks(stmt->if_statement.then_body) ||
+			if (expr_breaks(stmt->if_statement.condition) ||
+			    body_breaks(stmt->if_statement.then_body) ||
 			    body_breaks(stmt->if_statement.else_body)) {
+				return true;
+			}
+			break;
+		case STMT_WHILE:
+			if (expr_breaks(stmt->while_statement.condition)) {
 				return true;
 			}
 			break;
@@ -1278,8 +1386,15 @@ static bool body_breaks(struct statement *stmt)
 			}
 			break;
 		case STMT_MATCH:
+			if (expr_breaks(stmt->match_statement.subject)) {
+				return true;
+			}
 			for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
-				if (body_breaks(stmt->match_statement.arms[i].body)) {
+				if (stmt->match_statement.arms[i].is_expr) {
+					if (expr_breaks(stmt->match_statement.arms[i].expr)) {
+						return true;
+					}
+				} else if (body_breaks(stmt->match_statement.arms[i].body)) {
 					return true;
 				}
 			}
@@ -1324,7 +1439,11 @@ static bool body_falls_through(struct statement *stmt)
 	case STMT_MATCH: {
 		struct match_statement *m = &last->match_statement;
 		for (int i = 0; i < m->nr_arms; i++) {
-			if (body_falls_through(m->arms[i].body)) {
+			if (m->arms[i].is_expr) {
+				if (!expr_terminates(m->arms[i].expr)) {
+					return true;
+				}
+			} else if (body_falls_through(m->arms[i].body)) {
 				return true;
 			}
 		}
@@ -1337,7 +1456,11 @@ static bool body_falls_through(struct statement *stmt)
 
 static struct type_ref check_expr(struct checker *c, struct expression *expr);
 static struct type_ref check_expr_any(struct checker *c, struct expression *expr);
+static void check_statement(struct checker *c, struct statement *stmt);
 static void check_block(struct checker *c, struct statement *stmt);
+static struct type_ref check_match_expr(struct checker *c, struct match_statement *m,
+                                        const struct type_ref *expected,
+                                        int line, int column);
 
 /*
  * A Linear binding has no implicit drop: one that is still live when its
@@ -1871,6 +1994,36 @@ static bool expr_wants_expected(struct checker *c, struct expression *e)
 	case EXPR_ENUM_CONSTRUCTOR:
 		t = lookup_type(c, e->enum_constructor_expression.enum_name);
 		break;
+	case EXPR_MATCH: {
+		struct match_statement *m = e->match_expression;
+		if (!m || m->nr_arms == 0) {
+			return false;
+		}
+		bool any_non_div = false;
+		for (int i = 0; i < m->nr_arms; i++) {
+			struct match_arm *arm = &m->arms[i];
+			if (arm->is_expr) {
+				any_non_div = true;
+				if (!expr_wants_expected(c, arm->expr)) {
+					return false;
+				}
+			} else if (!body_terminates(arm->body)) {
+				struct statement *last = arm->body;
+				while (last && last->next) {
+					last = last->next;
+				}
+				if (last && last->type == STMT_EXPRESSION) {
+					any_non_div = true;
+					if (!expr_wants_expected(c, last->expression_statement.expr)) {
+						return false;
+					}
+				} else {
+					return false;
+				}
+			}
+		}
+		return any_non_div;
+	}
 	case EXPR_FIELD_ACCESS: {
 		struct expression *obj = e->field_access_expression.object;
 		if (obj->type == EXPR_IDENT && !lookup_binding(c, obj->ident_expression.name)) {
@@ -3963,6 +4116,9 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		return check_enum_value(c, expr, ctor->enum_name, sizeof(ctor->enum_name),
 		                        ctor->variant_name, ctor->fields, ctor->nr_fields, expected);
 	}
+	case EXPR_MATCH:
+		return check_match_expr(c, expr->match_expression, expected,
+		                        expr->line, expr->column);
 	case EXPR_OLD: {
 		bool saved_in_old = c->in_old;
 		c->in_old = true;
@@ -4153,12 +4309,15 @@ static bool arm_binds_field(const struct match_arm *arm, const char *field_name)
 	return false;
 }
 
-static void check_match(struct checker *c, struct match_statement *m)
+static struct type_decl *validate_match_subject(struct checker *c,
+                                                struct match_statement *m,
+                                                struct type_ref *out_st)
 {
 	struct type_ref st = check_expr(c, m->subject);
 	if (type_is_linear(c, &st)) {
 		consume_if_ident(c, m->subject);
 	}
+	*out_st = st;
 
 	struct type_decl *subject_decl = NULL;
 	if (st.primitive == TYPE_STRUCT) {
@@ -4183,105 +4342,96 @@ static void check_match(struct checker *c, struct match_statement *m)
 		            "cannot destructure struct '%s' outside its defining module because it has methods and its fields are private",
 		            subject_decl->generic ? subject_decl->generic->name : subject_decl->name);
 	}
+	return subject_decl;
+}
 
-	struct snap pre;
-	snap_take(c, &pre);
-
-	struct snap post[MAX_ARMS];
-	bool terminates[MAX_ARMS] = {0};
-
-	for (int i = 0; i < m->nr_arms; i++) {
-		struct match_arm *arm = &m->arms[i];
-		push_scope(c);
-
-		if (strcmp(arm->variant_name, "_") == 0 && type_is_linear(c, &st)) {
-			/* A wildcard arm would discard whatever it matched. */
-			check_error(c, m->subject->line, m->subject->column,
-			            "a wildcard arm cannot match a value of %s type '%s'; name every variant",
-			            universe_name(type_universe(c, &st)), st.struct_name);
-		}
-
-		struct variant_decl *v = find_pattern_shape(subject_decl, arm->variant_name);
-		if (!v && strcmp(arm->variant_name, "_") != 0) {
-			/* Without a shape the pattern binds nothing, and the arm
-			 * body could not be checked against its bindings. */
-			if (!subject_decl) {
-				check_error(c, m->subject->line, m->subject->column,
-				            "match subject is not an enum or struct type");
-			}
-			if (subject_decl->kind == TYPE_KIND_STRUCT) {
-				check_error(c, m->subject->line, m->subject->column,
-				            "match on struct '%s' takes exactly one arm, with pattern '%s { ... }'",
-				            subject_decl->name, subject_decl->name);
-			}
-			check_error(c, m->subject->line, m->subject->column,
-			            "unknown variant '%s' in match on enum '%s'",
-			            arm->variant_name, subject_decl->name);
-		}
-		if (v && subject_decl->kind == TYPE_KIND_STRUCT) {
-			/* From here on the pattern names the instantiation itself. */
-			snprintf(arm->variant_name, sizeof(arm->variant_name), "%s", subject_decl->name);
-		}
-		if (v) {
-			/* A field the pattern leaves unbound is discarded, which a
-			 * Linear field does not allow. */
-			for (int k = 0; k < v->nr_fields; k++) {
-				if (type_is_linear(c, &v->fields[k].type) &&
-				    !arm_binds_field(arm, v->fields[k].name)) {
-					check_error(c, m->subject->line, m->subject->column,
-					            "pattern '%s' ignores Linear field '%s'; bind it so it can be consumed",
-					            arm->variant_name, v->fields[k].name);
-				}
-			}
-		}
-		if (v && arm->has_bindings) {
-			for (int j = 0; j < arm->nr_bindings; j++) {
-				const char *fname = arm->bindings[j].field_name;
-				const char *bname = arm->bindings[j].binding_name[0]
-				                        ? arm->bindings[j].binding_name
-				                        : fname;
-				bool bound = false;
-				for (int k = 0; k < v->nr_fields; k++) {
-					if (strcmp(v->fields[k].name, fname) == 0) {
-						add_binding(c, bname, v->fields[k].type, false,
-						            m->subject->line, m->subject->column);
-						bound = true;
-						break;
-					}
-				}
-				if (!bound && subject_decl->kind == TYPE_KIND_STRUCT) {
-					check_error(c, m->subject->line, m->subject->column,
-					            "unknown field '%s' in struct '%s'",
-					            fname, subject_decl->name);
-				}
-				if (!bound && v->nr_fields == 0) {
-					check_error(c, m->subject->line, m->subject->column,
-					            "unit variant '%s' of enum '%s' takes no pattern braces — write '%s' instead",
-					            arm->variant_name, subject_decl->name, arm->variant_name);
-				}
-				if (!bound) {
-					check_error(c, m->subject->line, m->subject->column,
-					            "unknown field '%s' in variant '%s' of enum '%s'",
-					            fname, arm->variant_name, subject_decl->name);
-				}
-			}
-		}
-
-		check_block(c, arm->body);
-		terminates[i] = body_terminates(arm->body);
-		if (!terminates[i]) {
-			check_scope_exit(c);
-		}
-		snap_observe(&pre, &post[i]);
-		pop_scope(c);
-		snap_restore(&pre);
+static void bind_match_arm(struct checker *c, struct match_statement *m,
+                           struct type_decl *subject_decl, const struct type_ref *st,
+                           struct match_arm *arm)
+{
+	if (strcmp(arm->variant_name, "_") == 0 && type_is_linear(c, st)) {
+		/* A wildcard arm would discard whatever it matched. */
+		check_error(c, m->subject->line, m->subject->column,
+		            "a wildcard arm cannot match a value of %s type '%s'; name every variant",
+		            universe_name(type_universe(c, st)), st->struct_name);
 	}
 
-	for (int i = 0; i < pre.n; i++) {
-		if (pre.entries[i].consumed) {
+	struct variant_decl *v = find_pattern_shape(subject_decl, arm->variant_name);
+	if (!v && strcmp(arm->variant_name, "_") != 0) {
+		/* Without a shape the pattern binds nothing, and the arm
+		 * body could not be checked against its bindings. */
+		if (!subject_decl) {
+			check_error(c, m->subject->line, m->subject->column,
+			            "match subject is not an enum or struct type");
+		}
+		if (subject_decl->kind == TYPE_KIND_STRUCT) {
+			check_error(c, m->subject->line, m->subject->column,
+			            "match on struct '%s' takes exactly one arm, with pattern '%s { ... }'",
+			            subject_decl->name, subject_decl->name);
+		}
+		check_error(c, m->subject->line, m->subject->column,
+		            "unknown variant '%s' in match on enum '%s'",
+		            arm->variant_name, subject_decl->name);
+	}
+	if (v && subject_decl->kind == TYPE_KIND_STRUCT) {
+		/* From here on the pattern names the instantiation itself. */
+		snprintf(arm->variant_name, sizeof(arm->variant_name), "%s", subject_decl->name);
+	}
+	if (v) {
+		/* A field the pattern leaves unbound is discarded, which a
+		 * Linear field does not allow. */
+		for (int k = 0; k < v->nr_fields; k++) {
+			if (type_is_linear(c, &v->fields[k].type) &&
+			    !arm_binds_field(arm, v->fields[k].name)) {
+				check_error(c, m->subject->line, m->subject->column,
+				            "pattern '%s' ignores Linear field '%s'; bind it so it can be consumed",
+				            arm->variant_name, v->fields[k].name);
+			}
+		}
+	}
+	if (v && arm->has_bindings) {
+		for (int j = 0; j < arm->nr_bindings; j++) {
+			const char *fname = arm->bindings[j].field_name;
+			const char *bname = arm->bindings[j].binding_name[0]
+			                        ? arm->bindings[j].binding_name
+			                        : fname;
+			bool bound = false;
+			for (int k = 0; k < v->nr_fields; k++) {
+				if (strcmp(v->fields[k].name, fname) == 0) {
+					add_binding(c, bname, v->fields[k].type, false,
+					            m->subject->line, m->subject->column);
+					bound = true;
+					break;
+				}
+			}
+			if (!bound && subject_decl->kind == TYPE_KIND_STRUCT) {
+				check_error(c, m->subject->line, m->subject->column,
+				            "unknown field '%s' in struct '%s'",
+				            fname, subject_decl->name);
+			}
+			if (!bound && v->nr_fields == 0) {
+				check_error(c, m->subject->line, m->subject->column,
+				            "unit variant '%s' of enum '%s' takes no pattern braces — write '%s' instead",
+				            arm->variant_name, subject_decl->name, arm->variant_name);
+			}
+			if (!bound) {
+				check_error(c, m->subject->line, m->subject->column,
+				            "unknown field '%s' in variant '%s' of enum '%s'",
+				            fname, arm->variant_name, subject_decl->name);
+			}
+		}
+	}
+}
+
+static void check_match_branch_consistency(struct checker *c, struct match_statement *m,
+                                           const struct snap *pre, const struct snap *post,
+                                           const bool *terminates)
+{
+	for (int i = 0; i < pre->n; i++) {
+		if (pre->entries[i].consumed) {
 			continue;
 		}
-		struct binding *b = pre.entries[i].b;
+		struct binding *b = pre->entries[i].b;
 		int first = -1;
 		bool first_state = false;
 		for (int a = 0; a < m->nr_arms; a++) {
@@ -4302,6 +4452,272 @@ static void check_match(struct checker *c, struct match_statement *m)
 			b->is_consumed = first_state;
 		}
 	}
+}
+
+static int match_arm_infer_pass(struct checker *c, const struct match_arm *arm)
+{
+	struct expression *val_expr = NULL;
+	if (arm->is_expr) {
+		val_expr = arm->expr;
+	} else {
+		if (body_terminates(arm->body)) {
+			return 0;
+		}
+		struct statement *last = arm->body;
+		while (last && last->next) {
+			last = last->next;
+		}
+		if (last && last->type == STMT_EXPRESSION) {
+			val_expr = last->expression_statement.expr;
+		} else {
+			return 0;
+		}
+	}
+	if (!val_expr || !expr_wants_expected(c, val_expr)) {
+		return 0;
+	}
+	/* Constructors and calls with arguments can often infer their own type
+	 * arguments before unit variants / zero-arg generic calls run. */
+	if (val_expr->type == EXPR_ENUM_CONSTRUCTOR ||
+	    val_expr->type == EXPR_STRUCT_LITERAL ||
+	    (val_expr->type == EXPR_CALL && val_expr->call_expression.argc > 0)) {
+		return 1;
+	}
+	return 2;
+}
+
+static void check_match_arm_type_compat(struct checker *c, const struct type_ref *target,
+                                        const struct type_ref *actual,
+                                        struct expression *val_expr, int line, int column)
+{
+	if (val_expr) {
+		check_param_slot(c, target, actual, val_expr);
+		check_interface_arg(c, target, actual, val_expr);
+		return;
+	}
+	if (actual->primitive == TYPE_UNKNOWN || actual->primitive == TYPE_VOID) {
+		return;
+	}
+	if (!type_ref__equal(target, actual)) {
+		check_error(c, line, column,
+		            "expected a value of type '%s', found '%s'",
+		            type_ref_name(target), type_ref_name(actual));
+	}
+}
+
+static struct type_ref check_match_expr(struct checker *c, struct match_statement *m,
+                                        const struct type_ref *expected,
+                                        int line, int column)
+{
+	if (c->in_const) {
+		check_error(c, line, column,
+		            "match expression is not allowed in const initializers");
+	}
+	if (expected && (expected->primitive == TYPE_UNKNOWN || expected->primitive == TYPE_VOID)) {
+		expected = NULL;
+	}
+
+	struct type_ref st;
+	struct type_decl *subject_decl = validate_match_subject(c, m, &st);
+
+	struct snap pre;
+	snap_take(c, &pre);
+
+	struct snap post[MAX_ARMS];
+	bool terminates[MAX_ARMS] = {0};
+	bool checked[MAX_ARMS] = {0};
+	struct type_ref arm_types[MAX_ARMS];
+	struct expression *arm_val_exprs[MAX_ARMS] = {0};
+	int arm_val_lines[MAX_ARMS] = {0};
+	int arm_val_cols[MAX_ARMS] = {0};
+	memset(arm_types, 0, sizeof(arm_types));
+
+	bool has_concrete = expected != NULL;
+	struct type_ref concrete_ty = expected ? *expected : free_type();
+	bool has_int_lit = false;
+	int nr_yielding = 0;
+
+	int nr_passes = expected ? 1 : 3;
+	for (int pass = 0; pass < nr_passes; pass++) {
+		for (int i = 0; i < m->nr_arms; i++) {
+			if (checked[i]) {
+				continue;
+			}
+			struct match_arm *arm = &m->arms[i];
+			if (!expected && match_arm_infer_pass(c, arm) != pass) {
+				continue;
+			}
+			checked[i] = true;
+
+			if (c->in_contract && !arm->is_expr) {
+				check_error(c, arm->line, arm->column,
+				            "match arm blocks are not allowed inside a contract; use an expression arm");
+			}
+
+			push_scope(c);
+			bind_match_arm(c, m, subject_decl, &st, arm);
+
+			const struct type_ref *arm_expected = has_concrete ? &concrete_ty : NULL;
+			struct type_ref arm_t = free_type();
+			struct expression *val_expr = NULL;
+			int val_line = arm->line;
+			int val_col = arm->column;
+
+			if (arm->is_expr) {
+				arm_t = check_expr_expecting(c, arm->expr, arm_expected);
+				val_expr = arm->expr;
+				val_line = arm->expr->line;
+				val_col = arm->expr->column;
+				terminates[i] = expr_terminates(arm->expr);
+				if (!terminates[i] && type_is_linear(c, &arm_t)) {
+					consume_if_ident(c, arm->expr);
+				}
+			} else if (body_terminates(arm->body)) {
+				check_block(c, arm->body);
+				terminates[i] = true;
+			} else {
+				struct statement *last = arm->body;
+				while (last && last->next) {
+					last = last->next;
+				}
+				if (!last) {
+					check_error(c, arm->line, arm->column,
+					            "match expression arm block must end with an expression or diverge");
+				}
+				for (struct statement *s = arm->body; s != last; s = s->next) {
+					check_statement(c, s);
+				}
+				if (last->type == STMT_EXPRESSION) {
+					struct expression *e = last->expression_statement.expr;
+					arm_t = check_expr_expecting(c, e, arm_expected);
+					val_expr = e;
+					val_line = e->line;
+					val_col = e->column;
+					terminates[i] = expr_terminates(e);
+					if (!terminates[i] && type_is_linear(c, &arm_t)) {
+						consume_if_ident(c, e);
+					}
+				} else if (last->type == STMT_MATCH) {
+					arm_t = check_match_expr(c, &last->match_statement, arm_expected,
+					                         last->line, last->column);
+					val_line = last->line;
+					val_col = last->column;
+					terminates[i] = last->match_statement.all_diverge;
+				} else {
+					check_error(c, last->line, last->column,
+					            "match expression arm block must end with an expression or diverge");
+				}
+			}
+
+			if (!terminates[i]) {
+				check_scope_exit(c);
+				nr_yielding++;
+				arm_types[i] = arm_t;
+				arm_val_exprs[i] = val_expr;
+				arm_val_lines[i] = val_line;
+				arm_val_cols[i] = val_col;
+
+				if (arm_t.primitive == TYPE_INT_LITERAL) {
+					if (has_concrete) {
+						check_match_arm_type_compat(c, &concrete_ty, &arm_t,
+						                            val_expr, val_line, val_col);
+					} else {
+						has_int_lit = true;
+					}
+				} else if (arm_t.primitive != TYPE_UNKNOWN && arm_t.primitive != TYPE_VOID) {
+					if (!has_concrete) {
+						has_concrete = true;
+						concrete_ty = arm_t;
+						if (has_int_lit) {
+							for (int j = 0; j < m->nr_arms; j++) {
+								if (checked[j] && !terminates[j] &&
+								    arm_types[j].primitive == TYPE_INT_LITERAL) {
+									check_match_arm_type_compat(
+										c, &concrete_ty, &arm_types[j],
+										arm_val_exprs[j], arm_val_lines[j], arm_val_cols[j]);
+								}
+							}
+						}
+					} else {
+						check_match_arm_type_compat(c, &concrete_ty, &arm_t,
+						                            val_expr, val_line, val_col);
+					}
+				}
+			}
+
+			snap_observe(&pre, &post[i]);
+			pop_scope(c);
+			snap_restore(&pre);
+		}
+	}
+
+	check_match_branch_consistency(c, m, &pre, post, terminates);
+
+	m->has_result = true;
+	if (nr_yielding == 0) {
+		m->all_diverge = true;
+		if (!has_concrete) {
+			check_error(c, line, column,
+			            "cannot infer type of match expression because every arm diverges");
+		}
+		m->result_type = concrete_ty;
+		return m->result_type;
+	}
+
+	m->all_diverge = false;
+	if (has_concrete) {
+		m->result_type = concrete_ty;
+	} else if (has_int_lit) {
+		struct type_ref i32_ty = primitive_type_ref(TYPE_I32);
+		for (int j = 0; j < m->nr_arms; j++) {
+			if (!terminates[j] && arm_types[j].primitive == TYPE_INT_LITERAL) {
+				check_match_arm_type_compat(c, &i32_ty, &arm_types[j],
+				                            arm_val_exprs[j], arm_val_lines[j], arm_val_cols[j]);
+			}
+		}
+		m->result_type = i32_ty;
+	} else {
+		m->result_type = primitive_type_ref(TYPE_UNKNOWN);
+	}
+	return m->result_type;
+}
+
+static void check_match(struct checker *c, struct match_statement *m)
+{
+	struct type_ref st;
+	struct type_decl *subject_decl = validate_match_subject(c, m, &st);
+
+	struct snap pre;
+	snap_take(c, &pre);
+
+	struct snap post[MAX_ARMS];
+	bool terminates[MAX_ARMS] = {0};
+
+	for (int i = 0; i < m->nr_arms; i++) {
+		struct match_arm *arm = &m->arms[i];
+		push_scope(c);
+		bind_match_arm(c, m, subject_decl, &st, arm);
+
+		if (arm->is_expr) {
+			struct type_ref t = check_expr_any(c, arm->expr);
+			if (type_is_linear(c, &t)) {
+				check_error(c, arm->expr->line, arm->expr->column,
+				            "Linear value discarded by match arm");
+			}
+			terminates[i] = expr_terminates(arm->expr);
+		} else {
+			check_block(c, arm->body);
+			terminates[i] = body_terminates(arm->body);
+		}
+		if (!terminates[i]) {
+			check_scope_exit(c);
+		}
+		snap_observe(&pre, &post[i]);
+		pop_scope(c);
+		snap_restore(&pre);
+	}
+
+	check_match_branch_consistency(c, m, &pre, post, terminates);
 }
 
 /*

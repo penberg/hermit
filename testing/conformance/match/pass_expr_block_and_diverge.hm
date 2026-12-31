@@ -1,0 +1,103 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: match expr block and diverge pass
+
+enum Opt {
+  Some { value: i32 },
+  None,
+}
+
+enum Kind {
+  A,
+  B,
+}
+
+enum Step {
+  Value { n: i32 },
+  Skip,
+  Stop,
+}
+
+fn next_step(i: i32) -> Step {
+  if i == 2 {
+    return Step.Skip;
+  }
+  if i >= 5 {
+    return Step.Stop;
+  }
+  return Step.Value { n: i * 10 };
+}
+
+fn compute(o: Opt) -> i32 {
+  let v = match o {
+    Some { value } => {
+      let doubled = value * 2;
+      doubled + 1;
+    }
+    None => 0,
+  };
+  return v;
+}
+
+fn unwrap_or_return(o: Opt) -> i32 {
+  let v = match o {
+    Some { value } => value,
+    None => { return -1; }
+  };
+  return v + 10;
+}
+
+fn nested_block_tail(k1: Kind, k2: Kind) -> i32 {
+  return match k1 {
+    A => {
+      let bias = 100;
+      match k2 {
+        A => bias + 1,
+        B => bias + 2,
+      }
+    },
+    B => 200,
+  };
+}
+
+fn all_diverge(k: Kind) -> i32 {
+  let x: i32 = match k {
+    A => { return 11; }
+    B => { return 22; }
+  };
+  return x;
+}
+
+fn loop_break_and_continue() -> i32 {
+  var i = 0;
+  var total = 0;
+  while true {
+    i = i + 1;
+    let v = match next_step(i) {
+      Value { n } => n,
+      Skip => { continue; }
+      Stop => { break; }
+    };
+    total = total + v;
+  }
+  return total;
+}
+
+fn main() {
+  assert(compute(Opt.Some { value: 5 }) == 11);
+  assert(compute(Opt.None) == 0);
+
+  assert(unwrap_or_return(Opt.Some { value: 7 }) == 17);
+  assert(unwrap_or_return(Opt.None) == -1);
+
+  assert(nested_block_tail(Kind.A, Kind.A) == 101);
+  assert(nested_block_tail(Kind.A, Kind.B) == 102);
+  assert(nested_block_tail(Kind.B, Kind.A) == 200);
+
+  assert(all_diverge(Kind.A) == 11);
+  assert(all_diverge(Kind.B) == 22);
+
+  // i=1 -> 10, i=2 -> skip, i=3 -> 30, i=4 -> 40, i=5 -> stop => 80
+  assert(loop_break_and_continue() == 80);
+
+  print("match expr block and diverge pass\n");
+}

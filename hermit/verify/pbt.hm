@@ -500,6 +500,56 @@ fn emit_expr_ast<R: Region>(
         let _ = out.push_slice(" }");
       }
     }
+    Match { subject, arms } => {
+      let _ = out.push_slice("match ");
+      emit_expr_ast(out, ast, interner, subject, self_var, depth + 1);
+      let _ = out.push_slice(" { ");
+      var i: u32 = 0;
+      while i < arms.len()
+        invariant i <= arms.len()
+      {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (arms.start() as usize) + (i as usize) < ast_match_arm_count(ast) {
+          let arm = ast_match_arm(ast, arms, i);
+          if arm.is_wildcard {
+            let _ = out.push('_');
+          } else {
+            push_sym_buf(out, interner, arm.variant);
+            if arm.has_bindings {
+              let _ = out.push_slice(" { ");
+              var bi: u32 = 0;
+              while bi < arm.bindings.len()
+                invariant bi <= arm.bindings.len()
+              {
+                if bi > 0 { let _ = out.push_slice(", "); }
+                if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+                  let fb = ast_field_binding(ast, arm.bindings, bi);
+                  push_sym_buf(out, interner, fb.field);
+                  if fb.binding.is_valid() && fb.binding != fb.field {
+                    let _ = out.push_slice(" as ");
+                    push_sym_buf(out, interner, fb.binding);
+                  }
+                }
+                bi = bi + 1;
+              }
+              if arm.has_rest {
+                if arm.bindings.len() > 0 { let _ = out.push_slice(", "); }
+                let _ = out.push_slice("..");
+              }
+              let _ = out.push_slice(" }");
+            }
+          }
+          let _ = out.push_slice(" => ");
+          if arm.is_expr {
+            emit_expr_ast(out, ast, interner, arm.expr, self_var, depth + 1);
+          } else {
+            let _ = out.push_slice("{}");
+          }
+        }
+        i = i + 1;
+      }
+      let _ = out.push_slice(" }");
+    }
     Old { operand } => {
       let _ = out.push_slice("old(");
       emit_expr_ast(out, ast, interner, operand, self_var, depth + 1);

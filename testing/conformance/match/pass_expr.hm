@@ -1,0 +1,129 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: match expr pass
+
+enum Os {
+  Darwin,
+  Linux,
+  Other,
+}
+
+enum Shape {
+  Circle { radius: i32 },
+  Rectangle { width: i32, height: i32 },
+}
+
+struct Point : Free {
+  x: i32,
+  y: i32,
+}
+
+fn target_os(n: i32) -> Os {
+  if n == 0 {
+    return Os.Darwin;
+  } else if n == 1 {
+    return Os.Linux;
+  } else {
+    return Os.Other;
+  }
+}
+
+fn area(s: Shape) -> i32 {
+  return match s {
+    Circle { radius } => 3 * radius * radius,
+    Rectangle { width, height } => width * height,
+  };
+}
+
+fn os_code(os: Os) -> u8 {
+  return match os {
+    Darwin => 1,
+    Linux => 2,
+    Other => 3,
+  };
+}
+
+fn side_effect(os: Os) {
+  match os {
+    Darwin => assert(true),
+    _ => assert(true),
+  }
+}
+
+fn main() {
+  // Single-line match expression with wildcard
+  let darwin = match target_os(0) { Darwin => true, _ => false };
+  let not_darwin = match target_os(1) { Darwin => true, _ => false };
+  assert(darwin);
+  assert(!not_darwin);
+
+  // Return & record variant payloads
+  assert(area(Shape.Circle { radius: 4 }) == 48);
+  assert(area(Shape.Rectangle { width: 5, height: 6 }) == 30);
+
+  // Expected integer type propagation
+  let c1: u8 = match target_os(0) { Darwin => 10, _ => 20 };
+  assert(c1 == 10);
+  assert(os_code(Os.Linux) == 2);
+
+  // Integer literal unification with another arm's concrete type (both orders)
+  let base: u8 = 7;
+  let u1 = match target_os(0) { Darwin => 1, _ => base };
+  let u2 = match target_os(1) { Darwin => base, _ => 2 };
+  assert(u1 == 1);
+  assert(u2 == 2);
+
+  // Default i32 when all arms are integer literals
+  let def = match target_os(2) { Darwin => 100, Linux => 200, Other => 300 };
+  assert(def == 300);
+
+  // Inside binary ops, casts, if conditions, struct literals, field access
+  let sum = 1 + match target_os(1) { Darwin => 10, Linux => 20, Other => 30 };
+  assert(sum == 21);
+
+  let wide = match target_os(0) { Darwin => 42, _ => 0 } as u64;
+  assert(wide == 42);
+
+  if match target_os(0) { Darwin => true, _ => false } {
+    assert(true);
+  } else {
+    assert(false);
+  }
+
+  let pt = Point {
+    x: match target_os(0) { Darwin => 3, _ => 0 },
+    y: match target_os(1) { Linux => 4, _ => 0 },
+  };
+  assert(pt.x == 3 && pt.y == 4);
+
+  // Struct destructuring as a match expression
+  let psum = match pt { Point { x, y } => x + y };
+  assert(psum == 7);
+
+  // Postfix field access on a match expression
+  let fx = match target_os(0) {
+    Darwin => Point { x: 9, y: 1 },
+    _ => Point { x: 0, y: 0 },
+  }.x;
+  assert(fx == 9);
+
+  // Nested match expressions
+  let nested = match target_os(0) {
+    Darwin => match target_os(1) { Linux => 77, _ => 0 },
+    _ => 1,
+  };
+  assert(nested == 77);
+
+  // String literal arms
+  let label = match target_os(0) {
+    Darwin => "darwin",
+    Linux => "linux",
+    Other => "other",
+  };
+  assert(label.len() == 6);
+
+  // Statement match with expression arms
+  side_effect(Os.Darwin);
+  side_effect(Os.Other);
+
+  print("match expr pass\n");
+}

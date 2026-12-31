@@ -331,6 +331,35 @@ fn format_ast_expr(
         let _ = out.push_slice(" }");
       }
     }
+    Match { subject, arms } => {
+      let _ = out.push_slice("match ");
+      format_ast_expr(ast, interner, subject, out);
+      let _ = out.push_slice(" { ");
+      var i: u32 = 0;
+      while i < arms.len()
+        invariant i <= arms.len()
+      {
+        if i > 0 {
+          let _ = out.push_slice(", ");
+        }
+        if (arms.start() as usize) + (i as usize) < ast_match_arm_count(ast) {
+          let arm = ast_match_arm(ast, arms, i);
+          if arm.is_wildcard {
+            let _ = out.push('_');
+          } else {
+            vpush_sym(out, interner, arm.variant);
+          }
+          let _ = out.push_slice(" => ");
+          if arm.is_expr {
+            format_ast_expr(ast, interner, arm.expr, out);
+          } else {
+            let _ = out.push_slice("{ ... }");
+          }
+        }
+        i = i + 1;
+      }
+      let _ = out.push_slice(" }");
+    }
     Old { operand } => {
       let _ = out.push_slice("old(");
       format_ast_expr(ast, interner, operand, out);

@@ -1349,6 +1349,63 @@ fn check_str(arg: Slice<u8, Static>) -> r: bool
             )
             self.assertEqual(p_noz3.returncode, 2, p_noz3.stdout + p_noz3.stderr)
 
+    def test_match_expression_verification(self):
+        res = self._statuses("""
+enum Os : Free + Eq {
+  Darwin,
+  Linux,
+  Other,
+}
+
+enum Maybe {
+  Some { v: i32 },
+  None,
+}
+
+struct Pair {
+  a: i32,
+  b: i32,
+}
+
+fn is_darwin(os: Os) -> r: bool
+  ensures r == (os == Os.Darwin)
+{
+  let darwin = match os { Darwin => true, _ => false };
+  return darwin;
+}
+
+fn unwrap_nonneg(m: Maybe) -> r: i32
+  ensures r >= 0
+{
+  return match m {
+    Some { v } => {
+      if v < 0 {
+        return 0;
+      }
+      v;
+    }
+    None => 0,
+  };
+}
+
+fn pair_sum(p: Pair) -> r: i32
+  requires p.a >= 0 && p.b >= 0 && p.a <= 100 && p.b <= 100
+  ensures r == p.a + p.b
+{
+  return match p { Pair { a, b } => a + b };
+}
+
+fn wrong_darwin(os: Os) -> r: bool
+  ensures r == true
+{
+  return match os { Darwin => true, _ => false };
+}
+""")
+        self.assertEqual(res["is_darwin"], "proved")
+        self.assertEqual(res["unwrap_nonneg"], "proved")
+        self.assertEqual(res["pair_sum"], "proved")
+        self.assertEqual(res["wrong_darwin"], "failed")
+
 
 class TestHermitCliVerifyPbt(unittest.TestCase):
     HC_PATH = ROOT / "hc" / "hc"

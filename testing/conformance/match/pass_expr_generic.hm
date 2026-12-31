@@ -1,0 +1,59 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: match expr generic pass
+
+enum Option<T> {
+  Some { value: T },
+  None,
+}
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+enum Flag {
+  Yes,
+  No,
+}
+
+fn unwrap_or<T: Free>(o: Option<T>, default: T) -> T {
+  return match o {
+    Some { value } => value,
+    None => default,
+  };
+}
+
+fn first_of<A: Free, B: Free>(p: Pair<A, B>) -> A {
+  return match p { Pair { first, .. } => first };
+}
+
+fn main() {
+  assert(unwrap_or(Option.Some { value: 10 }, 0) == 10);
+  assert(unwrap_or(Option.None, 99) == 99);
+  assert(unwrap_or(Option.Some { value: true }, false));
+
+  // Infer generic enum across arms in both orders
+  let o1 = match Flag.Yes {
+    Yes => Option.None,
+    No => Option.Some { value: 42 },
+  };
+  let o2 = match Flag.Yes {
+    Yes => Option.Some { value: 7 },
+    No => Option.None,
+  };
+  assert(unwrap_or(o1, 5) == 5);
+  assert(unwrap_or(o2, 5) == 7);
+
+  // Expected type propagates to all arms
+  let o3: Option<u8> = match Flag.No {
+    Yes => Option.None,
+    No => Option.None,
+  };
+  assert(unwrap_or(o3, 3) == 3);
+
+  // Generic struct destructuring as a match expression
+  let p = Pair { first: 12, second: true };
+  assert(first_of(p) == 12);
+
+  print("match expr generic pass\n");
+}

@@ -1,0 +1,21 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: Linear binding 't' consumed inconsistently across match branches
+// CHECK: exit=1
+
+struct Token : Linear {
+  id: i32,
+}
+
+enum Choice {
+  First,
+  Second,
+}
+
+fn main() {
+  let t = Token { id: 1 };
+  let out = match Choice.First {
+    First => t,
+    Second => Token { id: 2 },
+  };
+  match out { Token { id } => {} }
+}

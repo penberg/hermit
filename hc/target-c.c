@@ -585,6 +585,11 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		snprintf(out.struct_name, sizeof(out.struct_name), "%s",
 		         expr->enum_constructor_expression.enum_name);
 		return out;
+	case EXPR_MATCH:
+		if (expr->match_expression && expr->match_expression->has_result) {
+			return expr->match_expression->result_type;
+		}
+		return out;
 	case EXPR_FIELD_ACCESS: {
 		if (expr->field_access_expression.is_c_value) {
 			return expr->field_access_expression.c_value_type;
@@ -748,6 +753,9 @@ static void shift_list__add(struct shift_list *list, bool is_right, enum primiti
 static void collect_helpers_stmts(struct statement *stmt, struct bitcast_list *bitcasts,
                                   struct shift_list *shifts);
 
+static void collect_helpers_stmts(struct statement *stmt, struct bitcast_list *bitcasts,
+                                  struct shift_list *shifts);
+
 static void collect_helpers_expr(struct expression *expr, struct bitcast_list *bitcasts,
                                  struct shift_list *shifts)
 {
@@ -801,6 +809,19 @@ static void collect_helpers_expr(struct expression *expr, struct bitcast_list *b
 	case EXPR_FIELD_ACCESS:
 		collect_helpers_expr(expr->field_access_expression.object, bitcasts, shifts);
 		break;
+	case EXPR_MATCH:
+		if (expr->match_expression) {
+			collect_helpers_expr(expr->match_expression->subject, bitcasts, shifts);
+			for (int i = 0; i < expr->match_expression->nr_arms; i++) {
+				struct match_arm *arm = &expr->match_expression->arms[i];
+				if (arm->is_expr) {
+					collect_helpers_expr(arm->expr, bitcasts, shifts);
+				} else {
+					collect_helpers_stmts(arm->body, bitcasts, shifts);
+				}
+			}
+		}
+		break;
 	case EXPR_IDENT:
 	case EXPR_STRING:
 	case EXPR_INTEGER:
@@ -834,8 +855,12 @@ static void collect_helpers_stmts(struct statement *stmt, struct bitcast_list *b
 		case STMT_MATCH:
 			collect_helpers_expr(stmt->match_statement.subject, bitcasts, shifts);
 			for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
-				collect_helpers_stmts(stmt->match_statement.arms[i].body,
-				                      bitcasts, shifts);
+				struct match_arm *arm = &stmt->match_statement.arms[i];
+				if (arm->is_expr) {
+					collect_helpers_expr(arm->expr, bitcasts, shifts);
+				} else {
+					collect_helpers_stmts(arm->body, bitcasts, shifts);
+				}
 			}
 			break;
 		case STMT_WITH:
@@ -890,6 +915,9 @@ static void emit_shift_helper(const struct shift_helper *h, FILE *out)
 	}
 	fprintf(out, "}\n\n");
 }
+
+static void emit_match(struct match_statement *m, const char *result_var,
+                       struct emit_ctx *ctx, int indent, FILE *out);
 
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out);
 
@@ -976,6 +1004,8 @@ static bool expression_has_call(struct expression *expr)
 			}
 		}
 		return false;
+	case EXPR_MATCH:
+		return true;
 	case EXPR_OLD:
 		return expression_has_call(expr->old_expression.operand);
 	default:
@@ -1231,6 +1261,9 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	fprintf(out, ")");
 	seq_close(seq, out);
 }
+
+static void emit_match(struct match_statement *m, const char *result_var,
+                       struct emit_ctx *ctx, int indent, FILE *out);
 
 static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE *out)
 {
@@ -1621,23 +1654,97 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 		        expr->field_access_expression.is_c_field ? "" : "__f");
 		break;
 	}
+	case EXPR_MATCH: {
+		struct match_statement *m = expr->match_expression;
+		int rid = ctx__next_local_id(ctx);
+		char res_var[64];
+		snprintf(res_var, sizeof(res_var), "__hc_mres_%d", rid);
+		fprintf(out, "({\n");
+		fprintf(out, "\t%s %s;\n", type_ref_c_name(&m->result_type), res_var);
+		emit_match(m, res_var, ctx, 1, out);
+		if (m->all_diverge) {
+			fprintf(out, "\t__builtin_unreachable();\n");
+		}
+		fprintf(out, "\t%s;\n})", res_var);
+		break;
+	}
 	}
 }
 
 static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int indent, FILE *out);
 
+static void emit_match_arm_body(struct match_arm *arm, const char *result_var,
+                                struct emit_ctx *ctx, int indent, FILE *out)
+{
+	if (!result_var) {
+		if (arm->is_expr) {
+			for (int k = 0; k < indent; k++) {
+				fprintf(out, "\t");
+			}
+			emit_expression(arm->expr, ctx, out);
+			fprintf(out, ";\n");
+		} else {
+			for (struct statement *body = arm->body; body; body = body->next) {
+				emit_statement(body, ctx, indent, out);
+			}
+		}
+		return;
+	}
+
+	if (arm->is_expr) {
+		for (int k = 0; k < indent; k++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "%s = ", result_var);
+		emit_expression(arm->expr, ctx, out);
+		fprintf(out, ";\n");
+		return;
+	}
+
+	struct statement *last = arm->body;
+	while (last && last->next) {
+		last = last->next;
+	}
+	if (last && last->type == STMT_EXPRESSION) {
+		for (struct statement *s = arm->body; s != last; s = s->next) {
+			emit_statement(s, ctx, indent, out);
+		}
+		for (int k = 0; k < indent; k++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "%s = ", result_var);
+		emit_expression(last->expression_statement.expr, ctx, out);
+		fprintf(out, ";\n");
+		return;
+	}
+	if (last && last->type == STMT_MATCH && last->match_statement.has_result) {
+		for (struct statement *s = arm->body; s != last; s = s->next) {
+			emit_statement(s, ctx, indent, out);
+		}
+		for (int k = 0; k < indent; k++) {
+			fprintf(out, "\t");
+		}
+		emit_match(&last->match_statement, result_var, ctx, indent, out);
+		return;
+	}
+	for (struct statement *body = arm->body; body; body = body->next) {
+		emit_statement(body, ctx, indent, out);
+	}
+}
+
 /*
  * A struct has a single shape, so a match on it is a plain destructuring:
  * one arm whose pattern names the struct and binds its fields as locals.
  */
-static void emit_struct_match(struct statement *stmt, struct type_decl *s,
-                              struct emit_ctx *ctx, int indent, FILE *out)
+static void emit_struct_match(struct match_statement *m, struct type_decl *s,
+                              const char *result_var, struct emit_ctx *ctx,
+                              int indent, FILE *out)
 {
-	struct expression *subject = stmt->match_statement.subject;
-	struct match_arm *arm = &stmt->match_statement.arms[0];
+	struct expression *subject = m->subject;
+	struct match_arm *arm = &m->arms[0];
 	struct variant_decl *v = &s->variants[0];
 
-	if (stmt->match_statement.nr_arms != 1 || strcmp(arm->variant_name, s->name) != 0) {
+	if (m->nr_arms != 1 || strcmp(arm->variant_name, s->name) != 0) {
 		error("match on struct '%s' takes exactly one arm, with pattern '%s { ... }'",
 		      s->name, s->name);
 	}
@@ -1669,18 +1776,19 @@ static void emit_struct_match(struct statement *stmt, struct type_decl *s,
 	 * value subjects materialize once for stable access. */
 	bool subject_is_pointer = ident_is_pointer(subject, ctx);
 	const char *deref = subject_is_pointer ? "->" : ".";
+	int mid = ctx__next_local_id(ctx);
 	fprintf(out, "{\n");
 	for (int i = 0; i < indent + 1; i++) {
 		fprintf(out, "\t");
 	}
 	if (subject_is_pointer) {
 		struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
-		fprintf(out, "const %s *__hc_match = %s;\n",
-		        s->is_c_type ? s->c_spelling : type_ref_c_name(&sym->type), sym->c_name);
+		fprintf(out, "const %s *__hc_match_%d = %s;\n",
+		        s->is_c_type ? s->c_spelling : type_ref_c_name(&sym->type), mid, sym->c_name);
 	} else {
 		struct type_ref st = { .primitive = TYPE_STRUCT };
 		snprintf(st.struct_name, sizeof(st.struct_name), "%s", s->name);
-		fprintf(out, "%s __hc_match = ", type_ref_c_name(&st));
+		fprintf(out, "%s __hc_match_%d = ", type_ref_c_name(&st), mid);
 		emit_expression(subject, ctx, out);
 		fprintf(out, ";\n");
 	}
@@ -1706,16 +1814,186 @@ static void emit_struct_match(struct statement *stmt, struct type_decl *s,
 		char binding_c_name[MAX_C_NAME_LEN];
 		snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
 		         b->binding_name, ctx__next_local_id(ctx));
-		fprintf(out, "__auto_type %s = __hc_match%s%s%s;\n",
-		        binding_c_name, deref, b->field_name, field_suffix(s));
+		fprintf(out, "__auto_type %s = __hc_match_%d%s%s%s;\n",
+		        binding_c_name, mid, deref, b->field_name, field_suffix(s));
 		ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
 	}
 
-	for (struct statement *body = arm->body; body; body = body->next) {
-		emit_statement(body, ctx, indent + 1, out);
-	}
+	emit_match_arm_body(arm, result_var, ctx, indent + 1, out);
 	ctx->nr_locals = saved_locals;
 
+	for (int i = 0; i < indent; i++) {
+		fprintf(out, "\t");
+	}
+	fprintf(out, "}\n");
+}
+
+static void emit_match(struct match_statement *m, const char *result_var,
+                       struct emit_ctx *ctx, int indent, FILE *out)
+{
+	struct expression *subject = m->subject;
+	struct type_ref subject_type = infer_type(subject, ctx);
+	if (subject_type.primitive != TYPE_STRUCT) {
+		error("match subject is not an enum or struct type");
+	}
+	struct type_decl *s = module__lookup_struct(ctx->mod, subject_type.struct_name);
+	if (s) {
+		emit_struct_match(m, s, result_var, ctx, indent, out);
+		return;
+	}
+	struct type_decl *e = module__lookup_enum(ctx->mod, subject_type.struct_name);
+	if (!e) {
+		error("match subject is not an enum or struct type: %s", subject_type.struct_name);
+	}
+	bool subject_is_pointer = ident_is_pointer(subject, ctx);
+
+	bool seen[MAX_VARIANTS] = {0};
+	bool has_wildcard = false;
+	for (int i = 0; i < m->nr_arms; i++) {
+		struct match_arm *arm = &m->arms[i];
+		if (strcmp(arm->variant_name, "_") == 0) {
+			/* The wildcard arm takes every variant not named before it. */
+			if (arm->has_bindings) {
+				error("the wildcard arm '_' takes no pattern braces");
+			}
+			if (i != m->nr_arms - 1) {
+				error("the wildcard arm '_' must be the last arm of the match");
+			}
+			has_wildcard = true;
+			continue;
+		}
+		int idx = enum_decl__variant_index(e, arm->variant_name);
+		if (idx < 0) {
+			error("unknown variant '%s' in match on enum '%s'",
+			      arm->variant_name, e->name);
+		}
+		if (seen[idx]) {
+			error("duplicate match arm for variant '%s'", arm->variant_name);
+		}
+		struct variant_decl *v = &e->variants[idx];
+		if (arm->has_bindings && !v->has_payload) {
+			error("unit variant '%s' of enum '%s' takes no pattern braces — write '%s' instead",
+			      arm->variant_name, e->name, arm->variant_name);
+		}
+		if (v->has_payload && !arm->has_bindings) {
+			error("variant '%s' of enum '%s' has a payload: write '{ .. }' to ignore or '{ field, ... }' to bind",
+			      arm->variant_name, e->name);
+		}
+		if (arm->has_bindings && v->has_payload && arm->nr_bindings == 0 && !arm->has_rest) {
+			error("empty pattern braces for record variant '%s' of enum '%s': use '{ .. }' to ignore all fields or list bindings",
+			      arm->variant_name, e->name);
+		}
+		if (arm->has_bindings && v->has_payload && !arm->has_rest) {
+			for (int j = 0; j < v->nr_fields; j++) {
+				bool bound = false;
+				for (int k = 0; k < arm->nr_bindings; k++) {
+					if (strcmp(v->fields[j].name, arm->bindings[k].field_name) == 0) {
+						bound = true;
+						break;
+					}
+				}
+				if (!bound) {
+					error("missing field '%s' of variant '%s' in pattern: bind it or add '..'",
+					      v->fields[j].name, arm->variant_name);
+				}
+			}
+		}
+		seen[idx] = true;
+	}
+	for (int i = 0; i < e->nr_variants; i++) {
+		if (!seen[i] && !has_wildcard) {
+			error("non-exhaustive match: missing variant '%s' of enum '%s'",
+			      e->variants[i].name, e->name);
+		}
+	}
+
+	/* Pointer subjects (e.g. `match self`) alias instead of copying;
+	 * value subjects materialize once for stable access. */
+	const char *deref = subject_is_pointer ? "->" : ".";
+	int mid = ctx__next_local_id(ctx);
+	fprintf(out, "{\n");
+	for (int i = 0; i < indent + 1; i++) {
+		fprintf(out, "\t");
+	}
+	if (subject_is_pointer) {
+		struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
+		fprintf(out, "const hm__%s *__hc_match_%d = %s;\n", e->name, mid, sym->c_name);
+	} else {
+		fprintf(out, "hm__%s __hc_match_%d = ", e->name, mid);
+		emit_expression(subject, ctx, out);
+		fprintf(out, ";\n");
+	}
+
+	for (int i = 0; i < indent + 1; i++) {
+		fprintf(out, "\t");
+	}
+	fprintf(out, "switch (__hc_match_%d%stag) {\n", mid, deref);
+
+	for (int i = 0; i < m->nr_arms; i++) {
+		struct match_arm *arm = &m->arms[i];
+		bool is_wildcard = strcmp(arm->variant_name, "_") == 0;
+		int idx = is_wildcard ? 0 : enum_decl__variant_index(e, arm->variant_name);
+		struct variant_decl *v = &e->variants[idx];
+
+		for (int j = 0; j < indent + 1; j++) {
+			fprintf(out, "\t");
+		}
+		if (is_wildcard) {
+			fprintf(out, "default: {\n");
+		} else {
+			fprintf(out, "case hm__%s__%s: {\n", e->name, v->name);
+		}
+
+		int saved_locals = ctx->nr_locals;
+		for (int j = 0; j < arm->nr_bindings; j++) {
+			struct field_binding *b = &arm->bindings[j];
+			struct type_ref field_type = {0};
+			bool found = false;
+			for (int k = 0; k < v->nr_fields; k++) {
+				if (strcmp(v->fields[k].name, b->field_name) == 0) {
+					field_type = v->fields[k].type;
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				error("unknown field '%s' in variant '%s' of enum '%s'",
+				      b->field_name, v->name, e->name);
+			}
+			for (int k = 0; k < indent + 2; k++) {
+				fprintf(out, "\t");
+			}
+			char binding_c_name[MAX_C_NAME_LEN];
+			snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
+			         b->binding_name, ctx__next_local_id(ctx));
+			fprintf(out, "__auto_type %s = __hc_match_%d%spayload.%s__f.%s__f;\n",
+			        binding_c_name, mid, deref, v->name, b->field_name);
+			ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
+		}
+
+		emit_match_arm_body(arm, result_var, ctx, indent + 2, out);
+		ctx->nr_locals = saved_locals;
+
+		for (int j = 0; j < indent + 2; j++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "break;\n");
+		for (int j = 0; j < indent + 1; j++) {
+			fprintf(out, "\t");
+		}
+		fprintf(out, "}\n");
+	}
+
+	for (int i = 0; i < indent + 1; i++) {
+		fprintf(out, "\t");
+	}
+	fprintf(out, has_wildcard ? ";\n" :
+	        (ctx->mod->freestanding ? "default: hermit_panic(\"unreachable\");\n"
+	                                : "default: abort();\n"));
+	for (int i = 0; i < indent + 1; i++) {
+		fprintf(out, "\t");
+	}
+	fprintf(out, "}\n");
 	for (int i = 0; i < indent; i++) {
 		fprintf(out, "\t");
 	}
@@ -1866,177 +2144,9 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		/* C's `continue` already skips an enclosing `switch`. */
 		fprintf(out, "continue;\n");
 		break;
-	case STMT_MATCH: {
-		struct expression *subject = stmt->match_statement.subject;
-		struct type_ref subject_type = infer_type(subject, ctx);
-		if (subject_type.primitive != TYPE_STRUCT) {
-			error("match subject is not an enum or struct type");
-		}
-		struct type_decl *s = module__lookup_struct(ctx->mod, subject_type.struct_name);
-		if (s) {
-			emit_struct_match(stmt, s, ctx, indent, out);
-			break;
-		}
-		struct type_decl *e = module__lookup_enum(ctx->mod, subject_type.struct_name);
-		if (!e) {
-			error("match subject is not an enum or struct type: %s", subject_type.struct_name);
-		}
-		bool subject_is_pointer = ident_is_pointer(subject, ctx);
-
-		bool seen[MAX_VARIANTS] = {0};
-		bool has_wildcard = false;
-		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
-			struct match_arm *arm = &stmt->match_statement.arms[i];
-			if (strcmp(arm->variant_name, "_") == 0) {
-				/* The wildcard arm takes every variant not named before it. */
-				if (arm->has_bindings) {
-					error("the wildcard arm '_' takes no pattern braces");
-				}
-				if (i != stmt->match_statement.nr_arms - 1) {
-					error("the wildcard arm '_' must be the last arm of the match");
-				}
-				has_wildcard = true;
-				continue;
-			}
-			int idx = enum_decl__variant_index(e, arm->variant_name);
-			if (idx < 0) {
-				error("unknown variant '%s' in match on enum '%s'",
-				      arm->variant_name, e->name);
-			}
-			if (seen[idx]) {
-				error("duplicate match arm for variant '%s'", arm->variant_name);
-			}
-			struct variant_decl *v = &e->variants[idx];
-			if (arm->has_bindings && !v->has_payload) {
-				error("unit variant '%s' of enum '%s' takes no pattern braces — write '%s' instead",
-				      arm->variant_name, e->name, arm->variant_name);
-			}
-			if (v->has_payload && !arm->has_bindings) {
-				error("variant '%s' of enum '%s' has a payload: write '{ .. }' to ignore or '{ field, ... }' to bind",
-				      arm->variant_name, e->name);
-			}
-			if (arm->has_bindings && v->has_payload && arm->nr_bindings == 0 && !arm->has_rest) {
-				error("empty pattern braces for record variant '%s' of enum '%s': use '{ .. }' to ignore all fields or list bindings",
-				      arm->variant_name, e->name);
-			}
-			if (arm->has_bindings && v->has_payload && !arm->has_rest) {
-				for (int j = 0; j < v->nr_fields; j++) {
-					bool bound = false;
-					for (int k = 0; k < arm->nr_bindings; k++) {
-						if (strcmp(v->fields[j].name, arm->bindings[k].field_name) == 0) {
-							bound = true;
-							break;
-						}
-					}
-					if (!bound) {
-						error("missing field '%s' of variant '%s' in pattern: bind it or add '..'",
-						      v->fields[j].name, arm->variant_name);
-					}
-				}
-			}
-			seen[idx] = true;
-		}
-		for (int i = 0; i < e->nr_variants; i++) {
-			if (!seen[i] && !has_wildcard) {
-				error("non-exhaustive match: missing variant '%s' of enum '%s'",
-				      e->variants[i].name, e->name);
-			}
-		}
-
-		/* Pointer subjects (e.g. `match self`) alias instead of copying;
-		 * value subjects materialize once for stable access. */
-		const char *deref = subject_is_pointer ? "->" : ".";
-		fprintf(out, "{\n");
-		for (int i = 0; i < indent + 1; i++) {
-			fprintf(out, "\t");
-		}
-		if (subject_is_pointer) {
-			struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
-			fprintf(out, "const hm__%s *__hc_match = %s;\n", e->name, sym->c_name);
-		} else {
-			fprintf(out, "hm__%s __hc_match = ", e->name);
-			emit_expression(subject, ctx, out);
-			fprintf(out, ";\n");
-		}
-
-		for (int i = 0; i < indent + 1; i++) {
-			fprintf(out, "\t");
-		}
-		fprintf(out, "switch (__hc_match%stag) {\n", deref);
-
-		for (int i = 0; i < stmt->match_statement.nr_arms; i++) {
-			struct match_arm *arm = &stmt->match_statement.arms[i];
-			bool is_wildcard = strcmp(arm->variant_name, "_") == 0;
-			int idx = is_wildcard ? 0 : enum_decl__variant_index(e, arm->variant_name);
-			struct variant_decl *v = &e->variants[idx];
-
-			for (int j = 0; j < indent + 1; j++) {
-				fprintf(out, "\t");
-			}
-			if (is_wildcard) {
-				fprintf(out, "default: {\n");
-			} else {
-				fprintf(out, "case hm__%s__%s: {\n", e->name, v->name);
-			}
-
-			int saved_locals = ctx->nr_locals;
-			for (int j = 0; j < arm->nr_bindings; j++) {
-				struct field_binding *b = &arm->bindings[j];
-				struct type_ref field_type = {0};
-				bool found = false;
-				for (int k = 0; k < v->nr_fields; k++) {
-					if (strcmp(v->fields[k].name, b->field_name) == 0) {
-						field_type = v->fields[k].type;
-						found = true;
-						break;
-					}
-				}
-				if (!found) {
-					error("unknown field '%s' in variant '%s' of enum '%s'",
-					      b->field_name, v->name, e->name);
-				}
-				for (int k = 0; k < indent + 2; k++) {
-					fprintf(out, "\t");
-				}
-				char binding_c_name[MAX_C_NAME_LEN];
-				snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
-				         b->binding_name, ctx__next_local_id(ctx));
-				fprintf(out, "__auto_type %s = __hc_match%spayload.%s__f.%s__f;\n",
-				        binding_c_name, deref, v->name, b->field_name);
-				ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
-			}
-
-			for (struct statement *body = arm->body; body; body = body->next) {
-				emit_statement(body, ctx, indent + 2, out);
-			}
-			ctx->nr_locals = saved_locals;
-
-			for (int j = 0; j < indent + 2; j++) {
-				fprintf(out, "\t");
-			}
-			fprintf(out, "break;\n");
-			for (int j = 0; j < indent + 1; j++) {
-				fprintf(out, "\t");
-			}
-			fprintf(out, "}\n");
-		}
-
-		for (int i = 0; i < indent + 1; i++) {
-			fprintf(out, "\t");
-		}
-		fprintf(out, has_wildcard ? ";\n" :
-		        (ctx->mod->freestanding ? "default: hermit_panic(\"unreachable\");\n"
-		                                : "default: abort();\n"));
-		for (int i = 0; i < indent + 1; i++) {
-			fprintf(out, "\t");
-		}
-		fprintf(out, "}\n");
-		for (int i = 0; i < indent; i++) {
-			fprintf(out, "\t");
-		}
-		fprintf(out, "}\n");
+	case STMT_MATCH:
+		emit_match(&stmt->match_statement, NULL, ctx, indent, out);
 		break;
-	}
 	case STMT_WITH: {
 		struct with_statement *w = &stmt->with_statement;
 		fprintf(out, "{\n");
