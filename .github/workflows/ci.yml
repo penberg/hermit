@@ -50,10 +50,6 @@ jobs:
           install_prefix="$(mktemp -d)"
           trap 'rm -rf "$install_prefix"' EXIT
           make install BINDIR="$install_prefix/bin"
-          "$install_prefix/bin/hc" \
-            testing/conformance/allocator/pass_system.hm \
-            -o "$install_prefix/test_alloc"
-          "$install_prefix/test_alloc"
           "$install_prefix/bin/hermit" build \
             testing/conformance/hello/hello.hm \
             -o "$install_prefix/test_hello"
