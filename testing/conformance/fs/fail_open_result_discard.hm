@@ -6,6 +6,6 @@ fn main() {
   let fs = SystemFs.new();
   with fs: Fs {
     // Compile error: OpenResult is virally Linear and cannot be discarded.
-    Fs.open("/tmp/hermit_discard_test", OpenMode.Read);
+    Fs.open("hermit_discard_test", OpenMode.Read);
   }
 }

@@ -5,7 +5,7 @@ import std.fs;
 fn main() {
   let fs = SystemFs.new();
   with fs: Fs {
-    match Fs.open("/tmp/hermit_double_close_test", OpenMode.Write) {
+    match Fs.open("hermit_double_close_test", OpenMode.Write) {
       Ok { file } => {
         Fs.close(file);
         Fs.close(file);
