@@ -182,12 +182,10 @@ fn can_generate_type_ref(ast: Ref<Ast>, interner: Ref<Interner>, tid: TypeRefId,
       if sym_eq_buf(interner, name, "Slice") && args.len() >= 1 && (args.start() as usize) < ast_type_id_count(ast) {
         let elem = ast_type_id(ast, args, 0);
         if elem.is_valid() && (elem.index() as usize) < ast.type_ref_count() {
-          match ast.type_ref(elem).kind {
-            Named { name as ename, args as eargs } => {
-              return eargs.len() == 0 && sym_eq_buf(interner, ename, "u8");
-            }
-            _ => { return false; }
-          }
+          return match ast.type_ref(elem).kind {
+            Named { name as ename, args as eargs } => eargs.len() == 0 && sym_eq_buf(interner, ename, "u8"),
+            _ => false,
+          };
         }
         return false;
       }
@@ -397,12 +395,7 @@ fn emit_expr_ast<R: Region>(
     }
     Unary { op, operand } => {
       let _ = out.push('(');
-      match op {
-        Not => { let _ = out.push('!'); }
-        Plus => { let _ = out.push('+'); }
-        Neg => { let _ = out.push('-'); }
-        BitNot => { let _ = out.push('~'); }
-      }
+      let _ = out.push(match op { Not => '!', Plus => '+', Neg => '-', BitNot => '~' });
       emit_expr_ast(out, ast, interner, operand, self_var, depth + 1);
       let _ = out.push(')');
     }
