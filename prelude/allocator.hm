@@ -91,11 +91,7 @@ struct Memory : Linear {
   unsafe fn into_raw(m: Memory) -> p: RawPtr
     ensures p == m.ptr
   {
-    match m {
-      Memory { ptr, .. } => {
-        return ptr;
-      }
-    }
+    return match m { Memory { ptr, .. } => ptr };
   }
 
   /// Replace `(ptr, size)` in place inside an `Allocator.resize`
