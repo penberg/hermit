@@ -30,29 +30,11 @@ fn print_diagnostics<R1: Region, R2: Region>(
   ByteBuffer.free(buf);
 }
 
-fn arg_starts_with<R: Region>(s: Slice<u8, R>, prefix: Slice<u8, Static>) -> b: bool
-  ensures !b || s.len() >= prefix.len()
-{
-  if s.len() < prefix.len() {
-    return false;
-  }
-  return slice_eq(s.slice(0, prefix.len()), prefix);
-}
-
-fn arg_ends_with<R: Region>(s: Slice<u8, R>, suffix: Slice<u8, Static>) -> b: bool
-  ensures !b || s.len() >= suffix.len()
-{
-  if s.len() < suffix.len() {
-    return false;
-  }
-  return slice_eq(s.slice(s.len() - suffix.len(), s.len()), suffix);
-}
-
 fn is_c_or_object_input<R: Region>(path: Slice<u8, R>) -> bool {
-  return arg_ends_with(path, ".c") || arg_ends_with(path, ".s") ||
-         arg_ends_with(path, ".S") || arg_ends_with(path, ".o") ||
-         arg_ends_with(path, ".a") || arg_ends_with(path, ".so") ||
-         arg_ends_with(path, ".dylib");
+  return slice_ends_with(path, ".c") || slice_ends_with(path, ".s") ||
+         slice_ends_with(path, ".S") || slice_ends_with(path, ".o") ||
+         slice_ends_with(path, ".a") || slice_ends_with(path, ".so") ||
+         slice_ends_with(path, ".dylib");
 }
 
 fn is_flag_ws(b: u8) -> bool {
@@ -287,7 +269,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 2;
       continue;
     }
-    if arg_starts_with(arg, "-I") && arg.len() > 2 {
+    if slice_starts_with(arg, "-I") && arg.len() > 2 {
       cflags.push(arg);
       i = i + 1;
       continue;
@@ -303,7 +285,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 2;
       continue;
     }
-    if arg_starts_with(arg, "-D") && arg.len() > 2 {
+    if slice_starts_with(arg, "-D") && arg.len() > 2 {
       cflags.push(arg);
       i = i + 1;
       continue;
@@ -319,7 +301,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 2;
       continue;
     }
-    if arg_starts_with(arg, "-L") && arg.len() > 2 {
+    if slice_starts_with(arg, "-L") && arg.len() > 2 {
       ldflags.push(arg);
       i = i + 1;
       continue;
@@ -335,12 +317,12 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 2;
       continue;
     }
-    if arg_starts_with(arg, "-l") && arg.len() > 2 {
+    if slice_starts_with(arg, "-l") && arg.len() > 2 {
       ldflags.push(arg);
       i = i + 1;
       continue;
     }
-    if arg_starts_with(arg, "-Wl,") {
+    if slice_starts_with(arg, "-Wl,") {
       if arg.len() <= 4 {
         print("hermit build: missing linker argument after -Wl,\n");
         arg_err = 2;

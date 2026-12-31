@@ -66,7 +66,7 @@ spec DiagBag {
         tag = ": error: ";
       }
       assert(s.len() >= path.len() + tag.len() + msg.len() + 4);
-      assert(slice_eq(s.slice(0, path.len()), path));
+      assert(slice_starts_with(s, path));
       assert(s.get(path.len()) == ':');
       assert(s.get(s.len() - 1) == '\n');
       let msg_start = s.len() - 1 - msg.len();

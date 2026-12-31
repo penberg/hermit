@@ -10,8 +10,8 @@ install:
 	@install -m 755 hc/hc $(BINDIR)/hc
 	@echo "  INSTALL $(BINDIR)/hermit"
 	@install -m 755 hermit/hermit $(BINDIR)/hermit
-	@install -m 644 prelude/*.hm $(BINDIR)/../share/hermit/prelude/
-	@install -m 644 std/*.hm $(BINDIR)/../share/hermit/std/
+	@install -m 644 $(filter-out %_spec.hm,$(wildcard prelude/*.hm)) $(BINDIR)/../share/hermit/prelude/
+	@install -m 644 $(filter-out %_spec.hm,$(wildcard std/*.hm)) $(BINDIR)/../share/hermit/std/
 	@install -m 644 hermit/runtime/hermit_rt.c $(BINDIR)/../share/hermit/runtime/
 	@install -m 644 hermit/runtime/hermit_pbt_rt.c $(BINDIR)/../share/hermit/runtime/
 
@@ -24,7 +24,7 @@ fuzz:
 verify:
 	@$(MAKE) -s -C hc
 	@$(MAKE) -s -C hermit
-	@./hermit/hermit verify prelude/*.hm std/*.hm
+	@./hermit/hermit verify prelude std
 	@$(MAKE) -s -C hermit verify
 
 test-tools:

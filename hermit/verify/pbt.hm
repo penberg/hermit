@@ -1256,13 +1256,6 @@ fn find_byte<R: Region>(s: Slice<u8, R>, start: usize, needle: u8) -> r: usize
   return s.len();
 }
 
-fn starts_with_lit<R: Region>(s: Slice<u8, R>, prefix: Slice<u8, Static>) -> bool {
-  if s.len() < prefix.len() {
-    return false;
-  }
-  return slice_eq(s.slice(0, prefix.len()), prefix);
-}
-
 fn parse_pbt_output<R1: Region, R2: Region>(
   raw: Slice<u8, R1>,
   file_path: Slice<u8, R2>,
@@ -1290,7 +1283,7 @@ fn parse_pbt_output<R1: Region, R2: Region>(
     }
     let line = raw.slice(line_start, line_end);
 
-    if starts_with_lit(line, "@HERMIT_PBT_PASS\t") && line.len() >= 17 {
+    if slice_starts_with(line, "@HERMIT_PBT_PASS\t") && line.len() >= 17 {
       let t1 = find_byte(line, 17, '\t');
       let name = line.slice(17, t1);
       summary.tested = summary.tested + 1;
@@ -1304,7 +1297,7 @@ fn parse_pbt_output<R1: Region, R2: Region>(
         }
         let _ = detail_out.push('\n');
       }
-    } else if starts_with_lit(line, "@HERMIT_PBT_FAIL\t") && line.len() >= 17 {
+    } else if slice_starts_with(line, "@HERMIT_PBT_FAIL\t") && line.len() >= 17 {
       let t1 = find_byte(line, 17, '\t');
       let name = line.slice(17, t1);
       summary.failed = summary.failed + 1;
@@ -1352,7 +1345,7 @@ fn parse_pbt_output<R1: Region, R2: Region>(
         let _ = detail_out.push('\n');
         in_fail = false;
       }
-    } else if starts_with_lit(line, "@HERMIT_PBT_UNCHECKED\t") && line.len() >= 22 {
+    } else if slice_starts_with(line, "@HERMIT_PBT_UNCHECKED\t") && line.len() >= 22 {
       let t1 = find_byte(line, 22, '\t');
       let name = line.slice(22, t1);
       summary.unchecked = summary.unchecked + 1;

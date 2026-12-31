@@ -21,6 +21,8 @@ export {
   MutSlice.release,
   SplitMut,
   slice_eq,
+  slice_starts_with,
+  slice_ends_with,
 }
 
 // Immutable contiguous view into elements valid for region `R`.
@@ -209,4 +211,30 @@ fn slice_eq<T: Free + Eq, R1: Region, R2: Region>(
     i = i + 1;
   }
   return true;
+}
+
+// Whether `s` begins with `prefix`, element-wise across any two regions.
+fn slice_starts_with<T: Free + Eq, R1: Region, R2: Region>(
+  s: Slice<T, R1>,
+  prefix: Slice<T, R2>
+) -> b: bool
+  ensures !b || s.len() >= prefix.len()
+{
+  if s.len() < prefix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(0, prefix.len()), prefix);
+}
+
+// Whether `s` ends with `suffix`, element-wise across any two regions.
+fn slice_ends_with<T: Free + Eq, R1: Region, R2: Region>(
+  s: Slice<T, R1>,
+  suffix: Slice<T, R2>
+) -> b: bool
+  ensures !b || s.len() >= suffix.len()
+{
+  if s.len() < suffix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(s.len() - suffix.len(), s.len()), suffix);
 }

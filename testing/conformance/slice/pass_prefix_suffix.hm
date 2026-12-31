@@ -1,0 +1,43 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: slice prefix suffix pass
+
+import std.alloc;
+import std.vec;
+
+fn main() {
+  assert(slice_starts_with("hermit", ""));
+  assert(slice_starts_with("hermit", "her"));
+  assert(slice_starts_with("hermit", "hermit"));
+  assert(!slice_starts_with("hermit", "hermit!"));
+  assert(!slice_starts_with("hermit", "mit"));
+
+  assert(slice_ends_with("hermit", ""));
+  assert(slice_ends_with("hermit", "mit"));
+  assert(slice_ends_with("hermit", "hermit"));
+  assert(!slice_ends_with("hermit", "!hermit"));
+  assert(!slice_ends_with("hermit", "her"));
+
+  // Works generically over any T: Free + Eq.
+  var nums: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(nums.push(10));
+  assert(nums.push(20));
+  assert(nums.push(30));
+  var pre: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(pre.push(10));
+  assert(pre.push(20));
+  var suf: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(suf.push(20));
+  assert(suf.push(30));
+
+  with nr = &nums, pr = &pre, sr = &suf {
+    assert(slice_starts_with(nr.as_slice(), pr.as_slice()));
+    assert(!slice_starts_with(nr.as_slice(), sr.as_slice()));
+    assert(slice_ends_with(nr.as_slice(), sr.as_slice()));
+    assert(!slice_ends_with(nr.as_slice(), pr.as_slice()));
+  }
+
+  Vec.free(suf);
+  Vec.free(pre);
+  Vec.free(nums);
+  print("slice prefix suffix pass\n");
+}

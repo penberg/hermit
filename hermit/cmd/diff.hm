@@ -48,24 +48,6 @@ fn print_diff_usage() {
   print("commit1..commit2, -M, -R, -- <paths>) are forwarded to git.\n");
 }
 
-fn diff_starts_with<R: Region>(s: Slice<u8, R>, prefix: Slice<u8, Static>) -> b: bool
-  ensures !b || s.len() >= prefix.len()
-{
-  if s.len() < prefix.len() {
-    return false;
-  }
-  return slice_eq(s.slice(0, prefix.len()), prefix);
-}
-
-fn diff_ends_with<R: Region>(s: Slice<u8, R>, suffix: Slice<u8, Static>) -> b: bool
-  ensures !b || s.len() >= suffix.len()
-{
-  if s.len() < suffix.len() {
-    return false;
-  }
-  return slice_eq(s.slice(s.len() - suffix.len(), s.len()), suffix);
-}
-
 fn parse_usize_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> usize {
   if s.is_empty() {
     ok_out = false;
@@ -2103,7 +2085,7 @@ fn cmd_diff(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 2;
       continue;
     }
-    if diff_starts_with(arg, "-U") {
+    if slice_starts_with(arg, "-U") {
       var ok = false;
       context = parse_usize_arg(arg.slice(2, arg.len()), &!ok);
       if !ok {
@@ -2114,7 +2096,7 @@ fn cmd_diff(start_idx: usize) uses Fs, Process -> i32 {
       i = i + 1;
       continue;
     }
-    if diff_starts_with(arg, "--unified=") {
+    if slice_starts_with(arg, "--unified=") {
       var ok = false;
       context = parse_usize_arg(arg.slice(10, arg.len()), &!ok);
       if !ok {
@@ -2198,8 +2180,8 @@ fn cmd_diff(start_idx: usize) uses Fs, Process -> i32 {
       let np = span_slice(raw, e.new_path);
       let os = span_slice(raw, e.old_sha);
       let ns = span_slice(raw, e.new_sha);
-      old_is_hm = diff_ends_with(op, ".hm");
-      new_is_hm = diff_ends_with(np, ".hm");
+      old_is_hm = slice_ends_with(op, ".hm");
+      new_is_hm = slice_ends_with(np, ".hm");
       if (old_is_hm || new_is_hm) && is_regular_or_zero_mode(om) && is_regular_or_zero_mode(nm) {
         should_process = true;
         if e.status != 'A' && old_is_hm {

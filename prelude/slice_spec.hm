@@ -1,0 +1,28 @@
+//! Specification for `prelude.slice`.
+//!
+//! ## Intents
+//! 1. `slice_eq` is reflexive and symmetric on byte slices.
+//! 2. `slice_starts_with` and `slice_ends_with` are reflexive, always accept
+//!    the empty slice, and reject any slice strictly longer than `s`.
+
+/// `slice_eq` is reflexive and symmetric.
+prop slice_eq_reflexive_and_symmetric(a: Slice<u8>, b: Slice<u8>) {
+  assert(slice_eq(a, a));
+  assert(slice_eq(a, b) == slice_eq(b, a));
+}
+
+/// Every slice starts and ends with itself and with the empty slice, and
+/// agrees with `slice_eq` when lengths are equal.
+prop slice_starts_and_ends_with_laws(a: Slice<u8>, b: Slice<u8>) {
+  assert(slice_starts_with(a, a));
+  assert(slice_starts_with(a, ""));
+  assert(slice_ends_with(a, a));
+  assert(slice_ends_with(a, ""));
+  if b.len() > a.len() {
+    assert(!slice_starts_with(a, b));
+    assert(!slice_ends_with(a, b));
+  } else if b.len() == a.len() {
+    assert(slice_starts_with(a, b) == slice_eq(a, b));
+    assert(slice_ends_with(a, b) == slice_eq(a, b));
+  }
+}

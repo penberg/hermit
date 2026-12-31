@@ -842,24 +842,6 @@ fn is_valid_c_ident<R: Region>(s: Slice<u8, R>) -> bool {
   return true;
 }
 
-fn ci_starts_with<R1: Region, R2: Region>(s: Slice<u8, R1>, prefix: Slice<u8, R2>) -> b: bool
-  ensures !b || s.len() >= prefix.len()
-{
-  if s.len() < prefix.len() {
-    return false;
-  }
-  return slice_eq(s.slice(0, prefix.len()), prefix);
-}
-
-fn ci_ends_with<R1: Region, R2: Region>(s: Slice<u8, R1>, suffix: Slice<u8, R2>) -> b: bool
-  ensures !b || s.len() >= suffix.len()
-{
-  if s.len() < suffix.len() {
-    return false;
-  }
-  return slice_eq(s.slice(s.len() - suffix.len(), s.len()), suffix);
-}
-
 fn ci_trim_slice<R: Region>(s: Slice<u8, R>) -> Slice<u8, R> {
   var lo: usize = 0;
   var hi: usize = s.len();
@@ -2044,19 +2026,19 @@ fn strip_outer_ptr_quals<R: Region>(raw: Slice<u8, R>) -> Slice<u8, R> {
   var s = ci_trim_slice(raw);
   while true {
     var stripped = false;
-    if ci_ends_with(s, " restrict") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
-    else if ci_ends_with(s, " __restrict") { s = ci_trim_slice(s.slice(0, s.len() - 11)); stripped = true; }
-    else if ci_ends_with(s, " __restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 13)); stripped = true; }
-    else if ci_ends_with(s, " _Nullable") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
-    else if ci_ends_with(s, " _Nonnull") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
-    else if ci_ends_with(s, " _Null_unspecified") { s = ci_trim_slice(s.slice(0, s.len() - 18)); stripped = true; }
-    else if ci_ends_with(s, " volatile") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
-    else if ci_ends_with(s, " const") && ci_rfind_byte(s, '*') >= 0 && (ci_rfind_byte(s, '*') as usize) < s.len() - 6 {
+    if slice_ends_with(s, " restrict") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if slice_ends_with(s, " __restrict") { s = ci_trim_slice(s.slice(0, s.len() - 11)); stripped = true; }
+    else if slice_ends_with(s, " __restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 13)); stripped = true; }
+    else if slice_ends_with(s, " _Nullable") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
+    else if slice_ends_with(s, " _Nonnull") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if slice_ends_with(s, " _Null_unspecified") { s = ci_trim_slice(s.slice(0, s.len() - 18)); stripped = true; }
+    else if slice_ends_with(s, " volatile") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if slice_ends_with(s, " const") && ci_rfind_byte(s, '*') >= 0 && (ci_rfind_byte(s, '*') as usize) < s.len() - 6 {
       s = ci_trim_slice(s.slice(0, s.len() - 6));
       stripped = true;
-    } else if ci_ends_with(s, "*__restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 12)); stripped = true; }
-    else if ci_ends_with(s, "*__restrict") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
-    else if ci_ends_with(s, "*restrict") { s = ci_trim_slice(s.slice(0, s.len() - 8)); stripped = true; }
+    } else if slice_ends_with(s, "*__restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 12)); stripped = true; }
+    else if slice_ends_with(s, "*__restrict") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
+    else if slice_ends_with(s, "*restrict") { s = ci_trim_slice(s.slice(0, s.len() - 8)); stripped = true; }
     if !stripped {
       break;
     }
@@ -2069,26 +2051,26 @@ fn strip_type_quals<R: Region>(raw: Slice<u8, R>) -> StripResult<R> {
   var saw_const = false;
   while true {
     var stripped = false;
-    if ci_ends_with(s, " restrict") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
-    else if ci_ends_with(s, " __restrict") { s = ci_trim_slice(s.slice(0, s.len() - 11)); stripped = true; }
-    else if ci_ends_with(s, " __restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 13)); stripped = true; }
-    else if ci_ends_with(s, " _Nullable") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
-    else if ci_ends_with(s, " _Nonnull") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
-    else if ci_ends_with(s, " _Null_unspecified") { s = ci_trim_slice(s.slice(0, s.len() - 18)); stripped = true; }
-    else if ci_ends_with(s, " volatile") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
-    else if ci_ends_with(s, " const") { s = ci_trim_slice(s.slice(0, s.len() - 6)); saw_const = true; stripped = true; }
-    else if ci_ends_with(s, "*__restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 12)); stripped = true; }
-    else if ci_ends_with(s, "*__restrict") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
-    else if ci_ends_with(s, "*restrict") { s = ci_trim_slice(s.slice(0, s.len() - 8)); stripped = true; }
+    if slice_ends_with(s, " restrict") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if slice_ends_with(s, " __restrict") { s = ci_trim_slice(s.slice(0, s.len() - 11)); stripped = true; }
+    else if slice_ends_with(s, " __restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 13)); stripped = true; }
+    else if slice_ends_with(s, " _Nullable") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
+    else if slice_ends_with(s, " _Nonnull") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if slice_ends_with(s, " _Null_unspecified") { s = ci_trim_slice(s.slice(0, s.len() - 18)); stripped = true; }
+    else if slice_ends_with(s, " volatile") { s = ci_trim_slice(s.slice(0, s.len() - 9)); stripped = true; }
+    else if slice_ends_with(s, " const") { s = ci_trim_slice(s.slice(0, s.len() - 6)); saw_const = true; stripped = true; }
+    else if slice_ends_with(s, "*__restrict__") { s = ci_trim_slice(s.slice(0, s.len() - 12)); stripped = true; }
+    else if slice_ends_with(s, "*__restrict") { s = ci_trim_slice(s.slice(0, s.len() - 10)); stripped = true; }
+    else if slice_ends_with(s, "*restrict") { s = ci_trim_slice(s.slice(0, s.len() - 8)); stripped = true; }
     if !stripped {
       break;
     }
   }
   while true {
-    if ci_starts_with(s, "const ") { s = ci_trim_slice(s.slice(6, s.len())); saw_const = true; }
-    else if ci_starts_with(s, "volatile ") { s = ci_trim_slice(s.slice(9, s.len())); }
-    else if ci_starts_with(s, "restrict ") { s = ci_trim_slice(s.slice(9, s.len())); }
-    else if ci_starts_with(s, "__restrict ") { s = ci_trim_slice(s.slice(11, s.len())); }
+    if slice_starts_with(s, "const ") { s = ci_trim_slice(s.slice(6, s.len())); saw_const = true; }
+    else if slice_starts_with(s, "volatile ") { s = ci_trim_slice(s.slice(9, s.len())); }
+    else if slice_starts_with(s, "restrict ") { s = ci_trim_slice(s.slice(9, s.len())); }
+    else if slice_starts_with(s, "__restrict ") { s = ci_trim_slice(s.slice(11, s.len())); }
     else { break; }
   }
   return StripResult { text: s, saw_const: saw_const };
@@ -2254,13 +2236,13 @@ fn map_c_type_depth<R1: Region, R2: Region>(
   }
 
   // 2. `enum ...` -> C.Int.
-  if ci_starts_with(base, "enum ") {
+  if slice_starts_with(base, "enum ") {
     return cenv_prim_type(env, CTypeKind.I32);
   }
 
   // 3. `struct Foo` / `union Foo` -> Record.
-  let is_struct_tag = ci_starts_with(base, "struct ");
-  let is_union_tag = ci_starts_with(base, "union ");
+  let is_struct_tag = slice_starts_with(base, "struct ");
+  let is_union_tag = slice_starts_with(base, "union ");
   if is_struct_tag || is_union_tag {
     var off: usize = 7;
     if is_union_tag { off = 6; }
@@ -3170,7 +3152,7 @@ fn extract_macro_constants<R: Region>(
       }
       if pos <= end {
         let line = text.slice(pos, end);
-        if ci_starts_with(line, "#define ") && line.len() > 8 {
+        if slice_starts_with(line, "#define ") && line.len() > 8 {
           let rest = line.slice(8, line.len());
           var nlen: usize = 0;
           while nlen < rest.len() && ci_is_ident_cont(rest.get(nlen))
@@ -3270,7 +3252,7 @@ fn extract_macro_constants<R: Region>(
         }
         if pos <= end {
           let line = text.slice(pos, end);
-          if ci_starts_with(line, "__HC_M__ ") && line.len() > 9 {
+          if slice_starts_with(line, "__HC_M__ ") && line.len() > 9 {
             let after = line.slice(9, line.len());
             // Parse index up to ` = `.
             var k: usize = 0;
