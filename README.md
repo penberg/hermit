@@ -12,6 +12,31 @@ behind Hermit.
 > change without notice. See [hermit-doom](https://github.com/penberg/hermit-doom)
 > for a Doom port written in Hermit.
 
+## Getting Started
+
+Install `hermit` in `$HOME/bin`:
+
+```console
+make install
+```
+
+Write a program in `hello.hm`:
+
+```console
+cat > hello.hm <<'EOF'
+fn main() {
+    print("Hello, world!\n");
+}
+EOF
+```
+
+Build it into an executable and run it:
+
+```console
+hermit build hello.hm -o hello
+./hello
+```
+
 ## Why Hermit?
 
 Most code today is written by coding agents, yet many existing programming
@@ -49,31 +74,6 @@ The Hermit compiler also supports:
 
 - C FFI with the `import C` statement
 - Freestanding builds for bare metal use cases such as operating systems.
-
-## Getting Started
-
-Install `hermit` in `$HOME/bin`:
-
-```console
-make install
-```
-
-Write a program in `hello.hm`:
-
-```console
-cat > hello.hm <<'EOF'
-fn main() {
-    print("Hello, world!\n");
-}
-EOF
-```
-
-Build it into an executable and run it:
-
-```console
-hermit build hello.hm -o hello
-./hello
-```
 
 ## A Quick Tour
 
