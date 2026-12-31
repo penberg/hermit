@@ -24,9 +24,11 @@ export {
   SourceMap.module_count,
   SourceMap.module_at,
   SourceMap.module_for_decl,
+  SourceMap.module_source,
   SourceMap.location,
   SourceMap.free,
   resolve_runtime_path,
+  resolve_review_template_path,
   is_spec_path,
   derive_spec_path,
   derive_impl_path,
@@ -35,6 +37,7 @@ export {
   load_program_with_sources,
   load_program_with_c,
   load_program_with_sources_and_specs,
+  load_entries_with_sources_and_specs,
 }
 
 /// Source provenance for one loaded module in an `Ast`.
@@ -83,6 +86,20 @@ struct SourceMap : Linear {
       i = i + 1;
     }
     return -1;
+  }
+
+  fn module_source<R: Region>(self: Ref<Self, R>, mod_idx: usize) -> Slice<u8, R> {
+    let all = self.sources.as_slice();
+    if mod_idx >= self.modules.len() {
+      return all.slice(0, 0);
+    }
+    let m = self.modules.get(mod_idx);
+    let start = m.src_start as usize;
+    let len = m.src_len as usize;
+    if start <= all.len() && len <= all.len() - start {
+      return all.slice(start, start + len);
+    }
+    return all.slice(0, 0);
   }
 
   fn location(self: Ref<Self>, mod_idx: usize, span: Span) -> Location {
@@ -351,6 +368,97 @@ fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer
     NotSet => {}
   }
   out.push_slice("hermit/runtime/hermit_rt.c");
+}
+
+fn try_dir_review_template<R: Region>(dir: Slice<u8, R>, out: Mut<ByteBuffer>) uses Fs -> bool {
+  if try_dir_file(dir, "/../share/hermit/review/template.html", out) {
+    return true;
+  }
+  if try_dir_file(dir, "/review/template.html", out) {
+    return true;
+  }
+  return try_dir_file(dir, "/../hermit/review/template.html", out);
+}
+
+fn resolve_review_template_path(out: Mut<ByteBuffer>) uses Fs, Process {
+  out.clear();
+  match Process.env("HERMIT_REVIEW_TEMPLATE") {
+    Found { value } => {
+      if !value.is_empty() {
+        out.push_slice(value);
+        return;
+      }
+    }
+    NotSet => {}
+  }
+  if Fs.exists("hermit/review/template.html") {
+    out.push_slice("hermit/review/template.html");
+    return;
+  }
+  if Fs.exists("review/template.html") {
+    out.push_slice("review/template.html");
+    return;
+  }
+  if Process.arg_count() > 0 {
+    let exe = Process.arg(0);
+    var i = exe.len();
+    while i > 0
+      invariant i <= exe.len()
+    {
+      i = i - 1;
+      if exe.get(i) == '/' {
+        if i == 0 {
+          if try_dir_review_template("/", out) {
+            return;
+          }
+        } else if try_dir_review_template(exe.slice(0, i), out) {
+          return;
+        }
+        break;
+      }
+    }
+  }
+  match Process.env("PATH") {
+    Found { value } => {
+      let max_usize: usize = -1 as usize;
+      if value.len() > 0 && value.len() < max_usize {
+        var start: usize = 0;
+        var j: usize = 0;
+        while j < value.len()
+          invariant start <= j && j <= value.len()
+        {
+          if value.get(j) == ':' {
+            if j > start {
+              let dir = value.slice(start, j);
+              var bin_cand = ByteBuffer.new();
+              bin_cand.push_slice(dir);
+              bin_cand.push_slice("/hermit");
+              let has_bin = buf_exists(&bin_cand);
+              ByteBuffer.free(bin_cand);
+              if has_bin && try_dir_review_template(dir, out) {
+                return;
+              }
+            }
+            start = j + 1;
+          }
+          j = j + 1;
+        }
+        if value.len() > start {
+          let dir = value.slice(start, value.len());
+          var bin_cand = ByteBuffer.new();
+          bin_cand.push_slice(dir);
+          bin_cand.push_slice("/hermit");
+          let has_bin = buf_exists(&bin_cand);
+          ByteBuffer.free(bin_cand);
+          if has_bin && try_dir_review_template(dir, out) {
+            return;
+          }
+        }
+      }
+    }
+    NotSet => {}
+  }
+  out.push_slice("hermit/review/template.html");
 }
 
 fn dir_of_path<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) {
@@ -890,6 +998,160 @@ fn load_program_with_sources_and_specs<R: Region>(
   var c_headers = CHeaderList.new();
   let ok = load_program_full(entry_path, load_specs, load_all_specs, auto_root, ast, interner, diags, sources, &!c_headers);
   CHeaderList.free(c_headers);
+  return ok;
+}
+
+/// Load prelude, multiple entry files (plus their companion `_spec.hm` files
+/// and all transitive imports) into a single deduplicated `Ast` and `SourceMap`.
+fn load_entries_with_sources_and_specs(
+  entry_paths: Ref<Vec<SymId, SystemAllocator>>,
+  load_specs: bool,
+  load_all_specs: bool,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>
+) uses Fs, Process -> bool {
+  var prelude_dir = ByteBuffer.new();
+  var std_dir = ByteBuffer.new();
+  find_installed_dir(
+    "HERMIT_PRELUDE", "/prelude", "/../share/hermit/prelude", "/../prelude", "slice.hm", &!prelude_dir
+  );
+  find_installed_dir(
+    "HERMIT_STD", "/std", "/../share/hermit/std", "/../std", "vec.hm", &!std_dir
+  );
+
+  var c_headers = CHeaderList.new();
+  var loaded: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ok = true;
+
+  with pr = &prelude_dir, sr = &std_dir {
+    let ps = pr.as_slice();
+    let ss = sr.as_slice();
+    if ok { ok = load_prelude_file(ps, "unsafe.hm", ".", ss, &!loaded, &!c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "allocator.hm", ".", ss, &!loaded, &!c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "eq.hm", ".", ss, &!loaded, &!c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "slice.hm", ".", ss, &!loaded, &!c_headers, ast, interner, diags, sources); }
+    let prelude_count = loaded.len();
+
+    var ei: usize = 0;
+    while ok && ei < entry_paths.len()
+      invariant ei <= entry_paths.len()
+    {
+      let path_sym = entry_paths.get(ei);
+      if path_sym.is_valid() && (path_sym.index() as usize) < interner.len() {
+        var entry_buf = ByteBuffer.new();
+        with it = &interner {
+          let _ = entry_buf.push_slice(it.get(path_sym));
+        }
+
+        var impl_buf = ByteBuffer.new();
+        var spec_buf = ByteBuffer.new();
+        var has_impl = false;
+        var has_spec = false;
+        with eb = &entry_buf {
+          let ep = eb.as_slice();
+          if load_specs && is_spec_path(ep) {
+            let _ = spec_buf.push_slice(ep);
+            has_spec = true;
+            if derive_impl_path(ep, &!impl_buf) && buf_exists(&impl_buf) {
+              has_impl = true;
+            } else {
+              impl_buf.clear();
+            }
+          } else {
+            let _ = impl_buf.push_slice(ep);
+            has_impl = true;
+            if load_specs && derive_spec_path(ep, &!spec_buf) && buf_exists(&spec_buf) {
+              has_spec = true;
+            } else {
+              spec_buf.clear();
+            }
+          }
+        }
+
+        var entry_dir = ByteBuffer.new();
+        var root_buf = ByteBuffer.new();
+        if has_impl {
+          var probe_src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          var read_ok = false;
+          with ib = &impl_buf {
+            read_ok = read_file(ib.as_slice(), &!probe_src);
+          }
+          if read_ok {
+            with ib = &impl_buf, psrc = &probe_src {
+              detect_module_root(ib.as_slice(), psrc.as_slice(), &!root_buf);
+            }
+          }
+          Vec.free(probe_src);
+        }
+        if !root_buf.is_empty() {
+          with rb = &root_buf {
+            let _ = entry_dir.push_slice(rb.as_slice());
+          }
+        } else {
+          with eb = &entry_buf {
+            dir_of_path(eb.as_slice(), &!entry_dir);
+          }
+        }
+        ByteBuffer.free(root_buf);
+
+        with er = &entry_dir, ib = &impl_buf, sb = &spec_buf {
+          if ok && has_impl {
+            ok = load_module_file(ib.as_slice(), er.as_slice(), ss, &!loaded, &!c_headers, ast, interner, diags, sources, true, 0);
+          }
+          if ok && has_spec {
+            ok = load_module_file(sb.as_slice(), er.as_slice(), ss, &!loaded, &!c_headers, ast, interner, diags, sources, true, 0);
+          }
+        }
+
+        ByteBuffer.free(entry_dir);
+        ByteBuffer.free(spec_buf);
+        ByteBuffer.free(impl_buf);
+        ByteBuffer.free(entry_buf);
+      }
+      ei = ei + 1;
+    }
+
+    if ok && load_specs && load_all_specs {
+      let total_loaded = loaded.len();
+      var li = prelude_count;
+      while li < total_loaded && li < loaded.len() {
+        let mod_sym = loaded.get(li);
+        if mod_sym.is_valid() && (mod_sym.index() as usize) < interner.len() {
+          var sib = ByteBuffer.new();
+          var has_sib = false;
+          with it = &interner {
+            if derive_spec_path(it.get(mod_sym), &!sib) {
+              has_sib = true;
+            }
+          }
+          if has_sib && buf_exists(&sib) {
+            var sdir = ByteBuffer.new();
+            with sib_r = &sib {
+              dir_of_path(sib_r.as_slice(), &!sdir);
+            }
+            with sib_r = &sib, sd = &sdir {
+              if !load_module_file(sib_r.as_slice(), sd.as_slice(), ss, &!loaded, &!c_headers, ast, interner, diags, sources, false, 0) {
+                ok = false;
+              }
+            }
+            ByteBuffer.free(sdir);
+          }
+          ByteBuffer.free(sib);
+        }
+        if !ok {
+          break;
+        }
+        li = li + 1;
+      }
+    }
+  }
+
+  Vec.free(loaded);
+  CHeaderList.free(c_headers);
+  ByteBuffer.free(std_dir);
+  ByteBuffer.free(prelude_dir);
   return ok;
 }
 
