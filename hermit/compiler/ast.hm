@@ -44,6 +44,7 @@ export {
   FieldDecl,
   VariantDecl,
   ExportItem,
+  PerfEntry,
   FnDecl,
   DeclKind,
   Decl,
@@ -83,6 +84,7 @@ export {
   ast_type_param_count,
   ast_field_count,
   ast_variant_count,
+  ast_perf_entry_count,
   ast_push_expr_ids,
   ast_expr_id,
   ast_push_stmt_ids,
@@ -113,6 +115,8 @@ export {
   ast_variant,
   ast_push_exports,
   ast_export_item,
+  ast_push_perf_entries,
+  ast_perf_entry,
 }
 
 const NODE_INVALID: u32 = 4294967295;
@@ -355,6 +359,11 @@ struct ExportItem : Free + Eq {
   span: Span,
 }
 
+struct PerfEntry : Free + Eq {
+  fn_idx: u32,
+  cases: Range,
+}
+
 struct FnDecl : Free + Eq {
   name: SymId,
   type_params: Range,
@@ -385,6 +394,8 @@ enum DeclKind : Free + Eq {
   Interface { name: SymId, methods: Range },
   Spec { target: SymId, props: Range },
   Prop { fn_idx: u32 },
+  Suite { name: SymId, entries: Range },
+  Perf { fn_idx: u32, cases: Range },
 }
 
 struct Decl : Free + Eq {
@@ -415,6 +426,7 @@ struct Ast : Linear {
   fields: Vec<FieldDecl, SystemAllocator>,
   variants: Vec<VariantDecl, SystemAllocator>,
   exports: Vec<ExportItem, SystemAllocator>,
+  perf_entries: Vec<PerfEntry, SystemAllocator>,
 
   fn new() -> a: Ast
     ensures a.exprs.len() == 0
@@ -443,6 +455,7 @@ struct Ast : Linear {
       fields: Vec.new(SystemAllocator.new()),
       variants: Vec.new(SystemAllocator.new()),
       exports: Vec.new(SystemAllocator.new()),
+      perf_entries: Vec.new(SystemAllocator.new()),
     };
   }
 
@@ -625,6 +638,7 @@ struct Ast : Linear {
         fields,
         variants,
         exports,
+        perf_entries,
       } => {
         Vec.free(strings);
         Vec.free(exprs);
@@ -647,6 +661,7 @@ struct Ast : Linear {
         Vec.free(fields);
         Vec.free(variants);
         Vec.free(exports);
+        Vec.free(perf_entries);
       }
     }
   }
@@ -716,6 +731,12 @@ fn ast_variant_count(ast: Ref<Ast>) -> n: usize
   ensures n == ast.variants.len()
 {
   return ast.variants.len();
+}
+
+fn ast_perf_entry_count(ast: Ref<Ast>) -> n: usize
+  ensures n == ast.perf_entries.len()
+{
+  return ast.perf_entries.len();
 }
 
 fn ast_push_expr_ids<R: Region>(ast: Mut<Ast>, items: Slice<ExprId, R>) -> Range {
@@ -1046,4 +1067,26 @@ fn ast_export_item(ast: Ref<Ast>, range: Range, offset: u32) -> ExportItem
   let idx = (range.start() as usize) + (offset as usize);
   assert(idx < ast.exports.len());
   return ast.exports.get(idx);
+}
+
+fn ast_push_perf_entries<R: Region>(ast: Mut<Ast>, items: Slice<PerfEntry, R>) -> Range {
+  let start = ast.perf_entries.len() as u32;
+  var i: usize = 0;
+  while i < items.len()
+    invariant i <= items.len()
+  {
+    if !ast.perf_entries.push(items.get(i)) {
+      return Range.empty();
+    }
+    i = i + 1;
+  }
+  return Range.new(start, items.len() as u32);
+}
+
+fn ast_perf_entry(ast: Ref<Ast>, range: Range, offset: u32) -> PerfEntry
+  requires (range.start() as usize) + (offset as usize) < ast.perf_entries.len()
+{
+  let idx = (range.start() as usize) + (offset as usize);
+  assert(idx < ast.perf_entries.len());
+  return ast.perf_entries.get(idx);
 }

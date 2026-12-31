@@ -326,8 +326,8 @@ fn discover_dir_modules<R: Region>(
       if line_end > line_start {
         let p = text.slice(line_start, line_end);
         if !path_has_hidden_or_test_component(p) {
-          var skip = false;
-          if is_spec_path(p) {
+          var skip = is_perf_path(p);
+          if !skip && is_spec_path(p) {
             var impl_buf = ByteBuffer.new();
             if derive_impl_path(p, &!impl_buf) {
               with ib = &impl_buf {

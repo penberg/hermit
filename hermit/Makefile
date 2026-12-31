@@ -1,6 +1,6 @@
 HC ?= ../hc/hc
 HCFLAGS ?=
-HERMIT_SRCS := main.hm $(filter-out %_spec.hm,$(wildcard cmd/*.hm compiler/*.hm verify/*.hm))
+HERMIT_SRCS := main.hm $(filter-out %_spec.hm %_perf.hm,$(wildcard cmd/*.hm compiler/*.hm verify/*.hm perf/*.hm))
 
 .PHONY: all verify clean
 

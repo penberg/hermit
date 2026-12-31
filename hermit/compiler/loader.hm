@@ -30,11 +30,15 @@ export {
   is_spec_path,
   derive_spec_path,
   derive_impl_path,
+  is_perf_path,
+  derive_perf_path,
+  derive_impl_from_perf_path,
   detect_module_root,
   load_program,
   load_program_with_sources,
   load_program_with_c,
   load_program_with_sources_and_specs,
+  load_program_with_sources_and_perfs,
 }
 
 /// Source provenance for one loaded module in an `Ast`.
@@ -609,6 +613,34 @@ fn derive_impl_path<R: Region>(spec_path: Slice<u8, R>, out: Mut<ByteBuffer>) ->
   return true;
 }
 
+fn is_perf_path<R: Region>(path: Slice<u8, R>) -> b: bool
+  ensures !b || path.len() >= 8
+{
+  return slice_ends_with(path, "_perf.hm");
+}
+
+fn derive_perf_path<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) -> bool {
+  out.clear();
+  if path.len() < 3 || !slice_ends_with(path, ".hm") || is_perf_path(path) || is_spec_path(path) {
+    return false;
+  }
+  let stem_len = path.len() - 3;
+  let _ = out.push_slice(path.slice(0, stem_len));
+  let _ = out.push_slice("_perf.hm");
+  return true;
+}
+
+fn derive_impl_from_perf_path<R: Region>(perf_path: Slice<u8, R>, out: Mut<ByteBuffer>) -> bool {
+  out.clear();
+  if perf_path.len() < 8 || !is_perf_path(perf_path) {
+    return false;
+  }
+  let stem_len = perf_path.len() - 8;
+  let _ = out.push_slice(perf_path.slice(0, stem_len));
+  let _ = out.push_slice(".hm");
+  return true;
+}
+
 /// Detect the package root for a submodule whose qualified `import a.b;`
 /// declarations resolve relative to an ancestor directory rather than its
 /// immediate directory.
@@ -756,14 +788,15 @@ fn detect_module_root<R1: Region, R2: Region>(
   ByteBuffer.free(base_dir);
 }
 
-/// Load prelude, `entry_path` (plus its companion `_spec.hm` or `.hm` file when
-/// `load_specs` is true), and all transitive imports into `ast`, `sources`,
+/// Load prelude, `entry_path` (plus its companion `_spec.hm` or `_perf.hm`
+/// file when requested), and all transitive imports into `ast`, `sources`,
 /// and `c_headers`. Automatically detects the package root when `auto_root` is
 /// true and `entry_path` is a submodule using root-relative imports.
 fn load_program_full<R: Region>(
   entry_path: Slice<u8, R>,
   load_specs: bool,
   load_all_specs: bool,
+  load_perfs: bool,
   auto_root: bool,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
@@ -782,13 +815,21 @@ fn load_program_full<R: Region>(
   );
 
   var impl_buf = ByteBuffer.new();
-  var spec_buf = ByteBuffer.new();
+  var comp_buf = ByteBuffer.new();
   var has_impl = false;
-  var has_spec = false;
+  var has_comp = false;
   if load_specs && is_spec_path(entry_path) {
-    let _ = spec_buf.push_slice(entry_path);
-    has_spec = true;
+    let _ = comp_buf.push_slice(entry_path);
+    has_comp = true;
     if derive_impl_path(entry_path, &!impl_buf) && buf_exists(&impl_buf) {
+      has_impl = true;
+    } else {
+      impl_buf.clear();
+    }
+  } else if load_perfs && is_perf_path(entry_path) {
+    let _ = comp_buf.push_slice(entry_path);
+    has_comp = true;
+    if derive_impl_from_perf_path(entry_path, &!impl_buf) && buf_exists(&impl_buf) {
       has_impl = true;
     } else {
       impl_buf.clear();
@@ -796,24 +837,39 @@ fn load_program_full<R: Region>(
   } else {
     let _ = impl_buf.push_slice(entry_path);
     has_impl = true;
-    if load_specs && derive_spec_path(entry_path, &!spec_buf) && buf_exists(&spec_buf) {
-      has_spec = true;
+    if load_specs && derive_spec_path(entry_path, &!comp_buf) && buf_exists(&comp_buf) {
+      has_comp = true;
+    } else if load_perfs && derive_perf_path(entry_path, &!comp_buf) && buf_exists(&comp_buf) {
+      has_comp = true;
     } else {
-      spec_buf.clear();
+      comp_buf.clear();
     }
   }
 
   // Auto-detect package root for submodules (e.g. `hermit/compiler/diag.hm`).
   var root_buf = ByteBuffer.new();
-  if auto_root && has_impl {
+  if auto_root {
     var probe_src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
     var read_ok = false;
-    with ib = &impl_buf {
-      read_ok = read_file(ib.as_slice(), &!probe_src);
+    if has_impl {
+      with ib = &impl_buf {
+        read_ok = read_file(ib.as_slice(), &!probe_src);
+      }
+      if read_ok {
+        with ib = &impl_buf, ps = &probe_src {
+          detect_module_root(ib.as_slice(), ps.as_slice(), &!root_buf);
+        }
+      }
     }
-    if read_ok {
-      with ib = &impl_buf, ps = &probe_src {
-        detect_module_root(ib.as_slice(), ps.as_slice(), &!root_buf);
+    if root_buf.is_empty() && has_comp {
+      probe_src.clear();
+      with cb = &comp_buf {
+        read_ok = read_file(cb.as_slice(), &!probe_src);
+      }
+      if read_ok {
+        with cb = &comp_buf, ps = &probe_src {
+          detect_module_root(cb.as_slice(), ps.as_slice(), &!root_buf);
+        }
       }
     }
     Vec.free(probe_src);
@@ -829,7 +885,7 @@ fn load_program_full<R: Region>(
 
   var loaded: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
   var ok = true;
-  with pr = &prelude_dir, sr = &std_dir, er = &entry_dir, ib = &impl_buf, sb = &spec_buf {
+  with pr = &prelude_dir, sr = &std_dir, er = &entry_dir, ib = &impl_buf, sb = &comp_buf {
     let ps = pr.as_slice();
     let ss = sr.as_slice();
     let es = er.as_slice();
@@ -841,7 +897,7 @@ fn load_program_full<R: Region>(
     if ok && has_impl {
       ok = load_module_file(ib.as_slice(), es, ss, &!loaded, c_headers, ast, interner, diags, sources, true, 0);
     }
-    if ok && has_spec {
+    if ok && has_comp {
       ok = load_module_file(sb.as_slice(), es, ss, &!loaded, c_headers, ast, interner, diags, sources, true, 0);
     }
     if ok && load_specs && load_all_specs {
@@ -875,7 +931,7 @@ fn load_program_full<R: Region>(
   }
 
   Vec.free(loaded);
-  ByteBuffer.free(spec_buf);
+  ByteBuffer.free(comp_buf);
   ByteBuffer.free(impl_buf);
   ByteBuffer.free(entry_dir);
   ByteBuffer.free(std_dir);
@@ -898,9 +954,23 @@ fn load_program_with_sources_and_specs<R: Region>(
   sources: Mut<SourceMap>
 ) uses Fs, Process -> bool {
   var c_headers = CHeaderList.new();
-  let ok = load_program_full(entry_path, load_specs, load_all_specs, auto_root, ast, interner, diags, sources, &!c_headers);
+  let ok = load_program_full(entry_path, load_specs, load_all_specs, false, auto_root, ast, interner, diags, sources, &!c_headers);
   CHeaderList.free(c_headers);
   return ok;
+}
+
+/// Load prelude, `entry_path` (plus its companion `_perf.hm` or `.hm` file),
+/// and all transitive imports into `ast`, `sources`, and `c_headers`.
+fn load_program_with_sources_and_perfs<R: Region>(
+  entry_path: Slice<u8, R>,
+  auto_root: bool,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>,
+  c_headers: Mut<CHeaderList>
+) uses Fs, Process -> bool {
+  return load_program_full(entry_path, false, false, true, auto_root, ast, interner, diags, sources, c_headers);
 }
 
 /// Load prelude, `entry_path`, and all transitive imports into `ast`,
@@ -925,7 +995,7 @@ fn load_program_with_c<R: Region>(
   c_headers: Mut<CHeaderList>
 ) uses Fs, Process -> bool {
   var sources = SourceMap.new();
-  let ok = load_program_full(entry_path, false, false, false, ast, interner, diags, &!sources, c_headers);
+  let ok = load_program_full(entry_path, false, false, false, false, ast, interner, diags, &!sources, c_headers);
   SourceMap.free(sources);
   return ok;
 }

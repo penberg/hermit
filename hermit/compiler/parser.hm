@@ -1775,6 +1775,206 @@ fn parse_spec_decl<R1: Region, R2: Region>(
   });
 }
 
+fn parse_perf_decl<R1: Region, R2: Region>(
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> PerfEntry {
+  let start_span = c.peek().span;
+  if !token_is_text(&c, c.peek(), "perf") {
+    diags.error(start_span, "expected 'perf'");
+    return PerfEntry { fn_idx: 4294967295, cases: Range.empty() };
+  }
+  c.advance();
+  let name = expect_ident(c, interner, diags, "expected benchmark name");
+  let type_params = parse_type_params(c, ast, interner, diags);
+  expect_punct(c, diags, Punct.LParen, "expected '(' after benchmark name");
+
+  var params: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new());
+  while !c.at_eof() && !c.is_punct(Punct.RParen) {
+    let pspan = c.peek().span;
+    let pname = expect_ident(c, interner, diags, "expected parameter name");
+    if !pname.is_valid() {
+      break;
+    }
+    expect_punct(c, diags, Punct.Colon, "expected ':' after parameter name");
+    var is_borrow = false;
+    var is_mut = false;
+    var region = SymId.invalid();
+    var pty = TypeRefId.invalid();
+    let btok = c.peek();
+    if token_is_text(&c, btok, "Ref") || token_is_text(&c, btok, "Mut") {
+      is_borrow = true;
+      is_mut = token_is_text(&c, btok, "Mut");
+      c.advance();
+      expect_punct(c, diags, Punct.Lt, "expected '<' after 'Ref' or 'Mut'");
+      pty = parse_type_ref(c, ast, interner, diags);
+      if c.eat_punct(Punct.Comma) {
+        region = expect_ident(c, interner, diags, "expected region parameter name");
+      }
+      if !c.eat_gt() {
+        diags.error(c.peek().span, "expected '>' after borrowed type");
+      }
+    } else {
+      pty = parse_type_ref(c, ast, interner, diags);
+    }
+    params.push(Param {
+      name: pname,
+      ty: pty,
+      is_borrow: is_borrow,
+      is_mut: is_mut,
+      region: region,
+      span: pspan.merge(c.cur_span()),
+    });
+    if !c.eat_punct(Punct.Comma) {
+      break;
+    }
+  }
+  expect_punct(c, diags, Punct.RParen, "expected ')' after benchmark parameters");
+
+  var extra_params: usize = 0;
+  if params.len() > 1 {
+    extra_params = params.len() - 1;
+  }
+  var param_range = Range.empty();
+  with pr = &params {
+    param_range = ast_push_params(ast, pr.as_slice());
+  }
+  Vec.free(params);
+
+  var effects: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  if c.eat_kw(Keyword.Uses) {
+    while !c.at_eof() {
+      let eff = expect_ident(c, interner, diags, "expected effect name");
+      if !eff.is_valid() {
+        break;
+      }
+      effects.push(eff);
+      if !c.eat_punct(Punct.Comma) {
+        break;
+      }
+    }
+  }
+  var eff_range = Range.empty();
+  with er = &effects {
+    eff_range = ast_push_sym_ids(ast, er.as_slice());
+  }
+  Vec.free(effects);
+
+  var case_exprs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  if token_is_text(&c, c.peek(), "cases") {
+    c.advance();
+    if extra_params <= 1 {
+      expect_punct(c, diags, Punct.LParen, "expected '(' after 'cases'");
+      while !c.at_eof() && !c.is_punct(Punct.RParen) {
+        let e = parse_expr(c, ast, interner, diags);
+        if e.is_valid() {
+          case_exprs.push(e);
+        }
+        if !c.eat_punct(Punct.Comma) {
+          break;
+        }
+      }
+      expect_punct(c, diags, Punct.RParen, "expected ')' after cases list");
+    } else {
+      while !c.at_eof() && c.is_punct(Punct.LParen) {
+        expect_punct(c, diags, Punct.LParen, "expected '(' for case tuple");
+        var ci: usize = 0;
+        while !c.at_eof() && !c.is_punct(Punct.RParen) {
+          let e = parse_expr(c, ast, interner, diags);
+          if e.is_valid() {
+            case_exprs.push(e);
+          }
+          ci = ci + 1;
+          if !c.eat_punct(Punct.Comma) {
+            break;
+          }
+        }
+        expect_punct(c, diags, Punct.RParen, "expected ')' after case tuple");
+        if ci != extra_params {
+          diags.error(c.prev_span(), "case tuple length does not match parameter count");
+        }
+        if !c.eat_punct(Punct.Comma) {
+          break;
+        }
+      }
+    }
+  }
+  var case_range = Range.empty();
+  with cr = &case_exprs {
+    case_range = ast_push_expr_ids(ast, cr.as_slice());
+  }
+  Vec.free(case_exprs);
+
+  var body = Range.empty();
+  var has_body = false;
+  if c.is_punct(Punct.LBrace) {
+    let saved_ret = c.fn_returns_value;
+    c.fn_returns_value = false;
+    body = parse_block(c, ast, interner, diags);
+    c.fn_returns_value = saved_ret;
+    has_body = true;
+  } else {
+    diags.error(c.peek().span, "expected '{' for benchmark body");
+  }
+
+  let fn_idx = ast.add_fn(FnDecl {
+    name: name,
+    type_params: type_params,
+    params: param_range,
+    effects: eff_range,
+    ret_name: SymId.invalid(),
+    ret_type: TypeRefId.invalid(),
+    preconditions: Range.empty(),
+    postconditions: Range.empty(),
+    body: body,
+    has_body: has_body,
+    is_unsafe: false,
+    has_self: false,
+    self_mut: false,
+    self_region: SymId.invalid(),
+    intrinsic: Range.empty(),
+    span: start_span.merge(c.prev_span()),
+  });
+  return PerfEntry { fn_idx: fn_idx, cases: case_range };
+}
+
+fn parse_suite_decl<R1: Region, R2: Region>(
+  c: Mut<Cursor<R1, R2>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> DeclId {
+  let start_span = c.advance().span;
+  let name = expect_ident(c, interner, diags, "expected suite name after 'suite'");
+  expect_punct(c, diags, Punct.LBrace, "expected '{' in suite declaration");
+  var entries: Vec<PerfEntry, SystemAllocator> = Vec.new(SystemAllocator.new());
+  while !c.at_eof() && !c.is_punct(Punct.RBrace) {
+    let before = c.pos;
+    if token_is_text(&c, c.peek(), "perf") {
+      let entry = parse_perf_decl(c, ast, interner, diags);
+      if entry.fn_idx != 4294967295 {
+        entries.push(entry);
+      }
+    } else {
+      diags.error(c.peek().span, "expected 'perf' inside suite block");
+      c.advance();
+    }
+    if c.pos == before {
+      c.advance();
+    }
+  }
+  expect_punct(c, diags, Punct.RBrace, "expected '}' after suite body");
+  var e_range = Range.empty();
+  with er = &entries { e_range = ast_push_perf_entries(ast, er.as_slice()); }
+  Vec.free(entries);
+  return ast.add_decl(Decl {
+    kind: DeclKind.Suite { name: name, entries: e_range },
+    span: start_span.merge(c.prev_span()),
+  });
+}
+
 fn parse_decl<R1: Region, R2: Region>(
   c: Mut<Cursor<R1, R2>>,
   ast: Mut<Ast>,
@@ -1960,6 +2160,18 @@ fn parse_decl<R1: Region, R2: Region>(
 
   if token_is_text(&c, tok, "spec") {
     return parse_spec_decl(c, ast, interner, diags);
+  }
+
+  if token_is_text(&c, tok, "perf") {
+    let entry = parse_perf_decl(c, ast, interner, diags);
+    return ast.add_decl(Decl {
+      kind: DeclKind.Perf { fn_idx: entry.fn_idx, cases: entry.cases },
+      span: tok.span.merge(c.prev_span()),
+    });
+  }
+
+  if token_is_text(&c, tok, "suite") {
+    return parse_suite_decl(c, ast, interner, diags);
   }
 
   diags.error(tok.span, "expected top-level declaration");
