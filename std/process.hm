@@ -11,7 +11,10 @@ import unsafe;
 export {
   EnvResult,
   Os,
+  Arch,
   target_os,
+  target_arch,
+  executable_path,
   Child,
   Child.from_raw,
   Child.raw_pid,
@@ -49,11 +52,21 @@ unsafe fn host_process_read(fd: i32, buf_ptr: RawPtr, buf_len: usize) -> i64 = i
 unsafe fn host_process_wait(pid: i32, stdin_fd: i32, stdout_fd: i32) -> i32 = intrinsic("host_process_wait");
 unsafe fn host_process_exit(code: i32) = intrinsic("host_process_exit");
 unsafe fn host_process_os() -> u32 = intrinsic("host_process_os");
+unsafe fn host_process_arch() -> u32 = intrinsic("host_process_arch");
+unsafe fn host_process_exe_ptr() -> RawPtr = intrinsic("host_process_exe_ptr");
+unsafe fn host_process_exe_len() -> usize = intrinsic("host_process_exe_len");
 
 /// Operating system a program is compiled for.
 enum Os : Free {
   Linux,
   Darwin,
+  Other,
+}
+
+/// CPU architecture a program is compiled for.
+enum Arch : Free {
+  X86_64,
+  AArch64,
   Other,
 }
 
@@ -68,6 +81,29 @@ fn target_os() -> Os {
     return Os.Darwin;
   }
   return Os.Other;
+}
+
+/// CPU architecture this program is compiled for.
+fn target_arch() -> Arch {
+  let code = unsafe host_process_arch();
+  if code == 1 {
+    return Arch.X86_64;
+  }
+  if code == 2 {
+    return Arch.AArch64;
+  }
+  return Arch.Other;
+}
+
+/// Canonical filesystem path of the running executable, or an empty slice if
+/// unavailable on the current platform.
+fn executable_path() -> Slice<u8, Static> {
+  let raw = unsafe host_process_exe_ptr();
+  if raw.is_null() {
+    return "";
+  }
+  let len = unsafe host_process_exe_len();
+  return unsafe Slice.from_raw_parts(Ptr.from_raw(raw), len);
 }
 
 /// Outcome of `Process.env`. Distinguishes unset variables from empty values.

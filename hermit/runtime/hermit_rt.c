@@ -10,6 +10,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 extern void hm_main(void);
 
@@ -473,6 +476,61 @@ uint32_t hermit_process_os(void) {
 #else
   return 0;
 #endif
+}
+
+uint32_t hermit_process_arch(void) {
+#if defined(__x86_64__)
+  return 1;
+#elif defined(__aarch64__)
+  return 2;
+#else
+  return 0;
+#endif
+}
+
+static char hermit_exe_buf[4096];
+static size_t hermit_exe_len_cached;
+static bool hermit_exe_loaded;
+
+static void hermit_load_exe_path(void) {
+  if (hermit_exe_loaded) {
+    return;
+  }
+  hermit_exe_loaded = true;
+#if defined(__linux__)
+  ssize_t n = readlink("/proc/self/exe", hermit_exe_buf, sizeof(hermit_exe_buf) - 1);
+  if (n > 0) {
+    hermit_exe_buf[n] = '\0';
+    hermit_exe_len_cached = (size_t)n;
+  }
+#elif defined(__APPLE__)
+  char raw[4096];
+  uint32_t sz = (uint32_t)sizeof(raw);
+  if (_NSGetExecutablePath(raw, &sz) == 0) {
+    char *resolved = realpath(raw, hermit_exe_buf);
+    if (resolved) {
+      hermit_exe_len_cached = strlen(resolved);
+    } else {
+      size_t n = strlen(raw);
+      if (n >= sizeof(hermit_exe_buf)) {
+        n = sizeof(hermit_exe_buf) - 1;
+      }
+      memcpy(hermit_exe_buf, raw, n);
+      hermit_exe_buf[n] = '\0';
+      hermit_exe_len_cached = n;
+    }
+  }
+#endif
+}
+
+const void *hermit_process_exe_ptr(void) {
+  hermit_load_exe_path();
+  return hermit_exe_len_cached > 0 ? hermit_exe_buf : NULL;
+}
+
+size_t hermit_process_exe_len(void) {
+  hermit_load_exe_path();
+  return hermit_exe_len_cached;
 }
 
 int main(int argc, char **argv) {

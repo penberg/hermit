@@ -2534,6 +2534,20 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "#else\n");
 		fprintf(out, "\treturn 0;\n");
 		fprintf(out, "#endif\n");
+	} else if (strcmp(intr, "host_process_arch") == 0) {
+		fprintf(out, "#if defined(__x86_64__)\n");
+		fprintf(out, "\treturn 1;\n");
+		fprintf(out, "#elif defined(__aarch64__)\n");
+		fprintf(out, "\treturn 2;\n");
+		fprintf(out, "#else\n");
+		fprintf(out, "\treturn 0;\n");
+		fprintf(out, "#endif\n");
+	} else if (strcmp(intr, "host_process_exe_ptr") == 0) {
+		fprintf(out, "\thermit_load_exe_path();\n");
+		fprintf(out, "\treturn hermit_exe_len > 0 ? (void *)hermit_exe_buf : NULL;\n");
+	} else if (strcmp(intr, "host_process_exe_len") == 0) {
+		fprintf(out, "\thermit_load_exe_path();\n");
+		fprintf(out, "\treturn hermit_exe_len;\n");
 	} else {
 		error("unknown compiler intrinsic '%s'", intr);
 	}
@@ -2831,6 +2845,9 @@ void emit_module(struct module *mod, FILE *out)
 			fprintf(out, "#include <signal.h>\n");
 			fprintf(out, "#include <sys/types.h>\n");
 			fprintf(out, "#include <sys/wait.h>\n");
+			fprintf(out, "#ifdef __APPLE__\n");
+			fprintf(out, "#include <mach-o/dyld.h>\n");
+			fprintf(out, "#endif\n");
 		}
 	}
 	for (int i = 0; i < mod->nr_c_headers; i++) {
@@ -2884,7 +2901,27 @@ void emit_module(struct module *mod, FILE *out)
 	} else {
 		if (needs_host_process) {
 			fprintf(out, "static int hermit_argc;\n");
-			fprintf(out, "static char **hermit_argv;\n\n");
+			fprintf(out, "static char **hermit_argv;\n");
+			fprintf(out, "static char hermit_exe_buf[4096];\n");
+			fprintf(out, "static size_t hermit_exe_len;\n");
+			fprintf(out, "static bool hermit_exe_loaded;\n");
+			fprintf(out, "static void hermit_load_exe_path(void)\n");
+			fprintf(out, "{\n");
+			fprintf(out, "\tif (hermit_exe_loaded) return;\n");
+			fprintf(out, "\thermit_exe_loaded = true;\n");
+			fprintf(out, "#if defined(__linux__)\n");
+			fprintf(out, "\tssize_t n = readlink(\"/proc/self/exe\", hermit_exe_buf, sizeof(hermit_exe_buf) - 1);\n");
+			fprintf(out, "\tif (n > 0) { hermit_exe_buf[n] = '\\0'; hermit_exe_len = (size_t)n; }\n");
+			fprintf(out, "#elif defined(__APPLE__)\n");
+			fprintf(out, "\tchar raw[4096];\n");
+			fprintf(out, "\tuint32_t sz = (uint32_t)sizeof(raw);\n");
+			fprintf(out, "\tif (_NSGetExecutablePath(raw, &sz) == 0) {\n");
+			fprintf(out, "\t\tchar *res = realpath(raw, hermit_exe_buf);\n");
+			fprintf(out, "\t\tif (res) { hermit_exe_len = strlen(res); }\n");
+			fprintf(out, "\t\telse { size_t n = strlen(raw); if (n >= sizeof(hermit_exe_buf)) n = sizeof(hermit_exe_buf) - 1; memcpy(hermit_exe_buf, raw, n); hermit_exe_buf[n] = '\\0'; hermit_exe_len = n; }\n");
+			fprintf(out, "\t}\n");
+			fprintf(out, "#endif\n");
+			fprintf(out, "}\n\n");
 		}
 		fprintf(out, "static void hermit_assert(int cond)\n");
 		fprintf(out, "{\n");

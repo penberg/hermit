@@ -5686,6 +5686,21 @@ fn emit_intrinsic_host_body<R: Region>(e: Mut<Emitter>, iname: Slice<u8, R>) -> 
     e.terminated = true;
     return true;
   }
+  if slice_eq(iname, "host_process_arch") {
+    e.body.push_slice("  %r = call i32 @hermit_process_arch()\n  ret i32 %r\n");
+    e.terminated = true;
+    return true;
+  }
+  if slice_eq(iname, "host_process_exe_ptr") {
+    e.body.push_slice("  %r = call ptr @hermit_process_exe_ptr()\n  ret ptr %r\n");
+    e.terminated = true;
+    return true;
+  }
+  if slice_eq(iname, "host_process_exe_len") {
+    e.body.push_slice("  %r = call i64 @hermit_process_exe_len()\n  ret i64 %r\n");
+    e.terminated = true;
+    return true;
+  }
   return false;
 }
 
@@ -6169,6 +6184,9 @@ fn emit_runtime_decls(out: Mut<ByteBuffer>, pbt_mode: bool) {
   out.push_slice("declare i32 @hermit_process_wait(i32, i32, i32) nounwind\n");
   out.push_slice("declare void @hermit_process_exit(i32) noreturn cold nounwind\n");
   out.push_slice("declare i32 @hermit_process_os() nounwind\n");
+  out.push_slice("declare i32 @hermit_process_arch() nounwind\n");
+  out.push_slice("declare ptr @hermit_process_exe_ptr() nounwind\n");
+  out.push_slice("declare i64 @hermit_process_exe_len() nounwind\n");
   if pbt_mode {
     out.push_slice("declare void @hermit_pbt_assume(i32)\n");
     out.push_slice("declare i8 @hermit_pbt_draw_bool()\n");

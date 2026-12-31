@@ -27,6 +27,7 @@ export {
   SourceMap.location,
   SourceMap.free,
   resolve_runtime_path,
+  resolve_runtime_file,
   is_spec_path,
   derive_spec_path,
   derive_impl_path,
@@ -162,6 +163,41 @@ fn try_dir_probe<R: Region>(
   return false;
 }
 
+fn try_exe_dir_probe(
+  exe: Slice<u8, Static>,
+  share_suffix: Slice<u8, Static>,
+  sibling_suffix: Slice<u8, Static>,
+  probe_file: Slice<u8, Static>,
+  out: Mut<ByteBuffer>
+) uses Fs -> bool {
+  var i = exe.len();
+  while i > 0
+    invariant i <= exe.len()
+  {
+    i = i - 1;
+    if exe.get(i) == '/' {
+      if i == 0 {
+        if try_dir_probe("/", share_suffix, probe_file, out) {
+          return true;
+        }
+        if try_dir_probe("/", sibling_suffix, probe_file, out) {
+          return true;
+        }
+      } else {
+        let d = exe.slice(0, i);
+        if try_dir_probe(d, share_suffix, probe_file, out) {
+          return true;
+        }
+        if try_dir_probe(d, sibling_suffix, probe_file, out) {
+          return true;
+        }
+      }
+      break;
+    }
+  }
+  return false;
+}
+
 fn find_installed_dir(
   env_name: Slice<u8, Static>,
   local_dir: Slice<u8, Static>,
@@ -183,33 +219,12 @@ fn find_installed_dir(
   if try_dir_probe(".", local_dir, probe_file, out) {
     return;
   }
-  if Process.arg_count() > 0 {
-    let exe = Process.arg(0);
-    var i = exe.len();
-    while i > 0
-      invariant i <= exe.len()
-    {
-      i = i - 1;
-      if exe.get(i) == '/' {
-        if i == 0 {
-          if try_dir_probe("/", share_suffix, probe_file, out) {
-            return;
-          }
-          if try_dir_probe("/", sibling_suffix, probe_file, out) {
-            return;
-          }
-        } else {
-          let d = exe.slice(0, i);
-          if try_dir_probe(d, share_suffix, probe_file, out) {
-            return;
-          }
-          if try_dir_probe(d, sibling_suffix, probe_file, out) {
-            return;
-          }
-        }
-        break;
-      }
-    }
+  let canonical_exe = executable_path();
+  if !canonical_exe.is_empty() && try_exe_dir_probe(canonical_exe, share_suffix, sibling_suffix, probe_file, out) {
+    return;
+  }
+  if Process.arg_count() > 0 && try_exe_dir_probe(Process.arg(0), share_suffix, sibling_suffix, probe_file, out) {
+    return;
   }
   match Process.env("PATH") {
     Found { value } => {
@@ -265,50 +280,92 @@ fn find_installed_dir(
   out.push_slice(local_dir);
 }
 
-fn try_dir_runtime<R: Region>(dir: Slice<u8, R>, out: Mut<ByteBuffer>) uses Fs -> bool {
-  if try_dir_file(dir, "/../share/hermit/runtime/hermit_rt.c", out) {
+fn try_dir_runtime_file<R: Region>(
+  dir: Slice<u8, R>,
+  filename: Slice<u8, Static>,
+  out: Mut<ByteBuffer>
+) uses Fs -> bool {
+  var share_suffix = ByteBuffer.new();
+  share_suffix.push_slice("/../share/hermit/runtime/");
+  share_suffix.push_slice(filename);
+  var ok = false;
+  with sr = &share_suffix {
+    var cand = ByteBuffer.new();
+    cand.push_slice(dir);
+    cand.push_slice(sr.as_slice());
+    if buf_exists(&cand) {
+      out.clear();
+      with cr = &cand {
+        out.push_slice(cr.as_slice());
+      }
+      ok = true;
+    }
+    ByteBuffer.free(cand);
+  }
+  ByteBuffer.free(share_suffix);
+  if ok {
     return true;
   }
-  return try_dir_file(dir, "/runtime/hermit_rt.c", out);
+  var sib_suffix = ByteBuffer.new();
+  sib_suffix.push_slice("/runtime/");
+  sib_suffix.push_slice(filename);
+  with sr = &sib_suffix {
+    var cand = ByteBuffer.new();
+    cand.push_slice(dir);
+    cand.push_slice(sr.as_slice());
+    if buf_exists(&cand) {
+      out.clear();
+      with cr = &cand {
+        out.push_slice(cr.as_slice());
+      }
+      ok = true;
+    }
+    ByteBuffer.free(cand);
+  }
+  ByteBuffer.free(sib_suffix);
+  return ok;
 }
 
-fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer>) uses Fs, Process {
+fn try_exe_runtime_file(
+  exe: Slice<u8, Static>,
+  filename: Slice<u8, Static>,
+  out: Mut<ByteBuffer>
+) uses Fs -> bool {
+  var i = exe.len();
+  while i > 0
+    invariant i <= exe.len()
+  {
+    i = i - 1;
+    if exe.get(i) == '/' {
+      if i == 0 {
+        return try_dir_runtime_file("/", filename, out);
+      }
+      return try_dir_runtime_file(exe.slice(0, i), filename, out);
+    }
+  }
+  return false;
+}
+
+fn resolve_runtime_file(filename: Slice<u8, Static>, out: Mut<ByteBuffer>) uses Fs, Process {
   out.clear();
-  if !explicit_runtime.is_empty() {
-    out.push_slice(explicit_runtime);
+  var local = ByteBuffer.new();
+  local.push_slice("hermit/runtime/");
+  local.push_slice(filename);
+  let local_ok = buf_exists(&local);
+  if local_ok {
+    with lr = &local {
+      out.push_slice(lr.as_slice());
+    }
+    ByteBuffer.free(local);
     return;
   }
-  match Process.env("HERMIT_RUNTIME") {
-    Found { value } => {
-      if !value.is_empty() {
-        out.push_slice(value);
-        return;
-      }
-    }
-    NotSet => {}
-  }
-  if Fs.exists("hermit/runtime/hermit_rt.c") {
-    out.push_slice("hermit/runtime/hermit_rt.c");
+  ByteBuffer.free(local);
+  let canonical_exe = executable_path();
+  if !canonical_exe.is_empty() && try_exe_runtime_file(canonical_exe, filename, out) {
     return;
   }
-  if Process.arg_count() > 0 {
-    let exe = Process.arg(0);
-    var i = exe.len();
-    while i > 0
-      invariant i <= exe.len()
-    {
-      i = i - 1;
-      if exe.get(i) == '/' {
-        if i == 0 {
-          if try_dir_runtime("/", out) {
-            return;
-          }
-        } else if try_dir_runtime(exe.slice(0, i), out) {
-          return;
-        }
-        break;
-      }
-    }
+  if Process.arg_count() > 0 && try_exe_runtime_file(Process.arg(0), filename, out) {
+    return;
   }
   match Process.env("PATH") {
     Found { value } => {
@@ -327,7 +384,7 @@ fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer
               bin_cand.push_slice("/hermit");
               let has_bin = buf_exists(&bin_cand);
               ByteBuffer.free(bin_cand);
-              if has_bin && try_dir_runtime(dir, out) {
+              if has_bin && try_dir_runtime_file(dir, filename, out) {
                 return;
               }
             }
@@ -342,7 +399,7 @@ fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer
           bin_cand.push_slice("/hermit");
           let has_bin = buf_exists(&bin_cand);
           ByteBuffer.free(bin_cand);
-          if has_bin && try_dir_runtime(dir, out) {
+          if has_bin && try_dir_runtime_file(dir, filename, out) {
             return;
           }
         }
@@ -350,7 +407,26 @@ fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer
     }
     NotSet => {}
   }
-  out.push_slice("hermit/runtime/hermit_rt.c");
+  out.push_slice("hermit/runtime/");
+  out.push_slice(filename);
+}
+
+fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer>) uses Fs, Process {
+  out.clear();
+  if !explicit_runtime.is_empty() {
+    out.push_slice(explicit_runtime);
+    return;
+  }
+  match Process.env("HERMIT_RUNTIME") {
+    Found { value } => {
+      if !value.is_empty() {
+        out.push_slice(value);
+        return;
+      }
+    }
+    NotSet => {}
+  }
+  resolve_runtime_file("hermit_rt.c", out);
 }
 
 fn dir_of_path<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) {
