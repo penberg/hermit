@@ -146,11 +146,7 @@ struct MutSlice<T: Free, R: Region> : Linear {
   fn into_slice(s: MutSlice<T, R>) -> out: Slice<T, R>
     ensures out.len == s.len
   {
-    match s {
-      MutSlice { ptr, len } => {
-        return Slice { ptr: ptr, len: len };
-      }
-    }
+    return match s { MutSlice { ptr, len } => Slice { ptr: ptr, len: len } };
   }
 
   fn split_at(s: MutSlice<T, R>, mid: usize) -> out: SplitMut<T, R>

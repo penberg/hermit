@@ -174,39 +174,39 @@ fn render_conformances(ast: Ref<Ast>, interner: Ref<Interner>, range: Range, out
 }
 
 fn binop_prec(op: BinaryOp) -> i32 {
-  match op {
-    Or     => { return 1; }
-    And    => { return 2; }
-    Eq     => { return 3; }
-    Ne     => { return 3; }
-    Lt     => { return 3; }
-    Le     => { return 3; }
-    Gt     => { return 3; }
-    Ge     => { return 3; }
-    BitOr  => { return 4; }
-    BitXor => { return 5; }
-    BitAnd => { return 6; }
-    Shl    => { return 7; }
-    Shr    => { return 7; }
-    Add    => { return 8; }
-    Sub    => { return 8; }
-    Mul    => { return 9; }
-    Div    => { return 9; }
-    Mod    => { return 9; }
-  }
+  return match op {
+    Or     => 1,
+    And    => 2,
+    Eq     => 3,
+    Ne     => 3,
+    Lt     => 3,
+    Le     => 3,
+    Gt     => 3,
+    Ge     => 3,
+    BitOr  => 4,
+    BitXor => 5,
+    BitAnd => 6,
+    Shl    => 7,
+    Shr    => 7,
+    Add    => 8,
+    Sub    => 8,
+    Mul    => 9,
+    Div    => 9,
+    Mod    => 9,
+  };
 }
 
 fn expr_prec(ast: Ref<Ast>, id: ExprId) -> i32 {
   if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
     return 12;
   }
-  match ast.expr(id).kind {
-    Binary { op, .. } => { return binop_prec(op); }
-    Cast { .. }       => { return 10; }
-    Unary { .. }      => { return 11; }
-    Borrow { .. }     => { return 11; }
-    _                 => { return 12; }
-  }
+  return match ast.expr(id).kind {
+    Binary { op, .. } => binop_prec(op),
+    Cast { .. }       => 10,
+    Unary { .. }      => 11,
+    Borrow { .. }     => 11,
+    _                 => 12,
+  };
 }
 
 fn render_binop(op: BinaryOp, out: Mut<ByteBuffer>) {
@@ -315,12 +315,7 @@ fn render_expr(ast: Ref<Ast>, interner: Ref<Interner>, id: ExprId, out: Mut<Byte
       }
     }
     Unary { op, operand } => {
-      match op {
-        Not    => { let _ = out.push('!'); }
-        Plus   => { let _ = out.push('+'); }
-        Neg    => { let _ = out.push('-'); }
-        BitNot => { let _ = out.push('~'); }
-      }
+      let _ = out.push(match op { Not => '!', Plus => '+', Neg => '-', BitNot => '~' });
       let need_paren = expr_prec(ast, operand) < 11;
       if need_paren { let _ = out.push('('); }
       render_expr(ast, interner, operand, out);

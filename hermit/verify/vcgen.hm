@@ -1671,12 +1671,7 @@ fn extract_lvalue_chain(ctx: Mut<FnCtx>, ast: Ref<Ast>, id: ExprId) -> LvalueRef
   var rev: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
   var cur = id;
   if cur.is_valid() && (cur.index() as usize) < ast.expr_count() {
-    match ast.expr(cur).kind {
-      Borrow { operand, .. } => {
-        cur = operand;
-      }
-      _ => {}
-    }
+    cur = match ast.expr(cur).kind { Borrow { operand, .. } => operand, _ => cur };
   }
   while cur.is_valid() && (cur.index() as usize) < ast.expr_count() {
     var next = ExprId.invalid();
@@ -1792,14 +1787,10 @@ fn single_return_expr(ast: Ref<Ast>, fn_idx: u32) -> ExprId {
   if !sid.is_valid() || (sid.index() as usize) >= ast.stmt_count() {
     return ExprId.invalid();
   }
-  match ast.stmt(sid).kind {
-    Return { value } => {
-      return value;
-    }
-    _ => {
-      return ExprId.invalid();
-    }
-  }
+  return match ast.stmt(sid).kind {
+    Return { value } => value,
+    _ => ExprId.invalid(),
+  };
 }
 
 fn lookup_type_param_method(
@@ -2231,11 +2222,11 @@ fn expr_is_int_lit(ast: Ref<Ast>, id: ExprId) -> bool {
   if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
     return false;
   }
-  match ast.expr(id).kind {
-    IntLit { .. }  => { return true; }
-    ByteLit { .. } => { return true; }
-    _              => { return false; }
-  }
+  return match ast.expr(id).kind {
+    IntLit { .. }  => true,
+    ByteLit { .. } => true,
+    _              => false,
+  };
 }
 
 fn expr_span_safe(ast: Ref<Ast>, id: ExprId) -> Span {
@@ -5297,11 +5288,7 @@ fn eval_match_expr_arm(
       let last_sid = ast_stmt_id(ast, arm.body, last_off);
       if last_sid.is_valid() && (last_sid.index() as usize) < ast.stmt_count() {
         let st = ast.stmt(last_sid);
-        match st.kind {
-          Expr { .. } => { last_is_tail = true; }
-          Match { .. } => { last_is_tail = true; }
-          _ => {}
-        }
+        last_is_tail = match st.kind { Expr { .. } => true, Match { .. } => true, _ => false };
       }
     }
     if last_is_tail {

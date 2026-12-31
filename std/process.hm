@@ -102,11 +102,7 @@ struct Child : Linear {
   }
 
   unsafe fn into_raw_pid(c: Child) -> i32 {
-    match c {
-      Child { pid, .. } => {
-        return pid;
-      }
-    }
+    return match c { Child { pid, .. } => pid };
   }
 
   fn write<R: Region>(self: Mut<Self>, data: Slice<u8, R>) uses Process -> i64 {

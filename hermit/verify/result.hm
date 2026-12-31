@@ -169,35 +169,30 @@ fn format_type_ref_text(
 }
 
 fn unary_op_str(op: UnaryOp) -> Slice<u8, Static> {
-  match op {
-    Not    => { return "!"; }
-    Plus   => { return "+"; }
-    Neg    => { return "-"; }
-    BitNot => { return "~"; }
-  }
+  return match op { Not => "!", Plus => "+", Neg => "-", BitNot => "~" };
 }
 
 fn binary_op_str(op: BinaryOp) -> Slice<u8, Static> {
-  match op {
-    Or     => { return "||"; }
-    And    => { return "&&"; }
-    Eq     => { return "=="; }
-    Ne     => { return "!="; }
-    Lt     => { return "<"; }
-    Le     => { return "<="; }
-    Gt     => { return ">"; }
-    Ge     => { return ">="; }
-    BitOr  => { return "|"; }
-    BitXor => { return "^"; }
-    BitAnd => { return "&"; }
-    Shl    => { return "<<"; }
-    Shr    => { return ">>"; }
-    Add    => { return "+"; }
-    Sub    => { return "-"; }
-    Mul    => { return "*"; }
-    Div    => { return "/"; }
-    Mod    => { return "%"; }
-  }
+  return match op {
+    Or     => "||",
+    And    => "&&",
+    Eq     => "==",
+    Ne     => "!=",
+    Lt     => "<",
+    Le     => "<=",
+    Gt     => ">",
+    Ge     => ">=",
+    BitOr  => "|",
+    BitXor => "^",
+    BitAnd => "&",
+    Shl    => "<<",
+    Shr    => ">>",
+    Add    => "+",
+    Sub    => "-",
+    Mul    => "*",
+    Div    => "/",
+    Mod    => "%",
+  };
 }
 
 /// Pretty-print an AST expression back to Hermit syntax for diagnostics.
