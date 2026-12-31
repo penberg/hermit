@@ -1,0 +1,234 @@
+name: Release
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - hc/**
+      - hermit/**
+      - prelude/**
+      - std/**
+      - tools/release
+      - tools/install.sh
+      - tools/test_hermit_build.py
+      - tools/test_release.py
+      - Makefile
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish an immutable GitHub Release v<version> (default: build and gate only)"
+        type: boolean
+        required: false
+        default: false
+      tag:
+        description: "Release tag vX.Y.Z to confirm when publish=true (must match hermit/compiler/version.hm)"
+        type: string
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark the GitHub Release as a pre-release"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || format('dispatch-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Plan release
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate version and release inputs
+        id: plan
+        env:
+          INPUT_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || 'false' }}
+          INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import importlib.machinery, importlib.util; loader = importlib.machinery.SourceFileLoader("rel", "tools/release"); spec = importlib.util.spec_from_loader("rel", loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); print(m.read_version())')"
+          tag="v${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [ "$INPUT_PUBLISH" = "true" ]; then
+            if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+              echo "publish=true is only allowed via workflow_dispatch" >&2
+              exit 1
+            fi
+            if [ "$REF_NAME" != "main" ]; then
+              echo "publish=true must be run from main (got $REF_NAME)" >&2
+              exit 1
+            fi
+            if [ "$INPUT_TAG" != "$tag" ]; then
+              echo "inputs.tag ('$INPUT_TAG') must match version tag '$tag'" >&2
+              exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+              echo "tag ${tag} already exists (releases are immutable)" >&2
+              exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-linux
+            runner: ubuntu-24.04
+            native_test: true
+          - target: aarch64-linux
+            runner: ubuntu-24.04-arm
+            native_test: true
+          - target: aarch64-macos
+            runner: macos-15
+            native_test: true
+          - target: x86_64-macos
+            runner: macos-15
+            native_test: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld z3
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS' && matrix.native_test
+        run: brew install z3
+
+      - name: Cold-bootstrap determinism check and test suite
+        if: matrix.native_test
+        run: |
+          ./tools/release check
+
+      - name: Build host compiler (cross target)
+        if: ${{ !matrix.native_test }}
+        run: |
+          make -s -C hc
+          make -s -C hermit
+
+      - name: Package and gate release archive
+        id: pkg
+        env:
+          SOURCE_DATE_EPOCH: "0"
+        run: |
+          set -euo pipefail
+          extra=""
+          if [ "${{ matrix.native_test }}" = "false" ]; then
+            extra="--skip-bootstrap"
+          fi
+          ./tools/release package --target "${{ matrix.target }}" --out dist $extra
+          archive="dist/hermit-${{ needs.plan.outputs.version }}-${{ matrix.target }}.tar.gz"
+          if command -v sha256sum >/dev/null 2>&1; then
+            digest="$(sha256sum "$archive" | awk '{print $1}')"
+          else
+            digest="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          fi
+          echo "archive=$(basename "$archive")" >> "$GITHUB_OUTPUT"
+          echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
+          printf '%s  %s\n' "$digest" "$(basename "$archive")" > "dist/digest-${{ matrix.target }}.txt"
+
+      - name: Test install.sh offline against packaged archive
+        if: matrix.native_test
+        run: |
+          set -euo pipefail
+          install_root="$(mktemp -d)"
+          trap 'rm -rf "$install_root"' EXIT
+          sh tools/install.sh \
+            --archive "dist/${{ steps.pkg.outputs.archive }}" \
+            --checksums dist/SHA256SUMS.txt \
+            --root "$install_root"
+          "$install_root/bin/hermit" --version
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/hermit-${{ needs.plan.outputs.version }}-${{ matrix.target }}.tar.gz
+            dist/digest-${{ matrix.target }}.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish release ${{ needs.plan.outputs.tag }}
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify digests and build SHA256SUMS.txt + index.json
+        run: |
+          set -euo pipefail
+          for f in dist/digest-*.txt; do
+            (cd dist && sha256sum -c "$(basename "$f")")
+          done
+          (cd dist && sha256sum hermit-*.tar.gz | sort -k2) > dist/SHA256SUMS.txt
+          ./tools/release index dist \
+            --version "${{ needs.plan.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --out dist/index.json
+          cp tools/install.sh dist/install.sh
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/hermit-*.tar.gz
+
+      - name: Create immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          flags=(--target "${{ github.sha }}" --title "Hermit ${{ needs.plan.outputs.version }}" --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            dist/hermit-*.tar.gz \
+            dist/SHA256SUMS.txt \
+            dist/index.json \
+            dist/install.sh \
+            "${flags[@]}"

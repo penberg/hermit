@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Release packaging, gating, indexing, and cutting tool for Hermit."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import gzip
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VERSION_FILE = ROOT / "hermit" / "compiler" / "version.hm"
+DEFAULT_REPO = "penberg/hermit"
+
+SUPPORTED_TARGETS = (
+    "x86_64-linux",
+    "aarch64-linux",
+    "aarch64-macos",
+    "x86_64-macos",
+)
+
+RUNTIME_FILES = (
+    "hermit_rt.c",
+    "hermit_rt_linux.c",
+    "hermit_rt_darwin.c",
+    "libSystem.B.tbd",
+    "hermit_pbt_rt.c",
+)
+
+SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+VERSION_FN_RE = re.compile(
+    r'(fn\s+hermit_version\(\)\s*->\s*Slice<u8,\s*Static>\s*\{\s*return\s*")([^"]+)("\s*;\s*\})'
+)
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"release: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd or ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def run_checked(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
+    proc = run(cmd, cwd=cwd, env=env)
+    if proc.returncode != 0:
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        die(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{out}")
+    return proc.stdout
+
+
+def read_version(version_file: Path = VERSION_FILE) -> str:
+    text = version_file.read_text(encoding="utf-8")
+    m = VERSION_FN_RE.search(text)
+    if not m:
+        die(f"could not parse hermit_version() in {version_file}")
+    ver = m.group(2)
+    if not SEMVER_RE.match(ver):
+        die(f"version '{ver}' in {version_file} is not X.Y.Z semver")
+    return ver
+
+
+def write_version(new_version: str, version_file: Path = VERSION_FILE) -> None:
+    if not SEMVER_RE.match(new_version):
+        die(f"invalid semver version '{new_version}' (expected X.Y.Z)")
+    text = version_file.read_text(encoding="utf-8")
+    new_text, count = VERSION_FN_RE.subn(rf"\g<1>{new_version}\g<3>", text)
+    if count != 1:
+        die(f"could not update hermit_version() in {version_file}")
+    version_file.write_text(new_text, encoding="utf-8")
+
+
+def detect_host_target() -> str:
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    if mach in ("x86_64", "amd64"):
+        arch = "x86_64"
+    elif mach in ("aarch64", "arm64"):
+        arch = "aarch64"
+    else:
+        die(f"unsupported host architecture: {mach}")
+    if sys_name == "Linux":
+        return f"{arch}-linux"
+    if sys_name == "Darwin":
+        return f"{arch}-macos"
+    die(f"unsupported host OS: {sys_name}")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_bootstrap_determinism() -> Path:
+    """Cold-bootstrap hc -> hermit0 -> hermit1 -> hermit2 and assert stage1 == stage2."""
+    print("==> Cold-bootstrapping hc -> hermit0 -> hermit1 -> hermit2")
+    run_checked(["make", "-s", "-C", str(ROOT / "hc"), "clean"])
+    build_hc = run(["make", "-s", "-C", str(ROOT / "hc")])
+    if build_hc.returncode != 0:
+        die(f"failed to build hc:\n{build_hc.stdout}{build_hc.stderr}")
+    if re.search(r"(^|[:\s])warning:", build_hc.stdout + build_hc.stderr, re.IGNORECASE | re.MULTILINE):
+        die(f"hc build emitted warnings:\n{build_hc.stdout}{build_hc.stderr}")
+
+    run_checked(["make", "-s", "-C", str(ROOT / "hermit"), "clean"])
+    run_checked(["make", "-s", "-C", str(ROOT / "hermit")])
+    hermit1 = ROOT / "hermit" / "hermit"
+
+    with tempfile.TemporaryDirectory(prefix="hermit-stage2-") as td:
+        hermit2 = Path(td) / "hermit2"
+        run_checked([str(hermit1), "build", str(ROOT / "hermit" / "main.hm"), "-o", str(hermit2)])
+        h1 = sha256_file(hermit1)
+        h2 = sha256_file(hermit2)
+        if h1 != h2:
+            die(f"bootstrap determinism failed: stage1={h1} != stage2={h2}")
+        print(f"    stage1 == stage2 ({h1[:16]}...)")
+    return hermit1
+
+
+def gate_binary(binary: Path, target: str) -> None:
+    """Verify binary architecture, linkage, and (on macOS) ad-hoc signature."""
+    file_out = run_checked(["file", str(binary)])
+    if target == "x86_64-linux":
+        if "ELF 64-bit" not in file_out or "x86-64" not in file_out or "statically linked" not in file_out:
+            die(f"unexpected binary format for {target}: {file_out.strip()}")
+    elif target == "aarch64-linux":
+        if "ELF 64-bit" not in file_out or "aarch64" not in file_out or "statically linked" not in file_out:
+            die(f"unexpected binary format for {target}: {file_out.strip()}")
+    elif target == "aarch64-macos":
+        if "Mach-O 64-bit" not in file_out or "arm64" not in file_out:
+            die(f"unexpected binary format for {target}: {file_out.strip()}")
+    elif target == "x86_64-macos":
+        if "Mach-O 64-bit" not in file_out or "x86_64" not in file_out:
+            die(f"unexpected binary format for {target}: {file_out.strip()}")
+
+    if target.endswith("-linux") and shutil.which("ldd"):
+        ldd = run(["ldd", str(binary)])
+        combined = ldd.stdout + ldd.stderr
+        if ldd.returncode == 0 and "not a dynamic executable" not in combined:
+            die(f"expected static binary for {target}, but ldd reported:\n{combined}")
+
+    if target.endswith("-macos") and platform.system() == "Darwin":
+        otool = run_checked(["otool", "-L", str(binary)])
+        deps = [line.strip().split(" ", 1)[0] for line in otool.splitlines()[1:] if line.strip()]
+        bad = [d for d in deps if d != "/usr/lib/libSystem.B.dylib"]
+        if bad:
+            die(f"macOS binary links unexpected libraries: {', '.join(bad)}")
+        run_checked(["codesign", "--verify", "--verbose=2", str(binary)])
+
+
+def create_reproducible_tarball(stage_dir: Path, top_name: str, archive_path: Path, mtime: int) -> None:
+    """Create a deterministic .tar.gz with sorted paths, 0/0 ownership, and fixed mtime."""
+    entries: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(stage_dir):
+        dirnames.sort()
+        filenames.sort()
+        base = Path(dirpath)
+        entries.append(base)
+        for name in filenames:
+            entries.append(base / name)
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for path in entries:
+            rel = path.relative_to(stage_dir)
+            arcname = top_name if str(rel) == "." else f"{top_name}/{rel.as_posix()}"
+            info = tarfile.TarInfo(name=arcname)
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mtime = mtime
+            if path.is_dir():
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                tf.addfile(info)
+            else:
+                data = path.read_bytes()
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                info.mode = 0o755 if os.access(path, os.X_OK) else 0o644
+                tf.addfile(info, io.BytesIO(data))
+
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    with archive_path.open("wb") as raw_out:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=9, mtime=0) as gz:
+            gz.write(tar_buf.getvalue())
+
+
+def smoke_test_tarball(archive_path: Path, expected_version: str, target: str) -> None:
+    """Extract archive in an empty temp dir and verify binary + toolchain files work standalone."""
+    host = detect_host_target()
+    runner: list[str] = []
+    if target == host:
+        runner = []
+    elif target == "aarch64-linux" and host == "x86_64-linux":
+        qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+        if qemu:
+            runner = [qemu]
+        else:
+            print(f"    smoke-test skipped (cross target {target}, no qemu-aarch64)")
+            return
+    else:
+        print(f"    smoke-test skipped (cross target {target} on host {host})")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="hermit-smoke-") as td:
+        td_path = Path(td)
+        extract_dir = td_path / "extract"
+        work_dir = td_path / "work"
+        extract_dir.mkdir()
+        work_dir.mkdir()
+
+        with tarfile.open(archive_path, "r:gz") as tf:
+            tf.extractall(extract_dir, filter="data")
+
+        top = extract_dir / f"hermit-{expected_version}-{target}"
+        hermit_bin = top / "bin" / "hermit"
+        if not hermit_bin.is_file():
+            die(f"extracted archive missing bin/hermit at {hermit_bin}")
+
+        ver_out = run_checked([*runner, str(hermit_bin), "--version"], cwd=work_dir).strip()
+        if ver_out != f"hermit {expected_version}":
+            die(f"smoke-test version mismatch: got '{ver_out}', expected 'hermit {expected_version}'")
+
+        if not runner:
+            # Native clean-room build + run + verify (when z3 is available).
+            src = work_dir / "smoke.hm"
+            exe = work_dir / "smoke"
+            src.write_text(
+                "import std.alloc;\n"
+                "import std.vec;\n"
+                "fn main() {\n"
+                "  var xs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());\n"
+                "  assert(xs.push(42));\n"
+                "  assert(xs.get(0) == 42);\n"
+                "  Vec.free(xs);\n"
+                '  print("smoke ok\\n");\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            run_checked([str(hermit_bin), "build", str(src), "-o", str(exe)], cwd=work_dir)
+            out = run_checked([str(exe)], cwd=work_dir)
+            if out != "smoke ok\n":
+                die(f"smoke-test program produced unexpected output: {out!r}")
+
+            if shutil.which("z3"):
+                run_checked(
+                    [str(hermit_bin), "verify", str(top / "share" / "hermit" / "std" / "vec.hm")],
+                    cwd=work_dir,
+                )
+        print(f"    smoke-test passed ({target})")
+
+
+def write_sha256sums(out_dir: Path) -> Path:
+    archives = sorted(out_dir.glob("hermit-*.tar.gz"))
+    if not archives:
+        die(f"no hermit-*.tar.gz archives found in {out_dir}")
+    lines = [f"{sha256_file(p)}  {p.name}\n" for p in archives]
+    sums_path = out_dir / "SHA256SUMS.txt"
+    sums_path.write_text("".join(lines), encoding="utf-8")
+    return sums_path
+
+
+def cmd_package(args: argparse.Namespace) -> int:
+    target = args.target or detect_host_target()
+    if target not in SUPPORTED_TARGETS:
+        die(f"unsupported target '{target}' (expected one of: {', '.join(SUPPORTED_TARGETS)})")
+
+    version = args.version or read_version()
+    if not SEMVER_RE.match(version):
+        die(f"invalid version '{version}'")
+
+    epoch_str = os.environ.get("SOURCE_DATE_EPOCH", "0")
+    try:
+        mtime = int(epoch_str)
+    except ValueError:
+        die(f"invalid SOURCE_DATE_EPOCH: {epoch_str}")
+
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.skip_bootstrap:
+        hermit_bin = ROOT / "hermit" / "hermit"
+        if not hermit_bin.is_file():
+            die("--skip-bootstrap passed but hermit/hermit does not exist")
+    else:
+        hermit_bin = verify_bootstrap_determinism()
+
+    top_name = f"hermit-{version}-{target}"
+    archive_path = out_dir / f"{top_name}.tar.gz"
+
+    with tempfile.TemporaryDirectory(prefix="hermit-pkg-") as td:
+        stage = Path(td) / "stage"
+        bin_dir = stage / "bin"
+        share_dir = stage / "share" / "hermit"
+        prelude_dir = share_dir / "prelude"
+        std_dir = share_dir / "std"
+        rt_dir = share_dir / "runtime"
+        for d in (bin_dir, prelude_dir, std_dir, rt_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        built_bin = bin_dir / "hermit"
+        print(f"==> Building hermit {version} for {target}")
+        run_checked([
+            str(hermit_bin),
+            "build",
+            "--target",
+            target,
+            str(ROOT / "hermit" / "main.hm"),
+            "-o",
+            str(built_bin),
+        ])
+        built_bin.chmod(0o755)
+
+        if target.endswith("-macos") and platform.system() == "Darwin":
+            run_checked(["codesign", "--force", "--sign", "-", "--timestamp=none", str(built_bin)])
+
+        gate_binary(built_bin, target)
+
+        for src in sorted((ROOT / "prelude").glob("*.hm")):
+            if not src.name.endswith("_spec.hm"):
+                shutil.copy2(src, prelude_dir / src.name)
+                (prelude_dir / src.name).chmod(0o644)
+        for src in sorted((ROOT / "std").glob("*.hm")):
+            if not src.name.endswith("_spec.hm"):
+                shutil.copy2(src, std_dir / src.name)
+                (std_dir / src.name).chmod(0o644)
+        for name in RUNTIME_FILES:
+            src = ROOT / "hermit" / "runtime" / name
+            if not src.is_file():
+                die(f"missing runtime file: {src}")
+            shutil.copy2(src, rt_dir / name)
+            (rt_dir / name).chmod(0o644)
+        for doc in ("LICENSE.md", "README.md"):
+            shutil.copy2(ROOT / doc, stage / doc)
+            (stage / doc).chmod(0o644)
+
+        create_reproducible_tarball(stage, top_name, archive_path, mtime)
+
+    digest = sha256_file(archive_path)
+    size = archive_path.stat().st_size
+    print(f"==> Packaged {archive_path.name} ({size} bytes, sha256={digest})")
+
+    smoke_test_tarball(archive_path, version, target)
+    sums_path = write_sha256sums(out_dir)
+    print(f"==> Checksums written to {sums_path}")
+    return 0
+
+
+def cmd_check(_args: argparse.Namespace) -> int:
+    verify_bootstrap_determinism()
+    print("==> Running make check")
+    proc = subprocess.run(["make", "check"], cwd=str(ROOT), check=False)
+    return proc.returncode
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    dist_dir = Path(args.dist_dir).resolve()
+    version = args.version or read_version()
+    repo = args.repo or DEFAULT_REPO
+    base_url = args.base_url or f"https://github.com/{repo}/releases/download/v{version}"
+    date_str = args.date or datetime.date.today().isoformat()
+
+    index: dict[str, object] = {}
+    if args.existing:
+        existing_path = Path(args.existing)
+        if existing_path.is_file():
+            index = json.loads(existing_path.read_text(encoding="utf-8"))
+
+    entry: dict[str, object] = {"date": date_str}
+    prefix = f"hermit-{version}-"
+    found = 0
+    for archive in sorted(dist_dir.glob(f"{prefix}*.tar.gz")):
+        target = archive.name[len(prefix) : -len(".tar.gz")]
+        if target not in SUPPORTED_TARGETS:
+            continue
+        entry[target] = {
+            "tarball": f"{base_url.rstrip('/')}/{archive.name}",
+            "shasum": sha256_file(archive),
+            "size": archive.stat().st_size,
+        }
+        found += 1
+
+    if found == 0:
+        die(f"no release archives matching {prefix}<target>.tar.gz found in {dist_dir}")
+
+    # Place the newest version first, preserving any earlier versions.
+    merged: dict[str, object] = {version: entry}
+    for k, v in index.items():
+        if k != version:
+            merged[k] = v
+
+    out_path = Path(args.out) if args.out else (dist_dir / "index.json")
+    out_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    print(f"==> Wrote {out_path} ({found} target(s) for {version})")
+    return 0
+
+
+def cmd_cut(args: argparse.Namespace) -> int:
+    new_version = args.version
+    if not SEMVER_RE.match(new_version):
+        die(f"invalid semver version '{new_version}' (expected X.Y.Z)")
+
+    tag = f"v{new_version}"
+    if args.dry_run:
+        existing_tag = run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"])
+        if existing_tag.returncode == 0:
+            die(f"tag {tag} already exists (releases are immutable)")
+        if args.ref:
+            branch = args.ref
+        else:
+            br = run(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+            branch = br.stdout.strip() if br.returncode == 0 and br.stdout.strip() else "main"
+        print(f"[dry-run] Would bump hermit/compiler/version.hm to {new_version}")
+        print(f"[dry-run] Would verify build & commit 'hermit: Bump version to {new_version}'")
+        print(f"[dry-run] Would trigger: gh workflow run release.yml --ref {branch} -f publish=true -f tag={tag}")
+        return 0
+
+    status = run_checked(["git", "status", "--porcelain"]).strip()
+    if status:
+        die("working tree is not clean; commit or stash changes before cutting a release")
+
+    existing_tag = run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"])
+    if existing_tag.returncode == 0:
+        die(f"tag {tag} already exists (releases are immutable)")
+
+    branch = args.ref or run_checked(["git", "rev-parse", "--abbrev-ref", "HEAD"]).strip()
+
+    write_version(new_version)
+    verify_bootstrap_determinism()
+    run_checked(["git", "add", str(VERSION_FILE.relative_to(ROOT))])
+    run_checked([
+        "git",
+        "commit",
+        "-m",
+        f"hermit: Bump version to {new_version}\n\nPrepare release {tag}.",
+    ])
+    print(f"==> Committed version bump to {new_version} on {branch}")
+    print("Next steps:")
+    print(f"  git push origin {branch}")
+    print(f"  gh workflow run release.yml --ref {branch} -f publish=true -f tag={tag}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="tools/release", description="Hermit release tooling")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_pkg = sub.add_parser("package", help="Build, gate, and package a release tarball")
+    p_pkg.add_argument("--target", help=f"Target platform ({', '.join(SUPPORTED_TARGETS)})")
+    p_pkg.add_argument("--out", default="dist", help="Output directory (default: dist)")
+    p_pkg.add_argument("--version", help="Override version (default: from hermit/compiler/version.hm)")
+    p_pkg.add_argument("--skip-bootstrap", action="store_true", help="Reuse existing hermit/hermit")
+    p_pkg.set_defaults(func=cmd_package)
+
+    p_chk = sub.add_parser("check", help="Run cold-bootstrap determinism check and full test suite")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_idx = sub.add_parser("index", help="Generate Zig-style index.json for release tarballs")
+    p_idx.add_argument("dist_dir", help="Directory containing hermit-<ver>-<target>.tar.gz")
+    p_idx.add_argument("--version", help="Release version (default: from hermit/compiler/version.hm)")
+    p_idx.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub owner/repo (default: {DEFAULT_REPO})")
+    p_idx.add_argument("--base-url", help="Override download URL prefix")
+    p_idx.add_argument("--date", help="Release date YYYY-MM-DD (default: today)")
+    p_idx.add_argument("--existing", help="Merge into an existing index.json")
+    p_idx.add_argument("--out", help="Output path (default: <dist_dir>/index.json)")
+    p_idx.set_defaults(func=cmd_index)
+
+    p_cut = sub.add_parser("cut", help="Bump version, verify bootstrap, and print release trigger")
+    p_cut.add_argument("version", help="New semver version X.Y.Z")
+    p_cut.add_argument("--ref", help="Git branch to release from (default: current branch)")
+    p_cut.add_argument("--dry-run", action="store_true", help="Print actions without modifying repo")
+    p_cut.set_defaults(func=cmd_cut)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
