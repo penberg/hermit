@@ -5,13 +5,14 @@ BINDIR ?= $(HOME)/bin
 install:
 	@$(MAKE) -s -C hc
 	@$(MAKE) -s -C hermit
-	@mkdir -p $(BINDIR) $(BINDIR)/../share/hermit/prelude $(BINDIR)/../share/hermit/std $(BINDIR)/../share/hermit/runtime
+	@mkdir -p $(BINDIR) $(BINDIR)/../share/hermit/prelude $(BINDIR)/../share/hermit/std $(BINDIR)/../share/hermit/runtime $(BINDIR)/../share/hermit/review
 	@echo "  INSTALL $(BINDIR)/hermit"
 	@install -m 755 hermit/hermit $(BINDIR)/hermit
 	@install -m 644 $(filter-out %_spec.hm,$(wildcard prelude/*.hm)) $(BINDIR)/../share/hermit/prelude/
 	@install -m 644 $(filter-out %_spec.hm,$(wildcard std/*.hm)) $(BINDIR)/../share/hermit/std/
 	@install -m 644 hermit/runtime/hermit_rt.c $(BINDIR)/../share/hermit/runtime/
 	@install -m 644 hermit/runtime/hermit_pbt_rt.c $(BINDIR)/../share/hermit/runtime/
+	@install -m 644 hermit/review/template.html $(BINDIR)/../share/hermit/review/
 
 conformance:
 	@./testing/conformance/all.sh

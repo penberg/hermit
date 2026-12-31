@@ -1,0 +1,1916 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>hermit review</title>
+<style>
+:root {
+  --bg: #08090a;
+  --panel: #0e0f12;
+  --elev: #141519;
+  --hover: #1a1c22;
+  --code-bg: #090a0c;
+  --line: rgba(255, 255, 255, 0.075);
+  --line-hi: rgba(255, 255, 255, 0.16);
+  --text: #f7f8f8;
+  --muted: #8a8f98;
+  --dim: #5a5f69;
+  --accent: #5e6ad2;
+  --accent-soft: rgba(94, 106, 210, 0.16);
+  --up: #8b95ff;
+  --green: #30a46c;
+  --green-soft: rgba(48, 164, 108, 0.13);
+  --amber: #e5a93c;
+  --amber-soft: rgba(229, 169, 60, 0.12);
+  --red: #e5484d;
+  --red-soft: rgba(229, 72, 77, 0.14);
+  --purple: #a78bfa;
+  --gold-hi: rgba(250, 204, 21, 0.28);
+  --gold-line: #eab308;
+  --grid-dot: rgba(255, 255, 255, 0.045);
+  --lane-fill: rgba(255, 255, 255, 0.015);
+  --node-fill: #131418;
+  --node-focus: #1c1e26;
+  --node-up: #151722;
+  --node-dn: #16181e;
+  --edge-dim: #3a3f4b;
+  --edge-dn: #d6dde8;
+  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+[data-theme="light"] {
+  --bg: #f8f9fb;
+  --panel: #ffffff;
+  --elev: #f2f4f7;
+  --hover: #eaeef4;
+  --code-bg: #fafbfd;
+  --line: rgba(15, 23, 42, 0.09);
+  --line-hi: rgba(15, 23, 42, 0.20);
+  --text: #111318;
+  --muted: #525866;
+  --dim: #868e9c;
+  --accent: #4f5bd5;
+  --accent-soft: rgba(79, 91, 213, 0.11);
+  --up: #5b65dc;
+  --green: #18794e;
+  --green-soft: rgba(24, 121, 78, 0.10);
+  --amber: #b45309;
+  --amber-soft: rgba(180, 83, 9, 0.10);
+  --red: #cd2b31;
+  --red-soft: rgba(205, 43, 49, 0.10);
+  --purple: #6d28d9;
+  --gold-hi: rgba(234, 179, 8, 0.26);
+  --gold-line: #ca8a04;
+  --grid-dot: rgba(15, 23, 42, 0.07);
+  --lane-fill: rgba(15, 23, 42, 0.02);
+  --node-fill: #ffffff;
+  --node-focus: #f4f5ff;
+  --node-up: #f3f4ff;
+  --node-dn: #f6f8fb;
+  --edge-dim: #cbd5e1;
+  --edge-dn: #334155;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--text);
+  font-family: var(--sans); font-size: 13px; line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+button, input { font: inherit; color: inherit; }
+button { background: none; border: none; cursor: pointer; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--line-hi); border-radius: 3px; }
+
+/* 3-Column Workbench Shell */
+.shell {
+  display: grid;
+  grid-template-columns: 264px 1fr 356px;
+  height: 100vh; width: 100vw;
+}
+
+/* Left Navigation Rail */
+.rail {
+  background: var(--panel); border-right: 1px solid var(--line);
+  display: flex; flex-direction: column; min-height: 0;
+}
+.rail-top {
+  height: 44px; padding: 0 12px; display: flex; align-items: center; gap: 8px;
+  border-bottom: 1px solid var(--line); flex-shrink: 0;
+}
+.logo {
+  width: 19px; height: 19px; border-radius: 5px;
+  background: var(--text); color: var(--bg);
+  font-weight: 800; font-size: 11px; display: grid; place-items: center; flex-shrink: 0;
+}
+.proj-name {
+  font-weight: 600; font-size: 13px; letter-spacing: -0.015em;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rail-search {
+  padding: 8px 10px; border-bottom: 1px solid var(--line);
+  display: flex; gap: 6px; align-items: center; flex-shrink: 0;
+}
+.search-in {
+  flex: 1; min-width: 0; padding: 5px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--bg);
+  font-size: 12px; outline: none;
+}
+.search-in:focus { border-color: var(--line-hi); }
+
+.rail-body { flex: 1; min-height: 0; overflow: auto; padding: 8px 0 20px; }
+
+.nav-row {
+  width: calc(100% - 12px); margin: 1px 6px; padding: 5px 8px; border-radius: 6px;
+  display: flex; align-items: center; gap: 7px; text-align: left;
+  color: var(--muted); font-size: 12.5px; transition: background 0.1s;
+}
+.nav-row:hover { background: var(--hover); color: var(--text); }
+.nav-row.active { background: var(--hover); color: var(--text); font-weight: 500; }
+.nav-sub { padding-left: 24px; font-family: var(--mono); font-size: 11.5px; }
+.grp-lbl {
+  padding: 12px 14px 4px; font-size: 10.5px; font-weight: 600;
+  color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em;
+}
+
+.dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.kbd {
+  font-family: var(--mono); font-size: 10px; padding: 1px 5px;
+  border-radius: 4px; border: 1px solid var(--line); color: var(--dim);
+}
+
+/* Center Stage (System Map OR Code Reader) */
+.center {
+  display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  background: var(--bg); position: relative;
+}
+.center-hdr {
+  height: 44px; padding: 0 14px; display: flex; align-items: center; gap: 6px;
+  border-bottom: 1px solid var(--line); background: var(--panel); flex-shrink: 0;
+}
+.hdr-sep { width: 1px; height: 14px; background: var(--line); margin: 0 3px; }
+.bar-btn {
+  padding: 4px 8px; border-radius: 5px; font-size: 11.5px; color: var(--muted);
+  display: inline-flex; align-items: center; gap: 4px; transition: 0.1s; white-space: nowrap;
+}
+.bar-btn:hover { background: var(--hover); color: var(--text); }
+.bar-btn.active { background: var(--hover); color: var(--text); font-weight: 500; box-shadow: inset 0 0 0 1px var(--line-hi); }
+
+.map-wrap {
+  flex: 1; min-height: 0; position: relative; overflow: hidden;
+  background: radial-gradient(circle at 1px 1px, var(--grid-dot) 1px, transparent 0) 0 0 / 24px 24px, var(--bg);
+}
+.map-wrap svg { width: 100%; height: 100%; display: block; cursor: grab; }
+.map-wrap svg:active { cursor: grabbing; }
+
+.map-float-effs {
+  position: absolute; top: 12px; left: 14px; z-index: 4;
+  display: none; gap: 4px; flex-wrap: wrap; align-items: center;
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: 7px; padding: 4px 6px;
+}
+.map-hint {
+  position: absolute; bottom: 12px; left: 14px; z-index: 4;
+  display: flex; align-items: center; gap: 10px;
+  padding: 5px 10px; border-radius: 7px;
+  background: var(--panel); border: 1px solid var(--line);
+  font-size: 11px; color: var(--dim);
+}
+
+/* Code Reader */
+.code-scroll {
+  flex: 1; min-height: 0; overflow: auto; padding: 12px 0 40px;
+  background: var(--code-bg); font-family: var(--mono); font-size: 12.5px; line-height: 1.65;
+}
+.cl { display: flex; padding: 0 20px 0 0; min-height: 20px; }
+.cl:hover { background: rgba(127, 127, 127, 0.05); }
+.cl.hl-ob { background: var(--green-soft); }
+.cl.hl-fail { background: var(--red-soft); }
+.cl.hl-line { background: var(--accent-soft); }
+.cg {
+  width: 64px; flex-shrink: 0; padding-right: 14px; color: var(--dim);
+  display: flex; justify-content: flex-end; align-items: center; gap: 6px;
+  user-select: none; font-size: 11px;
+}
+.ct { white-space: pre; tab-size: 2; }
+.hl-kw { color: #a78bfa; }
+.hl-ct { color: #e5a93c; font-weight: 600; }
+.hl-ty { color: #7dd3fc; }
+.hl-str { color: #6ee7b7; }
+.hl-num { color: #fdba74; }
+.hl-cmt { color: var(--dim); font-style: italic; }
+.hl-doc { color: #67e8f9; font-style: italic; }
+.hl-unsafe { color: #f87171; font-weight: 600; }
+[data-theme="light"] .hl-kw { color: #6d28d9; }
+[data-theme="light"] .hl-ct { color: #b45309; }
+[data-theme="light"] .hl-ty { color: #0369a1; }
+[data-theme="light"] .hl-str { color: #047857; }
+[data-theme="light"] .hl-num { color: #c2410c; }
+[data-theme="light"] .hl-doc { color: #0e7490; }
+
+/* Right Properties & Reasoning Panel */
+.props {
+  background: var(--panel); border-left: 1px solid var(--line);
+  display: flex; flex-direction: column; min-height: 0;
+}
+.props-top {
+  height: 44px; padding: 0 16px; display: flex; align-items: center; gap: 8px;
+  border-bottom: 1px solid var(--line); flex-shrink: 0;
+}
+.props-title {
+  font-size: 12.5px; font-weight: 600; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.props-body { flex: 1; min-height: 0; overflow: auto; padding: 14px 16px 32px; }
+
+.doc-txt {
+  font-size: 12px; color: var(--muted); line-height: 1.55;
+  white-space: pre-wrap; margin-bottom: 12px;
+}
+.prop-row {
+  display: grid; grid-template-columns: 86px 1fr; align-items: baseline;
+  gap: 8px; padding: 5px 0; font-size: 12px;
+}
+.prop-k { color: var(--dim); font-size: 11.5px; }
+.prop-v {
+  color: var(--text); font-family: var(--mono); font-size: 11.5px;
+  display: flex; flex-wrap: wrap; gap: 4px; align-items: center;
+}
+.divider { height: 1px; background: var(--line); margin: 13px 0; }
+.sec-t {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 10.5px; font-weight: 600; color: var(--dim);
+  text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 7px;
+}
+
+.pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; border-radius: 5px;
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  background: var(--elev); border: 1px solid var(--line); transition: 0.1s;
+}
+.pill:hover { border-color: var(--line-hi); color: var(--text); }
+.pill.up { color: var(--up); }
+
+.item-btn {
+  width: 100%; text-align: left; padding: 5px 7px; border-radius: 5px;
+  display: flex; align-items: center; gap: 7px;
+  font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+}
+.item-btn:hover { background: var(--hover); color: var(--text); }
+.item-btn.open { background: var(--hover); color: var(--text); }
+
+.inv-line {
+  font-family: var(--mono); font-size: 11px; color: var(--amber);
+  padding: 3px 8px; border-radius: 5px; background: var(--amber-soft);
+  margin-bottom: 4px; word-break: break-word;
+}
+
+/* Inline Formal Proof Card inside Right Inspector */
+.proof-box {
+  margin: 5px 0 10px; padding: 11px 12px; border-radius: 8px;
+  background: var(--code-bg); border: 1px solid var(--line-hi);
+  font-family: var(--mono); font-size: 11px; line-height: 1.55;
+}
+.proof-box.proved { border-color: rgba(48, 164, 108, 0.35); }
+.proof-box.failed { border-color: rgba(229, 72, 77, 0.45); }
+.proof-ctrl {
+  display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px;
+  padding-bottom: 7px; border-bottom: 1px solid var(--line);
+}
+.p-chip {
+  padding: 2px 6px; border-radius: 4px; font-size: 10px; font-family: var(--sans);
+  color: var(--muted); border: 1px solid var(--line); background: var(--elev);
+}
+.p-chip:hover { color: var(--text); border-color: var(--line-hi); }
+.p-chip.active { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+.premise {
+  padding: 3px 0; color: var(--muted); word-break: break-word;
+}
+.premise.rel { color: var(--text); }
+.turnstile {
+  margin: 8px 0 6px; padding-top: 7px; border-top: 1px solid var(--line-hi);
+  color: var(--text); font-weight: 500; word-break: break-word;
+}
+.sym {
+  padding: 0 2px; border-radius: 3px; cursor: pointer;
+}
+.sym:hover { background: var(--accent-soft); }
+.sym.hi { background: var(--gold-hi); outline: 1px solid var(--gold-line); color: var(--text); font-weight: 600; }
+.sym.unf { border-bottom: 1px dashed var(--up); color: var(--up); }
+
+.case-card {
+  margin-top: 6px; padding: 6px 8px; border-radius: 5px;
+  background: var(--elev); border: 1px solid var(--line); font-size: 10.5px;
+}
+.ce-box {
+  margin-top: 8px; padding: 7px 9px; border-radius: 6px;
+  background: var(--red-soft); border: 1px solid rgba(229, 72, 77, 0.35);
+}
+.smt-pre {
+  margin: 8px 0 0; padding: 8px; border-radius: 6px;
+  background: var(--bg); border: 1px solid var(--line);
+  max-height: 220px; overflow: auto; white-space: pre; font-size: 10px; color: var(--muted);
+}
+
+/* Command Palette */
+.modal-bg {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55);
+  display: none; align-items: flex-start; justify-content: center;
+  padding-top: 12vh; z-index: 100; backdrop-filter: blur(3px);
+}
+.modal-bg.open { display: flex; }
+.palette {
+  width: min(580px, 92vw); max-height: 66vh; display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--line-hi);
+  border-radius: 10px; overflow: hidden; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+}
+.palette input {
+  padding: 13px 16px; border: none; border-bottom: 1px solid var(--line);
+  background: transparent; font-size: 13.5px; outline: none;
+}
+.palette-list { flex: 1; overflow: auto; }
+.pal-row {
+  padding: 8px 14px; display: flex; align-items: center; gap: 10px;
+  cursor: pointer; border-bottom: 1px solid var(--line);
+}
+.pal-row:hover, .pal-row.active { background: var(--hover); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Left Navigation Rail -->
+  <aside class="rail">
+    <div class="rail-top">
+      <div class="logo">H</div>
+      <span class="proj-name" id="proj-title">hermit</span>
+      <button class="bar-btn" id="open-palette" style="margin-left:auto;" title="Quick jump (⌘K or /)">
+        <span class="kbd">⌘K</span>
+      </button>
+    </div>
+    <div class="rail-search">
+      <input class="search-in" id="rail-filter" placeholder="Filter modules...">
+      <button class="bar-btn" id="toggle-std" title="Include std and prelude modules" style="border:1px solid var(--line);">std</button>
+    </div>
+    <div class="rail-body" id="rail-body"></div>
+  </aside>
+
+  <!-- Center Stage: System Map or Code Reader -->
+  <main class="center">
+    <div class="center-hdr" id="center-hdr"></div>
+    <div class="map-wrap" id="map-wrap">
+      <div class="map-float-effs" id="map-effs"></div>
+      <svg id="map-svg"></svg>
+      <div class="map-hint" id="map-hint"></div>
+    </div>
+    <div class="code-scroll" id="code-wrap" style="display:none;"></div>
+  </main>
+
+  <!-- Right Properties & On-Demand Formal Reasoning Panel -->
+  <aside class="props">
+    <div class="props-top">
+      <span class="props-title" id="props-title">Overview</span>
+      <span style="margin-left:auto;display:flex;gap:4px;" id="props-actions"></span>
+    </div>
+    <div class="props-body" id="props-body"></div>
+  </aside>
+</div>
+
+<!-- Command Palette -->
+<div class="modal-bg" id="palette-bg">
+  <div class="palette">
+    <input id="palette-in" placeholder="Jump to module, struct, enum, function, or proof...">
+    <div class="palette-list" id="palette-list"></div>
+  </div>
+</div>
+
+<!-- Embedded Hermit Review Data -->
+<script id="hermit-review-data" type="application/json">__HERMIT_REVIEW_DATA__</script>
+
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. Load & Index Hermit Model
+  // =========================================================================
+  let DATA;
+  try {
+    DATA = JSON.parse(document.getElementById('hermit-review-data').textContent);
+  } catch (e) {
+    document.body.innerHTML = `<div style="padding:32px;font-family:monospace;color:#e5484d;">Failed to parse review data: ${e.message}</div>`;
+    return;
+  }
+
+  const modulesById = new Map();
+  const modulesByPath = new Map();
+  for (const m of DATA.modules) {
+    m.shortName = m.path.replace(/^\.\//, '');
+    const parts = m.shortName.split('/');
+    m.baseName = parts[parts.length - 1];
+    m.stemName = m.baseName.replace(/\.hm$/, '');
+    m.dirKey = parts.length > 1 ? parts.slice(0, -1).join('/') : '.';
+    m.types = [];
+    m.functions = [];
+    m.effects = [];
+    m.specs = [];
+    m.attachedSpecs = [];
+    m.specMod = null;
+    m.companionImpl = null;
+    m.resolvedImports = [];
+    m.importedBy = [];
+    modulesById.set(m.id, m);
+    modulesByPath.set(m.path, m);
+  }
+
+  // Pair companion *_spec.hm files with their implementation modules
+  for (const m of DATA.modules) {
+    if (m.layer === 'spec' && m.path.endsWith('_spec.hm')) {
+      const implPath = m.path.slice(0, -8) + '.hm';
+      const impl = modulesByPath.get(implPath)
+        || DATA.modules.find(x => x.shortName === m.shortName.slice(0, -8) + '.hm');
+      if (impl) {
+        impl.specMod = m;
+        m.companionImpl = impl;
+      }
+    }
+  }
+
+  function resolveImportModule(impPath) {
+    const slash = impPath.replace(/\./g, '/') + '.hm';
+    for (const m of DATA.modules) {
+      if (m.shortName === slash || m.shortName.endsWith('/' + slash)) return m;
+    }
+    return null;
+  }
+  for (const m of DATA.modules) {
+    for (const imp of (m.imports || [])) {
+      if (imp.is_unsafe || imp.is_c) continue;
+      const target = resolveImportModule(imp.path);
+      if (target && target.id !== m.id && target.layer !== 'spec') {
+        m.resolvedImports.push(target);
+        if (m.layer !== 'spec') target.importedBy.push(m);
+      }
+    }
+  }
+
+  const typesById = new Map();
+  const typesByName = new Map();
+  for (const t of DATA.types) {
+    t.methodObjs = [];
+    t.specs = [];
+    typesById.set(t.id, t);
+    if (!typesByName.has(t.name)) typesByName.set(t.name, t);
+    const mod = modulesById.get(t.module);
+    if (mod) mod.types.push(t);
+  }
+
+  // Propagate Linear universe transitively through fields/variants
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const t of DATA.types) {
+      if (t.universe === 'Linear') continue;
+      const allF = [...(t.fields || []), ...(t.variants || []).flatMap(v => v.fields || [])];
+      for (const f of allF) {
+        if ((f.refs || []).some(r => typesByName.get(r)?.universe === 'Linear')) {
+          t.universe = 'Linear';
+          t.linearDerived = true;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  for (const e of (DATA.effects || [])) {
+    const mod = modulesById.get(e.module);
+    if (mod) mod.effects.push(e);
+  }
+
+  const fnsById = new Map();
+  const fnsByQName = new Map();
+  const fnsByShort = new Map();
+  for (const f of DATA.functions) {
+    f.verifications = [];
+    f.callees = [];
+    f.callers = [];
+    f.hasContracts = (f.requires && f.requires.length > 0) || (f.ensures && f.ensures.length > 0);
+    fnsById.set(f.id, f);
+    if (!fnsByQName.has(f.qname)) fnsByQName.set(f.qname, []);
+    fnsByQName.get(f.qname).push(f);
+    if (!fnsByShort.has(f.name)) fnsByShort.set(f.name, []);
+    fnsByShort.get(f.name).push(f);
+    const mod = modulesById.get(f.module);
+    if (mod) mod.functions.push(f);
+  }
+
+  for (const t of DATA.types) {
+    t.methodObjs = (t.methods || []).map(id => fnsById.get(id)).filter(Boolean);
+    for (const m of t.methodObjs) {
+      if (m.self_mode === 'ref') m.role = 'read';
+      else if (m.self_mode === 'mut') m.role = 'mutate';
+      else if ((m.params || []).some(p => p.borrow === 'none' && (p.refs || []).includes(t.name))) m.role = 'consume';
+      else if ((m.ret_refs || []).includes(t.name) || m.ret_type === 'Self' || m.name === 'new' || m.name === 'open') m.role = 'create';
+      else m.role = 'read';
+    }
+  }
+
+  for (const s of (DATA.specs || [])) {
+    const mod = modulesById.get(s.module);
+    if (mod) {
+      mod.specs.push(s);
+      mod.attachedSpecs.push(s);
+      if (mod.companionImpl) mod.companionImpl.attachedSpecs.push(s);
+    }
+    if (s.target && typesByName.has(s.target)) typesByName.get(s.target).specs.push(s);
+  }
+
+  // Link Z3 verification traces to functions & source lines
+  const obsByModLine = new Map();
+  (DATA.verification || []).forEach((v, idx) => {
+    v.id = idx;
+    const mod = modulesByPath.get(v.path);
+    v.module = mod ? mod.id : -1;
+    const baseName = v.name.split(' as ')[0];
+    const cands = fnsByQName.get(baseName) || [];
+    const fn = cands.find(x => x.module === v.module && Math.abs(x.line - v.line) <= 2)
+      || cands.find(x => x.module === v.module) || cands[0] || null;
+    v.fn = fn;
+    if (fn) fn.verifications.push(v);
+    for (const o of (v.obligations || [])) {
+      o.v = v;
+      const om = modulesByPath.get(o.path);
+      if (om) {
+        const key = om.id + ':' + o.line;
+        if (!obsByModLine.has(key)) obsByModLine.set(key, []);
+        obsByModLine.get(key).push(o);
+      }
+    }
+  });
+
+  // Call graph & per-function / per-module verification counts
+  for (const f of DATA.functions) {
+    let p = 0, fail = 0, unk = 0;
+    for (const v of f.verifications) {
+      for (const o of (v.obligations || [])) {
+        if (o.status === 'proved') p++;
+        else if (o.status === 'failed') fail++;
+        else unk++;
+      }
+    }
+    f.obProved = p; f.obFailed = fail; f.obUnknown = unk;
+    const seen = new Set();
+    for (const c of (f.calls || [])) {
+      let target = null;
+      if (fnsByQName.has(c.callee)) {
+        const l = fnsByQName.get(c.callee);
+        target = l.find(x => x.module === f.module) || l[0];
+      } else if (c.receiver === 'self' && f.owner && fnsByQName.has(f.owner + '.' + c.short)) {
+        target = fnsByQName.get(f.owner + '.' + c.short)[0];
+      } else if (fnsByShort.has(c.short)) {
+        const l = fnsByShort.get(c.short);
+        target = l.find(x => x.module === f.module && !x.owner) || l.find(x => x.module === f.module) || l.find(x => !x.owner) || l[0];
+      }
+      if (target && target.id !== f.id && !seen.has(target.id)) {
+        seen.add(target.id);
+        f.callees.push(target);
+        target.callers.push(f);
+      }
+    }
+  }
+
+  for (const m of DATA.modules) {
+    m.obProved = m.functions.reduce((a, f) => a + f.obProved, 0);
+    m.obFailed = m.functions.reduce((a, f) => a + f.obFailed, 0);
+    m.isUnsafe = m.has_unsafe_import || m.has_c_import || m.functions.some(f => f.is_unsafe || f.unsafe_call_count > 0);
+  }
+
+  // =========================================================================
+  // 2. SMT-LIB2 Symbolic Unfolding, Slicing & Case-Splitting Engine
+  // =========================================================================
+  function tokenizeSexpr(str) {
+    const toks = [];
+    let i = 0, n = str.length;
+    while (i < n) {
+      const ch = str[i];
+      if (/\s/.test(ch)) { i++; continue; }
+      if (ch === ';') { while (i < n && str[i] !== '\n') i++; continue; }
+      if (ch === '(' || ch === ')') { toks.push(ch); i++; continue; }
+      if (ch === '"' || ch === '|') {
+        let j = i + 1;
+        while (j < n && str[j] !== ch) { if (ch === '"' && str[j] === '\\') j++; j++; }
+        toks.push(str.slice(i, j + 1)); i = j + 1; continue;
+      }
+      let j = i;
+      while (j < n && !' \t\n\r();'.includes(str[j])) j++;
+      toks.push(str.slice(i, j)); i = j;
+    }
+    return toks;
+  }
+
+  function parseSexprs(str) {
+    if (!str) return [];
+    const toks = tokenizeSexpr(str);
+    let p = 0;
+    function one() {
+      if (p >= toks.length) return null;
+      const t = toks[p++];
+      if (t === '(') {
+        const arr = [];
+        while (p < toks.length && toks[p] !== ')') arr.push(one());
+        if (toks[p] === ')') p++;
+        return arr;
+      }
+      return t;
+    }
+    const out = [];
+    while (p < toks.length) { const e = one(); if (e !== null) out.push(e); }
+    return out;
+  }
+
+  function sexprEq(a, b) {
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sexprEq(a[i], b[i])) return false;
+    return true;
+  }
+
+  function flatAnd(e) {
+    if (!e || e === 'true') return [];
+    if (Array.isArray(e) && e[0] === 'and') return e.slice(1).flatMap(flatAnd);
+    return [e];
+  }
+
+  function getSmtCtx(v) {
+    if (v._smtCtx) return v._smtCtx;
+    const ctx = { datatypes: new Map(), acc: new Map(), ssa: new Map(), axioms: [] };
+    let depth = 0;
+    for (const f of parseSexprs(v.smt_log || '')) {
+      if (!Array.isArray(f) || !f.length) continue;
+      if (f[0] === 'push') { depth++; continue; }
+      if (f[0] === 'pop') { depth = Math.max(0, depth - 1); continue; }
+      if (depth > 0) continue;
+      if (f[0] === 'declare-datatype' && Array.isArray(f[2])) {
+        const tyName = String(f[1]).replace(/^Ty_/, '');
+        for (const ctor of f[2]) {
+          if (Array.isArray(ctor) && ctor.length) {
+            const cname = String(ctor[0]);
+            const fields = [];
+            for (let k = 1; k < ctor.length; k++) {
+              if (Array.isArray(ctor[k]) && ctor[k].length) {
+                const a = String(ctor[k][0]);
+                const fld = a.includes('__') ? a.split('__').slice(1).join('.') : a;
+                fields.push(fld);
+                ctx.acc.set(a, { tyName, field: fld, idx: k - 1, ctor: cname });
+              }
+            }
+            ctx.datatypes.set(cname, { tyName, fields });
+          }
+        }
+      } else if (f[0] === 'assert' && f.length >= 2) {
+        const body = f[1];
+        if (Array.isArray(body) && (body[0] === 'forall' || String(body[0]).startsWith('Ptr__'))) continue;
+        if (Array.isArray(body) && body[0] === '=' && body.length === 3 && typeof body[1] === 'string' && !body[1].startsWith('Ptr__')) {
+          if (!ctx.ssa.has(body[1])) ctx.ssa.set(body[1], body[2]);
+          else ctx.axioms.push(body);
+        } else {
+          ctx.axioms.push(body);
+        }
+      }
+    }
+    v._smtCtx = ctx;
+    return ctx;
+  }
+
+  function isNegPair(a, b) {
+    return (Array.isArray(a) && a[0] === 'not' && a.length === 2 && sexprEq(a[1], b))
+      || (Array.isArray(b) && b[0] === 'not' && b.length === 2 && sexprEq(b[1], a));
+  }
+
+  function simplifySexpr(e, ctx) {
+    if (!Array.isArray(e) || !e.length) return e;
+    const h = e[0], args = e.slice(1).map(a => simplifySexpr(a, ctx));
+    if (typeof h === 'string' && ctx.acc.has(h) && args.length === 1) {
+      const info = ctx.acc.get(h), inner = args[0];
+      if (Array.isArray(inner) && inner[0] === info.ctor && info.idx + 1 < inner.length) return inner[info.idx + 1];
+      if (Array.isArray(inner) && inner[0] === 'ite' && inner.length === 4) {
+        return simplifySexpr(['ite', inner[1], [h, inner[2]], [h, inner[3]]], ctx);
+      }
+    }
+    if (h === 'not' && args.length === 1) {
+      if (args[0] === 'true') return 'false';
+      if (args[0] === 'false') return 'true';
+      if (Array.isArray(args[0]) && args[0][0] === 'not' && args[0].length === 2) return args[0][1];
+    }
+    if (h === 'and') {
+      const fl = [];
+      for (const a of args) {
+        if (a === 'true') continue;
+        if (a === 'false') return 'false';
+        for (const s of flatAnd(a)) if (!fl.some(x => sexprEq(x, s))) fl.push(s);
+      }
+      return fl.length === 0 ? 'true' : (fl.length === 1 ? fl[0] : ['and', ...fl]);
+    }
+    if (h === 'or' && args.length === 2) {
+      const L = flatAnd(args[0]), R = flatAnd(args[1]);
+      if (L.length && R.length) {
+        const common = [], lRem = [], rUsed = new Set();
+        for (const l of L) {
+          const ri = R.findIndex((r, idx) => !rUsed.has(idx) && sexprEq(l, r));
+          if (ri >= 0) { common.push(l); rUsed.add(ri); } else lRem.push(l);
+        }
+        const rRem = R.filter((_, idx) => !rUsed.has(idx));
+        if (lRem.length === 1 && rRem.length === 1 && isNegPair(lRem[0], rRem[0])) {
+          return common.length === 0 ? 'true' : (common.length === 1 ? common[0] : ['and', ...common]);
+        }
+      }
+    }
+    if (h === 'ite' && args.length === 3) {
+      if (args[0] === 'true') return args[1];
+      if (args[0] === 'false') return args[2];
+      if (sexprEq(args[1], args[2])) return args[1];
+    }
+    return [h, ...args];
+  }
+
+  function unfoldSexpr(e, ctx, depth, manual, seen = new Set()) {
+    if (typeof e === 'string') {
+      if (ctx.ssa.has(e) && !seen.has(e) && (depth > 0 || (manual && manual.has(e)))) {
+        const next = new Set(seen); next.add(e);
+        return simplifySexpr(unfoldSexpr(ctx.ssa.get(e), ctx, depth > 0 ? depth - 1 : 0, manual, next), ctx);
+      }
+      return e;
+    }
+    if (Array.isArray(e)) {
+      return simplifySexpr(e.map((x, i) => i === 0 ? x : unfoldSexpr(x, ctx, depth, manual, seen)), ctx);
+    }
+    return e;
+  }
+
+  function isTypeBound(e) {
+    if (!Array.isArray(e) || e.length !== 3 || (e[0] !== '>=' && e[0] !== '<=')) return false;
+    const rhs = Array.isArray(e[2]) ? e[2].join(' ') : String(e[2]);
+    return ['0','127','255','32767','65535','2147483647','4294967295','9223372036854775807','18446744073709551615','- 128','- 32768','- 2147483648','- 9223372036854775808'].includes(rhs);
+  }
+
+  function collectSyms(e, s = new Set()) {
+    if (typeof e === 'string') {
+      if (!/^-?\d+$/.test(e) && !['true','false','and','or','not','ite','=','<=','>=','<','>','+','-','*','div','mod'].includes(e)) s.add(e);
+      return s;
+    }
+    if (Array.isArray(e)) for (let i = 1; i < e.length; i++) collectSyms(e[i], s);
+    return s;
+  }
+
+  function baseVar(sym) { return String(sym).replace(/__\d+$/, '').replace(/_phi$/, ''); }
+  function prettySym(sym) {
+    const m = String(sym).match(/^(.+)__(\d+)$/);
+    if (!m) return String(sym);
+    return m[1].replace(/_phi$/, '′') + m[2].replace(/\d/g, d => '₀₁₂₃₄₅₆₇₈₉'[Number(d)]);
+  }
+
+  function renderMath(e, ctx) {
+    if (e === null || e === undefined) return '∅';
+    if (typeof e === 'string') {
+      if (e === 'true' || e === 'false') return `<span class="hl-kw">${e}</span>`;
+      if (/^\d+$/.test(e)) return `<span class="hl-num">${e}</span>`;
+      const base = baseVar(e);
+      const hi = st.hiSym && (st.hiSym === e || st.hiSym === base);
+      const unf = ctx.ssa.has(e);
+      const cls = ['sym', hi ? 'hi' : '', unf ? 'unf' : ''].filter(Boolean).join(' ');
+      return `<span class="${cls}" data-sym="${escAttr(e)}" data-base="${escAttr(base)}" data-unf="${unf ? '1' : '0'}" title="${escAttr(unf ? 'Click: highlight · Shift+Click: unfold' : 'Click to highlight')}">${escHtml(prettySym(e))}</span>`;
+    }
+    if (!Array.isArray(e) || !e.length) return '';
+    const h = e[0], a = e.slice(1);
+    if (h === '-' && a.length === 1) return `−${renderMath(a[0], ctx)}`;
+    if (h === 'not' && a.length === 1) return `¬(${renderMath(a[0], ctx)})`;
+    if (typeof h === 'string' && ctx.acc.has(h) && a.length === 1) {
+      const f = ctx.acc.get(h).field;
+      const hi = st.hiSym === f ? ' hi' : '';
+      return `${renderMath(a[0], ctx)}.<span class="sym${hi}" data-sym="${escAttr(f)}" data-base="${escAttr(f)}">${escHtml(f)}</span>`;
+    }
+    if (typeof h === 'string' && ctx.datatypes.has(h)) {
+      const dt = ctx.datatypes.get(h);
+      return `<span class="hl-ty">${escHtml(dt.tyName)}</span> { ${a.map((x, i) => `${escHtml(dt.fields[i] || ('_' + i))}: ${renderMath(x, ctx)}`).join(', ')} }`;
+    }
+    if (typeof h === 'string' && h.includes('__') && a.length === 1) {
+      return `${renderMath(a[0], ctx)}.${escHtml(h.split('__').slice(1).join('.'))}`;
+    }
+    if (h === 'ite' && a.length === 3) {
+      return `(<span class="hl-kw">if</span> ${renderMath(a[0], ctx)} <span class="hl-kw">then</span> ${renderMath(a[1], ctx)} <span class="hl-kw">else</span> ${renderMath(a[2], ctx)})`;
+    }
+    const ops = { '=': '=', '<=': '≤', '>=': '≥', '<': '<', '>': '>', '+': '+', '-': '−', '*': '×', 'div': '÷', 'mod': '%', 'and': '∧', 'or': '∨', '=>': '⟹' };
+    if (ops[h] && a.length >= 2) {
+      return a.map(x => renderMath(x, ctx)).join(` <span style="color:var(--amber)">${ops[h]}</span> `);
+    }
+    return `${escHtml(String(h))}(${a.map(x => renderMath(x, ctx)).join(', ')})`;
+  }
+
+  function findIte(e) {
+    if (!Array.isArray(e)) return null;
+    if (e[0] === 'ite' && e.length === 4) return e[1];
+    for (let i = 1; i < e.length; i++) { const r = findIte(e[i]); if (r) return r; }
+    return null;
+  }
+  function substCond(e, c, val, ctx) {
+    if (sexprEq(e, c)) return val ? 'true' : 'false';
+    if (!Array.isArray(e)) return e;
+    return simplifySexpr(e.map((x, i) => i === 0 ? x : substCond(x, c, val, ctx)), ctx);
+  }
+  function splitCases(goal, ctx) {
+    let brs = [{ conds: [], goal }];
+    for (let d = 0; d < 2; d++) {
+      let did = false;
+      const next = [];
+      for (const b of brs) {
+        const c = findIte(b.goal);
+        if (c) {
+          did = true;
+          next.push({ conds: [...b.conds, c], goal: substCond(b.goal, c, true, ctx) });
+          next.push({ conds: [...b.conds, ['not', c]], goal: substCond(b.goal, c, false, ctx) });
+        } else next.push(b);
+      }
+      brs = next;
+      if (!did) break;
+    }
+    return brs;
+  }
+
+  // =========================================================================
+  // 3. State & Helpers
+  // =========================================================================
+  const st = {
+    mode: 'map',      // 'map' | 'code'
+    showStd: false,
+    railFilter: '',
+    modId: null,
+    expandedModId: null,
+    layout: 'layers', // 'layers' | 'depth'
+    isolate: false,
+    lens: 'arch',     // 'arch' | 'proofs' | 'unsafe' | 'effects'
+    selectedEffect: null,
+    item: null,       // { kind: 'type' | 'fn' | 'file', id }
+    fullFile: false,
+    openObIdx: null,
+    unfoldDepth: 2,
+    manualExpanded: new Set(),
+    hideBounds: true,
+    showCases: false,
+    showSmt: false,
+    hiSym: null,
+    hlLine: null,
+  };
+
+  function escHtml(s) { return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function escAttr(s) { return escHtml(s).replace(/"/g, '&quot;'); }
+
+  function archModules() {
+    const base = st.showStd
+      ? DATA.modules
+      : DATA.modules.filter(m => m.layer !== 'prelude' && m.layer !== 'std');
+    const list = base.length ? base : DATA.modules;
+    const noCompanionSpecs = list.filter(m => !(m.layer === 'spec' && m.companionImpl));
+    return noCompanionSpecs.length ? noCompanionSpecs : list;
+  }
+
+  function computeDirectoryLayers(mods) {
+    const ids = new Set(mods.map(m => m.id));
+    const groups = new Map();
+    for (const m of mods) {
+      if (!groups.has(m.dirKey)) groups.set(m.dirKey, []);
+      groups.get(m.dirKey).push(m);
+    }
+    const keys = [...groups.keys()];
+    const dirDeps = new Map(keys.map(k => [k, new Set()]));
+    for (const m of mods) {
+      for (const dep of m.resolvedImports) {
+        if (ids.has(dep.id) && dep.dirKey !== m.dirKey) dirDeps.get(m.dirKey).add(dep.dirKey);
+      }
+    }
+    const depth = new Map();
+    function gd(k, seen = new Set()) {
+      if (depth.has(k)) return depth.get(k);
+      if (seen.has(k)) return 0;
+      seen.add(k);
+      let d = 0;
+      for (const dep of (dirDeps.get(k) || [])) d = Math.max(d, 1 + gd(dep, seen));
+      depth.set(k, d);
+      return d;
+    }
+    for (const k of keys) gd(k);
+    const rank = (k) => (k === 'prelude' || k.endsWith('/prelude')) ? -2 : ((k === 'std' || k.endsWith('/std')) ? -1 : (depth.get(k) || 0));
+    keys.sort((a, b) => (rank(b) - rank(a)) || a.localeCompare(b));
+    return keys.map(k => ({ key: k, modules: groups.get(k).sort((a, b) => a.stemName.localeCompare(b.stemName)) }));
+  }
+
+  // Syntax Highlighter
+  const KW = new Set(['fn','struct','enum','effect','interface','spec','prop','import','export','const','let','var','if','else','while','match','with','return','break','continue','as','uses','true','false','self','Self']);
+  const CT = new Set(['requires','ensures','invariant','old','assert']);
+  const PRIM = new Set(['i8','i16','i32','i64','isize','u8','u16','u32','u64','usize','bool','void','Ref','Mut','Slice','MutSlice','Linear','Free','Eq','Region','Static']);
+
+  function highlightLine(line) {
+    let out = '', i = 0, n = line.length;
+    while (i < n) {
+      if (line[i] === '/' && line[i+1] === '/') {
+        const doc = line[i+2] === '/' || line[i+2] === '!';
+        out += `<span class="${doc ? 'hl-doc' : 'hl-cmt'}">${escHtml(line.slice(i))}</span>`;
+        break;
+      }
+      if (line[i] === '"' || line[i] === "'") {
+        const q = line[i]; let j = i + 1;
+        while (j < n && line[j] !== q) { if (line[j] === '\\') j++; j++; }
+        out += `<span class="hl-str">${escHtml(line.slice(i, j + 1))}</span>`;
+        i = j + 1; continue;
+      }
+      if (/[0-9]/.test(line[i]) && (i === 0 || !/[A-Za-z0-9_]/.test(line[i-1]))) {
+        let j = i;
+        while (j < n && /[0-9a-fA-Fx_]/.test(line[j])) j++;
+        out += `<span class="hl-num">${escHtml(line.slice(i, j))}</span>`;
+        i = j; continue;
+      }
+      if (/[A-Za-z_]/.test(line[i])) {
+        let j = i;
+        while (j < n && /[A-Za-z0-9_]/.test(line[j])) j++;
+        const w = line.slice(i, j);
+        if (w === 'unsafe') out += `<span class="hl-unsafe">${w}</span>`;
+        else if (CT.has(w)) out += `<span class="hl-ct">${w}</span>`;
+        else if (KW.has(w)) out += `<span class="hl-kw">${w}</span>`;
+        else if (PRIM.has(w) || /^[A-Z]/.test(w)) out += `<span class="hl-ty">${w}</span>`;
+        else out += escHtml(w);
+        i = j; continue;
+      }
+      out += escHtml(line[i]);
+      i++;
+    }
+    return out;
+  }
+
+  function ensureModVisible(modId) {
+    const m = modulesById.get(modId);
+    if (!m) return;
+    if ((m.layer === 'std' || m.layer === 'prelude') && !st.showStd) {
+      st.showStd = true;
+      document.getElementById('toggle-std').classList.add('active');
+    }
+  }
+
+  function openModule(modId) {
+    let m = modulesById.get(modId);
+    if (m && m.companionImpl) m = m.companionImpl;
+    if (!m) return;
+    ensureModVisible(m.id);
+    st.mode = 'map';
+    st.modId = m.id;
+    st.expandedModId = m.id;
+    st.item = null;
+    st.hlLine = null;
+    render();
+  }
+
+  function openType(typeId) {
+    const t = typesById.get(typeId);
+    if (!t) return;
+    ensureModVisible(t.module);
+    st.modId = t.module;
+    st.expandedModId = t.module;
+    st.mode = 'code';
+    st.item = { kind: 'type', id: t.id };
+    st.fullFile = false;
+    st.openObIdx = null;
+    st.hlLine = null;
+    render();
+  }
+
+  function openFn(fnId, obIdx = null) {
+    const f = fnsById.get(fnId);
+    if (!f) return;
+    ensureModVisible(f.module);
+    st.modId = f.module;
+    st.expandedModId = f.module;
+    st.mode = 'code';
+    st.item = { kind: 'fn', id: f.id };
+    st.fullFile = false;
+    st.openObIdx = obIdx;
+    st.manualExpanded.clear();
+    st.showCases = false;
+    st.showSmt = false;
+    st.hiSym = null;
+    const obs = f.verifications.flatMap(v => v.obligations || []);
+    st.hlLine = (obIdx !== null && obs[obIdx]) ? obs[obIdx].line : null;
+    render();
+  }
+
+  function openFullFile(modId, line = null) {
+    ensureModVisible(modId);
+    st.modId = modId;
+    st.expandedModId = modId;
+    st.mode = 'code';
+    st.item = { kind: 'file', id: modId };
+    st.fullFile = true;
+    st.hlLine = line;
+    render();
+  }
+
+  // =========================================================================
+  // 4. Left Rail Renderer
+  // =========================================================================
+  function renderRail() {
+    document.getElementById('proj-title').textContent = DATA.title || 'hermit';
+    document.title = `hermit review · ${DATA.title || 'system'}`;
+    const mods = archModules();
+    const q = st.railFilter.trim().toLowerCase();
+    const el = document.getElementById('rail-body');
+
+    let html = `<button class="nav-row ${st.mode === 'map' && st.modId === null ? 'active' : ''}" id="nav-map-all">
+      <span>◈</span><span>System Map</span>
+      <span style="margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--dim);">${mods.length}</span>
+    </button>`;
+
+    for (const grp of computeDirectoryLayers(mods)) {
+      const matchedMods = grp.modules.filter(m => {
+        if (!q) return true;
+        return m.shortName.toLowerCase().includes(q)
+          || m.types.some(t => t.name.toLowerCase().includes(q))
+          || m.functions.some(f => f.qname.toLowerCase().includes(q));
+      });
+      if (!matchedMods.length) continue;
+
+      html += `<div class="grp-lbl">${escHtml(grp.key === '.' ? 'root' : grp.key)}</div>`;
+      for (const m of matchedMods) {
+        const isSel = st.mode === 'map' && st.modId === m.id;
+        const isExp = st.expandedModId === m.id || Boolean(q);
+        const dotCol = m.obFailed ? 'var(--red)' : (m.isUnsafe ? 'var(--red)' : (m.obProved > 0 ? 'var(--green)' : 'var(--dim)'));
+        html += `<button class="nav-row ${isSel ? 'active' : ''}" data-r-mod="${m.id}">
+          <span class="dot" style="background:${dotCol}"></span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(m.stemName)}</span>
+          <span style="font-size:10px;color:var(--dim);">${isExp ? '▾' : '▸'}</span>
+        </button>`;
+
+        if (isExp) {
+          const ts = m.types.filter(t => !q || t.name.toLowerCase().includes(q));
+          for (const t of ts) {
+            const act = st.mode === 'code' && st.item?.kind === 'type' && st.item.id === t.id;
+            html += `<button class="nav-row nav-sub ${act ? 'active' : ''}" data-r-type="${t.id}">
+              <span style="color:var(--dim);font-size:10px;">${t.kind === 'struct' ? 'S' : 'E'}</span>
+              <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(t.name)}</span>
+              ${t.universe === 'Linear' ? '<span style="font-size:9.5px;color:var(--up);">Lin</span>' : ''}
+            </button>`;
+          }
+          const fns = m.functions.filter(f => !q || f.qname.toLowerCase().includes(q));
+          for (const f of fns.slice(0, 60)) {
+            const act = st.mode === 'code' && st.item?.kind === 'fn' && st.item.id === f.id;
+            const fc = f.obFailed ? 'var(--red)' : (f.obProved ? 'var(--green)' : (f.hasContracts ? 'var(--amber)' : 'var(--dim)'));
+            html += `<button class="nav-row nav-sub ${act ? 'active' : ''}" data-r-fn="${f.id}">
+              <span style="color:${fc};font-size:10px;">ƒ</span>
+              <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(f.qname)}</span>
+              ${f.obProved ? `<span style="font-size:9.5px;color:var(--green);">${f.obProved}✓</span>` : ''}
+            </button>`;
+          }
+        }
+      }
+    }
+
+    el.innerHTML = html;
+    document.getElementById('nav-map-all').onclick = () => {
+      st.mode = 'map'; st.modId = null; st.isolate = false; st.item = null; render();
+    };
+    el.querySelectorAll('[data-r-mod]').forEach(b => b.onclick = () => {
+      const id = Number(b.dataset.rMod);
+      if (st.mode === 'map' && st.modId === id) {
+        st.expandedModId = st.expandedModId === id ? null : id;
+      } else {
+        st.modId = id;
+        st.expandedModId = id;
+        st.mode = 'map';
+        st.item = null;
+      }
+      render();
+    });
+    el.querySelectorAll('[data-r-type]').forEach(b => b.onclick = () => openType(Number(b.dataset.rType)));
+    el.querySelectorAll('[data-r-fn]').forEach(b => b.onclick = () => openFn(Number(b.dataset.rFn)));
+  }
+
+  // =========================================================================
+  // 5. Center Stage: System Map OR Code Reader
+  // =========================================================================
+  let fitMapFn = null;
+
+  function renderCenter() {
+    const hdr = document.getElementById('center-hdr');
+    const mapWrap = document.getElementById('map-wrap');
+    const codeWrap = document.getElementById('code-wrap');
+    const themeIcon = document.documentElement.dataset.theme === 'dark' ? '☾' : '☀';
+
+    if (st.mode === 'map') {
+      mapWrap.style.display = 'block';
+      codeWrap.style.display = 'none';
+
+      const focusMod = st.modId !== null ? modulesById.get(st.modId) : null;
+      hdr.innerHTML = `
+        <span style="font-weight:600;font-size:12.5px;">System Map</span>
+        ${focusMod ? `<span class="hdr-sep"></span>
+          <button class="bar-btn" id="m-all">← All</button>
+          <button class="bar-btn ${st.isolate ? 'active' : ''}" id="m-iso">Isolate</button>` : ''}
+        <div style="margin-left:auto;display:flex;align-items:center;gap:2px;">
+          <button class="bar-btn ${st.layout === 'layers' ? 'active' : ''}" data-lay="layers">Layers</button>
+          <button class="bar-btn ${st.layout === 'depth' ? 'active' : ''}" data-lay="depth">Depth</button>
+          <span class="hdr-sep"></span>
+          <button class="bar-btn ${st.lens === 'arch' ? 'active' : ''}" data-lens="arch">Architecture</button>
+          <button class="bar-btn ${st.lens === 'proofs' ? 'active' : ''}" data-lens="proofs">Proofs</button>
+          <button class="bar-btn ${st.lens === 'unsafe' ? 'active' : ''}" data-lens="unsafe">Unsafe</button>
+          <button class="bar-btn ${st.lens === 'effects' ? 'active' : ''}" data-lens="effects">Effects</button>
+          <span class="hdr-sep"></span>
+          <button class="bar-btn" id="m-fit">Fit</button>
+          <button class="bar-btn" id="m-theme" title="Toggle theme">${themeIcon}</button>
+        </div>`;
+
+      const mAll = document.getElementById('m-all');
+      if (mAll) mAll.onclick = () => { st.modId = null; st.isolate = false; render(); };
+      const mIso = document.getElementById('m-iso');
+      if (mIso) mIso.onclick = () => { st.isolate = !st.isolate; render(); };
+      hdr.querySelectorAll('[data-lay]').forEach(b => b.onclick = () => { st.layout = b.dataset.lay; render(); });
+      hdr.querySelectorAll('[data-lens]').forEach(b => b.onclick = () => { st.lens = b.dataset.lens; render(); });
+      document.getElementById('m-fit').onclick = () => fitMapFn && fitMapFn();
+      document.getElementById('m-theme').onclick = toggleTheme;
+
+      renderMapCanvas();
+      return;
+    }
+
+    // Code Reader Mode
+    mapWrap.style.display = 'none';
+    codeWrap.style.display = 'block';
+    const mod = modulesById.get(st.modId);
+    if (!mod) return;
+
+    const isFn = st.item?.kind === 'fn';
+    const isType = st.item?.kind === 'type';
+    const obj = isFn ? fnsById.get(st.item.id) : (isType ? typesById.get(st.item.id) : null);
+    const label = isFn ? obj.qname : (isType ? obj.name : mod.baseName);
+
+    hdr.innerHTML = `
+      <button class="bar-btn" id="c-back">← Map</button>
+      <span style="color:var(--dim);">/</span>
+      <button class="bar-btn" id="c-mod" style="font-family:var(--mono);">${escHtml(mod.stemName)}</button>
+      ${obj ? `<span style="color:var(--dim);">/</span><span style="font-family:var(--mono);font-size:12px;font-weight:600;">${escHtml(label)}</span>` : ''}
+      <div style="margin-left:auto;display:flex;align-items:center;gap:4px;">
+        ${obj ? `<button class="bar-btn ${st.fullFile ? 'active' : ''}" id="c-full">Full file</button>` : ''}
+        <span style="font-family:var(--mono);font-size:11px;color:var(--dim);margin-right:4px;">${obj && !st.fullFile ? `L${obj.line}–${obj.end_line}` : `${mod.line_count} lines`}</span>
+        <button class="bar-btn" id="c-theme" title="Toggle theme">${themeIcon}</button>
+      </div>`;
+
+    document.getElementById('c-back').onclick = () => { st.mode = 'map'; st.item = null; render(); };
+    document.getElementById('c-mod').onclick = () => openFullFile(mod.id);
+    const cFull = document.getElementById('c-full');
+    if (cFull) cFull.onclick = () => { st.fullFile = !st.fullFile; renderCenter(); };
+    document.getElementById('c-theme').onclick = toggleTheme;
+
+    const lines = (mod.source || '').split('\n');
+    const from = (obj && !st.fullFile) ? Math.max(1, obj.line - 2) : 1;
+    const to = (obj && !st.fullFile) ? Math.min(lines.length, obj.end_line + 2) : lines.length;
+    const fnObs = isFn ? obj.verifications.flatMap(v => v.obligations || []) : [];
+
+    let ch = '';
+    for (let ln = from; ln <= to; ln++) {
+      const obs = obsByModLine.get(mod.id + ':' + ln) || [];
+      const hasFail = obs.some(o => o.status === 'failed');
+      let cls = 'cl';
+      if (st.hlLine === ln) cls += hasFail ? ' hl-fail' : (obs.length ? ' hl-ob' : ' hl-line');
+      const dot = obs.length
+        ? `<span class="dot" style="background:${hasFail ? 'var(--red)' : 'var(--green)'};cursor:pointer;" data-gln="${ln}" title="${escAttr(obs[0].message)}"></span>` : '';
+      ch += `<div class="${cls}" data-ln="${ln}"><div class="cg">${dot}<span>${ln}</span></div><div class="ct">${highlightLine(lines[ln - 1] || '')}</div></div>`;
+    }
+    codeWrap.innerHTML = ch;
+
+    codeWrap.querySelectorAll('[data-gln]').forEach(d => d.onclick = () => {
+      const ln = Number(d.dataset.gln);
+      if (isFn) {
+        const idx = fnObs.findIndex(o => o.line === ln);
+        if (idx >= 0) {
+          st.openObIdx = idx;
+          st.hlLine = ln;
+          st.manualExpanded.clear();
+          st.showCases = false;
+          renderCenter();
+          renderProps();
+          return;
+        }
+      }
+      const lineObs = obsByModLine.get(mod.id + ':' + ln) || [];
+      if (lineObs.length && lineObs[0].v?.fn) {
+        const targetFn = lineObs[0].v.fn;
+        const targetObs = targetFn.verifications.flatMap(v => v.obligations || []);
+        const idx = targetObs.findIndex(o => o.line === ln);
+        openFn(targetFn.id, idx >= 0 ? idx : 0);
+      }
+    });
+
+    if (st.hlLine) {
+      const targetEl = codeWrap.querySelector(`.cl[data-ln="${st.hlLine}"]`);
+      if (targetEl) targetEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+
+  function renderMapCanvas() {
+    const allMods = archModules();
+    const allIds = new Set(allMods.map(m => m.id));
+    if (st.modId !== null && !allIds.has(st.modId)) { st.modId = null; st.isolate = false; }
+
+    const focus = st.modId !== null ? modulesById.get(st.modId) : null;
+    const upIds = new Set();
+    const downIds = new Set();
+    if (focus) {
+      for (const d of focus.resolvedImports) if (allIds.has(d.id)) downIds.add(d.id);
+      for (const u of focus.importedBy) if (allIds.has(u.id)) upIds.add(u.id);
+    }
+
+    // Floating effect picker when lens === 'effects'
+    const effBar = document.getElementById('map-effs');
+    if (st.lens === 'effects') {
+      const effs = [...new Set(DATA.functions.flatMap(f => f.uses || []))];
+      if (!st.selectedEffect && effs.length) st.selectedEffect = effs[0];
+      effBar.style.display = 'flex';
+      effBar.innerHTML = effs.length
+        ? `<span style="font-size:10.5px;color:var(--dim);padding:0 4px;">Effect:</span>` +
+          effs.map(e => `<button class="bar-btn ${st.selectedEffect === e ? 'active' : ''}" data-eff="${escAttr(e)}">${escHtml(e)}</button>`).join('')
+        : `<span style="font-size:11px;color:var(--dim);padding:2px 6px;">No effects used</span>`;
+      effBar.querySelectorAll('[data-eff]').forEach(b => b.onclick = () => { st.selectedEffect = b.dataset.eff; renderMapCanvas(); });
+    } else {
+      effBar.style.display = 'none';
+    }
+
+    const nodeW = 172, nodeH = 54, gapX = 18, gapY = 44, padX = 48, padY = 58;
+    const MAX_ROW = 6;
+    const wrap = (arr) => { const r = []; for (let i = 0; i < arr.length; i += MAX_ROW) r.push(arr.slice(i, i + MAX_ROW)); return r; };
+
+    function topoRows(list) {
+      const ids = new Set(list.map(m => m.id));
+      const dMap = new Map();
+      function gd(m, seen = new Set()) {
+        if (dMap.has(m.id)) return dMap.get(m.id);
+        if (seen.has(m.id)) return 0;
+        seen.add(m.id);
+        let d = 0;
+        for (const imp of m.resolvedImports) if (ids.has(imp.id)) d = Math.max(d, 1 + gd(imp, seen));
+        dMap.set(m.id, d); return d;
+      }
+      for (const m of list) gd(m);
+      const maxD = Math.max(0, ...[...dMap.values()]);
+      const buckets = Array.from({ length: maxD + 1 }, () => []);
+      for (const m of list) buckets[maxD - (dMap.get(m.id) || 0)].push(m);
+      return buckets.filter(b => b.length).flatMap(b => wrap(b.sort((a, b2) => a.stemName.localeCompare(b2.stemName))));
+    }
+
+    let lanes = [];
+    let drawMods = allMods;
+    if (focus && st.isolate) {
+      const ups = allMods.filter(m => upIds.has(m.id)).sort((a, b) => a.stemName.localeCompare(b.stemName));
+      const downs = allMods.filter(m => downIds.has(m.id)).sort((a, b) => a.stemName.localeCompare(b.stemName));
+      if (ups.length) lanes.push({ key: 'up', label: `USED BY · ${ups.length}`, rows: wrap(ups), ids: new Set(ups.map(m => m.id)), box: true });
+      lanes.push({ key: 'focus', label: 'FOCUSED', rows: [[focus]], ids: new Set([focus.id]), box: true });
+      if (downs.length) lanes.push({ key: 'down', label: `IMPORTS · ${downs.length}`, rows: wrap(downs), ids: new Set(downs.map(m => m.id)), box: true });
+      drawMods = [...ups, focus, ...downs];
+    } else if (st.layout === 'layers') {
+      const groups = computeDirectoryLayers(allMods);
+      const multi = groups.length > 1;
+      for (const g of groups) {
+        lanes.push({
+          key: g.key,
+          label: `${g.key === '.' ? 'root' : g.key}  ·  ${g.modules.length}`,
+          rows: topoRows(g.modules),
+          ids: new Set(g.modules.map(m => m.id)),
+          box: multi,
+        });
+      }
+    } else {
+      lanes.push({ key: 'depth', label: '', rows: topoRows(allMods), ids: allIds, box: false });
+    }
+
+    const drawIds = new Set(drawMods.map(m => m.id));
+    const maxCols = Math.max(1, ...lanes.flatMap(l => l.rows.map(r => r.length)));
+    const lanePadX = 20, lanePadTop = 30, lanePadBot = 16, laneGap = 22;
+    const laneW = Math.max(520, maxCols * nodeW + (maxCols - 1) * gapX + lanePadX * 2);
+    const totalW = padX * 2 + laneW;
+    const pos = new Map();
+    const rects = [];
+    let y = padY;
+    for (const lane of lanes) {
+      const tp = lane.label ? lanePadTop : 12;
+      const h = tp + lane.rows.length * nodeH + Math.max(0, lane.rows.length - 1) * gapY + lanePadBot;
+      rects.push({ lane, x: padX, y, w: laneW, h });
+      lane.rows.forEach((row, ri) => {
+        const rw = row.length * nodeW + (row.length - 1) * gapX;
+        const sx = (totalW - rw) / 2;
+        const ry = y + tp + ri * (nodeH + gapY);
+        row.forEach((m, ci) => pos.set(m.id, { x: sx + ci * (nodeW + gapX), y: ry }));
+      });
+      y += h + laneGap;
+    }
+    const totalH = Math.max(380, y - laneGap + padY);
+
+    let svg = `<defs>
+      <marker id="m-dim" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9z" fill="var(--edge-dim)"/></marker>
+      <marker id="m-up" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9z" fill="var(--up)"/></marker>
+      <marker id="m-dn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9z" fill="var(--edge-dn)"/></marker>
+    </defs>`;
+
+    for (const r of rects) {
+      if (!r.lane.label) continue;
+      const active = !focus || r.lane.ids.has(focus.id) || [...r.lane.ids].some(id => upIds.has(id) || downIds.has(id));
+      svg += `<g opacity="${active ? 1 : 0.22}">
+        ${r.lane.box ? `<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" rx="10" fill="var(--lane-fill)" stroke="var(--line)" stroke-width="1"/>` : ''}
+        <text x="${r.x + 14}" y="${r.y + 18}" fill="var(--dim)" font-family="var(--mono)" font-size="10" font-weight="600" letter-spacing="0.04em">${escHtml(r.lane.label)}</text>
+      </g>`;
+    }
+
+    const bgE = [], hiE = [];
+    for (const m of drawMods) {
+      const p1 = pos.get(m.id);
+      for (const dep of m.resolvedImports) {
+        if (!drawIds.has(dep.id)) continue;
+        const p2 = pos.get(dep.id);
+        const isDn = focus && m.id === focus.id;
+        const isUp = focus && dep.id === focus.id;
+        if (focus && st.isolate && !isDn && !isUp) continue;
+        let d;
+        if (Math.abs(p1.y - p2.y) < 4) {
+          const x1 = p1.x + nodeW / 2, y1 = p1.y + nodeH, x2 = p2.x + nodeW / 2;
+          d = `M${x1},${y1} Q${(x1 + x2) / 2},${y1 + 28} ${x2},${y1}`;
+        } else if (p1.y < p2.y) {
+          const x1 = p1.x + nodeW / 2, y1 = p1.y + nodeH, x2 = p2.x + nodeW / 2, y2 = p2.y, my = (y1 + y2) / 2;
+          d = `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`;
+        } else {
+          const x1 = p1.x + nodeW / 2, y1 = p1.y, x2 = p2.x + nodeW / 2, y2 = p2.y + nodeH, my = (y1 + y2) / 2;
+          d = `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`;
+        }
+        if (isDn) hiE.push(`<path d="${d}" fill="none" stroke="var(--edge-dn)" stroke-width="1.8" opacity="0.88" marker-end="url(#m-dn)"/>`);
+        else if (isUp) hiE.push(`<path d="${d}" fill="none" stroke="var(--up)" stroke-width="1.8" opacity="0.92" marker-end="url(#m-up)"/>`);
+        else bgE.push(`<path d="${d}" fill="none" stroke="var(--edge-dim)" stroke-width="1" opacity="${focus ? 0.07 : 0.35}" marker-end="url(#m-dim)"/>`);
+      }
+    }
+    svg += bgE.join('') + hiE.join('');
+
+    for (const m of drawMods) {
+      const p = pos.get(m.id);
+      const isFocus = focus && m.id === focus.id;
+      const isUp = focus && upIds.has(m.id);
+      const isDn = focus && downIds.has(m.id);
+      const dimmed = Boolean(focus && !isFocus && !isUp && !isDn);
+
+      let stroke = 'var(--line-hi)', fill = 'var(--node-fill)';
+      let dotCol = m.obFailed ? 'var(--red)' : (m.isUnsafe ? 'var(--red)' : (m.obProved > 0 ? 'var(--green)' : 'var(--dim)'));
+      let rightTag = '';
+
+      if (st.lens === 'unsafe') {
+        stroke = m.isUnsafe ? 'var(--red)' : 'var(--line)';
+        fill = m.isUnsafe ? 'var(--red-soft)' : 'var(--panel)';
+        rightTag = m.isUnsafe ? 'unsafe' : '';
+      } else if (st.lens === 'proofs') {
+        stroke = m.obFailed ? 'var(--red)' : (m.obProved > 0 ? 'var(--green)' : 'var(--line)');
+        fill = m.obFailed ? 'var(--red-soft)' : (m.obProved > 0 ? 'var(--green-soft)' : 'var(--panel)');
+        rightTag = m.obFailed ? `${m.obFailed}✗` : (m.obProved > 0 ? `${m.obProved}✓` : '');
+      } else if (st.lens === 'effects') {
+        const uses = st.selectedEffect && m.functions.some(f => (f.uses || []).includes(st.selectedEffect));
+        const decl = st.selectedEffect && m.effects.some(e => e.name === st.selectedEffect);
+        stroke = decl ? 'var(--amber)' : (uses ? 'var(--up)' : 'var(--line)');
+        fill = decl ? 'var(--amber-soft)' : (uses ? 'var(--accent-soft)' : 'var(--panel)');
+        rightTag = decl ? 'decl' : (uses ? 'uses' : '');
+      }
+
+      if (isFocus) { stroke = 'var(--text)'; fill = 'var(--node-focus)'; }
+      else if (isUp) { stroke = 'var(--up)'; fill = 'var(--node-up)'; }
+      else if (isDn) { stroke = 'var(--edge-dn)'; fill = 'var(--node-dn)'; }
+
+      const sub = isFocus ? 'selected' : (isUp ? 'uses this' : (isDn ? 'imported' : `${m.types.length}T · ${m.functions.length}F`));
+      const subCol = isFocus ? 'var(--text)' : (isUp ? 'var(--up)' : (isDn ? 'var(--muted)' : 'var(--dim)'));
+      const stem = m.stemName.length > 17 ? m.stemName.slice(0, 16) + '…' : m.stemName;
+
+      svg += `<g data-mod="${m.id}" opacity="${dimmed ? 0.14 : 1}" style="cursor:pointer;">
+        <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="${isFocus ? 1.8 : 1}"/>
+        <circle cx="${p.x + 15}" cy="${p.y + 21}" r="3.2" fill="${dotCol}"/>
+        <text x="${p.x + 25}" y="${p.y + 25}" fill="var(--text)" font-family="var(--sans)" font-size="13" font-weight="600">${escHtml(stem)}</text>
+        <text x="${p.x + 25}" y="${p.y + 42}" fill="${subCol}" font-family="var(--mono)" font-size="10">${escHtml(sub)}</text>
+        ${rightTag ? `<text x="${p.x + nodeW - 10}" y="${p.y + 42}" text-anchor="end" fill="${stroke}" font-family="var(--mono)" font-size="9.5" font-weight="600">${escHtml(rightTag)}</text>` : ''}
+      </g>`;
+    }
+
+    const svgEl = document.getElementById('map-svg');
+    svgEl.innerHTML = svg;
+
+    // Pan & Zoom preserving viewport across selections, distinguishing drag from click
+    const lKey = `${st.layout}|${st.isolate ? 'iso:' + st.modId : 'all'}|${st.showStd}`;
+    const defVb = { x: 0, y: 0, w: Math.max(totalW, 640), h: Math.max(totalH, 420) };
+    if (!svgEl._vb || svgEl._lKey !== lKey) {
+      svgEl._vb = { ...defVb };
+      svgEl._lKey = lKey;
+    }
+    svgEl._defVb = defVb;
+    const applyVb = () => svgEl.setAttribute('viewBox', `${svgEl._vb.x} ${svgEl._vb.y} ${svgEl._vb.w} ${svgEl._vb.h}`);
+    applyVb();
+    fitMapFn = () => { svgEl._vb = { ...svgEl._defVb }; applyVb(); };
+
+    if (!svgEl._wired) {
+      svgEl._wired = true;
+      let drag = false, sx = 0, sy = 0, vx = 0, vy = 0;
+      svgEl.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        drag = true; svgEl._dragged = false;
+        sx = e.clientX; sy = e.clientY; vx = svgEl._vb.x; vy = svgEl._vb.y;
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (!drag) return;
+        if (Math.hypot(e.clientX - sx, e.clientY - sy) > 5) svgEl._dragged = true;
+        if (!svgEl._dragged) return;
+        const r = svgEl.getBoundingClientRect();
+        svgEl._vb.x = vx - (e.clientX - sx) * (svgEl._vb.w / Math.max(r.width, 1));
+        svgEl._vb.y = vy - (e.clientY - sy) * (svgEl._vb.h / Math.max(r.height, 1));
+        applyVb();
+      });
+      window.addEventListener('mouseup', () => {
+        if (!drag) return;
+        drag = false;
+        if (svgEl._dragged) setTimeout(() => { svgEl._dragged = false; }, 0);
+      });
+      svgEl.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const k = e.deltaY > 0 ? 1.1 : 0.9;
+        const r = svgEl.getBoundingClientRect();
+        const vb = svgEl._vb;
+        const mx = vb.x + ((e.clientX - r.left) / Math.max(r.width, 1)) * vb.w;
+        const my = vb.y + ((e.clientY - r.top) / Math.max(r.height, 1)) * vb.h;
+        vb.w *= k; vb.h *= k;
+        vb.x = mx - ((e.clientX - r.left) / Math.max(r.width, 1)) * vb.w;
+        vb.y = my - ((e.clientY - r.top) / Math.max(r.height, 1)) * vb.h;
+        applyVb();
+      }, { passive: false });
+    }
+
+    svgEl.querySelectorAll('[data-mod]').forEach(g => {
+      g.onclick = (e) => {
+        e.stopPropagation();
+        if (svgEl._dragged) return;
+        const id = Number(g.dataset.mod);
+        st.modId = id;
+        st.expandedModId = id;
+        render();
+      };
+      g.ondblclick = (e) => {
+        e.stopPropagation();
+        st.modId = Number(g.dataset.mod);
+        st.expandedModId = st.modId;
+        st.isolate = !st.isolate;
+        render();
+      };
+    });
+    svgEl.onclick = (e) => {
+      if (svgEl._dragged) return;
+      if (!e.target.closest('[data-mod]') && st.modId !== null) {
+        st.modId = null;
+        st.isolate = false;
+        render();
+      }
+    };
+
+    const hint = document.getElementById('map-hint');
+    if (focus) {
+      hint.innerHTML = `<span class="dot" style="background:var(--up)"></span> Used by (${upIds.size})
+        <span class="dot" style="background:var(--edge-dn)"></span> Imports (${downIds.size})
+        <span>· Double-click to ${st.isolate ? 'show all' : 'isolate'} · Esc to clear</span>`;
+    } else {
+      hint.textContent = 'Click a module to spotlight · Double-click to isolate · Drag to pan · Scroll to zoom';
+    }
+  }
+
+  // =========================================================================
+  // 6. Right Inspector: Properties & On-Demand Formal Reasoning
+  // =========================================================================
+  function renderProps() {
+    const titleEl = document.getElementById('props-title');
+    const actEl = document.getElementById('props-actions');
+    const body = document.getElementById('props-body');
+
+    // A. System Overview (when on Map with no module selected)
+    if (st.mode === 'map' && st.modId === null) {
+      const mods = archModules();
+      const totalProved = mods.reduce((a, m) => a + m.obProved, 0);
+      const totalFailed = mods.reduce((a, m) => a + m.obFailed, 0);
+      const unsafeMods = mods.filter(m => m.isUnsafe);
+      titleEl.textContent = 'System';
+      actEl.innerHTML = '';
+
+      const foundations = [...mods]
+        .map(m => ({ m, n: m.importedBy.filter(u => mods.some(x => x.id === u.id)).length }))
+        .filter(x => x.n > 0).sort((a, b) => b.n - a.n).slice(0, 8);
+
+      let h = `
+        <div class="prop-row"><span class="prop-k">Modules</span><span class="prop-v">${mods.length}</span></div>
+        <div class="prop-row"><span class="prop-k">Types</span><span class="prop-v">${mods.reduce((a,m)=>a+m.types.length,0)}</span></div>
+        <div class="prop-row"><span class="prop-k">Functions</span><span class="prop-v">${mods.reduce((a,m)=>a+m.functions.length,0)}</span></div>
+        <div class="prop-row"><span class="prop-k">Z3 Proofs</span><span class="prop-v" style="color:${totalFailed ? 'var(--red)' : 'var(--green)'}">${DATA.verified ? totalProved + ' proved' + (totalFailed ? ` · ${totalFailed} failed` : '') : 'skipped'}</span></div>
+        <div class="prop-row"><span class="prop-k">Unsafe</span><span class="prop-v" style="color:${unsafeMods.length ? 'var(--red)' : 'var(--green)'}">${unsafeMods.length ? unsafeMods.length + ' modules' : 'none'}</span></div>
+        <div class="divider"></div>
+        <div class="sec-t"><span>Core Modules</span><span>most imported</span></div>
+        ${foundations.map(x => `<button class="item-btn" data-pm="${x.m.id}">
+          <span class="dot" style="background:${x.m.isUnsafe?'var(--red)':(x.m.obProved?'var(--green)':'var(--dim)')}"></span>
+          <span style="color:var(--text);">${escHtml(x.m.stemName)}</span>
+          <span style="margin-left:auto;font-size:10.5px;color:var(--dim);">${x.n} callers</span>
+        </button>`).join('')}`;
+
+      if (unsafeMods.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Unsafe / C FFI</span><span>${unsafeMods.length}</span></div>` +
+          unsafeMods.map(m => `<button class="item-btn" data-pm="${m.id}">
+            <span class="dot" style="background:var(--red)"></span>
+            <span style="color:var(--text);">${escHtml(m.shortName)}</span>
+          </button>`).join('');
+      }
+      body.innerHTML = h;
+      body.querySelectorAll('[data-pm]').forEach(b => b.onclick = () => openModule(Number(b.dataset.pm)));
+      return;
+    }
+
+    // B. Selected Module Properties (on Map OR Full-File mode)
+    if (st.mode === 'map' || st.item?.kind === 'file') {
+      const m = modulesById.get(st.modId);
+      if (!m) return;
+      titleEl.textContent = m.shortName;
+      actEl.innerHTML = st.mode === 'map'
+        ? `<button class="bar-btn" id="p-open-src">Source</button>`
+        : `<button class="bar-btn" id="p-back-map">Map</button>`;
+      const os = document.getElementById('p-open-src');
+      if (os) os.onclick = () => openFullFile(m.id);
+      const bm = document.getElementById('p-back-map');
+      if (bm) bm.onclick = () => openModule(m.id);
+
+      const visIds = new Set(archModules().map(x => x.id));
+      const ups = m.importedBy.filter(x => visIds.has(x.id));
+      const dns = m.resolvedImports.filter(x => visIds.has(x.id));
+
+      let h = m.doc ? `<div class="doc-txt">${escHtml(m.doc)}</div>` : '';
+      h += `
+        <div class="prop-row"><span class="prop-k">Layer</span><span class="prop-v">${escHtml(m.dirKey === '.' ? 'root' : m.dirKey)}</span></div>
+        <div class="prop-row"><span class="prop-k">Safety</span><span class="prop-v" style="color:${m.isUnsafe ? 'var(--red)' : 'var(--green)'}">${m.isUnsafe ? (m.has_c_import ? 'C FFI / unsafe' : 'unsafe') : 'Safe'}</span></div>
+        <div class="prop-row"><span class="prop-k">Proofs</span><span class="prop-v" style="color:${m.obFailed ? 'var(--red)' : 'var(--green)'}">${DATA.verified ? (m.obProved + ' proved' + (m.obFailed ? `, ${m.obFailed} failed` : '')) : 'skipped'}</span></div>
+        <div class="prop-row"><span class="prop-k">Used by</span><span class="prop-v">${ups.length ? ups.map(u => `<button class="pill up" data-pm="${u.id}">↑ ${escHtml(u.stemName)}</button>`).join('') : '—'}</span></div>
+        <div class="prop-row"><span class="prop-k">Imports</span><span class="prop-v">${dns.length ? dns.map(d => `<button class="pill" data-pm="${d.id}">↓ ${escHtml(d.stemName)}</button>`).join('') : '—'}</span></div>`;
+
+      if (m.types.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Structs &amp; Enums</span><span>${m.types.length}</span></div>`;
+        for (const t of m.types) {
+          h += `<button class="item-btn" data-pt="${t.id}">
+            <span style="color:var(--dim);font-size:10px;">${t.kind === 'struct' ? 'S' : 'E'}</span>
+            <span style="color:var(--text);">${escHtml(t.name)}</span>
+            <span style="margin-left:auto;font-size:10px;color:${t.universe === 'Linear' ? 'var(--up)' : 'var(--dim)'};">${t.universe}${t.invariants.length ? ' · ' + t.invariants.length + ' inv' : ''}</span>
+          </button>`;
+        }
+      }
+
+      if (m.functions.length) {
+        const sorted = [...m.functions].sort((a, b) => (b.exported - a.exported) || a.line - b.line);
+        h += `<div class="divider"></div><div class="sec-t"><span>Functions &amp; Methods</span><span>${sorted.length}</span></div>`;
+        for (const f of sorted.slice(0, 60)) {
+          h += `<button class="item-btn" data-pf="${f.id}">
+            <span style="color:${f.exported ? 'var(--text)' : 'var(--muted)'};flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(f.qname)}</span>
+            <span style="display:flex;gap:4px;font-size:10px;">
+              ${f.hasContracts ? '<span style="color:var(--amber);">§</span>' : ''}
+              ${f.obFailed ? `<span style="color:var(--red);">${f.obFailed}✗</span>` : (f.obProved ? `<span style="color:var(--green);">${f.obProved}✓</span>` : '')}
+              ${f.is_unsafe || f.unsafe_call_count ? '<span style="color:var(--red);">!</span>' : ''}
+            </span>
+          </button>`;
+        }
+      }
+
+      if (m.exports.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Exports</span><span>${m.exports.length}</span></div>
+          <div style="display:flex;flex-wrap:wrap;gap:4px;">${m.exports.map(e => `<span class="pill">${escHtml(e)}</span>`).join('')}</div>`;
+      }
+
+      if (m.attachedSpecs.length || m.specMod?.doc) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Specs &amp; Intents</span><span>${m.attachedSpecs.length}</span></div>`;
+        if (m.specMod?.doc) h += `<div class="doc-txt" style="font-size:11.5px;">${escHtml(m.specMod.doc)}</div>`;
+        for (const s of m.attachedSpecs) {
+          h += `<div style="display:flex;justify-content:space-between;padding:3px 0;font-family:var(--mono);font-size:11px;">
+            <span style="color:var(--muted);">${escHtml(s.qname)}</span>
+            <span style="color:${s.z3_status === 'proved' ? 'var(--green)' : (s.z3_status === 'failed' ? 'var(--red)' : 'var(--purple)')};">${s.z3_status === 'pbt' ? 'PBT' : escHtml(s.z3_status)}</span>
+          </div>`;
+        }
+      }
+
+      body.innerHTML = h;
+      body.querySelectorAll('[data-pm]').forEach(b => b.onclick = () => openModule(Number(b.dataset.pm)));
+      body.querySelectorAll('[data-pt]').forEach(b => b.onclick = () => openType(Number(b.dataset.pt)));
+      body.querySelectorAll('[data-pf]').forEach(b => b.onclick = () => openFn(Number(b.dataset.pf)));
+      return;
+    }
+
+    // C. Focused Struct / Enum Properties
+    if (st.item?.kind === 'type') {
+      const t = typesById.get(st.item.id);
+      if (!t) return;
+      const mod = modulesById.get(t.module);
+      titleEl.textContent = t.name;
+      actEl.innerHTML = '';
+
+      let h = t.doc ? `<div class="doc-txt">${escHtml(t.doc)}</div>` : '';
+      h += `
+        <div class="prop-row"><span class="prop-k">Module</span><span class="prop-v"><button class="pill" data-pm="${mod.id}">${escHtml(mod.stemName)}</button></span></div>
+        <div class="prop-row"><span class="prop-k">Kind</span><span class="prop-v">${t.kind}</span></div>
+        <div class="prop-row"><span class="prop-k">Universe</span><span class="prop-v" style="color:${t.universe === 'Linear' ? 'var(--up)' : 'var(--text)'}">${t.universe}${t.linearDerived ? ' (from fields)' : ''}</span></div>
+        <div class="prop-row"><span class="prop-k">Visibility</span><span class="prop-v">${t.exported ? 'exported' : 'private'}</span></div>
+        ${t.conformances.length ? `<div class="prop-row"><span class="prop-k">Conforms</span><span class="prop-v">${t.conformances.map(c => `<span class="pill">${escHtml(c)}</span>`).join('')}</span></div>` : ''}`;
+
+      if (t.invariants.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Invariants</span><span>${t.invariants.length}</span></div>`;
+        h += t.invariants.map(i => `<div class="inv-line">invariant ${escHtml(i.expr)};</div>`).join('');
+      }
+
+      if (t.kind === 'struct' && t.fields.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Fields</span><span>${t.fields.length}</span></div>`;
+        for (const fld of t.fields) {
+          const refT = (fld.refs || []).map(r => typesByName.get(r)).find(x => x && x.id !== t.id);
+          h += `<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0;font-family:var(--mono);font-size:11.5px;border-bottom:1px solid var(--line);">
+            <span>${escHtml(fld.name)}: <span class="hl-ty">${escHtml(fld.type)}</span></span>
+            ${refT ? `<button class="pill" data-pt="${refT.id}">→ ${escHtml(refT.name)}</button>` : ''}
+          </div>`;
+        }
+      } else if (t.kind === 'enum' && t.variants.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Variants</span><span>${t.variants.length}</span></div>`;
+        for (const v of t.variants) {
+          h += `<div style="padding:4px 0;font-family:var(--mono);font-size:11.5px;border-bottom:1px solid var(--line);">
+            <span style="color:var(--purple);">${escHtml(v.name)}</span>${v.fields.length ? ` { ${v.fields.map(f => `${escHtml(f.name)}: ${escHtml(f.type)}`).join(', ')} }` : ''}
+          </div>`;
+        }
+      }
+
+      if (t.methodObjs.length) {
+        const order = [['create', 'Create'], ['read', 'Read (&)'], ['mutate', 'Mutate (&!)'], ['consume', 'Consume']];
+        h += `<div class="divider"></div><div class="sec-t"><span>${t.universe === 'Linear' ? 'Resource Lifecycle' : 'Methods'}</span><span>${t.methodObjs.length}</span></div>`;
+        for (const [role, lbl] of order) {
+          const grp = t.methodObjs.filter(m => m.role === role);
+          if (!grp.length) continue;
+          h += `<div style="font-size:10px;color:var(--dim);margin:6px 0 3px;text-transform:uppercase;">${lbl}</div>`;
+          for (const m of grp) {
+            h += `<button class="item-btn" data-pf="${m.id}">
+              <span style="color:var(--text);">${escHtml(m.name)}()</span>
+              <span style="margin-left:auto;font-size:10px;color:var(--green);">${m.obProved ? m.obProved + '✓' : ''}</span>
+            </button>`;
+          }
+        }
+      }
+
+      if (t.specs.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Spec Properties</span><span>${t.specs.length}</span></div>`;
+        for (const s of t.specs) {
+          h += `<div style="padding:4px 0;font-family:var(--mono);font-size:11px;display:flex;justify-content:space-between;">
+            <span style="color:var(--muted);">${escHtml(s.name)}</span>
+            <span style="color:${s.z3_status === 'proved' ? 'var(--green)' : 'var(--purple)'};">${s.z3_status === 'pbt' ? 'PBT' : escHtml(s.z3_status)}</span>
+          </div>`;
+        }
+      }
+
+      body.innerHTML = h;
+      body.querySelectorAll('[data-pm]').forEach(b => b.onclick = () => openModule(Number(b.dataset.pm)));
+      body.querySelectorAll('[data-pt]').forEach(b => b.onclick = () => openType(Number(b.dataset.pt)));
+      body.querySelectorAll('[data-pf]').forEach(b => b.onclick = () => openFn(Number(b.dataset.pf)));
+      return;
+    }
+
+    // D. Focused Function / Method Properties + On-Demand Interactive Formal Reasoning
+    if (st.item?.kind === 'fn') {
+      const f = fnsById.get(st.item.id);
+      if (!f) return;
+      const mod = modulesById.get(f.module);
+      const obs = f.verifications.flatMap(v => v.obligations || []);
+      titleEl.textContent = f.qname;
+      actEl.innerHTML = st.hiSym ? `<button class="bar-btn" id="clr-hi">${escHtml(st.hiSym)} ✕</button>` : '';
+      const ch = document.getElementById('clr-hi');
+      if (ch) ch.onclick = () => { st.hiSym = null; renderProps(); };
+
+      let h = f.doc ? `<div class="doc-txt">${escHtml(f.doc)}</div>` : '';
+      h += `
+        <div class="prop-row"><span class="prop-k">Module</span><span class="prop-v"><button class="pill" data-pm="${mod.id}">${escHtml(mod.stemName)}</button></span></div>
+        <div class="prop-row"><span class="prop-k">Visibility</span><span class="prop-v">${f.exported ? 'exported' : 'private'}</span></div>
+        <div class="prop-row"><span class="prop-k">Effects</span><span class="prop-v">${f.uses.length ? escHtml(f.uses.join(', ')) : 'pure'}</span></div>
+        <div class="prop-row"><span class="prop-k">Safety</span><span class="prop-v" style="color:${(f.is_unsafe || f.unsafe_call_count) ? 'var(--red)' : 'var(--green)'}">${(f.is_unsafe || f.unsafe_call_count) ? 'unsafe' : 'Safe'}</span></div>
+        <div class="prop-row"><span class="prop-k">Proofs</span><span class="prop-v" style="color:${f.obFailed ? 'var(--red)' : (obs.length ? 'var(--green)' : 'var(--dim)')}">${DATA.verified ? (obs.length ? `${f.obProved}/${obs.length} proved` : 'none') : 'skipped'}</span></div>
+        <div class="prop-row"><span class="prop-k">Callers</span><span class="prop-v">${f.callers.length ? f.callers.slice(0, 8).map(c => `<button class="pill up" data-pf="${c.id}">${escHtml(c.name)}</button>`).join('') : '—'}</span></div>
+        <div class="prop-row"><span class="prop-k">Callees</span><span class="prop-v">${f.callees.length ? f.callees.slice(0, 10).map(c => `<button class="pill" data-pf="${c.id}">${escHtml(c.name)}</button>`).join('') : '—'}</span></div>`;
+
+      if (f.requires.length || f.ensures.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Contract</span></div>`;
+        for (const r of f.requires) h += `<div class="inv-line">requires ${escHtml(r.expr)}</div>`;
+        for (const e of f.ensures) h += `<div class="inv-line" style="color:var(--green);background:var(--green-soft);">ensures ${escHtml(e.expr)}</div>`;
+      }
+
+      if (obs.length) {
+        h += `<div class="divider"></div><div class="sec-t"><span>Formal Reasoning</span><span>click to inspect</span></div>`;
+        obs.forEach((o, i) => {
+          const open = st.openObIdx === i;
+          const dc = o.status === 'failed' ? 'var(--red)' : (o.status === 'proved' ? 'var(--green)' : 'var(--amber)');
+          h += `<button class="item-btn ${open ? 'open' : ''}" data-ob="${i}">
+            <span class="dot" style="background:${dc}"></span>
+            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(o.message)}</span>
+            <span style="font-size:10px;color:var(--dim);">:${o.line} ${open ? '▾' : '▸'}</span>
+          </button>`;
+          if (open) h += renderInteractiveProof(o);
+        });
+      }
+
+      body.innerHTML = h;
+      body.querySelectorAll('[data-pm]').forEach(b => b.onclick = () => openModule(Number(b.dataset.pm)));
+      body.querySelectorAll('[data-pf]').forEach(b => b.onclick = () => openFn(Number(b.dataset.pf)));
+      body.querySelectorAll('[data-ob]').forEach(b => b.onclick = () => {
+        const idx = Number(b.dataset.ob);
+        st.openObIdx = st.openObIdx === idx ? null : idx;
+        st.hlLine = st.openObIdx !== null ? obs[idx].line : null;
+        st.manualExpanded.clear();
+        st.showCases = false;
+        st.showSmt = false;
+        renderCenter();
+        renderProps();
+      });
+
+      // Interactive proof controls
+      body.querySelectorAll('[data-ud]').forEach(b => b.onclick = () => {
+        st.unfoldDepth = Number(b.dataset.ud); st.manualExpanded.clear(); renderProps();
+      });
+      const tb = body.querySelector('#p-bounds');
+      if (tb) tb.onclick = () => { st.hideBounds = !st.hideBounds; renderProps(); };
+      const tc = body.querySelector('#p-cases');
+      if (tc) tc.onclick = () => { st.showCases = !st.showCases; renderProps(); };
+      const ts = body.querySelector('#p-smt');
+      if (ts) ts.onclick = () => { st.showSmt = !st.showSmt; renderProps(); };
+      const cs = body.querySelector('#p-copy-smt');
+      if (cs) cs.onclick = () => {
+        const curOb = obs[st.openObIdx];
+        navigator.clipboard?.writeText(curOb?.v?.smt_log || '');
+        cs.textContent = 'Copied';
+        setTimeout(() => cs.textContent = 'Copy SMT', 1000);
+      };
+      body.querySelectorAll('.sym').forEach(tok => tok.onclick = (e) => {
+        e.stopPropagation();
+        const sym = tok.dataset.sym, base = tok.dataset.base;
+        if (e.shiftKey && tok.dataset.unf === '1') {
+          if (st.manualExpanded.has(sym)) st.manualExpanded.delete(sym);
+          else st.manualExpanded.add(sym);
+          renderProps();
+          return;
+        }
+        st.hiSym = (st.hiSym === base || st.hiSym === sym) ? null : (base || sym);
+        renderProps();
+      });
+    }
+  }
+
+  function renderInteractiveProof(ob) {
+    const ctx = getSmtCtx(ob.v);
+    const rawG = parseSexprs(ob.goal)[0];
+    const rawP = parseSexprs(ob.pc)[0];
+    const uG = unfoldSexpr(rawG, ctx, st.unfoldDepth, st.manualExpanded);
+    const uP = unfoldSexpr(rawP, ctx, st.unfoldDepth, st.manualExpanded);
+
+    const premises = [];
+    const seen = [];
+    const addP = (e, bound) => {
+      if (!e || e === 'true' || seen.some(x => sexprEq(x, e))) return;
+      seen.push(e);
+      premises.push({ e, bound, syms: collectSyms(e) });
+    };
+    for (const c of flatAnd(uP)) addP(c, isTypeBound(c));
+    for (const s of new Set([...collectSyms(uG), ...collectSyms(uP)])) {
+      if (ctx.ssa.has(s)) addP(['=', s, simplifySexpr(ctx.ssa.get(s), ctx)], false);
+    }
+    for (const ax of ctx.axioms) {
+      for (const sub of flatAnd(simplifySexpr(ax, ctx))) addP(sub, isTypeBound(sub));
+    }
+
+    // Relevant slice via transitive symbol closure from Goal
+    const relSyms = collectSyms(uG);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const p of premises) {
+        if (p.bound) continue;
+        if ([...p.syms].some(s => relSyms.has(s))) {
+          for (const s of p.syms) if (!relSyms.has(s)) { relSyms.add(s); grew = true; }
+        }
+      }
+    }
+    for (const p of premises) p.rel = !p.bound && [...p.syms].some(s => relSyms.has(s));
+
+    const boundN = premises.filter(p => p.bound).length;
+    const shown = premises.filter(p => !(st.hideBounds && p.bound));
+    const hasIte = Boolean(findIte(uG));
+
+    let html = `<div class="proof-box ${ob.status}">
+      <div class="proof-ctrl">
+        <button class="p-chip ${st.unfoldDepth === 0 ? 'active' : ''}" data-ud="0">SSA 0</button>
+        <button class="p-chip ${st.unfoldDepth === 2 ? 'active' : ''}" data-ud="2">Clean</button>
+        <button class="p-chip ${st.unfoldDepth === 8 ? 'active' : ''}" data-ud="8">Expand ∞</button>
+        <button class="p-chip ${st.hideBounds ? 'active' : ''}" id="p-bounds">Hide bounds (${boundN})</button>
+        ${hasIte ? `<button class="p-chip ${st.showCases ? 'active' : ''}" id="p-cases" style="color:var(--purple);">Split cases</button>` : ''}
+        ${ob.v.smt_log ? `<button class="p-chip ${st.showSmt ? 'active' : ''}" id="p-smt">SMT</button><button class="p-chip" id="p-copy-smt">Copy SMT</button>` : ''}
+      </div>
+      <div style="font-size:9.5px;color:var(--dim);text-transform:uppercase;margin-bottom:4px;">Assumes (click var to trace · Shift+click cyan to unfold)</div>
+      ${shown.length ? shown.slice(0, 14).map(p => `<div class="premise ${p.rel ? 'rel' : ''}">• ${renderMath(p.e, ctx)}</div>`).join('') : '<div class="premise">• Type bounds &amp; entry state</div>'}
+      <div class="turnstile">
+        <span style="color:${ob.status === 'failed' ? 'var(--red)' : 'var(--green)'};font-weight:700;">${ob.status === 'failed' ? '⊬' : '⊢'}</span>
+        ${renderMath(uG, ctx)}
+      </div>`;
+
+    if (st.showCases && hasIte) {
+      const cases = splitCases(uG, ctx);
+      html += cases.map((c, ci) => `<div class="case-card">
+        <div style="color:var(--purple);margin-bottom:2px;">Case ${ci + 1}: ${c.conds.map(x => renderMath(x, ctx)).join(' ∧ ')}</div>
+        <div>⊢ ${renderMath(c.goal, ctx)}</div>
+      </div>`).join('');
+    }
+
+    if (ob.status === 'failed' && ob.counterexample && ob.counterexample.length) {
+      html += `<div class="ce-box">
+        <div style="color:var(--red);font-weight:600;margin-bottom:4px;">Counterexample</div>
+        ${ob.counterexample.map(c => `<div>${escHtml(c.label)} = <span style="color:var(--red)">${escHtml(c.value)}</span></div>`).join('')}
+      </div>`;
+    }
+
+    if (st.showSmt && ob.v.smt_log) {
+      html += `<pre class="smt-pre">${escHtml(ob.v.smt_log)}</pre>`;
+    }
+    return html + '</div>';
+  }
+
+  // =========================================================================
+  // 7. Command Palette (⌘K / /)
+  // =========================================================================
+  const palBg = document.getElementById('palette-bg');
+  const palIn = document.getElementById('palette-in');
+  const palList = document.getElementById('palette-list');
+  const allSearch = [
+    ...DATA.modules.filter(m => !(m.layer === 'spec' && m.companionImpl)).map(m => ({ tag: 'MOD', name: m.shortName, sub: `${m.types.length}T · ${m.functions.length}F`, go: () => openModule(m.id) })),
+    ...DATA.types.map(t => ({ tag: t.universe === 'Linear' ? 'LIN' : 'TYPE', name: t.name, sub: `${t.kind} · ${modulesById.get(t.module)?.stemName || ''}`, go: () => openType(t.id) })),
+    ...DATA.functions.map(f => ({ tag: 'FN', name: f.qname, sub: `${f.obProved ? f.obProved + '✓ · ' : ''}${modulesById.get(f.module)?.stemName || ''}`, go: () => openFn(f.id) })),
+  ];
+  let palHits = [], palIdx = 0;
+
+  function openPalette() { palBg.classList.add('open'); palIn.value = ''; palIdx = 0; renderPalette(); setTimeout(() => palIn.focus(), 10); }
+  function closePalette() { palBg.classList.remove('open'); }
+  function renderPalette() {
+    const q = palIn.value.trim().toLowerCase();
+    palHits = allSearch.filter(x => !q || x.name.toLowerCase().includes(q) || x.sub.toLowerCase().includes(q)).slice(0, 35);
+    if (palIdx >= palHits.length) palIdx = 0;
+    palList.innerHTML = palHits.map((x, i) => `<div class="pal-row ${i === palIdx ? 'active' : ''}" data-pi="${i}">
+      <span class="pill" style="font-size:9.5px;">${x.tag}</span>
+      <span style="font-family:var(--mono);font-size:12px;">${escHtml(x.name)}</span>
+      <span style="margin-left:auto;font-size:11px;color:var(--dim);">${escHtml(x.sub)}</span>
+    </div>`).join('') || '<div style="padding:20px;text-align:center;color:var(--dim);">No matches</div>';
+    palList.querySelectorAll('[data-pi]').forEach(r => r.onclick = () => { const it = palHits[Number(r.dataset.pi)]; closePalette(); if (it) it.go(); });
+  }
+  palIn.oninput = () => { palIdx = 0; renderPalette(); };
+  palIn.onkeydown = (e) => {
+    if (e.key === 'Escape') { closePalette(); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); palIdx = Math.min(palHits.length - 1, palIdx + 1); renderPalette(); }
+    if (e.key === 'ArrowUp') { e.preventDefault(); palIdx = Math.max(0, palIdx - 1); renderPalette(); }
+    if (e.key === 'Enter' && palHits[palIdx]) { const it = palHits[palIdx]; closePalette(); it.go(); }
+  };
+  palBg.onclick = (e) => { if (e.target === palBg) closePalette(); };
+
+  // =========================================================================
+  // 8. Global Events & Boot
+  // =========================================================================
+  function toggleTheme() {
+    const h = document.documentElement;
+    h.dataset.theme = h.dataset.theme === 'dark' ? 'light' : 'dark';
+    renderCenter();
+  }
+
+  function render() { renderRail(); renderCenter(); renderProps(); }
+
+  document.getElementById('open-palette').onclick = openPalette;
+  document.getElementById('rail-filter').oninput = (e) => { st.railFilter = e.target.value; renderRail(); };
+  document.getElementById('toggle-std').onclick = (e) => {
+    st.showStd = !st.showStd;
+    e.currentTarget.classList.toggle('active', st.showStd);
+    render();
+  };
+
+  window.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); return; }
+    if (e.key === 'Escape' && !palBg.classList.contains('open')) {
+      if (st.mode === 'code') { st.mode = 'map'; st.item = null; render(); }
+      else if (st.modId !== null) { st.modId = null; st.isolate = false; render(); }
+      return;
+    }
+    if (e.target.tagName === 'INPUT') return;
+    if (e.key === '/') { e.preventDefault(); openPalette(); }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

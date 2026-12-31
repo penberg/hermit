@@ -1,0 +1,2734 @@
+//! `hermit review` command implementation.
+//!
+//! Analyzes a Hermit program or directory (modules, data structures, invariants,
+//! contracts, effects, call graphs, structured control flow, specs/props, and
+//! live Z3 formal proof traces) and emits a self-contained interactive HTML
+//! System Atlas & Formal Reasoning Studio (or raw JSON with `--json`).
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import std.strconv;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.ast;
+import compiler.loader;
+import verify.z3;
+import verify.result;
+import verify.vcgen;
+
+export {
+  cmd_review,
+}
+
+fn print_review_usage() {
+  print("usage: hermit review [options] <path>...\n");
+  print("\n");
+  print("  Generate an interactive HTML explorer for reviewing a Hermit system:\n");
+  print("  module architecture, data structures & linear lifecycles, control flow,\n");
+  print("  contracts, specs, and interactive Z3 formal proof traces.\n");
+  print("\n");
+  print("  <path> may be a .hm file, a _spec.hm file, or a directory.\n");
+  print("\n");
+  print("options:\n");
+  print("  -o, --output <file>  Output HTML/JSON path (default: review.html; '-' for stdout)\n");
+  print("  --no-verify          Skip Z3 formal verification (fast AST-only mode)\n");
+  print("  --verify-all         Also verify imported modules (including std/prelude)\n");
+  print("  --z3 <path>          Path to z3 binary (default: z3)\n");
+  print("  --timeout <ms>       Z3 timeout per check in ms (default: 5000)\n");
+  print("  --check-overflow     Assert no integer overflow during Z3 verification\n");
+  print("  --full-smt           Include uncapped SMT-LIB2 logs for large functions\n");
+  print("  --json               Emit the extracted review model JSON instead of HTML\n");
+  print("  --open               Open the generated HTML file in the default browser\n");
+  print("  -h, --help           Show this help message\n");
+}
+
+// =========================================================================
+// HTML-safe JSON helpers
+// =========================================================================
+
+fn rpush_json_str<R: Region>(out: Mut<ByteBuffer>, s: Slice<u8, R>) {
+  let _ = out.push('"');
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b == '"' {
+      let _ = out.push_slice("\\\"");
+    } else if b == '\\' {
+      let _ = out.push_slice("\\\\");
+    } else if b == '\n' {
+      let _ = out.push_slice("\\n");
+    } else if b == '\r' {
+      let _ = out.push_slice("\\r");
+    } else if b == '\t' {
+      let _ = out.push_slice("\\t");
+    } else if b == '<' {
+      // Escape '<', '>', '&' so embedded JSON can never close </script>.
+      let _ = out.push_slice("\\u003c");
+    } else if b == '>' {
+      let _ = out.push_slice("\\u003e");
+    } else if b == '&' {
+      let _ = out.push_slice("\\u0026");
+    } else if b < 32 {
+      let _ = out.push_slice("\\u00");
+      let _ = out.push_hex_u8(b);
+    } else {
+      let _ = out.push(b);
+    }
+    i = i + 1;
+  }
+  let _ = out.push('"');
+}
+
+fn rpush_json_sym(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    let _ = out.push_slice("\"\"");
+    return;
+  }
+  with it = &interner {
+    rpush_json_str(out, it.get(sym));
+  }
+}
+
+fn rpush_json_buf(out: Mut<ByteBuffer>, buf: Ref<ByteBuffer>) {
+  with br = &buf {
+    rpush_json_str(out, br.as_slice());
+  }
+}
+
+fn rpush_bool(out: Mut<ByteBuffer>, v: bool) {
+  if v {
+    let _ = out.push_slice("true");
+  } else {
+    let _ = out.push_slice("false");
+  }
+}
+
+fn rpush_sym(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return;
+  }
+  with it = &interner {
+    let _ = out.push_slice(it.get(sym));
+  }
+}
+
+// =========================================================================
+// Source & doc-comment extraction helpers
+// =========================================================================
+
+fn line_at(sources: Ref<SourceMap>, mod_idx: usize, offset: u32) -> u32 {
+  let loc = sources.location(mod_idx, Span.new(offset, offset));
+  return loc.line;
+}
+
+fn end_line_of(sources: Ref<SourceMap>, mod_idx: usize, span: Span) -> u32 {
+  var end = span.end();
+  if end > span.start() {
+    end = end - 1;
+  }
+  return line_at(sources, mod_idx, end);
+}
+
+fn count_lines<R: Region>(src: Slice<u8, R>) -> u32 {
+  if src.is_empty() {
+    return 0;
+  }
+  var count: u32 = 1;
+  var i: usize = 0;
+  while i < src.len()
+    invariant i <= src.len()
+  {
+    if src.get(i) == '\n' {
+      count = count + 1;
+    }
+    i = i + 1;
+  }
+  return count;
+}
+
+fn extract_module_doc<R: Region>(src: Slice<u8, R>, out: Mut<ByteBuffer>) {
+  out.clear();
+  var pos: usize = 0;
+  var found = false;
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    let lstart = pos;
+    while pos < src.len() && src.get(pos) != '\n'
+      invariant lstart <= pos && pos <= src.len()
+    {
+      pos = pos + 1;
+    }
+    var lend = pos;
+    if pos < src.len() {
+      pos = pos + 1;
+    }
+    if lend > lstart && src.get(lend - 1) == '\r' {
+      lend = lend - 1;
+    }
+    var s = lstart;
+    while s < lend && (src.get(s) == ' ' || src.get(s) == '\t')
+      invariant lstart <= s && s <= lend && lend <= src.len()
+    {
+      s = s + 1;
+    }
+    if lend - s >= 3 && slice_eq(src.slice(s, s + 3), "//!") {
+      if found {
+        let _ = out.push('\n');
+      }
+      var content_start = s + 3;
+      if content_start < lend && src.get(content_start) == ' ' {
+        content_start = content_start + 1;
+      }
+      let _ = out.push_slice(src.slice(content_start, lend));
+      found = true;
+    } else if s == lend && !found {
+      // Skip leading blank lines before module doc.
+    } else {
+      break;
+    }
+  }
+}
+
+fn extract_item_doc<R: Region>(src: Slice<u8, R>, offset: u32, out: Mut<ByteBuffer>) {
+  out.clear();
+  var pos = offset as usize;
+  if pos > src.len() {
+    pos = src.len();
+  }
+  // Find the start of the line containing `offset`.
+  var line_start = pos;
+  while line_start > 0 && src.get(line_start - 1) != '\n'
+    invariant line_start <= src.len()
+  {
+    line_start = line_start - 1;
+  }
+
+  // Walk backwards collecting contiguous `///` doc-comment lines.
+  var starts: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ends: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var cur = line_start;
+  while cur > 0
+    invariant cur <= src.len()
+  {
+    let prev_end = cur - 1;
+    var prev_start = prev_end;
+    while prev_start > 0 && src.get(prev_start - 1) != '\n'
+      invariant prev_start <= prev_end && prev_end <= src.len()
+    {
+      prev_start = prev_start - 1;
+    }
+    var lend = prev_end;
+    if lend > prev_start && src.get(lend - 1) == '\r' {
+      lend = lend - 1;
+    }
+    var s = prev_start;
+    while s < lend && (src.get(s) == ' ' || src.get(s) == '\t')
+      invariant prev_start <= s && s <= lend && lend <= src.len()
+    {
+      s = s + 1;
+    }
+    if lend - s >= 3 && slice_eq(src.slice(s, s + 3), "///") {
+      var cs = s + 3;
+      if cs < lend && src.get(cs) == ' ' {
+        cs = cs + 1;
+      }
+      let _ = starts.push(cs as u32);
+      let _ = ends.push(lend as u32);
+      cur = prev_start;
+    } else {
+      break;
+    }
+  }
+
+  // Emit collected lines in top-to-bottom order.
+  var i = starts.len();
+  var wrote = false;
+  while i > 0
+    invariant i <= starts.len()
+  {
+    i = i - 1;
+    if i < ends.len() {
+      let s0 = starts.get(i) as usize;
+      let e0 = ends.get(i) as usize;
+      if s0 <= e0 && e0 <= src.len() {
+        if wrote {
+          let _ = out.push('\n');
+        }
+        let _ = out.push_slice(src.slice(s0, e0));
+        wrote = true;
+      }
+    }
+  }
+  Vec.free(starts);
+  Vec.free(ends);
+}
+
+fn slice_contains<R1: Region, R2: Region>(hay: Slice<u8, R1>, needle: Slice<u8, R2>) -> bool {
+  if needle.is_empty() {
+    return true;
+  }
+  if needle.len() > hay.len() {
+    return false;
+  }
+  var i: usize = 0;
+  let limit = hay.len() - needle.len();
+  while i <= limit
+    invariant i <= hay.len()
+  {
+    if slice_eq(hay.slice(i, i + needle.len()), needle) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn classify_module_layer<R: Region>(path: Slice<u8, R>, is_entry: bool) -> Slice<u8, Static> {
+  if is_spec_path(path) {
+    return "spec";
+  }
+  if slice_contains(path, "/prelude/") || slice_starts_with(path, "prelude/") || slice_starts_with(path, "./prelude/") {
+    return "prelude";
+  }
+  if slice_contains(path, "/std/") || slice_starts_with(path, "std/") || slice_starts_with(path, "./std/") {
+    return "std";
+  }
+  if is_entry {
+    return "entry";
+  }
+  return "project";
+}
+
+// =========================================================================
+// Directory discovery & CLI path expansion
+// =========================================================================
+
+fn r_is_dir_path<R: Region>(path: Slice<u8, R>) uses Process -> bool {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("test"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-d"); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice(path); let e2 = arg_bytes.len();
+
+  var status: i32 = 1;
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      status = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+  return status == 0;
+}
+
+fn r_path_skip<R: Region>(path: Slice<u8, R>) -> bool {
+  var seg_start: usize = 0;
+  var i: usize = 0;
+  while i <= path.len()
+    invariant seg_start <= i && i <= path.len()
+  {
+    let at_end = i == path.len();
+    var is_sep = false;
+    if !at_end {
+      is_sep = path.get(i) == '/';
+    }
+    if at_end || is_sep {
+      let seg_len = i - seg_start;
+      if seg_len > 0 {
+        let seg = path.slice(seg_start, i);
+        if seg.get(0) == '.' && !slice_eq(seg, ".") && !slice_eq(seg, "..") {
+          return true;
+        }
+        if at_end && seg_len >= 5 && slice_eq(seg.slice(0, 5), "test_") {
+          return true;
+        }
+      }
+      seg_start = i + 1;
+    }
+    if at_end {
+      break;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn r_slice_lt<R1: Region, R2: Region>(a: Slice<u8, R1>, b: Slice<u8, R2>) -> bool {
+  var i: usize = 0;
+  while i < a.len() && i < b.len()
+    invariant i <= a.len() && i <= b.len()
+  {
+    let ca = a.get(i);
+    let cb = b.get(i);
+    if ca != cb {
+      return ca < cb;
+    }
+    i = i + 1;
+  }
+  return a.len() < b.len();
+}
+
+fn r_sort_syms(interner: Ref<Interner>, paths: Mut<Vec<SymId, SystemAllocator>>) {
+  if paths.len() < 2 {
+    return;
+  }
+  var i: usize = 1;
+  while i < paths.len()
+    invariant i <= paths.len()
+  {
+    let key = paths.get(i);
+    var j = i;
+    while j > 0
+      invariant j <= i && i < paths.len()
+    {
+      let prev = paths.get(j - 1);
+      var lt = false;
+      if key.is_valid() && (key.index() as usize) < interner.len()
+         && prev.is_valid() && (prev.index() as usize) < interner.len() {
+        with it = &interner {
+          lt = r_slice_lt(it.get(key), it.get(prev));
+        }
+      }
+      if lt {
+        paths.set(j, prev);
+        j = j - 1;
+      } else {
+        break;
+      }
+    }
+    paths.set(j, key);
+    i = i + 1;
+  }
+}
+
+fn r_discover_dir<R: Region>(
+  dir_path: Slice<u8, R>,
+  interner: Mut<Interner>,
+  out_paths: Mut<Vec<SymId, SystemAllocator>>
+) uses Fs, Process {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("find"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice(dir_path); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice("-type"); let e2 = arg_bytes.len();
+  let s3 = arg_bytes.len(); let _ = arg_bytes.push_slice("f"); let e3 = arg_bytes.len();
+  let s4 = arg_bytes.len(); let _ = arg_bytes.push_slice("-name"); let e4 = arg_bytes.len();
+  let s5 = arg_bytes.len(); let _ = arg_bytes.push_slice("*.hm"); let e5 = arg_bytes.len();
+
+  var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    if s3 <= e3 && e3 <= raw.len() { let _ = argv.push(raw.slice(s3, e3)); }
+    if s4 <= e4 && e4 <= raw.len() { let _ = argv.push(raw.slice(s4, e4)); }
+    if s5 <= e5 && e5 <= raw.len() { let _ = argv.push(raw.slice(s5, e5)); }
+    with av = &argv {
+      match Process.spawn(av.as_slice()) {
+        Ok { child } => {
+          var ch = child;
+          var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          if chunk.resize(4096, 0) {
+            while true {
+              var n: i64 = 0;
+              with m = &!chunk {
+                var ms = m.as_mut_slice();
+                n = ch.read(&!ms);
+                MutSlice.release(ms);
+              }
+              if n <= 0 {
+                break;
+              }
+              var k: usize = 0;
+              let un = n as usize;
+              while k < un && k < chunk.len()
+                invariant k <= chunk.len()
+              {
+                let _ = raw_out.push(chunk.get(k));
+                k = k + 1;
+              }
+            }
+          }
+          Vec.free(chunk);
+          let _ = Child.wait(ch);
+        }
+        Err => {}
+      }
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+
+  var found: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with ro = &raw_out {
+    let text = ro.as_slice();
+    var pos: usize = 0;
+    while pos < text.len()
+      invariant pos <= text.len()
+    {
+      let line_start = pos;
+      while pos < text.len() && text.get(pos) != '\n'
+        invariant line_start <= pos && pos <= text.len()
+      {
+        pos = pos + 1;
+      }
+      var line_end = pos;
+      if pos < text.len() {
+        pos = pos + 1;
+      }
+      if line_end > line_start && text.get(line_end - 1) == '\r' {
+        line_end = line_end - 1;
+      }
+      if line_end > line_start {
+        let p = text.slice(line_start, line_end);
+        if !r_path_skip(p) {
+          var skip = false;
+          if is_spec_path(p) {
+            var impl_buf = ByteBuffer.new();
+            if derive_impl_path(p, &!impl_buf) {
+              with ib = &impl_buf {
+                if Fs.exists(ib.as_slice()) {
+                  skip = true;
+                }
+              }
+            }
+            ByteBuffer.free(impl_buf);
+          }
+          if !skip {
+            let sym = interner.intern(p);
+            if sym.is_valid() {
+              let _ = found.push(sym);
+            }
+          }
+        }
+      }
+    }
+  }
+  Vec.free(raw_out);
+
+  r_sort_syms(&interner, &!found);
+  var i: usize = 0;
+  while i < found.len()
+    invariant i <= found.len()
+  {
+    let _ = out_paths.push(found.get(i));
+    i = i + 1;
+  }
+  Vec.free(found);
+}
+
+// =========================================================================
+// AST extraction: type references, calls, metrics, and structured CFG
+// =========================================================================
+
+fn collect_type_refs(
+  ast: Ref<Ast>,
+  id: TypeRefId,
+  refs: Mut<Vec<SymId, SystemAllocator>>
+) {
+  if !id.is_valid() || (id.index() as usize) >= ast.type_ref_count() {
+    return;
+  }
+  let tr = ast.type_ref(id);
+  match tr.kind {
+    Named { name, args } => {
+      if name.is_valid() {
+        let _ = refs.push(name);
+      }
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+          collect_type_refs(ast, ast_type_id(ast, args, i), refs);
+        }
+        i = i + 1;
+      }
+    }
+    _ => {}
+  }
+}
+
+fn emit_type_refs_json(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  id: TypeRefId,
+  out: Mut<ByteBuffer>
+) {
+  var refs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_type_refs(ast, id, &!refs);
+  let _ = out.push('[');
+  var i: usize = 0;
+  while i < refs.len()
+    invariant i <= refs.len()
+  {
+    if i > 0 {
+      let _ = out.push(',');
+    }
+    rpush_json_sym(out, interner, refs.get(i));
+    i = i + 1;
+  }
+  let _ = out.push(']');
+  Vec.free(refs);
+}
+
+struct CallRec : Free {
+  callee_expr: ExprId,
+  is_unsafe: bool,
+  line: u32,
+}
+
+struct FnStats : Free {
+  unsafe_calls: u32,
+  loops: u32,
+  loop_invs: u32,
+  branches: u32,
+  stmts: u32,
+}
+
+fn expr_has_unsafe_call(ast: Ref<Ast>, id: ExprId) -> bool {
+  if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return false;
+  }
+  match ast.expr(id).kind {
+    Call { callee, args, is_unsafe } => {
+      if is_unsafe {
+        return true;
+      }
+      if expr_has_unsafe_call(ast, callee) {
+        return true;
+      }
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+          if expr_has_unsafe_call(ast, ast_expr_id(ast, args, i)) {
+            return true;
+          }
+        }
+        i = i + 1;
+      }
+      return false;
+    }
+    Unary { operand, .. } => { return expr_has_unsafe_call(ast, operand); }
+    Borrow { operand, .. } => { return expr_has_unsafe_call(ast, operand); }
+    Cast { operand, .. } => { return expr_has_unsafe_call(ast, operand); }
+    Old { operand } => { return expr_has_unsafe_call(ast, operand); }
+    Binary { left, right, .. } => {
+      return expr_has_unsafe_call(ast, left) || expr_has_unsafe_call(ast, right);
+    }
+    Field { object, .. } => { return expr_has_unsafe_call(ast, object); }
+    StructLit { fields, .. } => {
+      var i: u32 = 0;
+      while i < fields.len()
+        invariant i <= fields.len()
+      {
+        if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+          if expr_has_unsafe_call(ast, ast_field_init(ast, fields, i).value) {
+            return true;
+          }
+        }
+        i = i + 1;
+      }
+      return false;
+    }
+    EnumCtor { fields, has_fields, .. } => {
+      if has_fields {
+        var i: u32 = 0;
+        while i < fields.len()
+          invariant i <= fields.len()
+        {
+          if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+            if expr_has_unsafe_call(ast, ast_field_init(ast, fields, i).value) {
+              return true;
+            }
+          }
+          i = i + 1;
+        }
+      }
+      return false;
+    }
+    Match { subject, arms } => {
+      if expr_has_unsafe_call(ast, subject) {
+        return true;
+      }
+      var i: u32 = 0;
+      while i < arms.len()
+        invariant i <= arms.len()
+      {
+        if (arms.start() as usize) + (i as usize) < ast_match_arm_count(ast) {
+          let arm = ast_match_arm(ast, arms, i);
+          if arm.is_expr && expr_has_unsafe_call(ast, arm.expr) {
+            return true;
+          }
+        }
+        i = i + 1;
+      }
+      return false;
+    }
+    _ => { return false; }
+  }
+}
+
+fn collect_calls_in_expr(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  mod_idx: usize,
+  id: ExprId,
+  calls: Mut<Vec<CallRec, SystemAllocator>>,
+  stats: Mut<FnStats>
+) {
+  if !id.is_valid() || (id.index() as usize) >= ast.expr_count() {
+    return;
+  }
+  let e = ast.expr(id);
+  match e.kind {
+    Call { callee, args, is_unsafe } => {
+      if is_unsafe {
+        stats.unsafe_calls = stats.unsafe_calls + 1;
+      }
+      let _ = calls.push(CallRec {
+        callee_expr: callee,
+        is_unsafe: is_unsafe,
+        line: line_at(sources, mod_idx, e.span.start()),
+      });
+      collect_calls_in_expr(ast, sources, mod_idx, callee, calls, stats);
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+          collect_calls_in_expr(ast, sources, mod_idx, ast_expr_id(ast, args, i), calls, stats);
+        }
+        i = i + 1;
+      }
+    }
+    Unary { operand, .. } => { collect_calls_in_expr(ast, sources, mod_idx, operand, calls, stats); }
+    Borrow { operand, .. } => { collect_calls_in_expr(ast, sources, mod_idx, operand, calls, stats); }
+    Cast { operand, .. } => { collect_calls_in_expr(ast, sources, mod_idx, operand, calls, stats); }
+    Old { operand } => { collect_calls_in_expr(ast, sources, mod_idx, operand, calls, stats); }
+    Binary { left, right, .. } => {
+      collect_calls_in_expr(ast, sources, mod_idx, left, calls, stats);
+      collect_calls_in_expr(ast, sources, mod_idx, right, calls, stats);
+    }
+    Field { object, .. } => { collect_calls_in_expr(ast, sources, mod_idx, object, calls, stats); }
+    StructLit { fields, .. } => {
+      var i: u32 = 0;
+      while i < fields.len()
+        invariant i <= fields.len()
+      {
+        if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+          collect_calls_in_expr(ast, sources, mod_idx, ast_field_init(ast, fields, i).value, calls, stats);
+        }
+        i = i + 1;
+      }
+    }
+    EnumCtor { fields, has_fields, .. } => {
+      if has_fields {
+        var i: u32 = 0;
+        while i < fields.len()
+          invariant i <= fields.len()
+        {
+          if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+            collect_calls_in_expr(ast, sources, mod_idx, ast_field_init(ast, fields, i).value, calls, stats);
+          }
+          i = i + 1;
+        }
+      }
+    }
+    Match { subject, arms } => {
+      stats.branches = stats.branches + arms.len();
+      collect_calls_in_expr(ast, sources, mod_idx, subject, calls, stats);
+      var i: u32 = 0;
+      while i < arms.len()
+        invariant i <= arms.len()
+      {
+        if (arms.start() as usize) + (i as usize) < ast_match_arm_count(ast) {
+          let arm = ast_match_arm(ast, arms, i);
+          if arm.is_expr {
+            collect_calls_in_expr(ast, sources, mod_idx, arm.expr, calls, stats);
+          } else {
+            collect_calls_in_block(ast, sources, mod_idx, arm.body, calls, stats);
+          }
+        }
+        i = i + 1;
+      }
+    }
+    _ => {}
+  }
+}
+
+fn collect_calls_in_block(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  mod_idx: usize,
+  stmts: Range,
+  calls: Mut<Vec<CallRec, SystemAllocator>>,
+  stats: Mut<FnStats>
+) {
+  var i: u32 = 0;
+  while i < stmts.len()
+    invariant i <= stmts.len()
+  {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      let sid = ast_stmt_id(ast, stmts, i);
+      if sid.is_valid() && (sid.index() as usize) < ast.stmt_count() {
+        stats.stmts = stats.stmts + 1;
+        let st = ast.stmt(sid);
+        match st.kind {
+          Let { init, .. } => {
+            collect_calls_in_expr(ast, sources, mod_idx, init, calls, stats);
+          }
+          Var { init, .. } => {
+            collect_calls_in_expr(ast, sources, mod_idx, init, calls, stats);
+          }
+          Assign { lhs, rhs } => {
+            collect_calls_in_expr(ast, sources, mod_idx, lhs, calls, stats);
+            collect_calls_in_expr(ast, sources, mod_idx, rhs, calls, stats);
+          }
+          If { cond, then_stmts, else_stmts } => {
+            stats.branches = stats.branches + 1;
+            collect_calls_in_expr(ast, sources, mod_idx, cond, calls, stats);
+            collect_calls_in_block(ast, sources, mod_idx, then_stmts, calls, stats);
+            collect_calls_in_block(ast, sources, mod_idx, else_stmts, calls, stats);
+          }
+          While { cond, invariants, body } => {
+            stats.loops = stats.loops + 1;
+            stats.loop_invs = stats.loop_invs + invariants.len();
+            collect_calls_in_expr(ast, sources, mod_idx, cond, calls, stats);
+            collect_calls_in_block(ast, sources, mod_idx, body, calls, stats);
+          }
+          Match { subject, arms } => {
+            stats.branches = stats.branches + arms.len();
+            collect_calls_in_expr(ast, sources, mod_idx, subject, calls, stats);
+            var ai: u32 = 0;
+            while ai < arms.len()
+              invariant ai <= arms.len()
+            {
+              if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+                let arm = ast_match_arm(ast, arms, ai);
+                if arm.is_expr {
+                  collect_calls_in_expr(ast, sources, mod_idx, arm.expr, calls, stats);
+                } else {
+                  collect_calls_in_block(ast, sources, mod_idx, arm.body, calls, stats);
+                }
+              }
+              ai = ai + 1;
+            }
+          }
+          With { borrows, body, .. } => {
+            var bi: u32 = 0;
+            while bi < borrows.len()
+              invariant bi <= borrows.len()
+            {
+              if (borrows.start() as usize) + (bi as usize) < ast_borrow_count(ast) {
+                let b = ast_borrow(ast, borrows, bi);
+                collect_calls_in_expr(ast, sources, mod_idx, b.target, calls, stats);
+              }
+              bi = bi + 1;
+            }
+            collect_calls_in_block(ast, sources, mod_idx, body, calls, stats);
+          }
+          Return { value } => {
+            collect_calls_in_expr(ast, sources, mod_idx, value, calls, stats);
+          }
+          Expr { expr } => {
+            collect_calls_in_expr(ast, sources, mod_idx, expr, calls, stats);
+          }
+          Break => {}
+          Continue => {}
+        }
+      }
+    }
+    i = i + 1;
+  }
+}
+
+fn emit_call_rec_json(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  rec: CallRec,
+  out: Mut<ByteBuffer>
+) {
+  var full = ByteBuffer.new();
+  var short_name = ByteBuffer.new();
+  var recv = ByteBuffer.new();
+
+  if rec.callee_expr.is_valid() && (rec.callee_expr.index() as usize) < ast.expr_count() {
+    let ce = ast.expr(rec.callee_expr);
+    format_ast_expr(ast, interner, rec.callee_expr, &!full);
+    match ce.kind {
+      Ident { name } => {
+        rpush_sym(&!short_name, interner, name);
+      }
+      Field { object, field } => {
+        rpush_sym(&!short_name, interner, field);
+        format_ast_expr(ast, interner, object, &!recv);
+      }
+      _ => {
+        with fr = &full {
+          let _ = short_name.push_slice(fr.as_slice());
+        }
+      }
+    }
+  }
+
+  let _ = out.push_slice("{\"callee\":");
+  rpush_json_buf(out, &full);
+  let _ = out.push_slice(",\"short\":");
+  rpush_json_buf(out, &short_name);
+  let _ = out.push_slice(",\"receiver\":");
+  rpush_json_buf(out, &recv);
+  let _ = out.push_slice(",\"is_unsafe\":");
+  rpush_bool(out, rec.is_unsafe);
+  let _ = out.push_slice(",\"line\":");
+  let _ = out.push_u64(rec.line as u64);
+  let _ = out.push('}');
+
+  ByteBuffer.free(recv);
+  ByteBuffer.free(short_name);
+  ByteBuffer.free(full);
+}
+
+fn emit_cfg_block_json(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  interner: Ref<Interner>,
+  mod_idx: usize,
+  stmts: Range,
+  depth: u32,
+  out: Mut<ByteBuffer>
+) {
+  let _ = out.push('[');
+  if depth > 24 {
+    let _ = out.push(']');
+    return;
+  }
+  var wrote = false;
+  var i: u32 = 0;
+  while i < stmts.len()
+    invariant i <= stmts.len()
+  {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      let sid = ast_stmt_id(ast, stmts, i);
+      if sid.is_valid() && (sid.index() as usize) < ast.stmt_count() {
+        let st = ast.stmt(sid);
+        let ln = line_at(sources, mod_idx, st.span.start());
+        let eln = end_line_of(sources, mod_idx, st.span);
+        if wrote {
+          let _ = out.push(',');
+        }
+        wrote = true;
+        match st.kind {
+          If { cond, then_stmts, else_stmts } => {
+            var cbuf = ByteBuffer.new();
+            format_ast_expr(ast, interner, cond, &!cbuf);
+            let _ = out.push_slice("{\"k\":\"if\",\"cond\":");
+            rpush_json_buf(out, &cbuf);
+            ByteBuffer.free(cbuf);
+            let _ = out.push_slice(",\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push_slice(",\"end_line\":");
+            let _ = out.push_u64(eln as u64);
+            let _ = out.push_slice(",\"then\":");
+            emit_cfg_block_json(ast, sources, interner, mod_idx, then_stmts, depth + 1, out);
+            let _ = out.push_slice(",\"else\":");
+            emit_cfg_block_json(ast, sources, interner, mod_idx, else_stmts, depth + 1, out);
+            let _ = out.push('}');
+          }
+          While { cond, invariants, body } => {
+            var cbuf = ByteBuffer.new();
+            format_ast_expr(ast, interner, cond, &!cbuf);
+            let _ = out.push_slice("{\"k\":\"while\",\"cond\":");
+            rpush_json_buf(out, &cbuf);
+            ByteBuffer.free(cbuf);
+            let _ = out.push_slice(",\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push_slice(",\"end_line\":");
+            let _ = out.push_u64(eln as u64);
+            let _ = out.push_slice(",\"invs\":[");
+            var ii: u32 = 0;
+            while ii < invariants.len()
+              invariant ii <= invariants.len()
+            {
+              if ii > 0 {
+                let _ = out.push(',');
+              }
+              if (invariants.start() as usize) + (ii as usize) < ast.expr_id_count() {
+                let inv_id = ast_expr_id(ast, invariants, ii);
+                var ibuf = ByteBuffer.new();
+                format_ast_expr(ast, interner, inv_id, &!ibuf);
+                var iln = ln;
+                if inv_id.is_valid() && (inv_id.index() as usize) < ast.expr_count() {
+                  iln = line_at(sources, mod_idx, ast.expr(inv_id).span.start());
+                }
+                let _ = out.push_slice("{\"expr\":");
+                rpush_json_buf(out, &ibuf);
+                ByteBuffer.free(ibuf);
+                let _ = out.push_slice(",\"line\":");
+                let _ = out.push_u64(iln as u64);
+                let _ = out.push('}');
+              }
+              ii = ii + 1;
+            }
+            let _ = out.push_slice("],\"body\":");
+            emit_cfg_block_json(ast, sources, interner, mod_idx, body, depth + 1, out);
+            let _ = out.push('}');
+          }
+          Match { subject, arms } => {
+            var sbuf = ByteBuffer.new();
+            format_ast_expr(ast, interner, subject, &!sbuf);
+            let _ = out.push_slice("{\"k\":\"match\",\"subj\":");
+            rpush_json_buf(out, &sbuf);
+            ByteBuffer.free(sbuf);
+            let _ = out.push_slice(",\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push_slice(",\"end_line\":");
+            let _ = out.push_u64(eln as u64);
+            let _ = out.push_slice(",\"arms\":[");
+            var ai: u32 = 0;
+            while ai < arms.len()
+              invariant ai <= arms.len()
+            {
+              if ai > 0 {
+                let _ = out.push(',');
+              }
+              if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+                let arm = ast_match_arm(ast, arms, ai);
+                var pbuf = ByteBuffer.new();
+                if arm.is_wildcard {
+                  let _ = pbuf.push('_');
+                } else {
+                  rpush_sym(&!pbuf, interner, arm.variant);
+                  if arm.has_bindings {
+                    let _ = pbuf.push_slice(" { ");
+                    var bi: u32 = 0;
+                    while bi < arm.bindings.len()
+                      invariant bi <= arm.bindings.len()
+                    {
+                      if bi > 0 {
+                        let _ = pbuf.push_slice(", ");
+                      }
+                      if (arm.bindings.start() as usize) + (bi as usize) < ast_field_binding_count(ast) {
+                        let fb = ast_field_binding(ast, arm.bindings, bi);
+                        rpush_sym(&!pbuf, interner, fb.field);
+                      }
+                      bi = bi + 1;
+                    }
+                    if arm.has_rest {
+                      if arm.bindings.len() > 0 {
+                        let _ = pbuf.push_slice(", ");
+                      }
+                      let _ = pbuf.push_slice("..");
+                    }
+                    let _ = pbuf.push_slice(" }");
+                  }
+                }
+                let aln = line_at(sources, mod_idx, arm.span.start());
+                let _ = out.push_slice("{\"pat\":");
+                rpush_json_buf(out, &pbuf);
+                ByteBuffer.free(pbuf);
+                let _ = out.push_slice(",\"line\":");
+                let _ = out.push_u64(aln as u64);
+                let _ = out.push_slice(",\"body\":");
+                if arm.is_expr {
+                  var ebuf = ByteBuffer.new();
+                  format_ast_expr(ast, interner, arm.expr, &!ebuf);
+                  let _ = out.push_slice("[{\"k\":\"expr\",\"text\":");
+                  rpush_json_buf(out, &ebuf);
+                  ByteBuffer.free(ebuf);
+                  let _ = out.push_slice(",\"unsafe\":");
+                  rpush_bool(out, expr_has_unsafe_call(ast, arm.expr));
+                  let _ = out.push_slice(",\"line\":");
+                  let _ = out.push_u64(aln as u64);
+                  let _ = out.push_slice("}]");
+                } else {
+                  emit_cfg_block_json(ast, sources, interner, mod_idx, arm.body, depth + 1, out);
+                }
+                let _ = out.push('}');
+              }
+              ai = ai + 1;
+            }
+            let _ = out.push_slice("]}");
+          }
+          With { handlers, borrows, body } => {
+            let _ = out.push_slice("{\"k\":\"with\",\"handlers\":[");
+            var hi: u32 = 0;
+            while hi < handlers.len()
+              invariant hi <= handlers.len()
+            {
+              if hi > 0 {
+                let _ = out.push(',');
+              }
+              if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
+                let h = ast_handler(ast, handlers, hi);
+                var hbuf = ByteBuffer.new();
+                rpush_sym(&!hbuf, interner, h.binding);
+                let _ = hbuf.push_slice(": ");
+                var ei: u32 = 0;
+                while ei < h.effects.len()
+                  invariant ei <= h.effects.len()
+                {
+                  if ei > 0 {
+                    let _ = hbuf.push_slice(" + ");
+                  }
+                  if (h.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+                    rpush_sym(&!hbuf, interner, ast_sym_id(ast, h.effects, ei));
+                  }
+                  ei = ei + 1;
+                }
+                rpush_json_buf(out, &hbuf);
+                ByteBuffer.free(hbuf);
+              }
+              hi = hi + 1;
+            }
+            let _ = out.push_slice("],\"borrows\":[");
+            var bi: u32 = 0;
+            while bi < borrows.len()
+              invariant bi <= borrows.len()
+            {
+              if bi > 0 {
+                let _ = out.push(',');
+              }
+              if (borrows.start() as usize) + (bi as usize) < ast_borrow_count(ast) {
+                let b = ast_borrow(ast, borrows, bi);
+                var bbuf = ByteBuffer.new();
+                rpush_sym(&!bbuf, interner, b.name);
+                if b.is_mut {
+                  let _ = bbuf.push_slice(" = &!");
+                } else {
+                  let _ = bbuf.push_slice(" = &");
+                }
+                format_ast_expr(ast, interner, b.target, &!bbuf);
+                rpush_json_buf(out, &bbuf);
+                ByteBuffer.free(bbuf);
+              }
+              bi = bi + 1;
+            }
+            let _ = out.push_slice("],\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push_slice(",\"end_line\":");
+            let _ = out.push_u64(eln as u64);
+            let _ = out.push_slice(",\"body\":");
+            emit_cfg_block_json(ast, sources, interner, mod_idx, body, depth + 1, out);
+            let _ = out.push('}');
+          }
+          Let { name, init, .. } => {
+            var tbuf = ByteBuffer.new();
+            let _ = tbuf.push_slice("let ");
+            rpush_sym(&!tbuf, interner, name);
+            let _ = tbuf.push_slice(" = ");
+            format_ast_expr(ast, interner, init, &!tbuf);
+            let _ = out.push_slice("{\"k\":\"let\",\"text\":");
+            rpush_json_buf(out, &tbuf);
+            ByteBuffer.free(tbuf);
+            let _ = out.push_slice(",\"unsafe\":");
+            rpush_bool(out, expr_has_unsafe_call(ast, init));
+            let _ = out.push_slice(",\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push('}');
+          }
+          Var { name, init, .. } => {
+            var tbuf = ByteBuffer.new();
+            let _ = tbuf.push_slice("var ");
+            rpush_sym(&!tbuf, interner, name);
+            let _ = tbuf.push_slice(" = ");
+            format_ast_expr(ast, interner, init, &!tbuf);
+            let _ = out.push_slice("{\"k\":\"var\",\"text\":");
+            rpush_json_buf(out, &tbuf);
+            ByteBuffer.free(tbuf);
+            let _ = out.push_slice(",\"unsafe\":");
+            rpush_bool(out, expr_has_unsafe_call(ast, init));
+            let _ = out.push_slice(",\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push('}');
+          }
+          Assign { lhs, rhs } => {
+            var tbuf = ByteBuffer.new();
+            format_ast_expr(ast, interner, lhs, &!tbuf);
+            let _ = tbuf.push_slice(" = ");
+            format_ast_expr(ast, interner, rhs, &!tbuf);
+            let _ = out.push_slice("{\"k\":\"assign\",\"text\":");
+            rpush_json_buf(out, &tbuf);
+            ByteBuffer.free(tbuf);
+            let _ = out.push_slice(",\"unsafe\":");
+            rpush_bool(out, expr_has_unsafe_call(ast, lhs) || expr_has_unsafe_call(ast, rhs));
+            let _ = out.push_slice(",\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push('}');
+          }
+          Return { value } => {
+            var tbuf = ByteBuffer.new();
+            if value.is_valid() {
+              format_ast_expr(ast, interner, value, &!tbuf);
+            }
+            let _ = out.push_slice("{\"k\":\"ret\",\"text\":");
+            rpush_json_buf(out, &tbuf);
+            ByteBuffer.free(tbuf);
+            let _ = out.push_slice(",\"unsafe\":");
+            rpush_bool(out, expr_has_unsafe_call(ast, value));
+            let _ = out.push_slice(",\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push('}');
+          }
+          Break => {
+            let _ = out.push_slice("{\"k\":\"break\",\"text\":\"break\",\"unsafe\":false,\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push('}');
+          }
+          Continue => {
+            let _ = out.push_slice("{\"k\":\"continue\",\"text\":\"continue\",\"unsafe\":false,\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push('}');
+          }
+          Expr { expr } => {
+            var tbuf = ByteBuffer.new();
+            format_ast_expr(ast, interner, expr, &!tbuf);
+            let _ = out.push_slice("{\"k\":\"expr\",\"text\":");
+            rpush_json_buf(out, &tbuf);
+            ByteBuffer.free(tbuf);
+            let _ = out.push_slice(",\"unsafe\":");
+            rpush_bool(out, expr_has_unsafe_call(ast, expr));
+            let _ = out.push_slice(",\"line\":");
+            let _ = out.push_u64(ln as u64);
+            let _ = out.push('}');
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  let _ = out.push(']');
+}
+
+// =========================================================================
+// Declaration & Export Helpers
+// =========================================================================
+
+fn is_exported_in_module(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  mod_idx: usize,
+  owner: SymId,
+  name: SymId
+) -> bool {
+  if mod_idx >= sources.module_count() {
+    return false;
+  }
+  let m = sources.module_at(mod_idx);
+  var di = m.decl_start as usize;
+  let dend = m.decl_end as usize;
+  while di < dend && di < ast.decl_count()
+  {
+    let decl = ast.decl_at(di);
+    match decl.kind {
+      Export { items } => {
+        var ei: u32 = 0;
+        while ei < items.len()
+          invariant ei <= items.len()
+        {
+          if (items.start() as usize) + (ei as usize) < ast_export_count(ast) {
+            let item = ast_export_item(ast, items, ei);
+            if owner.is_valid() {
+              if item.name == owner && item.member == name {
+                return true;
+              }
+            } else {
+              if item.name == name && !item.member.is_valid() {
+                return true;
+              }
+            }
+          }
+          ei = ei + 1;
+        }
+      }
+      _ => {}
+    }
+    di = di + 1;
+  }
+  return false;
+}
+
+fn emit_type_params_json(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  range: Range,
+  out: Mut<ByteBuffer>
+) {
+  let _ = out.push('[');
+  var i: u32 = 0;
+  while i < range.len()
+    invariant i <= range.len()
+  {
+    if i > 0 {
+      let _ = out.push(',');
+    }
+    if (range.start() as usize) + (i as usize) < ast_type_param_count(ast) {
+      let tp = ast_type_param(ast, range, i);
+      var buf = ByteBuffer.new();
+      rpush_sym(&!buf, interner, tp.name);
+      if !tp.bounds.is_empty() {
+        let _ = buf.push_slice(": ");
+        var bi: u32 = 0;
+        while bi < tp.bounds.len()
+          invariant bi <= tp.bounds.len()
+        {
+          if bi > 0 {
+            let _ = buf.push_slice(" + ");
+          }
+          if (tp.bounds.start() as usize) + (bi as usize) < ast_sym_id_count(ast) {
+            rpush_sym(&!buf, interner, ast_sym_id(ast, tp.bounds, bi));
+          }
+          bi = bi + 1;
+        }
+      }
+      rpush_json_buf(out, &buf);
+      ByteBuffer.free(buf);
+    }
+    i = i + 1;
+  }
+  let _ = out.push(']');
+}
+
+fn emit_expr_clauses_json(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  interner: Ref<Interner>,
+  mod_idx: usize,
+  range: Range,
+  out: Mut<ByteBuffer>
+) {
+  let _ = out.push('[');
+  var i: u32 = 0;
+  while i < range.len()
+    invariant i <= range.len()
+  {
+    if i > 0 {
+      let _ = out.push(',');
+    }
+    if (range.start() as usize) + (i as usize) < ast.expr_id_count() {
+      let eid = ast_expr_id(ast, range, i);
+      var ebuf = ByteBuffer.new();
+      format_ast_expr(ast, interner, eid, &!ebuf);
+      var ln: u32 = 0;
+      if eid.is_valid() && (eid.index() as usize) < ast.expr_count() {
+        ln = line_at(sources, mod_idx, ast.expr(eid).span.start());
+      }
+      let _ = out.push_slice("{\"expr\":");
+      rpush_json_buf(out, &ebuf);
+      ByteBuffer.free(ebuf);
+      let _ = out.push_slice(",\"line\":");
+      let _ = out.push_u64(ln as u64);
+      let _ = out.push('}');
+    }
+    i = i + 1;
+  }
+  let _ = out.push(']');
+}
+
+fn emit_params_json(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  params: Range,
+  out: Mut<ByteBuffer>
+) {
+  let _ = out.push('[');
+  var pi: u32 = 0;
+  while pi < params.len()
+    invariant pi <= params.len()
+  {
+    if pi > 0 {
+      let _ = out.push(',');
+    }
+    if (params.start() as usize) + (pi as usize) < ast.param_count() {
+      let p = ast_param(ast, params, pi);
+      var ty_buf = ByteBuffer.new();
+      if p.is_borrow {
+        if p.is_mut {
+          let _ = ty_buf.push_slice("Mut<");
+        } else {
+          let _ = ty_buf.push_slice("Ref<");
+        }
+        format_type_ref_text(ast, interner, p.ty, &!ty_buf);
+        if p.region.is_valid() {
+          let _ = ty_buf.push_slice(", ");
+          rpush_sym(&!ty_buf, interner, p.region);
+        }
+        let _ = ty_buf.push('>');
+      } else {
+        format_type_ref_text(ast, interner, p.ty, &!ty_buf);
+      }
+      let _ = out.push_slice("{\"name\":");
+      rpush_json_sym(out, interner, p.name);
+      let _ = out.push_slice(",\"type\":");
+      rpush_json_buf(out, &ty_buf);
+      ByteBuffer.free(ty_buf);
+      let _ = out.push_slice(",\"borrow\":");
+      if !p.is_borrow {
+        let _ = out.push_slice("\"none\"");
+      } else if p.is_mut {
+        let _ = out.push_slice("\"mut\"");
+      } else {
+        let _ = out.push_slice("\"ref\"");
+      }
+      let _ = out.push_slice(",\"region\":");
+      rpush_json_sym(out, interner, p.region);
+      let _ = out.push_slice(",\"refs\":");
+      emit_type_refs_json(ast, interner, p.ty, out);
+      let _ = out.push('}');
+    }
+    pi = pi + 1;
+  }
+  let _ = out.push(']');
+}
+
+struct FnRecord : Free {
+  fn_idx: u32,
+  mod_idx: usize,
+  owner: SymId,
+  owner_kind: u8, // 0=none, 1=struct, 2=enum, 3=effect, 4=interface
+}
+
+fn owner_kind_str(k: u8) -> Slice<u8, Static> {
+  if k == 1 { return "struct"; }
+  if k == 2 { return "enum"; }
+  if k == 3 { return "effect"; }
+  if k == 4 { return "interface"; }
+  return "";
+}
+
+fn emit_fn_record_json(
+  id: usize,
+  rec: FnRecord,
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  interner: Ref<Interner>,
+  out: Mut<ByteBuffer>
+) {
+  if (rec.fn_idx as usize) >= ast.fn_count() {
+    return;
+  }
+  let f = ast.fn_decl(rec.fn_idx);
+  let ln = line_at(sources, rec.mod_idx, f.span.start());
+  let eln = end_line_of(sources, rec.mod_idx, f.span);
+
+  var qname = ByteBuffer.new();
+  if rec.owner.is_valid() {
+    rpush_sym(&!qname, interner, rec.owner);
+    let _ = qname.push('.');
+  }
+  rpush_sym(&!qname, interner, f.name);
+
+  var doc = ByteBuffer.new();
+  with sr = &sources {
+    extract_item_doc(sr.module_source(rec.mod_idx), f.span.start(), &!doc);
+  }
+
+  let exported = is_exported_in_module(ast, sources, rec.mod_idx, rec.owner, f.name);
+
+  var calls: Vec<CallRec, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var stats = FnStats { unsafe_calls: 0, loops: 0, loop_invs: 0, branches: 0, stmts: 0 };
+  if f.has_body {
+    collect_calls_in_block(ast, sources, rec.mod_idx, f.body, &!calls, &!stats);
+  }
+
+  var ret_buf = ByteBuffer.new();
+  if f.ret_type.is_valid() {
+    format_type_ref_text(ast, interner, f.ret_type, &!ret_buf);
+  }
+
+  let _ = out.push_slice("{\"id\":");
+  let _ = out.push_u64(id as u64);
+  let _ = out.push_slice(",\"name\":");
+  rpush_json_sym(out, interner, f.name);
+  let _ = out.push_slice(",\"qname\":");
+  rpush_json_buf(out, &qname);
+  ByteBuffer.free(qname);
+  let _ = out.push_slice(",\"owner\":");
+  rpush_json_sym(out, interner, rec.owner);
+  let _ = out.push_slice(",\"owner_kind\":\"");
+  let _ = out.push_slice(owner_kind_str(rec.owner_kind));
+  let _ = out.push_slice("\",\"module\":");
+  let _ = out.push_u64(rec.mod_idx as u64);
+  let _ = out.push_slice(",\"line\":");
+  let _ = out.push_u64(ln as u64);
+  let _ = out.push_slice(",\"end_line\":");
+  let _ = out.push_u64(eln as u64);
+  let _ = out.push_slice(",\"doc\":");
+  rpush_json_buf(out, &doc);
+  ByteBuffer.free(doc);
+  let _ = out.push_slice(",\"exported\":");
+  rpush_bool(out, exported);
+  let _ = out.push_slice(",\"is_unsafe\":");
+  rpush_bool(out, f.is_unsafe);
+  let _ = out.push_slice(",\"has_body\":");
+  rpush_bool(out, f.has_body);
+  let _ = out.push_slice(",\"intrinsic\":");
+  if f.intrinsic.is_empty() {
+    let _ = out.push_slice("\"\"");
+  } else {
+    with ar = &ast {
+      rpush_json_str(out, ar.string_slice(f.intrinsic));
+    }
+  }
+  let _ = out.push_slice(",\"self_mode\":");
+  if !f.has_self {
+    let _ = out.push_slice("\"none\"");
+  } else if f.self_mut {
+    let _ = out.push_slice("\"mut\"");
+  } else {
+    let _ = out.push_slice("\"ref\"");
+  }
+  let _ = out.push_slice(",\"self_region\":");
+  rpush_json_sym(out, interner, f.self_region);
+  let _ = out.push_slice(",\"type_params\":");
+  emit_type_params_json(ast, interner, f.type_params, out);
+  let _ = out.push_slice(",\"params\":");
+  emit_params_json(ast, interner, f.params, out);
+  let _ = out.push_slice(",\"ret_name\":");
+  rpush_json_sym(out, interner, f.ret_name);
+  let _ = out.push_slice(",\"ret_type\":");
+  rpush_json_buf(out, &ret_buf);
+  ByteBuffer.free(ret_buf);
+  let _ = out.push_slice(",\"ret_refs\":");
+  emit_type_refs_json(ast, interner, f.ret_type, out);
+
+  let _ = out.push_slice(",\"uses\":[");
+  var ei: u32 = 0;
+  while ei < f.effects.len()
+    invariant ei <= f.effects.len()
+  {
+    if ei > 0 {
+      let _ = out.push(',');
+    }
+    if (f.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+      rpush_json_sym(out, interner, ast_sym_id(ast, f.effects, ei));
+    }
+    ei = ei + 1;
+  }
+  let _ = out.push_slice("],\"requires\":");
+  emit_expr_clauses_json(ast, sources, interner, rec.mod_idx, f.preconditions, out);
+  let _ = out.push_slice(",\"ensures\":");
+  emit_expr_clauses_json(ast, sources, interner, rec.mod_idx, f.postconditions, out);
+
+  let _ = out.push_slice(",\"calls\":[");
+  var ci: usize = 0;
+  while ci < calls.len()
+    invariant ci <= calls.len()
+  {
+    if ci > 0 {
+      let _ = out.push(',');
+    }
+    emit_call_rec_json(ast, interner, calls.get(ci), out);
+    ci = ci + 1;
+  }
+  Vec.free(calls);
+
+  let _ = out.push_slice("],\"unsafe_call_count\":");
+  let _ = out.push_u64(stats.unsafe_calls as u64);
+  let _ = out.push_slice(",\"loop_count\":");
+  let _ = out.push_u64(stats.loops as u64);
+  let _ = out.push_slice(",\"loop_inv_count\":");
+  let _ = out.push_u64(stats.loop_invs as u64);
+  let _ = out.push_slice(",\"branch_count\":");
+  let _ = out.push_u64(stats.branches as u64);
+  let _ = out.push_slice(",\"stmt_count\":");
+  let _ = out.push_u64(stats.stmts as u64);
+  let _ = out.push_slice(",\"cfg\":");
+  if f.has_body {
+    emit_cfg_block_json(ast, sources, interner, rec.mod_idx, f.body, 0, out);
+  } else {
+    let _ = out.push_slice("[]");
+  }
+  let _ = out.push('}');
+}
+
+// =========================================================================
+// Full Review Model JSON Builder
+// =========================================================================
+
+fn emit_review_json<R: Region>(
+  title: Slice<u8, R>,
+  verified: bool,
+  full_smt: bool,
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  interner: Ref<Interner>,
+  props: Ref<Vec<PropCheckItem, SystemAllocator>>,
+  report: Ref<VerifyReport>,
+  out: Mut<ByteBuffer>
+) {
+  let _ = out.push_slice("{\"title\":");
+  rpush_json_str(out, title);
+  let _ = out.push_slice(",\"verified\":");
+  rpush_bool(out, verified);
+
+  // 1. Modules
+  let _ = out.push_slice(",\"modules\":[");
+  var mi: usize = 0;
+  while mi < sources.module_count()
+    invariant mi <= sources.module_count()
+  {
+    if mi > 0 {
+      let _ = out.push(',');
+    }
+    let m = sources.module_at(mi);
+    var doc = ByteBuffer.new();
+    var lcount: u32 = 0;
+    with sr = &sources {
+      let src = sr.module_source(mi);
+      extract_module_doc(src, &!doc);
+      lcount = count_lines(src);
+    }
+
+    var has_unsafe_imp = false;
+    var has_c_imp = false;
+
+    let _ = out.push_slice("{\"id\":");
+    let _ = out.push_u64(mi as u64);
+    let _ = out.push_slice(",\"path\":");
+    rpush_json_sym(out, interner, m.path);
+    let _ = out.push_slice(",\"layer\":\"");
+    if m.path.is_valid() && (m.path.index() as usize) < interner.len() {
+      with it = &interner {
+        let _ = out.push_slice(classify_module_layer(it.get(m.path), m.is_entry));
+      }
+    } else {
+      let _ = out.push_slice("project");
+    }
+    let _ = out.push_slice("\",\"is_entry\":");
+    rpush_bool(out, m.is_entry);
+    let _ = out.push_slice(",\"doc\":");
+    rpush_json_buf(out, &doc);
+    ByteBuffer.free(doc);
+
+    let _ = out.push_slice(",\"imports\":[");
+    var wrote_imp = false;
+    var di = m.decl_start as usize;
+    let dend = m.decl_end as usize;
+    while di < dend && di < ast.decl_count()
+    {
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Import { path, is_unsafe, is_c, c_header } => {
+          if is_unsafe { has_unsafe_imp = true; }
+          if is_c { has_c_imp = true; }
+          if wrote_imp {
+            let _ = out.push(',');
+          }
+          wrote_imp = true;
+          var pbuf = ByteBuffer.new();
+          if is_unsafe {
+            let _ = pbuf.push_slice("unsafe");
+          } else if is_c {
+            let _ = pbuf.push_slice("C");
+          } else {
+            var si: u32 = 0;
+            while si < path.len()
+              invariant si <= path.len()
+            {
+              if si > 0 {
+                let _ = pbuf.push('.');
+              }
+              if (path.start() as usize) + (si as usize) < ast_sym_id_count(ast) {
+                rpush_sym(&!pbuf, interner, ast_sym_id(ast, path, si));
+              }
+              si = si + 1;
+            }
+          }
+          let iln = line_at(sources, mi, decl.span.start());
+          let _ = out.push_slice("{\"path\":");
+          rpush_json_buf(out, &pbuf);
+          ByteBuffer.free(pbuf);
+          let _ = out.push_slice(",\"is_unsafe\":");
+          rpush_bool(out, is_unsafe);
+          let _ = out.push_slice(",\"is_c\":");
+          rpush_bool(out, is_c);
+          let _ = out.push_slice(",\"c_header\":");
+          if c_header.is_empty() {
+            let _ = out.push_slice("\"\"");
+          } else {
+            with ar = &ast {
+              rpush_json_str(out, ar.string_slice(c_header));
+            }
+          }
+          let _ = out.push_slice(",\"line\":");
+          let _ = out.push_u64(iln as u64);
+          let _ = out.push('}');
+        }
+        _ => {}
+      }
+      di = di + 1;
+    }
+
+    let _ = out.push_slice("],\"exports\":[");
+    var wrote_exp = false;
+    di = m.decl_start as usize;
+    while di < dend && di < ast.decl_count()
+    {
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Export { items } => {
+          var ei: u32 = 0;
+          while ei < items.len()
+            invariant ei <= items.len()
+          {
+            if (items.start() as usize) + (ei as usize) < ast_export_count(ast) {
+              let item = ast_export_item(ast, items, ei);
+              if wrote_exp {
+                let _ = out.push(',');
+              }
+              wrote_exp = true;
+              var ebuf = ByteBuffer.new();
+              rpush_sym(&!ebuf, interner, item.name);
+              if item.member.is_valid() {
+                let _ = ebuf.push('.');
+                rpush_sym(&!ebuf, interner, item.member);
+              }
+              rpush_json_buf(out, &ebuf);
+              ByteBuffer.free(ebuf);
+            }
+            ei = ei + 1;
+          }
+        }
+        _ => {}
+      }
+      di = di + 1;
+    }
+
+    let _ = out.push_slice("],\"has_unsafe_import\":");
+    rpush_bool(out, has_unsafe_imp);
+    let _ = out.push_slice(",\"has_c_import\":");
+    rpush_bool(out, has_c_imp);
+    let _ = out.push_slice(",\"line_count\":");
+    let _ = out.push_u64(lcount as u64);
+    let _ = out.push_slice(",\"source\":");
+    with sr = &sources {
+      rpush_json_str(out, sr.module_source(mi));
+    }
+    let _ = out.push('}');
+    mi = mi + 1;
+  }
+
+  // Collect all functions (top-level + methods + effect/interface ops) with sequential IDs
+  // while emitting types, effects, and constants.
+  var fn_recs: Vec<FnRecord, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  // 2. Types (structs and enums)
+  let _ = out.push_slice("],\"types\":[");
+  var type_id: usize = 0;
+  var di: usize = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let mod_i_raw = sources.module_for_decl(di);
+    if mod_i_raw >= 0 && (mod_i_raw as usize) < sources.module_count() {
+      let mod_idx = mod_i_raw as usize;
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Struct { name, type_params, conformances, fields, invariants, methods, intrinsic } => {
+          if type_id > 0 {
+            let _ = out.push(',');
+          }
+          let ln = line_at(sources, mod_idx, decl.span.start());
+          let eln = end_line_of(sources, mod_idx, decl.span);
+          var doc = ByteBuffer.new();
+          with sr = &sources {
+            extract_item_doc(sr.module_source(mod_idx), decl.span.start(), &!doc);
+          }
+          let exported = is_exported_in_module(ast, sources, mod_idx, SymId.invalid(), name);
+
+          var is_linear = false;
+          let _ = out.push_slice("{\"id\":");
+          let _ = out.push_u64(type_id as u64);
+          let _ = out.push_slice(",\"name\":");
+          rpush_json_sym(out, interner, name);
+          let _ = out.push_slice(",\"kind\":\"struct\",\"module\":");
+          let _ = out.push_u64(mod_idx as u64);
+          let _ = out.push_slice(",\"line\":");
+          let _ = out.push_u64(ln as u64);
+          let _ = out.push_slice(",\"end_line\":");
+          let _ = out.push_u64(eln as u64);
+          let _ = out.push_slice(",\"doc\":");
+          rpush_json_buf(out, &doc);
+          ByteBuffer.free(doc);
+          let _ = out.push_slice(",\"exported\":");
+          rpush_bool(out, exported);
+          let _ = out.push_slice(",\"type_params\":");
+          emit_type_params_json(ast, interner, type_params, out);
+
+          let _ = out.push_slice(",\"conformances\":[");
+          var ci: u32 = 0;
+          while ci < conformances.len()
+            invariant ci <= conformances.len()
+          {
+            if ci > 0 {
+              let _ = out.push(',');
+            }
+            if (conformances.start() as usize) + (ci as usize) < ast_sym_id_count(ast) {
+              let csym = ast_sym_id(ast, conformances, ci);
+              if csym.is_valid() && (csym.index() as usize) < interner.len() {
+                with it = &interner {
+                  if slice_eq(it.get(csym), "Linear") {
+                    is_linear = true;
+                  }
+                }
+              }
+              rpush_json_sym(out, interner, csym);
+            }
+            ci = ci + 1;
+          }
+          let _ = out.push_slice("],\"universe\":\"");
+          if is_linear {
+            let _ = out.push_slice("Linear");
+          } else {
+            let _ = out.push_slice("Free");
+          }
+          let _ = out.push_slice("\",\"intrinsic\":");
+          if intrinsic.is_empty() {
+            let _ = out.push_slice("\"\"");
+          } else {
+            with ar = &ast {
+              rpush_json_str(out, ar.string_slice(intrinsic));
+            }
+          }
+
+          let _ = out.push_slice(",\"fields\":[");
+          var fi: u32 = 0;
+          while fi < fields.len()
+            invariant fi <= fields.len()
+          {
+            if fi > 0 {
+              let _ = out.push(',');
+            }
+            if (fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+              let fld = ast_field(ast, fields, fi);
+              var tbuf = ByteBuffer.new();
+              format_type_ref_text(ast, interner, fld.ty, &!tbuf);
+              let fln = line_at(sources, mod_idx, fld.span.start());
+              let _ = out.push_slice("{\"name\":");
+              rpush_json_sym(out, interner, fld.name);
+              let _ = out.push_slice(",\"type\":");
+              rpush_json_buf(out, &tbuf);
+              ByteBuffer.free(tbuf);
+              let _ = out.push_slice(",\"line\":");
+              let _ = out.push_u64(fln as u64);
+              let _ = out.push_slice(",\"refs\":");
+              emit_type_refs_json(ast, interner, fld.ty, out);
+              let _ = out.push('}');
+            }
+            fi = fi + 1;
+          }
+          let _ = out.push_slice("],\"variants\":[],\"invariants\":");
+          emit_expr_clauses_json(ast, sources, interner, mod_idx, invariants, out);
+
+          let _ = out.push_slice(",\"methods\":[");
+          var mti: u32 = 0;
+          while mti < methods.len()
+            invariant mti <= methods.len()
+          {
+            if mti > 0 {
+              let _ = out.push(',');
+            }
+            if (methods.start() as usize) + (mti as usize) < ast_u32_id_count(ast) {
+              let fidx = ast_u32_id(ast, methods, mti);
+              let fid = fn_recs.len();
+              let _ = fn_recs.push(FnRecord { fn_idx: fidx, mod_idx: mod_idx, owner: name, owner_kind: 1 });
+              let _ = out.push_u64(fid as u64);
+            }
+            mti = mti + 1;
+          }
+          let _ = out.push_slice("]}");
+          type_id = type_id + 1;
+        }
+        Enum { name, type_params, conformances, variants, methods } => {
+          if type_id > 0 {
+            let _ = out.push(',');
+          }
+          let ln = line_at(sources, mod_idx, decl.span.start());
+          let eln = end_line_of(sources, mod_idx, decl.span);
+          var doc = ByteBuffer.new();
+          with sr = &sources {
+            extract_item_doc(sr.module_source(mod_idx), decl.span.start(), &!doc);
+          }
+          let exported = is_exported_in_module(ast, sources, mod_idx, SymId.invalid(), name);
+
+          var is_linear = false;
+          let _ = out.push_slice("{\"id\":");
+          let _ = out.push_u64(type_id as u64);
+          let _ = out.push_slice(",\"name\":");
+          rpush_json_sym(out, interner, name);
+          let _ = out.push_slice(",\"kind\":\"enum\",\"module\":");
+          let _ = out.push_u64(mod_idx as u64);
+          let _ = out.push_slice(",\"line\":");
+          let _ = out.push_u64(ln as u64);
+          let _ = out.push_slice(",\"end_line\":");
+          let _ = out.push_u64(eln as u64);
+          let _ = out.push_slice(",\"doc\":");
+          rpush_json_buf(out, &doc);
+          ByteBuffer.free(doc);
+          let _ = out.push_slice(",\"exported\":");
+          rpush_bool(out, exported);
+          let _ = out.push_slice(",\"type_params\":");
+          emit_type_params_json(ast, interner, type_params, out);
+
+          let _ = out.push_slice(",\"conformances\":[");
+          var ci: u32 = 0;
+          while ci < conformances.len()
+            invariant ci <= conformances.len()
+          {
+            if ci > 0 {
+              let _ = out.push(',');
+            }
+            if (conformances.start() as usize) + (ci as usize) < ast_sym_id_count(ast) {
+              let csym = ast_sym_id(ast, conformances, ci);
+              if csym.is_valid() && (csym.index() as usize) < interner.len() {
+                with it = &interner {
+                  if slice_eq(it.get(csym), "Linear") {
+                    is_linear = true;
+                  }
+                }
+              }
+              rpush_json_sym(out, interner, csym);
+            }
+            ci = ci + 1;
+          }
+          let _ = out.push_slice("],\"universe\":\"");
+          if is_linear {
+            let _ = out.push_slice("Linear");
+          } else {
+            let _ = out.push_slice("Free");
+          }
+          let _ = out.push_slice("\",\"intrinsic\":\"\",\"fields\":[],\"variants\":[");
+          var vi: u32 = 0;
+          while vi < variants.len()
+            invariant vi <= variants.len()
+          {
+            if vi > 0 {
+              let _ = out.push(',');
+            }
+            if (variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+              let v = ast_variant(ast, variants, vi);
+              let vln = line_at(sources, mod_idx, v.span.start());
+              let _ = out.push_slice("{\"name\":");
+              rpush_json_sym(out, interner, v.name);
+              let _ = out.push_slice(",\"line\":");
+              let _ = out.push_u64(vln as u64);
+              let _ = out.push_slice(",\"fields\":[");
+              if v.has_payload {
+                var fi: u32 = 0;
+                while fi < v.fields.len()
+                  invariant fi <= v.fields.len()
+                {
+                  if fi > 0 {
+                    let _ = out.push(',');
+                  }
+                  if (v.fields.start() as usize) + (fi as usize) < ast_field_count(ast) {
+                    let fld = ast_field(ast, v.fields, fi);
+                    var tbuf = ByteBuffer.new();
+                    format_type_ref_text(ast, interner, fld.ty, &!tbuf);
+                    let _ = out.push_slice("{\"name\":");
+                    rpush_json_sym(out, interner, fld.name);
+                    let _ = out.push_slice(",\"type\":");
+                    rpush_json_buf(out, &tbuf);
+                    ByteBuffer.free(tbuf);
+                    let _ = out.push_slice(",\"refs\":");
+                    emit_type_refs_json(ast, interner, fld.ty, out);
+                    let _ = out.push('}');
+                  }
+                  fi = fi + 1;
+                }
+              }
+              let _ = out.push_slice("]}");
+            }
+            vi = vi + 1;
+          }
+          let _ = out.push_slice("],\"invariants\":[],\"methods\":[");
+          var mti: u32 = 0;
+          while mti < methods.len()
+            invariant mti <= methods.len()
+          {
+            if mti > 0 {
+              let _ = out.push(',');
+            }
+            if (methods.start() as usize) + (mti as usize) < ast_u32_id_count(ast) {
+              let fidx = ast_u32_id(ast, methods, mti);
+              let fid = fn_recs.len();
+              let _ = fn_recs.push(FnRecord { fn_idx: fidx, mod_idx: mod_idx, owner: name, owner_kind: 2 });
+              let _ = out.push_u64(fid as u64);
+            }
+            mti = mti + 1;
+          }
+          let _ = out.push_slice("]}");
+          type_id = type_id + 1;
+        }
+        Fn { fn_idx } => {
+          let _ = fn_recs.push(FnRecord { fn_idx: fn_idx, mod_idx: mod_idx, owner: SymId.invalid(), owner_kind: 0 });
+        }
+        _ => {}
+      }
+    }
+    di = di + 1;
+  }
+
+  // 3. Effects & Interfaces
+  let _ = out.push_slice("],\"effects\":[");
+  var eff_count: usize = 0;
+  di = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let mod_i_raw = sources.module_for_decl(di);
+    if mod_i_raw >= 0 && (mod_i_raw as usize) < sources.module_count() {
+      let mod_idx = mod_i_raw as usize;
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Effect { name, ops } => {
+          if eff_count > 0 {
+            let _ = out.push(',');
+          }
+          let ln = line_at(sources, mod_idx, decl.span.start());
+          var doc = ByteBuffer.new();
+          with sr = &sources {
+            extract_item_doc(sr.module_source(mod_idx), decl.span.start(), &!doc);
+          }
+          let exported = is_exported_in_module(ast, sources, mod_idx, SymId.invalid(), name);
+          let _ = out.push_slice("{\"name\":");
+          rpush_json_sym(out, interner, name);
+          let _ = out.push_slice(",\"kind\":\"effect\",\"module\":");
+          let _ = out.push_u64(mod_idx as u64);
+          let _ = out.push_slice(",\"line\":");
+          let _ = out.push_u64(ln as u64);
+          let _ = out.push_slice(",\"doc\":");
+          rpush_json_buf(out, &doc);
+          ByteBuffer.free(doc);
+          let _ = out.push_slice(",\"exported\":");
+          rpush_bool(out, exported);
+          let _ = out.push_slice(",\"ops\":[");
+          var oi: u32 = 0;
+          while oi < ops.len()
+            invariant oi <= ops.len()
+          {
+            if oi > 0 {
+              let _ = out.push(',');
+            }
+            if (ops.start() as usize) + (oi as usize) < ast_u32_id_count(ast) {
+              let fidx = ast_u32_id(ast, ops, oi);
+              let fid = fn_recs.len();
+              let _ = fn_recs.push(FnRecord { fn_idx: fidx, mod_idx: mod_idx, owner: name, owner_kind: 3 });
+              let _ = out.push_u64(fid as u64);
+            }
+            oi = oi + 1;
+          }
+          let _ = out.push_slice("]}");
+          eff_count = eff_count + 1;
+        }
+        Interface { name, methods } => {
+          if eff_count > 0 {
+            let _ = out.push(',');
+          }
+          let ln = line_at(sources, mod_idx, decl.span.start());
+          var doc = ByteBuffer.new();
+          with sr = &sources {
+            extract_item_doc(sr.module_source(mod_idx), decl.span.start(), &!doc);
+          }
+          let exported = is_exported_in_module(ast, sources, mod_idx, SymId.invalid(), name);
+          let _ = out.push_slice("{\"name\":");
+          rpush_json_sym(out, interner, name);
+          let _ = out.push_slice(",\"kind\":\"interface\",\"module\":");
+          let _ = out.push_u64(mod_idx as u64);
+          let _ = out.push_slice(",\"line\":");
+          let _ = out.push_u64(ln as u64);
+          let _ = out.push_slice(",\"doc\":");
+          rpush_json_buf(out, &doc);
+          ByteBuffer.free(doc);
+          let _ = out.push_slice(",\"exported\":");
+          rpush_bool(out, exported);
+          let _ = out.push_slice(",\"ops\":[");
+          var oi: u32 = 0;
+          while oi < methods.len()
+            invariant oi <= methods.len()
+          {
+            if oi > 0 {
+              let _ = out.push(',');
+            }
+            if (methods.start() as usize) + (oi as usize) < ast_u32_id_count(ast) {
+              let fidx = ast_u32_id(ast, methods, oi);
+              let fid = fn_recs.len();
+              let _ = fn_recs.push(FnRecord { fn_idx: fidx, mod_idx: mod_idx, owner: name, owner_kind: 4 });
+              let _ = out.push_u64(fid as u64);
+            }
+            oi = oi + 1;
+          }
+          let _ = out.push_slice("]}");
+          eff_count = eff_count + 1;
+        }
+        _ => {}
+      }
+    }
+    di = di + 1;
+  }
+
+  // 4. Constants
+  let _ = out.push_slice("],\"consts\":[");
+  var const_count: usize = 0;
+  di = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let mod_i_raw = sources.module_for_decl(di);
+    if mod_i_raw >= 0 && (mod_i_raw as usize) < sources.module_count() {
+      let mod_idx = mod_i_raw as usize;
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Const { name, ty, init } => {
+          if const_count > 0 {
+            let _ = out.push(',');
+          }
+          let ln = line_at(sources, mod_idx, decl.span.start());
+          let exported = is_exported_in_module(ast, sources, mod_idx, SymId.invalid(), name);
+          var ty_buf = ByteBuffer.new();
+          format_type_ref_text(ast, interner, ty, &!ty_buf);
+          var val_buf = ByteBuffer.new();
+          format_ast_expr(ast, interner, init, &!val_buf);
+          let _ = out.push_slice("{\"name\":");
+          rpush_json_sym(out, interner, name);
+          let _ = out.push_slice(",\"type\":");
+          rpush_json_buf(out, &ty_buf);
+          ByteBuffer.free(ty_buf);
+          let _ = out.push_slice(",\"value\":");
+          rpush_json_buf(out, &val_buf);
+          ByteBuffer.free(val_buf);
+          let _ = out.push_slice(",\"module\":");
+          let _ = out.push_u64(mod_idx as u64);
+          let _ = out.push_slice(",\"line\":");
+          let _ = out.push_u64(ln as u64);
+          let _ = out.push_slice(",\"exported\":");
+          rpush_bool(out, exported);
+          let _ = out.push('}');
+          const_count = const_count + 1;
+        }
+        _ => {}
+      }
+    }
+    di = di + 1;
+  }
+
+  // 5. Functions
+  let _ = out.push_slice("],\"functions\":[");
+  var fi: usize = 0;
+  while fi < fn_recs.len()
+    invariant fi <= fn_recs.len()
+  {
+    if fi > 0 {
+      let _ = out.push(',');
+    }
+    emit_fn_record_json(fi, fn_recs.get(fi), ast, sources, interner, out);
+    fi = fi + 1;
+  }
+  Vec.free(fn_recs);
+
+  // 6. Specs & Properties
+  let _ = out.push_slice("],\"specs\":[");
+  var pi: usize = 0;
+  while pi < props.len()
+    invariant pi <= props.len()
+  {
+    if pi > 0 {
+      let _ = out.push(',');
+    }
+    let item = props.get(pi);
+    if (item.fn_idx as usize) < ast.fn_count() {
+      let f = ast.fn_decl(item.fn_idx);
+      let ln = line_at(sources, item.mod_idx, f.span.start());
+      let eln = end_line_of(sources, item.mod_idx, f.span);
+      var qname = ByteBuffer.new();
+      if item.owner.is_valid() {
+        rpush_sym(&!qname, interner, item.owner);
+        let _ = qname.push('.');
+      }
+      rpush_sym(&!qname, interner, f.name);
+      var doc = ByteBuffer.new();
+      var src_buf = ByteBuffer.new();
+      with sr = &sources {
+        let src = sr.module_source(item.mod_idx);
+        extract_item_doc(src, f.span.start(), &!doc);
+        let s0 = f.span.start() as usize;
+        var e0 = f.span.end() as usize;
+        if e0 > src.len() { e0 = src.len(); }
+        if s0 < e0 {
+          let _ = src_buf.push_slice(src.slice(s0, e0));
+        }
+      }
+      var z3_str: Slice<u8, Static> = "pbt";
+      if !verified {
+        z3_str = "skipped";
+      } else if item.z3_status == PROP_Z3_PROVED {
+        z3_str = "proved";
+      } else if item.z3_status == PROP_Z3_FAILED {
+        z3_str = "failed";
+      }
+
+      let _ = out.push_slice("{\"target\":");
+      rpush_json_sym(out, interner, item.owner);
+      let _ = out.push_slice(",\"name\":");
+      rpush_json_sym(out, interner, f.name);
+      let _ = out.push_slice(",\"qname\":");
+      rpush_json_buf(out, &qname);
+      ByteBuffer.free(qname);
+      let _ = out.push_slice(",\"module\":");
+      let _ = out.push_u64(item.mod_idx as u64);
+      let _ = out.push_slice(",\"line\":");
+      let _ = out.push_u64(ln as u64);
+      let _ = out.push_slice(",\"end_line\":");
+      let _ = out.push_u64(eln as u64);
+      let _ = out.push_slice(",\"doc\":");
+      rpush_json_buf(out, &doc);
+      ByteBuffer.free(doc);
+      let _ = out.push_slice(",\"params\":");
+      emit_params_json(ast, interner, f.params, out);
+      let _ = out.push_slice(",\"requires\":");
+      emit_expr_clauses_json(ast, sources, interner, item.mod_idx, f.preconditions, out);
+      let _ = out.push_slice(",\"z3_status\":\"");
+      let _ = out.push_slice(z3_str);
+      let _ = out.push_slice("\",\"source\":");
+      rpush_json_buf(out, &src_buf);
+      ByteBuffer.free(src_buf);
+      let _ = out.push('}');
+    }
+    pi = pi + 1;
+  }
+
+  // 7. Live Z3 Verification & Formal Reasoning Traces
+  let _ = out.push_slice("],\"verification\":[");
+  var vfi: usize = 0;
+  while vfi < report.fn_count()
+    invariant vfi <= report.fn_count()
+  {
+    if vfi > 0 {
+      let _ = out.push(',');
+    }
+    let fr = report.fn_at(vfi);
+    var st_str: Slice<u8, Static> = "unknown";
+    if fr.status == OB_PROVED {
+      st_str = "proved";
+    } else if fr.status == OB_FAILED {
+      st_str = "failed";
+    }
+    let _ = out.push_slice("{\"name\":");
+    rpush_json_sym(out, interner, fr.name);
+    let _ = out.push_slice(",\"path\":");
+    rpush_json_sym(out, interner, fr.path);
+    let _ = out.push_slice(",\"line\":");
+    let _ = out.push_u64(fr.line as u64);
+    let _ = out.push_slice(",\"status\":\"");
+    let _ = out.push_slice(st_str);
+    let _ = out.push_slice("\",\"has_unmodeled\":");
+    rpush_bool(out, fr.has_unmodeled);
+    let _ = out.push_slice(",\"smt_log\":");
+    if fr.ob_len == 0 || !fr.smt_log.is_valid() || (fr.smt_log.index() as usize) >= interner.len() {
+      let _ = out.push_slice("\"\"");
+    } else {
+      with it = &interner {
+        let log_s = it.get(fr.smt_log);
+        let cap: usize = 49152;
+        if !full_smt && log_s.len() > cap {
+          rpush_json_str(out, log_s.slice(0, cap));
+        } else {
+          rpush_json_str(out, log_s);
+        }
+      }
+    }
+    let _ = out.push_slice(",\"obligations\":[");
+    var oi: u32 = 0;
+    while oi < fr.ob_len
+      invariant oi <= fr.ob_len
+    {
+      if oi > 0 {
+        let _ = out.push(',');
+      }
+      let ob_idx = (fr.ob_start as usize) + (oi as usize);
+      if ob_idx < report.obligation_count() {
+        let ob = report.obligation_at(ob_idx);
+        var ost: Slice<u8, Static> = "unknown";
+        if ob.status == OB_PROVED {
+          ost = "proved";
+        } else if ob.status == OB_FAILED {
+          ost = "failed";
+        }
+        let _ = out.push_slice("{\"status\":\"");
+        let _ = out.push_slice(ost);
+        let _ = out.push_slice("\",\"message\":");
+        rpush_json_sym(out, interner, ob.message);
+        let _ = out.push_slice(",\"path\":");
+        rpush_json_sym(out, interner, ob.path);
+        let _ = out.push_slice(",\"line\":");
+        let _ = out.push_u64(ob.line as u64);
+        let _ = out.push_slice(",\"column\":");
+        let _ = out.push_u64(ob.column as u64);
+        let _ = out.push_slice(",\"pc\":");
+        rpush_json_sym(out, interner, ob.pc);
+        let _ = out.push_slice(",\"goal\":");
+        rpush_json_sym(out, interner, ob.goal);
+        let _ = out.push_slice(",\"counterexample\":[");
+        var ci: u32 = 0;
+        while ci < ob.ce_len
+          invariant ci <= ob.ce_len
+        {
+          if ci > 0 {
+            let _ = out.push(',');
+          }
+          let cidx = (ob.ce_start as usize) + (ci as usize);
+          if cidx < report.ce_count() {
+            let ce = report.ce_at(cidx);
+            let _ = out.push_slice("{\"label\":");
+            rpush_json_sym(out, interner, ce.label);
+            let _ = out.push_slice(",\"value\":");
+            rpush_json_sym(out, interner, ce.value);
+            let _ = out.push('}');
+          }
+          ci = ci + 1;
+        }
+        let _ = out.push_slice("]}");
+      }
+      oi = oi + 1;
+    }
+    let _ = out.push_slice("]}");
+    vfi = vfi + 1;
+  }
+
+  let _ = out.push_slice("]}");
+}
+
+// =========================================================================
+// HTML template injection & browser opening
+// =========================================================================
+
+fn find_placeholder<R1: Region, R2: Region>(hay: Slice<u8, R1>, needle: Slice<u8, R2>) -> i64 {
+  if needle.is_empty() || needle.len() > hay.len() {
+    return -1;
+  }
+  var i: usize = 0;
+  let limit = hay.len() - needle.len();
+  while i <= limit
+    invariant i <= hay.len()
+  {
+    if slice_eq(hay.slice(i, i + needle.len()), needle) {
+      return i as i64;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn open_in_browser<R: Region>(path: Slice<u8, R>) uses Process {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("xdg-open"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice(path); let e1 = arg_bytes.len();
+  var status: i32 = 1;
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    with av = &argv {
+      status = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+  if status != 0 {
+    var arg_bytes2 = ByteBuffer.new();
+    let t0 = arg_bytes2.len(); let _ = arg_bytes2.push_slice("open"); let f0 = arg_bytes2.len();
+    let t1 = arg_bytes2.len(); let _ = arg_bytes2.push_slice(path); let f1 = arg_bytes2.len();
+    with ab2 = &arg_bytes2 {
+      let raw2 = ab2.as_slice();
+      var argv2: Vec<Slice<u8, ab2>, SystemAllocator> = Vec.new(SystemAllocator.new());
+      if t0 <= f0 && f0 <= raw2.len() { let _ = argv2.push(raw2.slice(t0, f0)); }
+      if t1 <= f1 && f1 <= raw2.len() { let _ = argv2.push(raw2.slice(t1, f1)); }
+      with av2 = &argv2 {
+        let _ = Process.run(av2.as_slice(), "");
+      }
+      Vec.free(argv2);
+    }
+    ByteBuffer.free(arg_bytes2);
+  }
+}
+
+fn collect_all_props(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  props: Mut<Vec<PropCheckItem, SystemAllocator>>
+) {
+  var di: usize = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let mod_i = sources.module_for_decl(di);
+    if mod_i >= 0 && (mod_i as usize) < sources.module_count() {
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Spec { target, props as prange } => {
+          var pi: u32 = 0;
+          while pi < prange.len()
+            invariant pi <= prange.len()
+          {
+            if (prange.start() as usize) + (pi as usize) < ast_u32_id_count(ast) {
+              let fidx = ast_u32_id(ast, prange, pi);
+              let _ = props.push(PropCheckItem {
+                owner: target,
+                fn_idx: fidx,
+                mod_idx: mod_i as usize,
+                z3_status: PROP_Z3_INCONCLUSIVE,
+              });
+            }
+            pi = pi + 1;
+          }
+        }
+        Prop { fn_idx } => {
+          let _ = props.push(PropCheckItem {
+            owner: SymId.invalid(),
+            fn_idx: fn_idx,
+            mod_idx: mod_i as usize,
+            z3_status: PROP_Z3_INCONCLUSIVE,
+          });
+        }
+        _ => {}
+      }
+    }
+    di = di + 1;
+  }
+}
+
+// =========================================================================
+// Entry point: `hermit review`
+// =========================================================================
+
+fn cmd_review(start_idx: usize) uses Fs, Process -> i32 {
+  let argc = Process.arg_count();
+  var out_path: Slice<u8, Static> = "review.html";
+  var z3_path: Slice<u8, Static> = "z3";
+  var timeout_ms: u32 = 5000;
+  var run_verify = true;
+  var verify_all = false;
+  var check_overflow = false;
+  var full_smt = false;
+  var as_json = false;
+  var open_browser = false;
+  var raw_inputs: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  var i = start_idx;
+  while i < argc {
+    let arg = Process.arg(i);
+    if slice_eq(arg, "-h") || slice_eq(arg, "--help") {
+      Vec.free(raw_inputs);
+      print_review_usage();
+      return 0;
+    }
+    if slice_eq(arg, "-o") || slice_eq(arg, "--output") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit review: missing path after -o/--output\n");
+        return 2;
+      }
+      out_path = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--no-verify") {
+      run_verify = false;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--verify-all") {
+      verify_all = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--check-overflow") {
+      check_overflow = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--full-smt") {
+      full_smt = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--json") {
+      as_json = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--open") {
+      open_browser = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--z3") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit review: missing path after --z3\n");
+        return 2;
+      }
+      z3_path = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--timeout") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit review: missing value after --timeout\n");
+        return 2;
+      }
+      match parse_u32(Process.arg(i + 1)) {
+        Ok { value } => { timeout_ms = value; }
+        Err { .. } => {
+          Vec.free(raw_inputs);
+          print("hermit review: invalid --timeout value\n");
+          return 2;
+        }
+      }
+      i = i + 2;
+      continue;
+    }
+    if arg.len() > 0 && arg.get(0) == '-' {
+      print("hermit review: unknown option: ");
+      print(arg);
+      print("\n");
+      Vec.free(raw_inputs);
+      return 2;
+    }
+    let _ = raw_inputs.push(arg);
+    i = i + 1;
+  }
+
+  if raw_inputs.is_empty() {
+    Vec.free(raw_inputs);
+    print_review_usage();
+    return 2;
+  }
+
+  // Build title from CLI arguments.
+  var title = ByteBuffer.new();
+  var ti: usize = 0;
+  while ti < raw_inputs.len()
+    invariant ti <= raw_inputs.len()
+  {
+    if ti > 0 {
+      let _ = title.push_slice(", ");
+    }
+    let _ = title.push_slice(raw_inputs.get(ti));
+    ti = ti + 1;
+  }
+
+  var interner = Interner.new();
+  var entry_paths: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ri: usize = 0;
+  while ri < raw_inputs.len()
+    invariant ri <= raw_inputs.len()
+  {
+    let arg = raw_inputs.get(ri);
+    if !slice_ends_with(arg, ".hm") && r_is_dir_path(arg) {
+      r_discover_dir(arg, &!interner, &!entry_paths);
+    } else {
+      let sym = interner.intern(arg);
+      if sym.is_valid() {
+        let _ = entry_paths.push(sym);
+      }
+    }
+    ri = ri + 1;
+  }
+  Vec.free(raw_inputs);
+
+  if entry_paths.is_empty() {
+    print("hermit review: no .hm modules found\n");
+    Vec.free(entry_paths);
+    Interner.free(interner);
+    ByteBuffer.free(title);
+    return 2;
+  }
+
+  var ast = Ast.new();
+  var diags = DiagBag.new();
+  var sources = SourceMap.new();
+  let loaded_ok = load_entries_with_sources_and_specs(
+    &entry_paths, true, true, &!ast, &!interner, &!diags, &!sources
+  );
+  Vec.free(entry_paths);
+  DiagBag.free(diags);
+
+  if !loaded_ok {
+    SourceMap.free(sources);
+    Ast.free(ast);
+    Interner.free(interner);
+    ByteBuffer.free(title);
+    return 1;
+  }
+
+  var props: Vec<PropCheckItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_all_props(&ast, &sources, &!props);
+
+  var report = VerifyReport.new();
+  var verified = false;
+  if run_verify {
+    match Z3Session.open(z3_path, timeout_ms, true) {
+      Ok { session } => {
+        var z3 = session;
+        let opts = VerifyOptions {
+          timeout_ms: timeout_ms,
+          verify_all: verify_all,
+          check_overflow: check_overflow,
+          fn_filter: SymId.invalid(),
+          dump_smt_dir: SymId.invalid(),
+        };
+        let first_after = verify_program(&ast, &sources, &!interner, &!z3, opts, &!report, true);
+        var prop_detail = ByteBuffer.new();
+        let _ = verify_properties(&ast, &sources, &!interner, &!z3, opts, &!props, &!prop_detail, first_after);
+        ByteBuffer.free(prop_detail);
+        Z3Session.close(z3);
+        verified = true;
+      }
+      Err => {
+        print("hermit review: warning: could not launch z3; generating review without live proofs\n");
+      }
+    }
+  }
+
+  var json_buf = ByteBuffer.new();
+  with tr = &title {
+    emit_review_json(tr.as_slice(), verified, full_smt, &ast, &sources, &interner, &props, &report, &!json_buf);
+  }
+
+  let mod_count = sources.module_count();
+  let ob_count = report.obligation_count();
+  let fn_vcount = report.fn_count();
+
+  VerifyReport.free(report);
+  Vec.free(props);
+  SourceMap.free(sources);
+  Ast.free(ast);
+  Interner.free(interner);
+  ByteBuffer.free(title);
+
+  if as_json {
+    if slice_eq(out_path, "-") || slice_eq(out_path, "review.html") {
+      with jr = &json_buf {
+        print(jr.as_slice());
+        print("\n");
+      }
+    } else {
+      var write_ok = false;
+      with jr = &json_buf {
+        write_ok = write_file(out_path, jr.as_slice());
+      }
+      if !write_ok {
+        print("hermit review: failed to write ");
+        print(out_path);
+        print("\n");
+        ByteBuffer.free(json_buf);
+        return 1;
+      }
+    }
+    ByteBuffer.free(json_buf);
+    return 0;
+  }
+
+  // Load interactive HTML template and inject JSON payload.
+  var tpl_path = ByteBuffer.new();
+  resolve_review_template_path(&!tpl_path);
+  var tpl_bytes: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var read_ok = false;
+  with tp = &tpl_path {
+    read_ok = read_file(tp.as_slice(), &!tpl_bytes);
+  }
+  if !read_ok {
+    print("hermit review: failed to read template ");
+    with tp = &tpl_path {
+      print(tp.as_slice());
+    }
+    print("\n");
+    ByteBuffer.free(tpl_path);
+    Vec.free(tpl_bytes);
+    ByteBuffer.free(json_buf);
+    return 1;
+  }
+  ByteBuffer.free(tpl_path);
+
+  var html = ByteBuffer.new();
+  with tb = &tpl_bytes, jb = &json_buf {
+    let tpl = tb.as_slice();
+    let placeholder = "__HERMIT_REVIEW_DATA__";
+    let pos = find_placeholder(tpl, placeholder);
+    if pos >= 0 && (pos as usize) <= tpl.len() {
+      let upos = pos as usize;
+      let _ = html.push_slice(tpl.slice(0, upos));
+      let _ = html.push_slice(jb.as_slice());
+      if placeholder.len() <= tpl.len() - upos {
+        let after = upos + placeholder.len();
+        let _ = html.push_slice(tpl.slice(after, tpl.len()));
+      }
+    } else {
+      let _ = html.push_slice(tpl);
+    }
+  }
+  Vec.free(tpl_bytes);
+  ByteBuffer.free(json_buf);
+
+  if slice_eq(out_path, "-") {
+    with hr = &html {
+      print(hr.as_slice());
+    }
+    ByteBuffer.free(html);
+    return 0;
+  }
+
+  var write_ok = false;
+  with hr = &html {
+    write_ok = write_file(out_path, hr.as_slice());
+  }
+  ByteBuffer.free(html);
+  if !write_ok {
+    print("hermit review: failed to write ");
+    print(out_path);
+    print("\n");
+    return 1;
+  }
+
+  var msg = ByteBuffer.new();
+  let _ = msg.push_slice("review: wrote ");
+  let _ = msg.push_slice(out_path);
+  let _ = msg.push_slice(" (");
+  let _ = msg.push_u64(mod_count as u64);
+  let _ = msg.push_slice(" modules");
+  if verified {
+    let _ = msg.push_slice(", ");
+    let _ = msg.push_u64(fn_vcount as u64);
+    let _ = msg.push_slice(" verified fns, ");
+    let _ = msg.push_u64(ob_count as u64);
+    let _ = msg.push_slice(" Z3 obligations");
+  }
+  let _ = msg.push_slice(")\n");
+  with mr = &msg {
+    print(mr.as_slice());
+  }
+  ByteBuffer.free(msg);
+
+  if open_browser {
+    open_in_browser(out_path);
+  }
+  return 0;
+}
