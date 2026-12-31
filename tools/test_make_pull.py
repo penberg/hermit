@@ -331,7 +331,14 @@ class TestCLIEndToEnd(unittest.TestCase):
 
     def test_no_build_rejected_without_check(self) -> None:
         proc = subprocess.run(
-            [str(TOOL_PATH), "--no-build", "--title", "docs: X", "--body-file", "/tmp/none"],
+            [
+                str(TOOL_PATH),
+                "--no-build",
+                "--title",
+                "docs: X",
+                "--body-file",
+                str(self.tmpdir / "none"),
+            ],
             cwd=str(self.tmpdir),
             text=True,
             capture_output=True,
