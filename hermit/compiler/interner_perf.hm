@@ -1,0 +1,129 @@
+//! Performance benchmarks for `compiler.interner`.
+
+import compiler.buffer;
+
+fn make_symbol_table(count: usize, buf: Mut<ByteBuffer>, starts: Mut<Vec<u32, SystemAllocator>>, lens: Mut<Vec<u32, SystemAllocator>>) {
+  var i: usize = 0;
+  while i < count {
+    let s = buf.len() as u32;
+    let _ = buf.push_slice("sym_identifier_");
+    let _ = buf.push_u64(i as u64);
+    let l = (buf.len() as u32) - s;
+    let _ = starts.push(s);
+    let _ = lens.push(l);
+    i = i + 1;
+  }
+}
+
+/// Measure FNV-1a hashing throughput across slice sizes.
+/// (Intentionally shares the name of the private `fnv1a_hash` function.)
+perf fnv1a_hash(b: Mut<Bench>, size: usize)
+  cases (16, 256, 4096)
+{
+  var buf = ByteBuffer.new();
+  var i: usize = 0;
+  while i < size {
+    let _ = buf.push(((i * 31 + 17) & 255) as u8);
+    i = i + 1;
+  }
+  with r = &buf {
+    let data = r.as_slice();
+    b.bytes(data.len() as u64);
+    while b.step() {
+      black_box(fnv1a_hash(data));
+    }
+  }
+  ByteBuffer.free(buf);
+}
+
+/// Intern `count` unique symbols into a fresh `Interner` per iteration,
+/// showing allocation and rehash cost scaling.
+perf intern_unique(b: Mut<Bench>, count: usize)
+  cases (64, 512, 4096)
+{
+  var buf = ByteBuffer.new();
+  var starts: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var lens: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  make_symbol_table(count, &!buf, &!starts, &!lens);
+  b.items(count as u64);
+
+  with r = &buf {
+    let raw = r.as_slice();
+    while b.step() {
+      var it = Interner.new();
+      var i: usize = 0;
+      while i < count {
+        let s = starts.get(i) as usize;
+        let l = lens.get(i) as usize;
+        let _ = it.intern(raw.slice(s, s + l));
+        i = i + 1;
+      }
+      black_box(it.len());
+      Interner.free(it);
+    }
+  }
+
+  Vec.free(lens);
+  Vec.free(starts);
+  ByteBuffer.free(buf);
+}
+
+suite lookup_256 {
+  perf linear_scan(b: Mut<Bench>) {
+    var buf = ByteBuffer.new();
+    var starts: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var lens: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    make_symbol_table(256, &!buf, &!starts, &!lens);
+    let needle = "sym_identifier_199";
+
+    with r = &buf {
+      let raw = r.as_slice();
+      while b.step() {
+        var found: usize = 256;
+        var i: usize = 0;
+        while i < 256 {
+          let s = starts.get(i) as usize;
+          let l = lens.get(i) as usize;
+          if slice_eq(raw.slice(s, s + l), needle) {
+            found = i;
+            break;
+          }
+          i = i + 1;
+        }
+        black_box(found);
+      }
+    }
+
+    Vec.free(lens);
+    Vec.free(starts);
+    ByteBuffer.free(buf);
+  }
+
+  perf hash_lookup(b: Mut<Bench>) {
+    var buf = ByteBuffer.new();
+    var starts: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var lens: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    make_symbol_table(256, &!buf, &!starts, &!lens);
+    var it = Interner.new();
+    with r = &buf {
+      let raw = r.as_slice();
+      var i: usize = 0;
+      while i < 256 {
+        let s = starts.get(i) as usize;
+        let l = lens.get(i) as usize;
+        let _ = it.intern(raw.slice(s, s + l));
+        i = i + 1;
+      }
+    }
+    let needle = "sym_identifier_199";
+
+    while b.step() {
+      black_box(it.lookup(needle));
+    }
+
+    Interner.free(it);
+    Vec.free(lens);
+    Vec.free(starts);
+    ByteBuffer.free(buf);
+  }
+}

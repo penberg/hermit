@@ -1,0 +1,66 @@
+//! Performance benchmarks for `compiler.lexer`.
+
+fn make_lexer_sample(repeats: usize) -> ByteBuffer {
+  var buf = ByteBuffer.new();
+  var i: usize = 0;
+  while i < repeats {
+    let _ = buf.push_slice("fn compute_sum(n: u64) -> u64 {\n");
+    let _ = buf.push_slice("  // accumulate values with hex and string literals\n");
+    let _ = buf.push_slice("  var acc: u64 = 0x1a2b3c;\n");
+    let _ = buf.push_slice("  var i: u64 = 0;\n");
+    let _ = buf.push_slice("  while i < n {\n");
+    let _ = buf.push_slice("    acc = acc + (i * 3) ^ 0xff;\n");
+    let _ = buf.push_slice("    i = i + 1;\n");
+    let _ = buf.push_slice("  }\n");
+    let _ = buf.push_slice("  let label = \"result\\n\";\n");
+    let _ = buf.push_slice("  return acc;\n");
+    let _ = buf.push_slice("}\n");
+    i = i + 1;
+  }
+  return buf;
+}
+
+/// Lex realistic Hermit source buffers of varying sizes and report throughput.
+perf lex_source(b: Mut<Bench>, repeats: usize)
+  cases (1, 16, 128)
+{
+  var buf = make_lexer_sample(repeats);
+  with r = &buf {
+    let src = r.as_slice();
+    b.bytes(src.len() as u64);
+    while b.step() {
+      var lex = Lexer.new(src);
+      var diags = DiagBag.new();
+      var count: u64 = 0;
+      while lex.next(&!diags).kind != TokenKind.Eof {
+        count = count + 1;
+      }
+      black_box(count);
+      DiagBag.free(diags);
+    }
+  }
+  ByteBuffer.free(buf);
+}
+
+suite keyword_lookup {
+  perf hit_short(b: Mut<Bench>) {
+    let s = black_box("while");
+    while b.step() {
+      black_box(lookup_keyword(s));
+    }
+  }
+
+  perf hit_long(b: Mut<Bench>) {
+    let s = black_box("invariant");
+    while b.step() {
+      black_box(lookup_keyword(s));
+    }
+  }
+
+  perf miss_ident(b: Mut<Bench>) {
+    let s = black_box("parse_struct_decl");
+    while b.step() {
+      black_box(lookup_keyword(s));
+    }
+  }
+}

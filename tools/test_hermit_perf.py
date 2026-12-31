@@ -314,6 +314,14 @@ fn main() {
             )
             self.assertEqual(verify_proc.returncode, 0, verify_proc.stdout + verify_proc.stderr)
 
+    def test_compiler_benchmarks_directory(self):
+        data = run_perf_json(str(ROOT / "hermit" / "compiler"))
+        names = [r["name"] for r in data["results"]]
+        self.assertIn("lex_source/1", names)
+        self.assertIn("fnv1a_hash/16", names)
+        self.assertIn("intern_unique/64", names)
+        self.assertIn("hash_lookup", names)
+
 
 if __name__ == "__main__":
     unittest.main()
