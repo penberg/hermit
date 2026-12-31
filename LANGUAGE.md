@@ -235,6 +235,8 @@ module-decl ::=
   interface-decl
   spec-decl
   prop-decl
+  suite-decl
+  perf-decl
 ```
 
 A source file uses the extension `.hm`.
@@ -1119,6 +1121,16 @@ spec-decl ::=
 prop-decl ::=
   'prop' identifier type-params? '(' receiver? parameter-list? ')' requires-clause* block
 
+suite-decl ::=
+  'suite' identifier '{' perf-decl* '}'
+
+perf-decl ::=
+  'perf' identifier type-params? '(' parameter-list? ')' effect-clause? cases-clause? block
+
+cases-clause ::=
+  'cases' '(' expression-list? ')'
+  'cases' '(' expression-list ')' (',' '(' expression-list ')')*
+
 requires-clause ::=
   'requires' expression
 ```
@@ -1150,6 +1162,61 @@ Running `hermit verify <path>` (where `<path>` is a `.hm` module, a `_spec.hm` f
 - `tested (xN)`: exercised by choice-tape property-based testing over `N` valid inputs satisfying `requires` and struct invariants, reproducible via `--seed`.
 - `FAIL` / `prop <name>`: refuted by Z3 or by PBT with a shrunk counterexample and a copy-pasteable `replay:` command.
 - `unchecked`: neither proved nor tested (for example when `--no-pbt` is passed, no generator exists for a parameter type, or generated inputs could not satisfy `requires`); always exits non-zero.
+
+## Benchmarks and performance files
+
+Performance benchmarks are declared with `perf` at module top level or grouped inside a `suite <name> { ... }` block for side-by-side comparison:
+
+```
+suite-decl ::=
+  'suite' identifier '{' perf-decl* '}'
+
+perf-decl ::=
+  'perf' identifier type-params? '(' parameter-list? ')' effect-clause? cases-clause? block
+
+cases-clause ::=
+  'cases' '(' expression-list? ')'
+  'cases' '(' expression-list ')' (',' '(' expression-list ')')*
+```
+
+`perf`, `suite`, and `cases` are contextual at declaration position, so ordinary identifiers with those names remain valid in expressions and bindings.
+
+By convention, benchmarks live in a companion `<module>_perf.hm` file alongside `<module>.hm` (for example `lexer_perf.hm` next to `lexer.hm`). Companion `_perf.hm` files share the module's visibility (so benchmarks can exercise private helpers without exporting them) and are completely absent from normal builds (`hermit build`, `hermit verify`, and `hc` ignore `*_perf.hm` files, and any inline `perf` or `suite` declarations are erased from normal code generation).
+
+Each `perf` declaration takes `b: Mut<Bench>` as its first parameter, followed by zero or more case parameters supplied by a `cases` clause:
+
+- Setup before `while b.step()` and teardown after it run **once** outside the timed loop, composing naturally with `Linear` types and lexical `with` regions.
+- `b.step()` returns `true` while iterations remain, automatically handling a 1-iteration allocation probe pass, adaptive batch warmup, and batched statistical sampling.
+- `b.pause()` returns a `Linear` `Pause` token that stops timing, hardware counters, and allocation tracking until consumed by `b.resume(p)` (for per-iteration setup of mutated or consumed values).
+- `b.bytes(n)` and `b.items(n)` declare per-iteration throughput units (`MB/s`, `GB/s`, `M/s`).
+- `black_box(x)` is a compiler optimization barrier (accepting either a value or a borrow `&x`) that prevents LLVM from constant-folding inputs or eliminating loop computations.
+
+```hermit
+perf lex_source(b: Mut<Bench>, repeats: usize)
+  cases (1, 16, 128)
+{
+  var buf = make_lexer_sample(repeats);
+  with r = &buf {
+    let src = r.as_slice();
+    b.bytes(src.len() as u64);
+    while b.step() {
+      var lex = Lexer.new(src);
+      var diags = DiagBag.new();
+      while lex.next(&!diags).kind != TokenKind.Eof {}
+      black_box(lex.pos());
+      DiagBag.free(diags);
+    }
+  }
+  ByteBuffer.free(buf);
+}
+
+suite lookup_256 {
+  perf linear_scan(b: Mut<Bench>) { ... }
+  perf hash_lookup(b: Mut<Bench>) { ... }
+}
+```
+
+Running `hermit perf <path>` (where `<path>` is a `.hm` module, a `_perf.hm` file, or a directory) compiles the benchmark harness with `-O3` by default and reports `p50`/`p99` latencies, throughput, exact per-operation allocations (`allocs` and bytes), optional hardware instruction counts (`insn`), Unicode distribution sparklines, suite speedup ratios, and dead-code-elimination warnings. Pass `--save <name>` and `--compare <name>` (optionally with `--fail-on-regression <pct>`) for Mann-Whitney U baseline regression testing, `--filter <pat>` to run matching benchmarks, `--quick` for fast inner-loop runs, or `--json` for structured output.
 
 ## Block items
 
@@ -1974,6 +2041,8 @@ module-decl ::=
   interface-decl
   spec-decl
   prop-decl
+  suite-decl
+  perf-decl
 
 import-decl ::=
   'import' 'unsafe' ';'
@@ -2029,6 +2098,16 @@ spec-decl ::=
 
 prop-decl ::=
   'prop' identifier type-params? '(' receiver? parameter-list? ')' requires-clause* block
+
+suite-decl ::=
+  'suite' identifier '{' perf-decl* '}'
+
+perf-decl ::=
+  'perf' identifier type-params? '(' parameter-list? ')' effect-clause? cases-clause? block
+
+cases-clause ::=
+  'cases' '(' expression-list? ')'
+  'cases' '(' expression-list ')' (',' '(' expression-list ')')*
 
 effect-clause ::=
   'uses' effect-list
