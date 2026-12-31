@@ -2378,13 +2378,16 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\t\tflags = O_WRONLY | O_CREAT | O_TRUNC;\n");
 		fprintf(out, "\t} else if (mode == 2) {\n");
 		fprintf(out, "\t\tflags = O_RDWR | O_CREAT;\n");
+		fprintf(out, "\t} else if (mode == 3) {\n");
+		fprintf(out, "\t\tflags = O_RDWR | O_CREAT | O_EXCL;\n");
 		fprintf(out, "\t} else {\n");
 		fprintf(out, "\t\tfree(p);\n");
 		fprintf(out, "\t\treturn -3;\n");
 		fprintf(out, "\t}\n");
+		fprintf(out, "\tmode_t perm = mode == 3 ? 0600 : 0666;\n");
 		fprintf(out, "\tint fd;\n");
 		fprintf(out, "\tdo {\n");
-		fprintf(out, "\t\tfd = open(p, flags, 0666);\n");
+		fprintf(out, "\t\tfd = open(p, flags, perm);\n");
 		fprintf(out, "\t} while (fd < 0 && errno == EINTR);\n");
 		fprintf(out, "\tint saved = errno;\n");
 		fprintf(out, "\tfree(p);\n");
@@ -2415,6 +2418,13 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		fprintf(out, "\tchar *p = hermit_cstr(path, (size_t)path_len);\n");
 		fprintf(out, "\tif (!p) return 0;\n");
 		fprintf(out, "\tint ok = access(p, F_OK) == 0;\n");
+		fprintf(out, "\tfree(p);\n");
+		fprintf(out, "\treturn ok;\n");
+	} else if (strcmp(intr, "host_fs_remove") == 0) {
+		fprintf(out, "\tif (path_len == 0) return 0;\n");
+		fprintf(out, "\tchar *p = hermit_cstr(path, (size_t)path_len);\n");
+		fprintf(out, "\tif (!p) return 0;\n");
+		fprintf(out, "\tint ok = unlink(p) == 0;\n");
 		fprintf(out, "\tfree(p);\n");
 		fprintf(out, "\treturn ok;\n");
 	} else if (strcmp(intr, "host_process_arg_count") == 0) {
@@ -2974,6 +2984,7 @@ void emit_module(struct module *mod, FILE *out)
 			fprintf(out, "\tcase ENOENT:\n\t\treturn -1;\n");
 			fprintf(out, "\tcase EACCES:\n\tcase EPERM:\n\t\treturn -2;\n");
 			fprintf(out, "\tcase EINVAL:\n\tcase EBADF:\n\tcase EISDIR:\n\tcase ENOTDIR:\n\tcase ENAMETOOLONG:\n\t\treturn -3;\n");
+			fprintf(out, "\tcase EEXIST:\n\t\treturn -5;\n");
 			fprintf(out, "\tdefault:\n\t\treturn -4;\n");
 			fprintf(out, "\t}\n");
 			fprintf(out, "}\n\n");

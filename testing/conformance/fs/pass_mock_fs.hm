@@ -41,6 +41,13 @@ struct MemFs : Linear {
       ReadWrite => {
         self.has_file = true;
       }
+      CreateNew => {
+        if self.has_file {
+          return OpenResult.Err { err: IoError.AlreadyExists };
+        }
+        self.data.clear();
+        self.has_file = true;
+      }
     }
     self.pos = 0;
     self.opens = self.opens + 1;
@@ -97,6 +104,16 @@ struct MemFs : Linear {
     return self.has_file && slice_eq(path, "virtual.hm");
   }
 
+  fn remove<R: Region>(self: Mut<Self>, path: Slice<u8, R>) -> bool {
+    if self.has_file && slice_eq(path, "virtual.hm") {
+      self.has_file = false;
+      self.data.clear();
+      self.pos = 0;
+      return true;
+    }
+    return false;
+  }
+
   fn free(m: MemFs) {
     match m {
       MemFs { data, .. } => {
@@ -118,6 +135,9 @@ fn compile_step() uses Fs -> bool {
     ok = slice_eq(v.as_slice(), "fn main() {}\n");
   }
   Vec.free(src);
+  assert(Fs.remove("virtual.hm"));
+  assert(!Fs.exists("virtual.hm"));
+  assert(!Fs.remove("virtual.hm"));
   return ok;
 }
 

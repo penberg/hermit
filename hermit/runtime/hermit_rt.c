@@ -57,6 +57,8 @@ static int64_t hermit_errno_to_io(int err) {
   case ENOTDIR:
   case ENAMETOOLONG:
     return -3;
+  case EEXIST:
+    return -5;
   default:
     return -4;
   }
@@ -78,20 +80,35 @@ static char *hermit_cstr(const void *ptr, size_t len) {
 }
 
 int64_t hermit_fs_open(const void *path, size_t path_len, int32_t mode) {
+  if (path_len == 0) {
+    return -3;
+  }
   char *p = hermit_cstr(path, path_len);
   if (!p) {
     return -3;
   }
-  int flags = O_RDONLY;
-  if (mode == 1) {
+  int flags;
+  if (mode == 0) {
+    flags = O_RDONLY;
+  } else if (mode == 1) {
     flags = O_WRONLY | O_CREAT | O_TRUNC;
   } else if (mode == 2) {
     flags = O_RDWR | O_CREAT;
+  } else if (mode == 3) {
+    flags = O_RDWR | O_CREAT | O_EXCL;
+  } else {
+    free(p);
+    return -3;
   }
-  int fd = open(p, flags, 0666);
+  mode_t perm = mode == 3 ? 0600 : 0666;
+  int fd;
+  do {
+    fd = open(p, flags, perm);
+  } while (fd < 0 && errno == EINTR);
+  int saved = errno;
   free(p);
   if (fd < 0) {
-    return hermit_errno_to_io(errno);
+    return hermit_errno_to_io(saved);
   }
   return (int64_t)fd;
 }
@@ -137,6 +154,19 @@ bool hermit_fs_exists(const void *path, size_t path_len) {
   }
   struct stat st;
   bool ok = stat(p, &st) == 0;
+  free(p);
+  return ok;
+}
+
+bool hermit_fs_remove(const void *path, size_t path_len) {
+  if (path_len == 0) {
+    return false;
+  }
+  char *p = hermit_cstr(path, path_len);
+  if (!p) {
+    return false;
+  }
+  bool ok = unlink(p) == 0;
   free(p);
   return ok;
 }
