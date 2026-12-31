@@ -17,6 +17,173 @@ export {
   cmd_build,
 }
 
+enum TargetOs : Free + Eq {
+  Linux,
+  Macos,
+  Other,
+}
+
+enum TargetArch : Free + Eq {
+  X86_64,
+  AArch64,
+  Other,
+}
+
+enum TargetAbi : Free + Eq {
+  Standalone,
+  Gnu,
+  Musl,
+  System,
+}
+
+struct TargetSpec : Free + Eq {
+  os: TargetOs,
+  arch: TargetArch,
+  abi: TargetAbi,
+  explicit: bool,
+}
+
+fn print_build_usage() {
+  print("usage: hermit build <file.hm> [options]\n");
+  print("\n");
+  print("options:\n");
+  print("  -o <out>             Output file path (default: a.out)\n");
+  print("  --target <target>    Target platform (default: host standalone)\n");
+  print("  --libc               Link against host/target libc even without C imports\n");
+  print("  --static             Produce a static executable (Linux only)\n");
+  print("  --sysroot <dir>      Target sysroot for libc/C-FFI cross-compilation\n");
+  print("  --cc <cmd>           Override C compiler/linker driver (or HERMIT_CC)\n");
+  print("  --emit-llvm, -E      Emit LLVM IR instead of compiling to a binary\n");
+  print("  --runtime <rt.c>     Custom C runtime file\n");
+  print("  --no-strip           Keep symbols in the output binary\n");
+  print("  -O0..-O3, -Os, -Oz   Optimization level (default: -Oz)\n");
+  print("  -I<dir>, -D<def>     C preprocessor flags for `import C` / C inputs\n");
+  print("  -L<dir>, -l<lib>     Linker search paths and libraries\n");
+  print("  -Wl,<arg>            Pass argument through to the linker\n");
+  print("  --pkg-config <pkg>   Add flags from pkg-config for <pkg>\n");
+  print("  --list-targets       List supported --target values and exit\n");
+  print("  -v, --verbose        Print the compiler/linker command\n");
+}
+
+fn print_supported_targets() {
+  print("Standalone targets (zero-sysroot, pure Hermit):\n");
+  print("  x86_64-linux         Static no-libc Linux x86_64 ELF\n");
+  print("  aarch64-linux        Static no-libc Linux aarch64 ELF\n");
+  print("  x86_64-macos         macOS x86_64 Mach-O (libSystem)\n");
+  print("  aarch64-macos        macOS Apple Silicon Mach-O (libSystem)\n");
+  print("\n");
+  print("Libc targets (C FFI / system libc integration):\n");
+  print("  x86_64-linux-gnu     Linux x86_64 (glibc)\n");
+  print("  aarch64-linux-gnu    Linux aarch64 (glibc)\n");
+  print("  x86_64-linux-musl    Linux x86_64 (musl)\n");
+  print("  aarch64-linux-musl   Linux aarch64 (musl)\n");
+}
+
+fn host_os_target() -> TargetOs {
+  match target_os() {
+    Linux  => { return TargetOs.Linux; }
+    Darwin => { return TargetOs.Macos; }
+    Other  => { return TargetOs.Other; }
+  }
+}
+
+fn host_arch_target() -> TargetArch {
+  match target_arch() {
+    X86_64  => { return TargetArch.X86_64; }
+    AArch64 => { return TargetArch.AArch64; }
+    Other   => { return TargetArch.Other; }
+  }
+}
+
+fn host_target() -> TargetSpec {
+  let os = host_os_target();
+  let arch = host_arch_target();
+  var abi = TargetAbi.Standalone;
+  if os == TargetOs.Other || arch == TargetArch.Other {
+    abi = TargetAbi.System;
+  }
+  return TargetSpec {
+    os: os,
+    arch: arch,
+    abi: abi,
+    explicit: false,
+  };
+}
+
+fn parse_target<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> TargetSpec {
+  ok_out = true;
+  if slice_eq(s, "x86_64-linux") || slice_eq(s, "x86_64-linux-none") {
+    return TargetSpec { os: TargetOs.Linux, arch: TargetArch.X86_64, abi: TargetAbi.Standalone, explicit: true };
+  }
+  if slice_eq(s, "aarch64-linux") || slice_eq(s, "aarch64-linux-none") {
+    return TargetSpec { os: TargetOs.Linux, arch: TargetArch.AArch64, abi: TargetAbi.Standalone, explicit: true };
+  }
+  if slice_eq(s, "x86_64-macos") || slice_eq(s, "x86_64-macos-none") {
+    return TargetSpec { os: TargetOs.Macos, arch: TargetArch.X86_64, abi: TargetAbi.Standalone, explicit: true };
+  }
+  if slice_eq(s, "aarch64-macos") || slice_eq(s, "aarch64-macos-none") {
+    return TargetSpec { os: TargetOs.Macos, arch: TargetArch.AArch64, abi: TargetAbi.Standalone, explicit: true };
+  }
+  if slice_eq(s, "x86_64-linux-gnu") {
+    return TargetSpec { os: TargetOs.Linux, arch: TargetArch.X86_64, abi: TargetAbi.Gnu, explicit: true };
+  }
+  if slice_eq(s, "aarch64-linux-gnu") {
+    return TargetSpec { os: TargetOs.Linux, arch: TargetArch.AArch64, abi: TargetAbi.Gnu, explicit: true };
+  }
+  if slice_eq(s, "x86_64-linux-musl") {
+    return TargetSpec { os: TargetOs.Linux, arch: TargetArch.X86_64, abi: TargetAbi.Musl, explicit: true };
+  }
+  if slice_eq(s, "aarch64-linux-musl") {
+    return TargetSpec { os: TargetOs.Linux, arch: TargetArch.AArch64, abi: TargetAbi.Musl, explicit: true };
+  }
+  ok_out = false;
+  return host_target();
+}
+
+fn target_canonical_name(spec: TargetSpec) -> Slice<u8, Static> {
+  if spec.os == TargetOs.Linux {
+    if spec.arch == TargetArch.X86_64 {
+      if spec.abi == TargetAbi.Gnu { return "x86_64-linux-gnu"; }
+      if spec.abi == TargetAbi.Musl { return "x86_64-linux-musl"; }
+      return "x86_64-linux";
+    }
+    if spec.arch == TargetArch.AArch64 {
+      if spec.abi == TargetAbi.Gnu { return "aarch64-linux-gnu"; }
+      if spec.abi == TargetAbi.Musl { return "aarch64-linux-musl"; }
+      return "aarch64-linux";
+    }
+  }
+  if spec.os == TargetOs.Macos {
+    if spec.arch == TargetArch.X86_64 { return "x86_64-macos"; }
+    if spec.arch == TargetArch.AArch64 { return "aarch64-macos"; }
+  }
+  return "host";
+}
+
+fn target_llvm_triple(spec: TargetSpec) -> Slice<u8, Static> {
+  if spec.os == TargetOs.Linux {
+    if spec.arch == TargetArch.X86_64 {
+      if spec.abi == TargetAbi.Gnu { return "x86_64-unknown-linux-gnu"; }
+      if spec.abi == TargetAbi.Musl { return "x86_64-unknown-linux-musl"; }
+      return "x86_64-linux-none";
+    }
+    if spec.arch == TargetArch.AArch64 {
+      if spec.abi == TargetAbi.Gnu { return "aarch64-unknown-linux-gnu"; }
+      if spec.abi == TargetAbi.Musl { return "aarch64-unknown-linux-musl"; }
+      return "aarch64-linux-none";
+    }
+  }
+  if spec.os == TargetOs.Macos {
+    if spec.arch == TargetArch.X86_64 { return "x86_64-apple-macos14"; }
+    if spec.arch == TargetArch.AArch64 { return "arm64-apple-macos14"; }
+  }
+  return "";
+}
+
+fn is_cross_target(spec: TargetSpec) -> bool {
+  return spec.os != host_os_target() || spec.arch != host_arch_target();
+}
+
 fn print_diagnostics<R1: Region, R2: Region>(
   path: Slice<u8, R1>,
   src: Slice<u8, R2>,
@@ -39,6 +206,87 @@ fn is_c_or_object_input<R: Region>(path: Slice<u8, R>) -> bool {
 
 fn is_flag_ws(b: u8) -> bool {
   return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+fn push_split_words<R: Region>(text: Slice<u8, R>, out: Mut<ArgList>) {
+  var i: usize = 0;
+  while i < text.len()
+    invariant i <= text.len()
+  {
+    while i < text.len() && is_flag_ws(text.get(i))
+      invariant i <= text.len()
+    {
+      i = i + 1;
+    }
+    let start = i;
+    while i < text.len() && !is_flag_ws(text.get(i))
+      invariant start <= i && i <= text.len()
+    {
+      i = i + 1;
+    }
+    if start < i && i <= text.len() {
+      out.push(text.slice(start, i));
+    }
+  }
+}
+
+fn buf_exists_path(buf: Ref<ByteBuffer>) uses Fs -> bool {
+  var ok = false;
+  with r = &buf {
+    ok = Fs.exists(r.as_slice());
+  }
+  return ok;
+}
+
+fn find_in_path(name: Slice<u8, Static>, out: Mut<ByteBuffer>) uses Fs, Process -> bool {
+  out.clear();
+  match Process.env("PATH") {
+    Found { value } => {
+      let max_usize: usize = -1 as usize;
+      if value.len() > 0 && value.len() < max_usize {
+        var start: usize = 0;
+        var j: usize = 0;
+        while j < value.len()
+          invariant start <= j && j <= value.len()
+        {
+          if value.get(j) == ':' {
+            if j > start {
+              var cand = ByteBuffer.new();
+              cand.push_slice(value.slice(start, j));
+              cand.push('/');
+              cand.push_slice(name);
+              if buf_exists_path(&cand) {
+                with cr = &cand {
+                  out.push_slice(cr.as_slice());
+                }
+                ByteBuffer.free(cand);
+                return true;
+              }
+              ByteBuffer.free(cand);
+            }
+            start = j + 1;
+          }
+          j = j + 1;
+        }
+        if value.len() > start {
+          var cand = ByteBuffer.new();
+          cand.push_slice(value.slice(start, value.len()));
+          cand.push('/');
+          cand.push_slice(name);
+          if buf_exists_path(&cand) {
+            with cr = &cand {
+              out.push_slice(cr.as_slice());
+            }
+            ByteBuffer.free(cand);
+            return true;
+          }
+          ByteBuffer.free(cand);
+        }
+      }
+    }
+    NotSet => {}
+  }
+  return false;
 }
 
 fn run_pkg_config<R: Region>(
@@ -65,51 +313,77 @@ fn run_pkg_config<R: Region>(
   }
 
   with b = &buf {
-    let text = b.as_slice();
-    var i: usize = 0;
-    while i < text.len()
-    {
-      while i < text.len() && is_flag_ws(text.get(i))
-      {
-        i = i + 1;
-      }
-      let start = i;
-      while i < text.len() && !is_flag_ws(text.get(i))
-      {
-        i = i + 1;
-      }
-      if start < i && i <= text.len() {
-        out.push(text.slice(start, i));
-      }
-    }
+    push_split_words(b.as_slice(), out);
   }
   Vec.free(buf);
   return true;
 }
 
-fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
-  ir: Slice<u8, R1>,
-  runtime_path: Slice<u8, R2>,
-  output_path: Slice<u8, R3>,
-  opt_flag: Slice<u8, R4>,
+fn invoke_driver<R1: Region, R2: Region, R3: Region, R4: Region, R5: Region, R6: Region, R7: Region, R8: Region>(
+  cc_cmd: Slice<u8, R1>,
+  spec: TargetSpec,
+  use_libc: bool,
+  want_static: bool,
+  sysroot: Slice<u8, R2>,
+  linker_flag: Slice<u8, R3>,
+  ir: Slice<u8, R4>,
+  runtime_path: Slice<u8, R5>,
+  darwin_tbd_path: Slice<u8, R6>,
+  output_path: Slice<u8, R7>,
+  opt_flag: Slice<u8, R8>,
   strip_syms: bool,
+  verbose: bool,
   cflags: Ref<ArgList>,
   extra_inputs: Ref<ArgList>,
   ldflags: Ref<ArgList>
 ) uses Process -> i32 {
   var args = ArgList.new();
+  let darwin = spec.os == TargetOs.Macos;
+  let cross = is_cross_target(spec);
 
-  // clang builds for the system it runs on, which is the one this compiler
-  // was built for. The Darwin linker takes none of the GNU linker options,
-  // and Mach-O has no PLT, ELF segments, .eh_frame_hdr, or build ID to tune.
-  var darwin = false;
-  match target_os() {
-    Darwin => { darwin = true; }
-    Linux  => {}
-    Other  => {}
+  if cc_cmd.is_empty() {
+    args.push("clang");
+  } else {
+    push_split_words(cc_cmd, &!args);
   }
 
-  args.push("clang");
+  let triple = target_llvm_triple(spec);
+  if !triple.is_empty() && (spec.explicit || !use_libc) {
+    var tflag = ByteBuffer.new();
+    tflag.push_slice("--target=");
+    tflag.push_slice(triple);
+    with tf = &tflag {
+      args.push(tf.as_slice());
+    }
+    ByteBuffer.free(tflag);
+  }
+
+  if !sysroot.is_empty() {
+    var sflag = ByteBuffer.new();
+    sflag.push_slice("--sysroot=");
+    sflag.push_slice(sysroot);
+    with sf = &sflag {
+      args.push(sf.as_slice());
+    }
+    ByteBuffer.free(sflag);
+  }
+
+  if !linker_flag.is_empty() {
+    args.push(linker_flag);
+  }
+
+  if !use_libc {
+    args.push("-ffreestanding");
+    args.push("-nostdlib");
+    if !darwin {
+      args.push("-fno-builtin");
+      args.push("-fno-stack-protector");
+      args.push("-static");
+    }
+  } else if want_static {
+    args.push("-static");
+  }
+
   args.push("-x");
   args.push("ir");
   args.push("-");
@@ -146,6 +420,17 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   args.push("-fdata-sections");
   if darwin {
     args.push("-Wl,-dead_strip");
+    if !use_libc {
+      if cross && host_os_target() != TargetOs.Macos {
+        args.push("-x");
+        args.push("none");
+        args.push(darwin_tbd_path);
+        args.push("-Wl,-e,_main");
+        args.push("-Wl,-platform_version,macos,14.0,14.0");
+      } else {
+        args.push("-lSystem");
+      }
+    }
   } else {
     args.push("-fno-plt");
     args.push("-Wl,--gc-sections");
@@ -185,6 +470,22 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
     }
   }
 
+  if verbose {
+    with al = &args {
+      var vi: usize = 0;
+      while vi < al.len()
+        invariant vi <= al.len()
+      {
+        if vi > 0 {
+          print(" ");
+        }
+        print(al.get(vi));
+        vi = vi + 1;
+      }
+      print("\n");
+    }
+  }
+
   var status: i32 = 1;
   with al = &args {
     var argv: Vec<Slice<u8, al>, SystemAllocator> = Vec.new(SystemAllocator.new());
@@ -204,7 +505,7 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   return status;
 }
 
-/// Implement `hermit build <input.hm> [-o <out>] [--emit-llvm] [--runtime <path>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz] [-I<dir>] [-D<def>] [-L<dir>] [-l<lib>] [--pkg-config <pkg>]`.
+/// Implement `hermit build`.
 fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   let argc = Process.arg_count();
   var input_path: Slice<u8, Static> = "";
@@ -212,16 +513,43 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
   var has_output = false;
   var emit_llvm = false;
   var strip_syms = true;
+  var force_libc = false;
+  var want_static = false;
+  var verbose = false;
+  var has_c_libs = false;
   var explicit_runtime: Slice<u8, Static> = "";
+  var target_arg: Slice<u8, Static> = "";
+  var sysroot: Slice<u8, Static> = "";
+  var cc_cmd: Slice<u8, Static> = "";
   var opt_flag: Slice<u8, Static> = "-Oz";
   var cflags = ArgList.new();
   var ldflags = ArgList.new();
   var extra_inputs = ArgList.new();
   var arg_err: i32 = 0;
+  var done_early = false;
+
+  match Process.env("HERMIT_CC") {
+    Found { value } => {
+      if !value.is_empty() {
+        cc_cmd = value;
+      }
+    }
+    NotSet => {}
+  }
 
   var i = start_idx;
   while i < argc {
     let arg = Process.arg(i);
+    if slice_eq(arg, "--help") || slice_eq(arg, "-h") {
+      print_build_usage();
+      done_early = true;
+      break;
+    }
+    if slice_eq(arg, "--list-targets") {
+      print_supported_targets();
+      done_early = true;
+      break;
+    }
     if slice_eq(arg, "-o") {
       if i + 1 >= argc {
         print("hermit build: missing path after -o\n");
@@ -231,6 +559,66 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
       output_path = Process.arg(i + 1);
       has_output = true;
       i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--target") {
+      if i + 1 >= argc {
+        print("hermit build: missing target after --target\n");
+        arg_err = 2;
+        break;
+      }
+      target_arg = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_starts_with(arg, "--target=") && arg.len() > 9 {
+      target_arg = arg.slice(9, arg.len());
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--libc") {
+      force_libc = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--static") {
+      want_static = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--sysroot") {
+      if i + 1 >= argc {
+        print("hermit build: missing path after --sysroot\n");
+        arg_err = 2;
+        break;
+      }
+      sysroot = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_starts_with(arg, "--sysroot=") && arg.len() > 10 {
+      sysroot = arg.slice(10, arg.len());
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--cc") {
+      if i + 1 >= argc {
+        print("hermit build: missing command after --cc\n");
+        arg_err = 2;
+        break;
+      }
+      cc_cmd = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_starts_with(arg, "--cc=") && arg.len() > 5 {
+      cc_cmd = arg.slice(5, arg.len());
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "-v") || slice_eq(arg, "--verbose") {
+      verbose = true;
+      i = i + 1;
       continue;
     }
     if slice_eq(arg, "--emit-llvm") || slice_eq(arg, "-E") {
@@ -314,11 +702,13 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
       }
       ldflags.push("-l");
       ldflags.push(Process.arg(i + 1));
+      has_c_libs = true;
       i = i + 2;
       continue;
     }
     if slice_starts_with(arg, "-l") && arg.len() > 2 {
       ldflags.push(arg);
+      has_c_libs = true;
       i = i + 1;
       continue;
     }
@@ -343,6 +733,7 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
         arg_err = 1;
         break;
       }
+      has_c_libs = true;
       i = i + 2;
       continue;
     }
@@ -355,11 +746,19 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
     }
     if is_c_or_object_input(arg) {
       extra_inputs.push(arg);
+      has_c_libs = true;
       i = i + 1;
       continue;
     }
     input_path = arg;
     i = i + 1;
+  }
+
+  if done_early {
+    ArgList.free(cflags);
+    ArgList.free(ldflags);
+    ArgList.free(extra_inputs);
+    return 0;
   }
 
   if arg_err != 0 {
@@ -369,19 +768,51 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
     return arg_err;
   }
 
-  if input_path.is_empty() {
-    print("usage: hermit build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz] [-I<dir>] [-D<def>] [-L<dir>] [-l<lib>] [--pkg-config <pkg>]\n");
+  var spec = host_target();
+  if !target_arg.is_empty() {
+    var target_ok = false;
+    spec = parse_target(target_arg, &!target_ok);
+    if !target_ok {
+      print("hermit build: unsupported target '");
+      print(target_arg);
+      print("'\nhint: run `hermit build --list-targets` to see supported targets\n");
+      ArgList.free(cflags);
+      ArgList.free(ldflags);
+      ArgList.free(extra_inputs);
+      return 2;
+    }
+  }
+
+  if want_static && spec.os == TargetOs.Macos {
+    print("hermit build: --static is not supported on macOS (macOS binaries must link libSystem.B.dylib)\n");
     ArgList.free(cflags);
     ArgList.free(ldflags);
     ArgList.free(extra_inputs);
     return 2;
   }
 
+  if input_path.is_empty() {
+    print_build_usage();
+    ArgList.free(cflags);
+    ArgList.free(ldflags);
+    ArgList.free(extra_inputs);
+    return 2;
+  }
+
+  var has_env_runtime = false;
+  match Process.env("HERMIT_RUNTIME") {
+    Found { value } => {
+      if !value.is_empty() {
+        has_env_runtime = true;
+      }
+    }
+    NotSet => {}
+  }
+
   var ast = Ast.new();
   var interner = Interner.new();
   var diags = DiagBag.new();
   var c_headers = CHeaderList.new();
-  var c_env = CEnv.new();
   var ir = ByteBuffer.new();
   var exit_code: i32 = 0;
 
@@ -392,22 +823,96 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
     size_level = 2;
   }
 
+  var use_libc = spec.abi != TargetAbi.Standalone || force_libc || !explicit_runtime.is_empty() || has_env_runtime;
+  let cross = is_cross_target(spec);
+
   if !load_program_with_c(input_path, &!ast, &!interner, &!diags, &!c_headers) {
     // The loader has already reported why, against the module at fault.
-    CEnv.free(c_env);
     exit_code = 1;
-  } else if !load_c_headers(&c_headers, &cflags, &!interner, &!c_env) {
-    CEnv.free(c_env);
-    exit_code = 1;
-  } else if !emit_llvm_module_with_c(&ast, &!interner, &!diags, c_env, &!ir, size_level) {
-    print_diagnostics(input_path, "", &diags);
-    exit_code = 1;
+  } else {
+    let uses_c_interop = has_c_libs || !c_headers.is_empty();
+    if uses_c_interop {
+      if spec.explicit && spec.abi == TargetAbi.Standalone && spec.os == TargetOs.Linux && !force_libc {
+        print("hermit build: target '");
+        print(target_canonical_name(spec));
+        print("' is standalone (no-libc) and cannot be combined with C imports or libraries\n");
+        if spec.arch == TargetArch.AArch64 {
+          print("hint: use --target aarch64-linux-gnu or --target aarch64-linux-musl (with --sysroot or --cc when cross-compiling)\n");
+        } else {
+          print("hint: use --target x86_64-linux-gnu or --target x86_64-linux-musl (or --libc for host libc)\n");
+        }
+        exit_code = 2;
+      } else if cross && spec.os == TargetOs.Macos && sysroot.is_empty() && cc_cmd.is_empty() && host_os_target() != TargetOs.Macos {
+        print("hermit build: cross-compiling to '");
+        print(target_canonical_name(spec));
+        print("' with C imports or libraries requires a macOS SDK (--sysroot <MacOSX.sdk> or --cc <cmd>)\n");
+        exit_code = 2;
+      } else {
+        use_libc = true;
+      }
+    }
+
+    if exit_code == 0 {
+      var cimport_flags = ArgList.new();
+      if spec.explicit {
+        let triple = target_llvm_triple(spec);
+        if !triple.is_empty() {
+          var tflag = ByteBuffer.new();
+          tflag.push_slice("--target=");
+          tflag.push_slice(triple);
+          with tf = &tflag {
+            cimport_flags.push(tf.as_slice());
+          }
+          ByteBuffer.free(tflag);
+        }
+      }
+      if !sysroot.is_empty() {
+        var sflag = ByteBuffer.new();
+        sflag.push_slice("--sysroot=");
+        sflag.push_slice(sysroot);
+        with sf = &sflag {
+          cimport_flags.push(sf.as_slice());
+        }
+        ByteBuffer.free(sflag);
+      }
+      with cf = &cflags {
+        var ci: usize = 0;
+        while ci < cf.len()
+          invariant ci <= cf.len()
+        {
+          cimport_flags.push(cf.get(ci));
+          ci = ci + 1;
+        }
+      }
+
+      var c_env = CEnv.new();
+      if !load_c_headers(&c_headers, &cimport_flags, &!interner, &!c_env) {
+        CEnv.free(c_env);
+        exit_code = 1;
+      } else if !emit_llvm_module_with_c(&ast, &!interner, &!diags, c_env, &!ir, size_level) {
+        print_diagnostics(input_path, "", &diags);
+        exit_code = 1;
+      }
+      ArgList.free(cimport_flags);
+    }
   }
 
   if exit_code == 0 {
-    with ir_view = &ir {
-      let ir_slice = ir_view.as_slice();
-      if emit_llvm {
+    if emit_llvm {
+      var out_ir = ByteBuffer.new();
+      if spec.explicit {
+        let triple = target_llvm_triple(spec);
+        if !triple.is_empty() {
+          out_ir.push_slice("target triple = \"");
+          out_ir.push_slice(triple);
+          out_ir.push_slice("\"\n");
+        }
+      }
+      with ir_view = &ir {
+        out_ir.push_slice(ir_view.as_slice());
+      }
+      with ov = &out_ir {
+        let ir_slice = ov.as_slice();
         if has_output {
           if !write_file(output_path, ir_slice) {
             print("hermit build: failed to write ");
@@ -418,26 +923,94 @@ fn cmd_build(start_idx: usize) uses Fs, Process -> i32 {
         } else {
           print(ir_slice);
         }
+      }
+      ByteBuffer.free(out_ir);
+    } else {
+      var linker_flag = ByteBuffer.new();
+      var linker_ok = true;
+      if cross && cc_cmd.is_empty() {
+        var probe = ByteBuffer.new();
+        if spec.os == TargetOs.Linux {
+          if find_in_path("ld.lld", &!probe) {
+            linker_flag.push_slice("-fuse-ld=lld");
+          } else if find_in_path("ld.mold", &!probe) {
+            linker_flag.push_slice("-fuse-ld=mold");
+          } else if spec.arch == TargetArch.AArch64 && find_in_path("aarch64-linux-gnu-ld", &!probe) {
+            linker_flag.push_slice("-fuse-ld=");
+            with pr = &probe {
+              linker_flag.push_slice(pr.as_slice());
+            }
+          } else if spec.arch == TargetArch.X86_64 && find_in_path("x86_64-linux-gnu-ld", &!probe) {
+            linker_flag.push_slice("-fuse-ld=");
+            with pr = &probe {
+              linker_flag.push_slice(pr.as_slice());
+            }
+          } else {
+            print("hermit build: cross-compiling to '");
+            print(target_canonical_name(spec));
+            print("' requires an ELF cross-linker (ld.lld or ld.mold); install lld or pass --cc\n");
+            linker_ok = false;
+          }
+        } else if spec.os == TargetOs.Macos && host_os_target() != TargetOs.Macos {
+          if find_in_path("ld64.lld", &!probe) {
+            linker_flag.push_slice("-fuse-ld=lld");
+          } else {
+            print("hermit build: cross-compiling to '");
+            print(target_canonical_name(spec));
+            print("' from a non-macOS host requires LLVM's ld64.lld; install lld or pass --cc\n");
+            linker_ok = false;
+          }
+        }
+        ByteBuffer.free(probe);
+      }
+
+      if !linker_ok {
+        exit_code = 1;
       } else {
         var runtime_buf = ByteBuffer.new();
-        resolve_runtime_path(explicit_runtime, &!runtime_buf);
-        var clang_status: i32 = 1;
-        with rt = &runtime_buf {
-          clang_status = invoke_clang(
-            ir_slice, rt.as_slice(), output_path, opt_flag, strip_syms,
-            &cflags, &extra_inputs, &ldflags
-          );
+        var tbd_buf = ByteBuffer.new();
+        if use_libc {
+          resolve_runtime_path(explicit_runtime, &!runtime_buf);
+        } else if spec.os == TargetOs.Macos {
+          resolve_runtime_file("hermit_rt_darwin.c", &!runtime_buf);
+          resolve_runtime_file("libSystem.B.tbd", &!tbd_buf);
+        } else {
+          resolve_runtime_file("hermit_rt_linux.c", &!runtime_buf);
         }
+
+        var clang_status: i32 = 1;
+        with ir_view = &ir {
+          with rt = &runtime_buf {
+            with tbd = &tbd_buf {
+              with lf = &linker_flag {
+                clang_status = invoke_driver(
+                  cc_cmd, spec, use_libc, want_static, sysroot, lf.as_slice(),
+                  ir_view.as_slice(), rt.as_slice(), tbd.as_slice(),
+                  output_path, opt_flag, strip_syms, verbose,
+                  &cflags, &extra_inputs, &ldflags
+                );
+              }
+            }
+          }
+        }
+        ByteBuffer.free(tbd_buf);
         ByteBuffer.free(runtime_buf);
         if clang_status == 127 {
-          print("hermit build: failed to run clang\n");
+          print("hermit build: failed to run ");
+          if cc_cmd.is_empty() {
+            print("clang");
+          } else {
+            print(cc_cmd);
+          }
+          print("\n");
         } else if clang_status < 0 {
-          print("hermit build: clang did not exit normally\n");
+          print("hermit build: compiler driver did not exit normally\n");
         }
         if clang_status != 0 {
           exit_code = 1;
         }
       }
+      ByteBuffer.free(linker_flag);
     }
   }
 

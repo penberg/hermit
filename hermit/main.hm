@@ -2,6 +2,7 @@
 
 import std.fs;
 import std.process;
+import compiler.version;
 import cmd.build;
 import cmd.verify;
 import cmd.diff;
@@ -10,9 +11,10 @@ fn print_usage() {
   print("usage: hermit <command> [args]\n");
   print("\n");
   print("commands:\n");
-  print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz] [-I<dir>] [-D<def>] [-L<dir>] [-l<lib>] [--pkg-config <pkg>]\n");
+  print("  build <file.hm> [-o <out>] [--target <target>] [--libc] [--static] [--sysroot <dir>] [--cc <cmd>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz] [-I<dir>] [-D<def>] [-L<dir>] [-l<lib>] [--pkg-config <pkg>] [--list-targets] [-v|--verbose]\n");
   print("  verify [--z3 <path>] [--timeout <ms>] [--fn <name>] [--prop <name>] [--seed <n>] [--runs <n>] [--all] [--no-z3] [--no-pbt] [--runtime <rt.c>] [--check-overflow] [--dump-smt <dir>] [--json] <path>...\n");
   print("  diff [--staged|--cached] [--stat] [--name-only] [--name-status] [--exit-code] [-q|--quiet] [-U<n>] [--color|--no-color] [--no-index] [<commit>...] [--] [<path>...]\n");
+  print("  version\n");
   print("  help\n");
 }
 
@@ -31,6 +33,12 @@ fn dispatch() uses Fs, Process -> i32 {
   }
   if slice_eq(sub, "diff") {
     return cmd_diff(2);
+  }
+  if slice_eq(sub, "version") || slice_eq(sub, "--version") || slice_eq(sub, "-V") {
+    print("hermit ");
+    print(hermit_version());
+    print("\n");
+    return 0;
   }
   if slice_eq(sub, "help") || slice_eq(sub, "--help") || slice_eq(sub, "-h") {
     print_usage();

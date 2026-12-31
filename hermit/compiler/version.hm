@@ -1,0 +1,9 @@
+//! Hermit compiler version.
+
+export {
+  hermit_version,
+}
+
+fn hermit_version() -> Slice<u8, Static> {
+  return "0.1.0";
+}
