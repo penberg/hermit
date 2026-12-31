@@ -14,6 +14,7 @@ install:
 	@install -m 644 std/*.hm $(BINDIR)/../share/hermit/std/
 	@install -m 644 hermit/runtime/hermit_rt.c $(BINDIR)/../share/hermit/runtime/
 	@install -m 644 hermit/runtime/hermit_pbt_rt.c $(BINDIR)/../share/hermit/runtime/
+	@install -m 644 hermit/runtime/hermit_perf_rt.c $(BINDIR)/../share/hermit/runtime/
 
 conformance:
 	@./testing/conformance/all.sh
