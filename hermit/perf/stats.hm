@@ -1,0 +1,1088 @@
+//! Statistics, formatting, Mann-Whitney U comparison, and JSON baseline
+//! persistence for `hermit perf`.
+
+import std.alloc;
+import std.vec;
+import compiler.buffer;
+
+export {
+  PerfResult,
+  PerfReport,
+  PerfReport.new,
+  PerfReport.result_count,
+  PerfReport.result_at,
+  PerfReport.add_string,
+  PerfReport.add_samples,
+  PerfReport.add_result,
+  PerfReport.set_meta,
+  PerfReport.slice_at,
+  PerfReport.os_slice,
+  PerfReport.arch_slice,
+  PerfReport.suite_slice,
+  PerfReport.name_slice,
+  PerfReport.samples_slice,
+  PerfReport.find_by_key,
+  PerfReport.free,
+  format_duration_ps,
+  format_throughput,
+  format_bytes_short,
+  format_allocs,
+  format_count_x100,
+  format_sparkline,
+  format_speedup,
+  format_p_milli,
+  mann_whitney_p_milli,
+  emit_report_json,
+  parse_report_json,
+}
+
+/// Measurement summary for one benchmark (or parameterized case).
+struct PerfResult : Free {
+  suite_start: u32,
+  suite_len: u32,
+  name_start: u32,
+  name_len: u32,
+  p50_ps: u64,
+  p75_ps: u64,
+  p99_ps: u64,
+  min_ps: u64,
+  max_ps: u64,
+  mean_ps: u64,
+  bytes: u64,
+  items: u64,
+  allocs: u64,
+  alloc_bytes: u64,
+  has_hw: bool,
+  insns_x100: u64,
+  cycles_x100: u64,
+  iters: u64,
+  sample_count: u64,
+  h0: u32,
+  h1: u32,
+  h2: u32,
+  h3: u32,
+  h4: u32,
+  h5: u32,
+  h6: u32,
+  warn_dce: bool,
+  samples_start: u32,
+  samples_len: u32,
+}
+
+/// Linear arena holding all results, labels, and sorted sample arrays for a run.
+struct PerfReport : Linear {
+  os_start: u32,
+  os_len: u32,
+  arch_start: u32,
+  arch_len: u32,
+  has_hw: bool,
+  strings: ByteBuffer,
+  samples: Vec<u64, SystemAllocator>,
+  results: Vec<PerfResult, SystemAllocator>,
+
+  fn new() -> PerfReport {
+    return PerfReport {
+      os_start: 0,
+      os_len: 0,
+      arch_start: 0,
+      arch_len: 0,
+      has_hw: false,
+      strings: ByteBuffer.new(),
+      samples: Vec.new(SystemAllocator.new()),
+      results: Vec.new(SystemAllocator.new()),
+    };
+  }
+
+  fn result_count(self: Ref<Self>) -> n: usize
+    ensures n == self.results.len()
+  {
+    return self.results.len();
+  }
+
+  fn result_at(self: Ref<Self>, idx: usize) -> PerfResult
+    requires idx < self.results.len()
+  {
+    return self.results.get(idx);
+  }
+
+  fn add_string<R: Region>(self: Mut<Self>, s: Slice<u8, R>, start_out: Mut<u32>, len_out: Mut<u32>) {
+    let st = self.strings.len() as u32;
+    let _ = self.strings.push_slice(s);
+    start_out = st;
+    len_out = s.len() as u32;
+  }
+
+  fn add_samples<R: Region>(self: Mut<Self>, xs: Slice<u64, R>, start_out: Mut<u32>, len_out: Mut<u32>) {
+    let st = self.samples.len() as u32;
+    var i: usize = 0;
+    while i < xs.len()
+      invariant i <= xs.len()
+    {
+      let _ = self.samples.push(xs.get(i));
+      i = i + 1;
+    }
+    start_out = st;
+    len_out = xs.len() as u32;
+  }
+
+  fn add_result(self: Mut<Self>, res: PerfResult) {
+    let _ = self.results.push(res);
+  }
+
+  fn set_meta<R1: Region, R2: Region>(self: Mut<Self>, os: Slice<u8, R1>, arch: Slice<u8, R2>, has_hw: bool) {
+    var os_s: u32 = 0;
+    var os_l: u32 = 0;
+    self.add_string(os, &!os_s, &!os_l);
+    var ar_s: u32 = 0;
+    var ar_l: u32 = 0;
+    self.add_string(arch, &!ar_s, &!ar_l);
+    self.os_start = os_s;
+    self.os_len = os_l;
+    self.arch_start = ar_s;
+    self.arch_len = ar_l;
+    if has_hw {
+      self.has_hw = true;
+    }
+  }
+
+  fn slice_at<R: Region>(self: Ref<Self, R>, start: u32, len: u32) -> Slice<u8, R> {
+    let all = self.strings.as_slice();
+    let s = start as usize;
+    let l = len as usize;
+    if s <= all.len() && l <= all.len() - s {
+      return all.slice(s, s + l);
+    }
+    return all.slice(0, 0);
+  }
+
+  fn os_slice<R: Region>(self: Ref<Self, R>) -> Slice<u8, R> {
+    return self.slice_at(self.os_start, self.os_len);
+  }
+
+  fn arch_slice<R: Region>(self: Ref<Self, R>) -> Slice<u8, R> {
+    return self.slice_at(self.arch_start, self.arch_len);
+  }
+
+  fn suite_slice<R: Region>(self: Ref<Self, R>, r: PerfResult) -> Slice<u8, R> {
+    return self.slice_at(r.suite_start, r.suite_len);
+  }
+
+  fn name_slice<R: Region>(self: Ref<Self, R>, r: PerfResult) -> Slice<u8, R> {
+    return self.slice_at(r.name_start, r.name_len);
+  }
+
+  fn samples_slice<R: Region>(self: Ref<Self, R>, r: PerfResult) -> Slice<u64, R> {
+    let all = self.samples.as_slice();
+    let s = r.samples_start as usize;
+    let l = r.samples_len as usize;
+    if s <= all.len() && l <= all.len() - s {
+      return all.slice(s, s + l);
+    }
+    return all.slice(0, 0);
+  }
+
+  fn find_by_key<R1: Region, R2: Region>(self: Ref<Self>, suite: Slice<u8, R1>, name: Slice<u8, R2>) -> i32 {
+    var i: usize = 0;
+    while i < self.results.len()
+      invariant i <= self.results.len()
+    {
+      let r = self.results.get(i);
+      var matched = false;
+      with sr = &self.strings {
+        let all = sr.as_slice();
+        let ss = r.suite_start as usize;
+        let sl = r.suite_len as usize;
+        let ns = r.name_start as usize;
+        let nl = r.name_len as usize;
+        if ss <= all.len() && sl <= all.len() - ss && ns <= all.len() && nl <= all.len() - ns {
+          if slice_eq(all.slice(ss, ss + sl), suite) && slice_eq(all.slice(ns, ns + nl), name) {
+            matched = true;
+          }
+        }
+      }
+      if matched {
+        return i as i32;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+
+  fn free(rep: PerfReport) {
+    match rep {
+      PerfReport { strings, samples, results, .. } => {
+        ByteBuffer.free(strings);
+        Vec.free(samples);
+        Vec.free(results);
+      }
+    }
+  }
+}
+
+// ---- Fixed-Point Formatting Helpers ----
+
+fn push_fixed2(out: Mut<ByteBuffer>, val_x100: u64) {
+  let whole = val_x100 / 100;
+  let frac = val_x100 % 100;
+  let _ = out.push_u64(whole);
+  let _ = out.push('.');
+  if frac < 10 {
+    let _ = out.push('0');
+  }
+  let _ = out.push_u64(frac);
+}
+
+fn push_fixed1(out: Mut<ByteBuffer>, val_x10: u64) {
+  let whole = val_x10 / 10;
+  let frac = val_x10 % 10;
+  let _ = out.push_u64(whole);
+  let _ = out.push('.');
+  let _ = out.push_u64(frac);
+}
+
+/// Format picoseconds into a compact 3-significant-digit duration string
+/// (e.g. `0.42 ns`, `21.4 ns`, `412 ns`, `6.14 us`, `1.23 ms`, `1.42 s`).
+fn format_duration_ps(out: Mut<ByteBuffer>, ps: u64) {
+  if ps < 10000 {
+    // < 10 ns -> X.XX ns
+    push_fixed2(out, (ps + 5) / 10);
+    let _ = out.push_slice(" ns");
+    return;
+  }
+  if ps < 100000 {
+    // 10..100 ns -> XX.X ns
+    push_fixed1(out, (ps + 50) / 100);
+    let _ = out.push_slice(" ns");
+    return;
+  }
+  if ps < 1000000 {
+    // 100..1000 ns -> XXX ns
+    let _ = out.push_u64((ps + 500) / 1000);
+    let _ = out.push_slice(" ns");
+    return;
+  }
+  let ns = ps / 1000;
+  if ns < 10000 {
+    // 1..10 us -> X.XX µs
+    push_fixed2(out, (ns + 5) / 10);
+    let _ = out.push(' ');
+    let _ = out.push(0xc2);
+    let _ = out.push(0xb5);
+    let _ = out.push('s');
+    return;
+  }
+  if ns < 100000 {
+    // 10..100 us -> XX.X µs
+    push_fixed1(out, (ns + 50) / 100);
+    let _ = out.push(' ');
+    let _ = out.push(0xc2);
+    let _ = out.push(0xb5);
+    let _ = out.push('s');
+    return;
+  }
+  if ns < 1000000 {
+    // 100..1000 us -> XXX µs
+    let _ = out.push_u64((ns + 500) / 1000);
+    let _ = out.push(' ');
+    let _ = out.push(0xc2);
+    let _ = out.push(0xb5);
+    let _ = out.push('s');
+    return;
+  }
+  let us = ns / 1000;
+  if us < 10000 {
+    // 1..10 ms -> X.XX ms
+    push_fixed2(out, (us + 5) / 10);
+    let _ = out.push_slice(" ms");
+    return;
+  }
+  if us < 100000 {
+    // 10..100 ms -> XX.X ms
+    push_fixed1(out, (us + 50) / 100);
+    let _ = out.push_slice(" ms");
+    return;
+  }
+  if us < 1000000 {
+    // 100..1000 ms -> XXX ms
+    let _ = out.push_u64((us + 500) / 1000);
+    let _ = out.push_slice(" ms");
+    return;
+  }
+  let ms = us / 1000;
+  push_fixed2(out, (ms + 5) / 10);
+  let _ = out.push_slice(" s");
+}
+
+fn push_scaled_rate(out: Mut<ByteBuffer>, count: u64, ps: u64, unit_b: Slice<u8, Static>, unit_k: Slice<u8, Static>, unit_m: Slice<u8, Static>, unit_g: Slice<u8, Static>) {
+  if count == 0 || ps == 0 {
+    return;
+  }
+  // Compute rate in units/sec carefully without overflowing u64:
+  // rate = count * 10^12 / ps.
+  var num = count;
+  var den = ps;
+  // Scale num up toward 10^12 in stages while staying <= 10^16.
+  var mul_rem: u64 = 1000000000000;
+  while mul_rem >= 1000 {
+    if num <= 1000000000000000 {
+      num = num * 1000;
+      mul_rem = mul_rem / 1000;
+    } else if den >= 1000 {
+      den = den / 1000;
+      mul_rem = mul_rem / 1000;
+    } else {
+      break;
+    }
+  }
+  if den == 0 {
+    den = 1;
+  }
+  let rate = num / den;
+  if rate >= 1000000000 {
+    let g_x100 = rate / 10000000;
+    if g_x100 < 1000 {
+      push_fixed2(out, g_x100);
+    } else if g_x100 < 10000 {
+      push_fixed1(out, g_x100 / 10);
+    } else {
+      let _ = out.push_u64(g_x100 / 100);
+    }
+    let _ = out.push_slice(unit_g);
+  } else if rate >= 1000000 {
+    let m_x100 = rate / 10000;
+    if m_x100 < 1000 {
+      push_fixed2(out, m_x100);
+    } else if m_x100 < 10000 {
+      push_fixed1(out, m_x100 / 10);
+    } else {
+      let _ = out.push_u64(m_x100 / 100);
+    }
+    let _ = out.push_slice(unit_m);
+  } else if rate >= 1000 {
+    let k_x100 = rate / 10;
+    if k_x100 < 1000 {
+      push_fixed2(out, k_x100);
+    } else if k_x100 < 10000 {
+      push_fixed1(out, k_x100 / 10);
+    } else {
+      let _ = out.push_u64(k_x100 / 100);
+    }
+    let _ = out.push_slice(unit_k);
+  } else {
+    let _ = out.push_u64(rate);
+    let _ = out.push_slice(unit_b);
+  }
+}
+
+fn format_throughput(out: Mut<ByteBuffer>, bytes: u64, items: u64, p50_ps: u64) {
+  if bytes > 0 {
+    push_scaled_rate(out, bytes, p50_ps, " B/s", " KB/s", " MB/s", " GB/s");
+  } else if items > 0 {
+    push_scaled_rate(out, items, p50_ps, "/s", "K/s", "M/s", "G/s");
+  }
+}
+
+fn format_bytes_short(out: Mut<ByteBuffer>, b: u64) {
+  if b < 1024 {
+    let _ = out.push_u64(b);
+    let _ = out.push_slice(" B");
+    return;
+  }
+  if b < 1048576 {
+    let kb_x10 = (b * 10) / 1024;
+    if kb_x10 < 1000 {
+      push_fixed1(out, kb_x10);
+    } else {
+      let _ = out.push_u64(b / 1024);
+    }
+    let _ = out.push_slice(" KB");
+    return;
+  }
+  if b < 1073741824 {
+    let mb_x10 = (b * 10) / 1048576;
+    if mb_x10 < 1000 {
+      push_fixed1(out, mb_x10);
+    } else {
+      let _ = out.push_u64(b / 1048576);
+    }
+    let _ = out.push_slice(" MB");
+    return;
+  }
+  let gb_x10 = (b * 10) / 1073741824;
+  push_fixed1(out, gb_x10);
+  let _ = out.push_slice(" GB");
+}
+
+fn format_allocs(out: Mut<ByteBuffer>, allocs: u64, alloc_bytes: u64) {
+  let _ = out.push_u64(allocs);
+  let _ = out.push_slice(" (");
+  format_bytes_short(out, alloc_bytes);
+  let _ = out.push(')');
+}
+
+fn format_count_x100(out: Mut<ByteBuffer>, val_x100: u64) {
+  let v = (val_x100 + 50) / 100;
+  if v < 1000 {
+    let _ = out.push_u64(v);
+    return;
+  }
+  if v < 100000 {
+    push_fixed1(out, (v + 50) / 100);
+    let _ = out.push('k');
+    return;
+  }
+  if v < 1000000 {
+    let _ = out.push_u64((v + 500) / 1000);
+    let _ = out.push('k');
+    return;
+  }
+  if v < 10000000 {
+    push_fixed2(out, (v + 5000) / 10000);
+    let _ = out.push('M');
+    return;
+  }
+  push_fixed1(out, (v + 50000) / 100000);
+  let _ = out.push('M');
+}
+
+fn push_spark_bar(out: Mut<ByteBuffer>, v: u32, max_v: u32) {
+  if max_v == 0 || v == 0 {
+    let _ = out.push(' ');
+    return;
+  }
+  var lvl = ((v as u64) * 7 + (max_v as u64) / 2) / (max_v as u64);
+  if lvl > 7 {
+    lvl = 7;
+  }
+  let _ = out.push(0xe2);
+  let _ = out.push(0x96);
+  let _ = out.push((0x81 + lvl) as u8);
+}
+
+fn format_sparkline(
+  out: Mut<ByteBuffer>,
+  h0: u32, h1: u32, h2: u32, h3: u32, h4: u32, h5: u32, h6: u32
+) {
+  var mx = h0;
+  if h1 > mx { mx = h1; }
+  if h2 > mx { mx = h2; }
+  if h3 > mx { mx = h3; }
+  if h4 > mx { mx = h4; }
+  if h5 > mx { mx = h5; }
+  if h6 > mx { mx = h6; }
+  push_spark_bar(out, h0, mx);
+  push_spark_bar(out, h1, mx);
+  push_spark_bar(out, h2, mx);
+  push_spark_bar(out, h3, mx);
+  push_spark_bar(out, h4, mx);
+  push_spark_bar(out, h5, mx);
+  push_spark_bar(out, h6, mx);
+}
+
+fn format_speedup(out: Mut<ByteBuffer>, base_ps: u64, cur_ps: u64) {
+  if base_ps == 0 || cur_ps == 0 {
+    return;
+  }
+  if cur_ps <= base_ps {
+    var ratio_x100: u64 = 100;
+    if base_ps <= 10000000000000000 {
+      ratio_x100 = (base_ps * 100 + cur_ps / 2) / cur_ps;
+    } else {
+      ratio_x100 = (base_ps / cur_ps) * 100;
+    }
+    if ratio_x100 <= 102 {
+      let _ = out.push_slice("~1.00x");
+    } else {
+      push_fixed2(out, ratio_x100);
+      let _ = out.push_slice("x faster");
+    }
+  } else {
+    var ratio_x100: u64 = 100;
+    if cur_ps <= 10000000000000000 {
+      ratio_x100 = (cur_ps * 100 + base_ps / 2) / base_ps;
+    } else {
+      ratio_x100 = (cur_ps / base_ps) * 100;
+    }
+    if ratio_x100 <= 102 {
+      let _ = out.push_slice("~1.00x");
+    } else {
+      push_fixed2(out, ratio_x100);
+      let _ = out.push_slice("x slower");
+    }
+  }
+}
+
+fn format_p_milli(out: Mut<ByteBuffer>, p_milli: u64) {
+  var p = p_milli;
+  if p > 1000 {
+    p = 1000;
+  }
+  if p == 1000 {
+    let _ = out.push_slice("1.000");
+    return;
+  }
+  let _ = out.push_slice("0.");
+  if p < 100 { let _ = out.push('0'); }
+  if p < 10 { let _ = out.push('0'); }
+  let _ = out.push_u64(p);
+}
+
+// ---- Pure-Integer Mann-Whitney U Test ----
+
+fn isqrt_u64(n: u64) -> u64 {
+  if n == 0 {
+    return 0;
+  }
+  var x = n;
+  var y = (x + 1) / 2;
+  while y < x
+    invariant x > 0
+  {
+    x = y;
+    if x == 0 {
+      break;
+    }
+    y = (x + n / x) / 2;
+  }
+  return x;
+}
+
+fn interp_p(z: u64, z0: u64, p0: u64, z1: u64, p1: u64) -> u64 {
+  if z <= z0 { return p0; }
+  if z >= z1 { return p1; }
+  if z1 <= z0 { return p0; }
+  let span = z1 - z0;
+  var dp: u64 = 0;
+  if p0 > p1 {
+    dp = p0 - p1;
+  }
+  return p0 - (dp * (z - z0)) / span;
+}
+
+/// Two-tailed normal p-value (in 0..1000) from |z| scaled by 1000.
+fn normal_two_tailed_p_milli(z_milli: u64) -> u64 {
+  if z_milli < 250 { return interp_p(z_milli, 0, 1000, 250, 803); }
+  if z_milli < 500 { return interp_p(z_milli, 250, 803, 500, 617); }
+  if z_milli < 750 { return interp_p(z_milli, 500, 617, 750, 453); }
+  if z_milli < 1000 { return interp_p(z_milli, 750, 453, 1000, 317); }
+  if z_milli < 1250 { return interp_p(z_milli, 1000, 317, 1250, 211); }
+  if z_milli < 1500 { return interp_p(z_milli, 1250, 211, 1500, 134); }
+  if z_milli < 1645 { return interp_p(z_milli, 1500, 134, 1645, 100); }
+  if z_milli < 1960 { return interp_p(z_milli, 1645, 100, 1960, 50); }
+  if z_milli < 2326 { return interp_p(z_milli, 1960, 50, 2326, 20); }
+  if z_milli < 2576 { return interp_p(z_milli, 2326, 20, 2576, 10); }
+  if z_milli < 2807 { return interp_p(z_milli, 2576, 10, 2807, 5); }
+  if z_milli < 3090 { return interp_p(z_milli, 2807, 5, 3090, 2); }
+  if z_milli < 3291 { return interp_p(z_milli, 3090, 2, 3291, 1); }
+  return 0;
+}
+
+/// Compute two-tailed Mann-Whitney U p-value (scaled 0..1000) between two
+/// sorted sample slices `a` and `b`.
+fn mann_whitney_p_milli<R1: Region, R2: Region>(a: Slice<u64, R1>, b: Slice<u64, R2>) -> u64 {
+  let n1 = a.len() as u64;
+  let n2 = b.len() as u64;
+  if n1 < 3 || n2 < 3 {
+    return 1000;
+  }
+
+  var i: usize = 0;
+  var j: usize = 0;
+  var rank: u64 = 1;
+  var r1_x2: u64 = 0;
+
+  while i < a.len() || j < b.len()
+    invariant i <= a.len() && j <= b.len()
+  {
+    var val: u64 = 0;
+    if i < a.len() && j < b.len() {
+      let va = a.get(i);
+      let vb = b.get(j);
+      if va <= vb { val = va; } else { val = vb; }
+    } else if i < a.len() {
+      val = a.get(i);
+    } else {
+      val = b.get(j);
+    }
+
+    var ca: u64 = 0;
+    while i < a.len() && a.get(i) == val
+      invariant i <= a.len()
+    {
+      i = i + 1;
+      ca = ca + 1;
+    }
+    var cb: u64 = 0;
+    while j < b.len() && b.get(j) == val
+      invariant j <= b.len()
+    {
+      j = j + 1;
+      cb = cb + 1;
+    }
+    let cnt = ca + cb;
+    // Twice the average rank of this tied group: 2*rank + (cnt - 1).
+    let avg_rank_x2 = 2 * rank + cnt - 1;
+    r1_x2 = r1_x2 + ca * avg_rank_x2;
+    rank = rank + cnt;
+  }
+
+  let base = n1 * (n1 + 1);
+  var u1_x2: u64 = 0;
+  if r1_x2 > base {
+    u1_x2 = r1_x2 - base;
+  }
+  let max_u_x2 = 2 * n1 * n2;
+  var u2_x2: u64 = 0;
+  if max_u_x2 > u1_x2 {
+    u2_x2 = max_u_x2 - u1_x2;
+  }
+  var u_x2 = u1_x2;
+  if u2_x2 < u_x2 {
+    u_x2 = u2_x2;
+  }
+
+  let mu_x2 = n1 * n2;
+  var diff_x2: u64 = 0;
+  if mu_x2 > u_x2 {
+    diff_x2 = mu_x2 - u_x2;
+  }
+  if diff_x2 > 1 {
+    diff_x2 = diff_x2 - 1;
+  }
+
+  let var_2u = (n1 * n2 * (n1 + n2 + 1)) / 3;
+  if var_2u == 0 {
+    return 1000;
+  }
+  let sigma_milli = isqrt_u64(var_2u * 1000000);
+  if sigma_milli == 0 {
+    return 1000;
+  }
+  let z_milli = (diff_x2 * 1000000) / sigma_milli;
+  return normal_two_tailed_p_milli(z_milli);
+}
+
+// ---- JSON Serialization & Baseline Loading ----
+
+fn push_json_str<R: Region>(out: Mut<ByteBuffer>, s: Slice<u8, R>) {
+  let _ = out.push('"');
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b == '"' { let _ = out.push_slice("\\\""); }
+    else if b == '\\' { let _ = out.push_slice("\\\\"); }
+    else if b == '\n' { let _ = out.push_slice("\\n"); }
+    else if b == '\r' { let _ = out.push_slice("\\r"); }
+    else if b == '\t' { let _ = out.push_slice("\\t"); }
+    else { let _ = out.push(b); }
+    i = i + 1;
+  }
+  let _ = out.push('"');
+}
+
+fn emit_report_json(rep: Ref<PerfReport>, out: Mut<ByteBuffer>) {
+  let _ = out.push_slice("{\n  \"os\": ");
+  with r = &rep {
+    push_json_str(out, r.os_slice());
+  }
+  let _ = out.push_slice(",\n  \"arch\": ");
+  with r = &rep {
+    push_json_str(out, r.arch_slice());
+  }
+  let _ = out.push_slice(",\n  \"has_hw\": ");
+  if rep.has_hw { let _ = out.push_slice("true"); } else { let _ = out.push_slice("false"); }
+  let _ = out.push_slice(",\n  \"results\": [\n");
+
+  var i: usize = 0;
+  while i < rep.result_count()
+    invariant i <= rep.result_count()
+  {
+    let item = rep.result_at(i);
+    let _ = out.push_slice("    {\n      \"suite\": ");
+    with r = &rep { push_json_str(out, r.suite_slice(item)); }
+    let _ = out.push_slice(",\n      \"name\": ");
+    with r = &rep { push_json_str(out, r.name_slice(item)); }
+    let _ = out.push_slice(",\n      \"p50_ps\": ");
+    let _ = out.push_u64(item.p50_ps);
+    let _ = out.push_slice(",\n      \"p75_ps\": ");
+    let _ = out.push_u64(item.p75_ps);
+    let _ = out.push_slice(",\n      \"p99_ps\": ");
+    let _ = out.push_u64(item.p99_ps);
+    let _ = out.push_slice(",\n      \"min_ps\": ");
+    let _ = out.push_u64(item.min_ps);
+    let _ = out.push_slice(",\n      \"max_ps\": ");
+    let _ = out.push_u64(item.max_ps);
+    let _ = out.push_slice(",\n      \"mean_ps\": ");
+    let _ = out.push_u64(item.mean_ps);
+    let _ = out.push_slice(",\n      \"bytes\": ");
+    let _ = out.push_u64(item.bytes);
+    let _ = out.push_slice(",\n      \"items\": ");
+    let _ = out.push_u64(item.items);
+    let _ = out.push_slice(",\n      \"allocs\": ");
+    let _ = out.push_u64(item.allocs);
+    let _ = out.push_slice(",\n      \"alloc_bytes\": ");
+    let _ = out.push_u64(item.alloc_bytes);
+    let _ = out.push_slice(",\n      \"has_hw\": ");
+    if item.has_hw { let _ = out.push_slice("true"); } else { let _ = out.push_slice("false"); }
+    let _ = out.push_slice(",\n      \"insns_x100\": ");
+    let _ = out.push_u64(item.insns_x100);
+    let _ = out.push_slice(",\n      \"cycles_x100\": ");
+    let _ = out.push_u64(item.cycles_x100);
+    let _ = out.push_slice(",\n      \"iters\": ");
+    let _ = out.push_u64(item.iters);
+    let _ = out.push_slice(",\n      \"sample_count\": ");
+    let _ = out.push_u64(item.sample_count);
+    let _ = out.push_slice(",\n      \"samples\": [");
+    with r = &rep {
+      let sm = r.samples_slice(item);
+      var si: usize = 0;
+      while si < sm.len()
+        invariant si <= sm.len()
+      {
+        if si > 0 { let _ = out.push(','); }
+        let _ = out.push_u64(sm.get(si));
+        si = si + 1;
+      }
+    }
+    let _ = out.push_slice("]\n    }");
+    if i + 1 < rep.result_count() {
+      let _ = out.push(',');
+    }
+    let _ = out.push('\n');
+    i = i + 1;
+  }
+  let _ = out.push_slice("  ]\n}\n");
+}
+
+fn perf_json_skip_ws<R: Region>(src: Slice<u8, R>, pos: Mut<usize>)
+  requires pos <= src.len()
+  ensures pos <= src.len()
+{
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    let b = src.get(pos);
+    if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+      pos = pos + 1;
+    } else {
+      break;
+    }
+  }
+}
+
+fn json_read_str<R: Region>(src: Slice<u8, R>, pos: Mut<usize>, out: Mut<ByteBuffer>) -> bool
+  requires pos <= src.len()
+  ensures pos <= src.len()
+{
+  out.clear();
+  perf_json_skip_ws(src, pos);
+  if pos >= src.len() || src.get(pos) != '"' {
+    return false;
+  }
+  pos = pos + 1;
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    let b = src.get(pos);
+    if b == '"' {
+      pos = pos + 1;
+      return true;
+    }
+    if b == '\\' && pos + 1 < src.len() {
+      let nxt = src.get(pos + 1);
+      if nxt == 'n' { let _ = out.push('\n'); }
+      else if nxt == 'r' { let _ = out.push('\r'); }
+      else if nxt == 't' { let _ = out.push('\t'); }
+      else { let _ = out.push(nxt); }
+      pos = pos + 2;
+    } else {
+      let _ = out.push(b);
+      pos = pos + 1;
+    }
+  }
+  return false;
+}
+
+fn json_read_u64<R: Region>(src: Slice<u8, R>, pos: Mut<usize>) -> u64
+  requires pos <= src.len()
+  ensures pos <= src.len()
+{
+  perf_json_skip_ws(src, pos);
+  var val: u64 = 0;
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    let b = src.get(pos);
+    if b >= '0' && b <= '9' {
+      val = val * 10 + ((b - '0') as u64);
+      pos = pos + 1;
+    } else {
+      break;
+    }
+  }
+  return val;
+}
+
+fn json_read_bool<R: Region>(src: Slice<u8, R>, pos: Mut<usize>) -> bool
+  requires pos <= src.len()
+  ensures pos <= src.len()
+{
+  perf_json_skip_ws(src, pos);
+  if src.len() - pos >= 4 && slice_eq(src.slice(pos, pos + 4), "true") {
+    pos = pos + 4;
+    return true;
+  }
+  if src.len() - pos >= 5 && slice_eq(src.slice(pos, pos + 5), "false") {
+    pos = pos + 5;
+    return false;
+  }
+  return false;
+}
+
+fn perf_json_skip_value<R: Region>(src: Slice<u8, R>, pos: Mut<usize>, depth: u32)
+  requires pos <= src.len()
+  ensures pos <= src.len()
+{
+  if depth > 16 {
+    return;
+  }
+  perf_json_skip_ws(src, pos);
+  if pos >= src.len() {
+    return;
+  }
+  let b = src.get(pos);
+  if b == '"' {
+    var tmp = ByteBuffer.new();
+    let _ = json_read_str(src, pos, &!tmp);
+    ByteBuffer.free(tmp);
+    return;
+  }
+  if b == '[' || b == '{' {
+    var close: u8 = '}';
+    if b == '[' {
+      close = ']';
+    }
+    pos = pos + 1;
+    while pos < src.len()
+      invariant pos <= src.len()
+    {
+      perf_json_skip_ws(src, pos);
+      if pos >= src.len() {
+        break;
+      }
+      if src.get(pos) == close {
+        pos = pos + 1;
+        break;
+      }
+      let before = pos;
+      if src.get(pos) == ',' || src.get(pos) == ':' {
+        pos = pos + 1;
+      } else {
+        perf_json_skip_value(src, pos, depth + 1);
+      }
+      if pos == before && pos < src.len() {
+        pos = pos + 1;
+      }
+    }
+    return;
+  }
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    let c = src.get(pos);
+    if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      break;
+    }
+    pos = pos + 1;
+  }
+}
+
+/// Parse a baseline JSON report produced by `emit_report_json`.
+fn parse_report_json<R: Region>(src: Slice<u8, R>, out: Mut<PerfReport>) -> bool {
+  var pos: usize = 0;
+  perf_json_skip_ws(src, &!pos);
+  if pos >= src.len() || src.get(pos) != '{' {
+    return false;
+  }
+  pos = pos + 1;
+
+  var os_buf = ByteBuffer.new();
+  var arch_buf = ByteBuffer.new();
+  var has_hw = false;
+  var key = ByteBuffer.new();
+
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    perf_json_skip_ws(src, &!pos);
+    if pos >= src.len() {
+      break;
+    }
+    if src.get(pos) == '}' {
+      pos = pos + 1;
+      break;
+    }
+    if src.get(pos) == ',' {
+      pos = pos + 1;
+      continue;
+    }
+    if !json_read_str(src, &!pos, &!key) {
+      break;
+    }
+    perf_json_skip_ws(src, &!pos);
+    if pos < src.len() && src.get(pos) == ':' {
+      pos = pos + 1;
+    }
+
+    var is_os = false;
+    var is_arch = false;
+    var is_hw = false;
+    var is_results = false;
+    with kr = &key {
+      let ks = kr.as_slice();
+      is_os = slice_eq(ks, "os");
+      is_arch = slice_eq(ks, "arch");
+      is_hw = slice_eq(ks, "has_hw");
+      is_results = slice_eq(ks, "results");
+    }
+
+    if is_os {
+      let _ = json_read_str(src, &!pos, &!os_buf);
+    } else if is_arch {
+      let _ = json_read_str(src, &!pos, &!arch_buf);
+    } else if is_hw {
+      has_hw = json_read_bool(src, &!pos);
+    } else if is_results {
+      perf_json_skip_ws(src, &!pos);
+      if pos < src.len() && src.get(pos) == '[' {
+        pos = pos + 1;
+        while pos < src.len()
+          invariant pos <= src.len()
+        {
+          perf_json_skip_ws(src, &!pos);
+          if pos >= src.len() { break; }
+          if src.get(pos) == ']' { pos = pos + 1; break; }
+          if src.get(pos) == ',' { pos = pos + 1; continue; }
+          if src.get(pos) != '{' { break; }
+          pos = pos + 1;
+
+          var suite_buf = ByteBuffer.new();
+          var name_buf = ByteBuffer.new();
+          var sm_vec: Vec<u64, SystemAllocator> = Vec.new(SystemAllocator.new());
+          var item = PerfResult {
+            suite_start: 0, suite_len: 0,
+            name_start: 0, name_len: 0,
+            p50_ps: 0, p75_ps: 0, p99_ps: 0, min_ps: 0, max_ps: 0, mean_ps: 0,
+            bytes: 0, items: 0, allocs: 0, alloc_bytes: 0,
+            has_hw: false, insns_x100: 0, cycles_x100: 0,
+            iters: 0, sample_count: 0,
+            h0: 0, h1: 0, h2: 0, h3: 0, h4: 0, h5: 0, h6: 0,
+            warn_dce: false,
+            samples_start: 0, samples_len: 0,
+          };
+
+          var fkey = ByteBuffer.new();
+          while pos < src.len()
+            invariant pos <= src.len()
+          {
+            perf_json_skip_ws(src, &!pos);
+            if pos >= src.len() { break; }
+            if src.get(pos) == '}' { pos = pos + 1; break; }
+            if src.get(pos) == ',' { pos = pos + 1; continue; }
+            if !json_read_str(src, &!pos, &!fkey) { break; }
+            perf_json_skip_ws(src, &!pos);
+            if pos < src.len() && src.get(pos) == ':' { pos = pos + 1; }
+
+            var fk: u32 = 0;
+            with fkr = &fkey {
+              let s = fkr.as_slice();
+              if slice_eq(s, "suite") { fk = 1; }
+              else if slice_eq(s, "name") { fk = 2; }
+              else if slice_eq(s, "p50_ps") { fk = 3; }
+              else if slice_eq(s, "p75_ps") { fk = 4; }
+              else if slice_eq(s, "p99_ps") { fk = 5; }
+              else if slice_eq(s, "min_ps") { fk = 6; }
+              else if slice_eq(s, "max_ps") { fk = 7; }
+              else if slice_eq(s, "mean_ps") { fk = 8; }
+              else if slice_eq(s, "bytes") { fk = 9; }
+              else if slice_eq(s, "items") { fk = 10; }
+              else if slice_eq(s, "allocs") { fk = 11; }
+              else if slice_eq(s, "alloc_bytes") { fk = 12; }
+              else if slice_eq(s, "has_hw") { fk = 13; }
+              else if slice_eq(s, "insns_x100") { fk = 14; }
+              else if slice_eq(s, "cycles_x100") { fk = 15; }
+              else if slice_eq(s, "iters") { fk = 16; }
+              else if slice_eq(s, "sample_count") { fk = 17; }
+              else if slice_eq(s, "samples") { fk = 18; }
+            }
+
+            if fk == 1 { let _ = json_read_str(src, &!pos, &!suite_buf); }
+            else if fk == 2 { let _ = json_read_str(src, &!pos, &!name_buf); }
+            else if fk == 3 { item.p50_ps = json_read_u64(src, &!pos); }
+            else if fk == 4 { item.p75_ps = json_read_u64(src, &!pos); }
+            else if fk == 5 { item.p99_ps = json_read_u64(src, &!pos); }
+            else if fk == 6 { item.min_ps = json_read_u64(src, &!pos); }
+            else if fk == 7 { item.max_ps = json_read_u64(src, &!pos); }
+            else if fk == 8 { item.mean_ps = json_read_u64(src, &!pos); }
+            else if fk == 9 { item.bytes = json_read_u64(src, &!pos); }
+            else if fk == 10 { item.items = json_read_u64(src, &!pos); }
+            else if fk == 11 { item.allocs = json_read_u64(src, &!pos); }
+            else if fk == 12 { item.alloc_bytes = json_read_u64(src, &!pos); }
+            else if fk == 13 { item.has_hw = json_read_bool(src, &!pos); }
+            else if fk == 14 { item.insns_x100 = json_read_u64(src, &!pos); }
+            else if fk == 15 { item.cycles_x100 = json_read_u64(src, &!pos); }
+            else if fk == 16 { item.iters = json_read_u64(src, &!pos); }
+            else if fk == 17 { item.sample_count = json_read_u64(src, &!pos); }
+            else if fk == 18 {
+              perf_json_skip_ws(src, &!pos);
+              if pos < src.len() && src.get(pos) == '[' {
+                pos = pos + 1;
+                while pos < src.len()
+                  invariant pos <= src.len()
+                {
+                  perf_json_skip_ws(src, &!pos);
+                  if pos >= src.len() { break; }
+                  if src.get(pos) == ']' { pos = pos + 1; break; }
+                  if src.get(pos) == ',' { pos = pos + 1; continue; }
+                  let _ = sm_vec.push(json_read_u64(src, &!pos));
+                }
+              }
+            } else {
+              perf_json_skip_value(src, &!pos, 0);
+            }
+          }
+          ByteBuffer.free(fkey);
+
+          var ss: u32 = 0; var sl: u32 = 0;
+          with sb = &suite_buf { out.add_string(sb.as_slice(), &!ss, &!sl); }
+          item.suite_start = ss; item.suite_len = sl;
+
+          var ns: u32 = 0; var nl: u32 = 0;
+          with nb = &name_buf { out.add_string(nb.as_slice(), &!ns, &!nl); }
+          item.name_start = ns; item.name_len = nl;
+
+          var sms: u32 = 0; var sml: u32 = 0;
+          with sv = &sm_vec { out.add_samples(sv.as_slice(), &!sms, &!sml); }
+          item.samples_start = sms; item.samples_len = sml;
+
+          out.add_result(item);
+          Vec.free(sm_vec);
+          ByteBuffer.free(name_buf);
+          ByteBuffer.free(suite_buf);
+        }
+      }
+    } else {
+      perf_json_skip_value(src, &!pos, 0);
+    }
+  }
+
+  with ob = &os_buf, ab = &arch_buf {
+    out.set_meta(ob.as_slice(), ab.as_slice(), has_hw);
+  }
+  ByteBuffer.free(key);
+  ByteBuffer.free(arch_buf);
+  ByteBuffer.free(os_buf);
+  return true;
+}

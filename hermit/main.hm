@@ -4,6 +4,7 @@ import std.fs;
 import std.process;
 import cmd.build;
 import cmd.verify;
+import cmd.perf;
 
 fn print_usage() {
   print("usage: hermit <command> [args]\n");
@@ -11,6 +12,7 @@ fn print_usage() {
   print("commands:\n");
   print("  build <file.hm> [-o <out>] [--emit-llvm] [--runtime <rt.c>] [--no-strip] [-O0|-O1|-O2|-O3|-Os|-Oz] [-I<dir>] [-D<def>] [-L<dir>] [-l<lib>] [--pkg-config <pkg>]\n");
   print("  verify [--z3 <path>] [--timeout <ms>] [--fn <name>] [--prop <name>] [--seed <n>] [--runs <n>] [--all] [--no-z3] [--no-pbt] [--runtime <rt.c>] [--check-overflow] [--dump-smt <dir>] [--json] <path>...\n");
+  print("  perf [--filter <pat>] [--quick] [--warmup <ms>] [--time <ms>] [-O0|-O1|-O2|-O3] [--save <name>] [--compare <name>] [--fail-on-regression <pct>] [--json] [--runtime <rt.c>] <path>...\n");
   print("  help\n");
 }
 
@@ -26,6 +28,9 @@ fn dispatch() uses Fs, Process -> i32 {
   }
   if slice_eq(sub, "verify") {
     return cmd_verify(2);
+  }
+  if slice_eq(sub, "perf") {
+    return cmd_perf(2);
   }
   if slice_eq(sub, "help") || slice_eq(sub, "--help") || slice_eq(sub, "-h") {
     print_usage();

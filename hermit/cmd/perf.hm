@@ -1,0 +1,1096 @@
+//! `hermit perf` command implementation.
+//!
+//! Discovers and runs `perf` and `suite` declarations (inline or in companion
+//! `<module>_perf.hm` files), reports p50/p99 latencies, throughput, exact
+//! allocation counts, optional hardware instruction counts, and Unicode
+//! distribution sparklines, and supports saved baselines (`--save`, `--compare`,
+//! `--fail-on-regression`) and `--json` output.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.loader;
+import perf.stats;
+import perf.runner;
+
+export {
+  cmd_perf,
+}
+
+fn print_perf_usage() {
+  print("usage: hermit perf [options] <path>...\n");
+  print("\n");
+  print("  <path> may be a .hm module file, a _perf.hm file, or a directory.\n");
+  print("\n");
+  print("options:\n");
+  print("  --filter <pat>             Run only benchmarks matching <pat>\n");
+  print("  --quick                    Fast run (20ms warmup, 100ms measure)\n");
+  print("  --warmup <ms>              Warmup duration per benchmark (default: 100)\n");
+  print("  --time <ms>                Measurement duration per benchmark (default: 400)\n");
+  print("  -O0|-O1|-O2|-O3            Clang optimization level (default: -O3)\n");
+  print("  --save <name>              Save baseline to .hermit/perf/<name>.json\n");
+  print("  --compare <name>           Compare against saved baseline <name>\n");
+  print("  --fail-on-regression <pct> Exit 1 on statistically significant slowdown >= <pct>%\n");
+  print("  --json                     Emit structured JSON report\n");
+  print("  --runtime <rt.c>           Path to hermit_rt.c\n");
+  print("  -h, --help                 Show this help message\n");
+}
+
+fn parse_u64_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> u64 {
+  if s.is_empty() {
+    ok_out = false;
+    return 0;
+  }
+  var val: u64 = 0;
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      ok_out = false;
+      return 0;
+    }
+    val = val * 10 + ((b - '0') as u64);
+    i = i + 1;
+  }
+  ok_out = true;
+  return val;
+}
+
+fn parse_pct_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> u64 {
+  var trimmed = s;
+  if trimmed.len() > 0 && trimmed.get(trimmed.len() - 1) == '%' {
+    trimmed = trimmed.slice(0, trimmed.len() - 1);
+  }
+  return parse_u64_arg(trimmed, ok_out);
+}
+
+fn ends_with_hm_perf<R: Region>(s: Slice<u8, R>) -> bool {
+  if s.len() < 3 {
+    return false;
+  }
+  return slice_eq(s.slice(s.len() - 3, s.len()), ".hm");
+}
+
+fn is_dir_perf<R: Region>(path: Slice<u8, R>) uses Process -> bool {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("test"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-d"); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice(path); let e2 = arg_bytes.len();
+  var status: i32 = 1;
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      status = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+  return status == 0;
+}
+
+fn ensure_dir_perf<R: Region>(dir: Slice<u8, R>) uses Fs, Process -> bool {
+  if Fs.exists(dir) {
+    return true;
+  }
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("mkdir"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-p"); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice(dir); let e2 = arg_bytes.len();
+  var status: i32 = 1;
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      status = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+  return status == 0;
+}
+
+fn path_has_hidden_component<R: Region>(path: Slice<u8, R>) -> bool {
+  var seg_start: usize = 0;
+  var i: usize = 0;
+  while i <= path.len()
+    invariant seg_start <= i && i <= path.len()
+  {
+    let at_end = i == path.len();
+    var is_sep = false;
+    if !at_end {
+      is_sep = path.get(i) == '/';
+    }
+    if at_end || is_sep {
+      let seg_len = i - seg_start;
+      if seg_len > 0 {
+        let seg = path.slice(seg_start, i);
+        if seg.get(0) == '.' && !slice_eq(seg, ".") && !slice_eq(seg, "..") {
+          return true;
+        }
+      }
+      seg_start = i + 1;
+    }
+    if at_end {
+      break;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn slice_lt_perf<R1: Region, R2: Region>(a: Slice<u8, R1>, b: Slice<u8, R2>) -> bool {
+  var i: usize = 0;
+  while i < a.len() && i < b.len()
+    invariant i <= a.len() && i <= b.len()
+  {
+    let ca = a.get(i);
+    let cb = b.get(i);
+    if ca != cb {
+      return ca < cb;
+    }
+    i = i + 1;
+  }
+  return a.len() < b.len();
+}
+
+fn sym_lt_perf(interner: Ref<Interner>, a: SymId, b: SymId) -> bool {
+  if !a.is_valid() || (a.index() as usize) >= interner.len() {
+    return false;
+  }
+  if !b.is_valid() || (b.index() as usize) >= interner.len() {
+    return false;
+  }
+  var res = false;
+  with it = &interner {
+    res = slice_lt_perf(it.get(a), it.get(b));
+  }
+  return res;
+}
+
+fn sort_sym_paths_perf(interner: Ref<Interner>, paths: Mut<Vec<SymId, SystemAllocator>>) {
+  if paths.len() < 2 {
+    return;
+  }
+  var i: usize = 1;
+  while i < paths.len()
+    invariant i <= paths.len()
+  {
+    let key = paths.get(i);
+    var j = i;
+    while j > 0
+      invariant j <= i && i < paths.len()
+    {
+      let prev = paths.get(j - 1);
+      if sym_lt_perf(interner, key, prev) {
+        paths.set(j, prev);
+        j = j - 1;
+      } else {
+        break;
+      }
+    }
+    paths.set(j, key);
+    i = i + 1;
+  }
+}
+
+fn discover_dir_perfs<R: Region>(
+  dir_path: Slice<u8, R>,
+  interner: Mut<Interner>,
+  out_paths: Mut<Vec<SymId, SystemAllocator>>
+) uses Process {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("find"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice(dir_path); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice("-type"); let e2 = arg_bytes.len();
+  let s3 = arg_bytes.len(); let _ = arg_bytes.push_slice("f"); let e3 = arg_bytes.len();
+  let s4 = arg_bytes.len(); let _ = arg_bytes.push_slice("-name"); let e4 = arg_bytes.len();
+  let s5 = arg_bytes.len(); let _ = arg_bytes.push_slice("*_perf.hm"); let e5 = arg_bytes.len();
+
+  var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    if s3 <= e3 && e3 <= raw.len() { let _ = argv.push(raw.slice(s3, e3)); }
+    if s4 <= e4 && e4 <= raw.len() { let _ = argv.push(raw.slice(s4, e4)); }
+    if s5 <= e5 && e5 <= raw.len() { let _ = argv.push(raw.slice(s5, e5)); }
+    with av = &argv {
+      match Process.spawn(av.as_slice()) {
+        Ok { child } => {
+          var ch = child;
+          var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          if chunk.resize(4096, 0) {
+            while true {
+              var n: i64 = 0;
+              with m = &!chunk {
+                var ms = m.as_mut_slice();
+                n = ch.read(&!ms);
+                MutSlice.release(ms);
+              }
+              if n <= 0 {
+                break;
+              }
+              var k: usize = 0;
+              let un = n as usize;
+              while k < un && k < chunk.len()
+                invariant k <= chunk.len()
+              {
+                let _ = raw_out.push(chunk.get(k));
+                k = k + 1;
+              }
+            }
+          }
+          Vec.free(chunk);
+          let _ = Child.wait(ch);
+        }
+        Err => {}
+      }
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+
+  var found: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with ro = &raw_out {
+    let text = ro.as_slice();
+    var pos: usize = 0;
+    while pos < text.len()
+      invariant pos <= text.len()
+    {
+      let line_start = pos;
+      while pos < text.len() && text.get(pos) != '\n'
+        invariant line_start <= pos && pos <= text.len()
+      {
+        pos = pos + 1;
+      }
+      var line_end = pos;
+      if pos < text.len() {
+        pos = pos + 1;
+      }
+      if line_end > line_start && text.get(line_end - 1) == '\r' {
+        line_end = line_end - 1;
+      }
+      if line_end > line_start {
+        let p = text.slice(line_start, line_end);
+        if !path_has_hidden_component(p) {
+          let sym = interner.intern(p);
+          if sym.is_valid() {
+            let _ = found.push(sym);
+          }
+        }
+      }
+    }
+  }
+  Vec.free(raw_out);
+
+  sort_sym_paths_perf(&interner, &!found);
+  var i: usize = 0;
+  while i < found.len()
+    invariant i <= found.len()
+  {
+    let _ = out_paths.push(found.get(i));
+    i = i + 1;
+  }
+  Vec.free(found);
+}
+
+// ---- Terminal Table Rendering ----
+
+/// Visual column width of a UTF-8 byte slice (counting non-continuation bytes).
+fn display_width<R: Region>(s: Slice<u8, R>) -> usize {
+  var w: usize = 0;
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if (b & 0xc0) != 0x80 {
+      w = w + 1;
+    }
+    i = i + 1;
+  }
+  return w;
+}
+
+fn push_spaces(out: Mut<ByteBuffer>, count: usize) {
+  var i: usize = 0;
+  while i < count
+    invariant i <= count
+  {
+    let _ = out.push(' ');
+    i = i + 1;
+  }
+}
+
+fn push_left_pad<R: Region>(out: Mut<ByteBuffer>, s: Slice<u8, R>, width: usize) {
+  let _ = out.push_slice(s);
+  let w = display_width(s);
+  if w < width {
+    push_spaces(out, width - w);
+  }
+}
+
+fn push_right_pad<R: Region>(out: Mut<ByteBuffer>, s: Slice<u8, R>, width: usize) {
+  let w = display_width(s);
+  if w < width {
+    push_spaces(out, width - w);
+  }
+  let _ = out.push_slice(s);
+}
+
+fn print_perf_table<R1: Region, R2: Region>(
+  header_label: Slice<u8, R1>,
+  opt_flag: Slice<u8, R2>,
+  rep: Ref<PerfReport>,
+  start_idx: usize,
+  end_idx: usize
+) {
+  if start_idx >= end_idx || end_idx > rep.result_count() {
+    return;
+  }
+
+  var has_throughput = false;
+  var has_hw = false;
+  var name_w: usize = 20;
+
+  var i = start_idx;
+  while i < end_idx
+    invariant i <= end_idx && end_idx <= rep.result_count()
+  {
+    let r = rep.result_at(i);
+    if r.bytes > 0 || r.items > 0 { has_throughput = true; }
+    if r.has_hw { has_hw = true; }
+    var nw: usize = 0;
+    with rr = &rep {
+      nw = display_width(rr.name_slice(r));
+      if !rr.suite_slice(r).is_empty() {
+        nw = nw + 2;
+      }
+    }
+    if nw + 2 > name_w {
+      name_w = nw + 2;
+    }
+    i = i + 1;
+  }
+
+  var out = ByteBuffer.new();
+  let _ = out.push_slice(header_label);
+  let _ = out.push_slice(" (");
+  let _ = out.push_slice(opt_flag);
+  with rr = &rep {
+    let arch = rr.arch_slice();
+    if !arch.is_empty() {
+      let _ = out.push_slice(", ");
+      let _ = out.push_slice(arch);
+    }
+  }
+  let _ = out.push_slice(")\n\n");
+
+  // Header row.
+  push_left_pad(&!out, "name", name_w);
+  push_right_pad(&!out, "p50", 11);
+  push_right_pad(&!out, "p99", 11);
+  if has_throughput {
+    push_right_pad(&!out, "throughput", 13);
+  }
+  push_right_pad(&!out, "allocs", 14);
+  if has_hw {
+    push_right_pad(&!out, "insn", 9);
+  }
+  let _ = out.push_slice("  dist\n");
+
+  var cur_suite = ByteBuffer.new();
+  var suite_base_ps: u64 = 0;
+  var suite_first = false;
+
+  i = start_idx;
+  while i < end_idx
+    invariant i <= end_idx && end_idx <= rep.result_count()
+  {
+    let r = rep.result_at(i);
+
+    var same_suite = false;
+    var has_suite = false;
+    with rr = &rep, cs = &cur_suite {
+      let ss = rr.suite_slice(r);
+      has_suite = !ss.is_empty();
+      same_suite = slice_eq(ss, cs.as_slice());
+    }
+
+    if !same_suite {
+      if has_suite {
+        if i > start_idx {
+          let _ = out.push('\n');
+        }
+        let _ = out.push_slice("suite: ");
+        with rr = &rep {
+          let _ = out.push_slice(rr.suite_slice(r));
+        }
+        let _ = out.push('\n');
+        suite_base_ps = r.p50_ps;
+        suite_first = true;
+      } else {
+        if i > start_idx && !cur_suite.is_empty() {
+          let _ = out.push('\n');
+        }
+        suite_base_ps = 0;
+        suite_first = false;
+      }
+      cur_suite.clear();
+      with rr = &rep {
+        let _ = cur_suite.push_slice(rr.suite_slice(r));
+      }
+    } else if has_suite {
+      suite_first = false;
+    }
+
+    var nbuf = ByteBuffer.new();
+    if has_suite {
+      let _ = nbuf.push_slice("  ");
+    }
+    with rr = &rep {
+      let _ = nbuf.push_slice(rr.name_slice(r));
+    }
+    with nr = &nbuf {
+      push_left_pad(&!out, nr.as_slice(), name_w);
+    }
+    ByteBuffer.free(nbuf);
+
+    var p50_buf = ByteBuffer.new();
+    format_duration_ps(&!p50_buf, r.p50_ps);
+    with b = &p50_buf { push_right_pad(&!out, b.as_slice(), 11); }
+    ByteBuffer.free(p50_buf);
+
+    var p99_buf = ByteBuffer.new();
+    format_duration_ps(&!p99_buf, r.p99_ps);
+    with b = &p99_buf { push_right_pad(&!out, b.as_slice(), 11); }
+    ByteBuffer.free(p99_buf);
+
+    if has_throughput {
+      var tp_buf = ByteBuffer.new();
+      format_throughput(&!tp_buf, r.bytes, r.items, r.p50_ps);
+      with b = &tp_buf { push_right_pad(&!out, b.as_slice(), 13); }
+      ByteBuffer.free(tp_buf);
+    }
+
+    var al_buf = ByteBuffer.new();
+    format_allocs(&!al_buf, r.allocs, r.alloc_bytes);
+    with b = &al_buf { push_right_pad(&!out, b.as_slice(), 14); }
+    ByteBuffer.free(al_buf);
+
+    if has_hw {
+      var in_buf = ByteBuffer.new();
+      if r.has_hw {
+        format_count_x100(&!in_buf, r.insns_x100);
+      } else {
+        let _ = in_buf.push('-');
+      }
+      with b = &in_buf { push_right_pad(&!out, b.as_slice(), 9); }
+      ByteBuffer.free(in_buf);
+    }
+
+    let _ = out.push_slice("  ");
+    format_sparkline(&!out, r.h0, r.h1, r.h2, r.h3, r.h4, r.h5, r.h6);
+
+    if has_suite {
+      let _ = out.push_slice("  ");
+      if suite_first {
+        let _ = out.push_slice("(baseline)");
+      } else {
+        format_speedup(&!out, suite_base_ps, r.p50_ps);
+      }
+    }
+    if r.warn_dce {
+      let _ = out.push_slice("  [!] possible DCE (use black_box)");
+    }
+    let _ = out.push('\n');
+
+    i = i + 1;
+  }
+
+  let _ = out.push('\n');
+  with or = &out {
+    print(or.as_slice());
+  }
+  ByteBuffer.free(cur_suite);
+  ByteBuffer.free(out);
+}
+
+fn push_delta_pct(out: Mut<ByteBuffer>, base_v: u64, cur_v: u64, p_milli: u64, is_reg_out: Mut<bool>, pct_out: Mut<u64>) {
+  is_reg_out = false;
+  pct_out = 0;
+  if base_v == 0 {
+    let _ = out.push_slice("n/a");
+    return;
+  }
+  if p_milli >= 50 {
+    let _ = out.push_slice("~ no change");
+    return;
+  }
+  if cur_v <= base_v {
+    let diff = base_v - cur_v;
+    let pct_x10 = (diff * 1000) / base_v;
+    if pct_x10 < 20 {
+      let _ = out.push_slice("~ no change");
+      return;
+    }
+    let _ = out.push('-');
+    let _ = out.push_u64(pct_x10 / 10);
+    let _ = out.push('.');
+    let _ = out.push_u64(pct_x10 % 10);
+    let _ = out.push_slice("% faster");
+  } else {
+    let diff = cur_v - base_v;
+    let pct_x10 = (diff * 1000) / base_v;
+    if pct_x10 < 20 {
+      let _ = out.push_slice("~ no change");
+      return;
+    }
+    is_reg_out = true;
+    pct_out = pct_x10 / 10;
+    let _ = out.push('+');
+    let _ = out.push_u64(pct_x10 / 10);
+    let _ = out.push('.');
+    let _ = out.push_u64(pct_x10 % 10);
+    let _ = out.push_slice("% SLOWER (!)");
+  }
+}
+
+fn print_compare_table<R1: Region, R2: Region>(
+  base_name: Slice<u8, R1>,
+  opt_flag: Slice<u8, R2>,
+  base_rep: Ref<PerfReport>,
+  cur_rep: Ref<PerfReport>,
+  fail_pct: u64,
+  has_fail_gate: bool
+) -> bool {
+  var name_w: usize = 20;
+  var has_hw = false;
+  var i: usize = 0;
+  while i < cur_rep.result_count()
+    invariant i <= cur_rep.result_count()
+  {
+    let r = cur_rep.result_at(i);
+    if r.has_hw { has_hw = true; }
+    var nw: usize = 0;
+    with cr = &cur_rep {
+      let ss = cr.suite_slice(r);
+      let ns = cr.name_slice(r);
+      nw = display_width(ns);
+      if !ss.is_empty() {
+        nw = nw + display_width(ss) + 1;
+      }
+    }
+    if nw + 2 > name_w {
+      name_w = nw + 2;
+    }
+    i = i + 1;
+  }
+
+  var out = ByteBuffer.new();
+  let _ = out.push_slice("compare: ");
+  let _ = out.push_slice(base_name);
+  let _ = out.push_slice(" -> now (");
+  let _ = out.push_slice(opt_flag);
+  with cr = &cur_rep {
+    let arch = cr.arch_slice();
+    if !arch.is_empty() {
+      let _ = out.push_slice(", ");
+      let _ = out.push_slice(arch);
+    }
+  }
+  let _ = out.push_slice(")\n\n");
+
+  push_left_pad(&!out, "name", name_w);
+  push_right_pad(&!out, "baseline", 11);
+  push_right_pad(&!out, "now", 11);
+  let _ = out.push_slice("  ");
+  push_left_pad(&!out, "delta", 20);
+  push_right_pad(&!out, "p-val", 7);
+  let _ = out.push_slice("  ");
+  push_left_pad(&!out, "allocs", 14);
+  if has_hw {
+    push_right_pad(&!out, "insn", 9);
+  }
+  let _ = out.push('\n');
+
+  var regressions: u64 = 0;
+  i = 0;
+  while i < cur_rep.result_count()
+    invariant i <= cur_rep.result_count()
+  {
+    let r = cur_rep.result_at(i);
+    var key_buf = ByteBuffer.new();
+    var base_idx: i32 = -1;
+    with cr = &cur_rep {
+      let ss = cr.suite_slice(r);
+      let ns = cr.name_slice(r);
+      if !ss.is_empty() {
+        let _ = key_buf.push_slice(ss);
+        let _ = key_buf.push('/');
+      }
+      let _ = key_buf.push_slice(ns);
+      base_idx = base_rep.find_by_key(ss, ns);
+    }
+    with kb = &key_buf {
+      push_left_pad(&!out, kb.as_slice(), name_w);
+    }
+    ByteBuffer.free(key_buf);
+
+    if base_idx < 0 || (base_idx as usize) >= base_rep.result_count() {
+      push_right_pad(&!out, "-", 11);
+      var nb = ByteBuffer.new();
+      format_duration_ps(&!nb, r.p50_ps);
+      with b = &nb { push_right_pad(&!out, b.as_slice(), 11); }
+      ByteBuffer.free(nb);
+      let _ = out.push_slice("  (new)\n");
+      i = i + 1;
+      continue;
+    }
+
+    let br = base_rep.result_at(base_idx as usize);
+
+    var bb = ByteBuffer.new();
+    format_duration_ps(&!bb, br.p50_ps);
+    with b = &bb { push_right_pad(&!out, b.as_slice(), 11); }
+    ByteBuffer.free(bb);
+
+    var nb = ByteBuffer.new();
+    format_duration_ps(&!nb, r.p50_ps);
+    with b = &nb { push_right_pad(&!out, b.as_slice(), 11); }
+    ByteBuffer.free(nb);
+
+    var p_milli: u64 = 1000;
+    with brep = &base_rep, crep = &cur_rep {
+      p_milli = mann_whitney_p_milli(brep.samples_slice(br), crep.samples_slice(r));
+    }
+
+    var is_reg = false;
+    var reg_pct: u64 = 0;
+    var dbuf = ByteBuffer.new();
+    push_delta_pct(&!dbuf, br.p50_ps, r.p50_ps, p_milli, &!is_reg, &!reg_pct);
+    let _ = out.push_slice("  ");
+    with b = &dbuf { push_left_pad(&!out, b.as_slice(), 20); }
+    ByteBuffer.free(dbuf);
+
+    if has_fail_gate && is_reg && reg_pct >= fail_pct {
+      regressions = regressions + 1;
+    }
+
+    var pbuf = ByteBuffer.new();
+    format_p_milli(&!pbuf, p_milli);
+    with b = &pbuf { push_right_pad(&!out, b.as_slice(), 7); }
+    ByteBuffer.free(pbuf);
+
+    let _ = out.push_slice("  ");
+    var abuf = ByteBuffer.new();
+    let _ = abuf.push_u64(br.allocs);
+    let _ = abuf.push_slice(" -> ");
+    let _ = abuf.push_u64(r.allocs);
+    if r.allocs > br.allocs {
+      let _ = abuf.push_slice(" (+");
+      let _ = abuf.push_u64(r.allocs - br.allocs);
+      let _ = abuf.push(')');
+    } else if br.allocs > r.allocs {
+      let _ = abuf.push_slice(" (-");
+      let _ = abuf.push_u64(br.allocs - r.allocs);
+      let _ = abuf.push(')');
+    }
+    with b = &abuf { push_left_pad(&!out, b.as_slice(), 14); }
+    ByteBuffer.free(abuf);
+
+    if has_hw {
+      var ibuf = ByteBuffer.new();
+      if br.has_hw && r.has_hw && br.insns_x100 > 0 {
+        if r.insns_x100 <= br.insns_x100 {
+          let d = ((br.insns_x100 - r.insns_x100) * 1000) / br.insns_x100;
+          if d == 0 {
+            let _ = ibuf.push_slice("0.0%");
+          } else {
+            let _ = ibuf.push('-');
+            let _ = ibuf.push_u64(d / 10);
+            let _ = ibuf.push('.');
+            let _ = ibuf.push_u64(d % 10);
+            let _ = ibuf.push('%');
+          }
+        } else {
+          let d = ((r.insns_x100 - br.insns_x100) * 1000) / br.insns_x100;
+          if d == 0 {
+            let _ = ibuf.push_slice("0.0%");
+          } else {
+            let _ = ibuf.push('+');
+            let _ = ibuf.push_u64(d / 10);
+            let _ = ibuf.push('.');
+            let _ = ibuf.push_u64(d % 10);
+            let _ = ibuf.push('%');
+          }
+        }
+      } else {
+        let _ = ibuf.push('-');
+      }
+      with b = &ibuf { push_right_pad(&!out, b.as_slice(), 9); }
+      ByteBuffer.free(ibuf);
+    }
+
+    let _ = out.push('\n');
+    i = i + 1;
+  }
+
+  let _ = out.push('\n');
+  if has_fail_gate && regressions > 0 {
+    let _ = out.push_slice("FAIL ");
+    let _ = out.push_u64(regressions);
+    if regressions == 1 {
+      let _ = out.push_slice(" benchmark regressed by >= ");
+    } else {
+      let _ = out.push_slice(" benchmarks regressed by >= ");
+    }
+    let _ = out.push_u64(fail_pct);
+    let _ = out.push_slice("%\n");
+  }
+  with or = &out {
+    print(or.as_slice());
+  }
+  ByteBuffer.free(out);
+  return !(has_fail_gate && regressions > 0);
+}
+
+fn resolve_baseline_path<R: Region>(name: Slice<u8, R>, out: Mut<ByteBuffer>) {
+  out.clear();
+  var has_slash = false;
+  var i: usize = 0;
+  while i < name.len()
+    invariant i <= name.len()
+  {
+    if name.get(i) == '/' {
+      has_slash = true;
+      break;
+    }
+    i = i + 1;
+  }
+  var ends_json = false;
+  if name.len() >= 5 && slice_eq(name.slice(name.len() - 5, name.len()), ".json") {
+    ends_json = true;
+  }
+  if has_slash || ends_json {
+    let _ = out.push_slice(name);
+  } else {
+    let _ = out.push_slice(".hermit/perf/");
+    let _ = out.push_slice(name);
+    let _ = out.push_slice(".json");
+  }
+}
+
+/// Implement `hermit perf [options] <path>...`.
+fn cmd_perf(start_idx: usize) uses Fs, Process -> i32 {
+  let argc = Process.arg_count();
+  var filter_str: Slice<u8, Static> = "";
+  var opt_flag: Slice<u8, Static> = "-O3";
+  var explicit_runtime: Slice<u8, Static> = "";
+  var save_name: Slice<u8, Static> = "";
+  var compare_name: Slice<u8, Static> = "";
+  var warmup_ms: u64 = 100;
+  var measure_ms: u64 = 400;
+  var as_json = false;
+  var has_fail_gate = false;
+  var fail_pct: u64 = 0;
+  var raw_inputs: Vec<Slice<u8, Static>, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  var i = start_idx;
+  while i < argc {
+    let arg = Process.arg(i);
+    if slice_eq(arg, "-h") || slice_eq(arg, "--help") {
+      Vec.free(raw_inputs);
+      print_perf_usage();
+      return 0;
+    }
+    if slice_eq(arg, "--quick") {
+      warmup_ms = 20;
+      measure_ms = 100;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--json") {
+      as_json = true;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "-O0") || slice_eq(arg, "-O1") || slice_eq(arg, "-O2") || slice_eq(arg, "-O3") {
+      opt_flag = arg;
+      i = i + 1;
+      continue;
+    }
+    if slice_eq(arg, "--filter") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit perf: missing pattern after --filter\n");
+        return 2;
+      }
+      filter_str = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--warmup") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit perf: missing value after --warmup\n");
+        return 2;
+      }
+      var ok = false;
+      warmup_ms = parse_u64_arg(Process.arg(i + 1), &!ok);
+      if !ok {
+        Vec.free(raw_inputs);
+        print("hermit perf: invalid --warmup value\n");
+        return 2;
+      }
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--time") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit perf: missing value after --time\n");
+        return 2;
+      }
+      var ok = false;
+      measure_ms = parse_u64_arg(Process.arg(i + 1), &!ok);
+      if !ok {
+        Vec.free(raw_inputs);
+        print("hermit perf: invalid --time value\n");
+        return 2;
+      }
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--save") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit perf: missing baseline name after --save\n");
+        return 2;
+      }
+      save_name = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--compare") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit perf: missing baseline name after --compare\n");
+        return 2;
+      }
+      compare_name = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--fail-on-regression") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit perf: missing percentage after --fail-on-regression\n");
+        return 2;
+      }
+      var ok = false;
+      fail_pct = parse_pct_arg(Process.arg(i + 1), &!ok);
+      if !ok {
+        Vec.free(raw_inputs);
+        print("hermit perf: invalid --fail-on-regression percentage\n");
+        return 2;
+      }
+      has_fail_gate = true;
+      i = i + 2;
+      continue;
+    }
+    if slice_eq(arg, "--runtime") {
+      if i + 1 >= argc {
+        Vec.free(raw_inputs);
+        print("hermit perf: missing path after --runtime\n");
+        return 2;
+      }
+      explicit_runtime = Process.arg(i + 1);
+      i = i + 2;
+      continue;
+    }
+    if arg.len() > 0 && arg.get(0) == '-' {
+      Vec.free(raw_inputs);
+      print("hermit perf: unknown option: ");
+      print(arg);
+      print("\n");
+      return 2;
+    }
+    let _ = raw_inputs.push(arg);
+    i = i + 1;
+  }
+
+  if raw_inputs.is_empty() {
+    Vec.free(raw_inputs);
+    print_perf_usage();
+    return 2;
+  }
+
+  var path_interner = Interner.new();
+  var file_paths: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ri: usize = 0;
+  while ri < raw_inputs.len()
+    invariant ri <= raw_inputs.len()
+  {
+    let inp = raw_inputs.get(ri);
+    if !ends_with_hm_perf(inp) && is_dir_perf(inp) {
+      discover_dir_perfs(inp, &!path_interner, &!file_paths);
+    } else {
+      let sym = path_interner.intern(inp);
+      if sym.is_valid() {
+        let _ = file_paths.push(sym);
+      }
+    }
+    ri = ri + 1;
+  }
+  Vec.free(raw_inputs);
+
+  if file_paths.is_empty() {
+    Vec.free(file_paths);
+    Interner.free(path_interner);
+    print("hermit perf: no benchmark files found\n");
+    return 1;
+  }
+
+  let cfg = PerfRunConfig { warmup_ms: warmup_ms, measure_ms: measure_ms };
+  var report = PerfReport.new();
+  var had_err = false;
+  var ran_any = false;
+
+  var fi: usize = 0;
+  while fi < file_paths.len()
+    invariant fi <= file_paths.len()
+  {
+    let psym = file_paths.get(fi);
+    if psym.is_valid() && (psym.index() as usize) < path_interner.len() {
+      let before = report.result_count();
+      var rc: i32 = 1;
+      with pi = &path_interner {
+        rc = run_perf_file(pi.get(psym), filter_str, opt_flag, explicit_runtime, cfg, &!report);
+      }
+      if rc == 1 {
+        had_err = true;
+      } else if rc == 0 {
+        ran_any = true;
+        if !as_json && compare_name.is_empty() {
+          with pi = &path_interner {
+            print_perf_table(pi.get(psym), opt_flag, &report, before, report.result_count());
+          }
+        }
+      }
+    }
+    fi = fi + 1;
+  }
+
+  Vec.free(file_paths);
+  Interner.free(path_interner);
+
+  if had_err {
+    PerfReport.free(report);
+    return 1;
+  }
+  if !ran_any {
+    PerfReport.free(report);
+    print("hermit perf: no matching benchmarks found\n");
+    return 1;
+  }
+
+  if !save_name.is_empty() {
+    var bpath = ByteBuffer.new();
+    resolve_baseline_path(save_name, &!bpath);
+    var need_default_dir = false;
+    with bp = &bpath {
+      let s = bp.as_slice();
+      if s.len() >= 13 && slice_eq(s.slice(0, 13), ".hermit/perf/") {
+        need_default_dir = true;
+      }
+    }
+    if need_default_dir && !ensure_dir_perf(".hermit/perf") {
+      print("hermit perf: failed to create .hermit/perf\n");
+    }
+    var jbuf = ByteBuffer.new();
+    emit_report_json(&report, &!jbuf);
+    var saved = false;
+    with bp = &bpath, jb = &jbuf {
+      saved = write_file(bp.as_slice(), jb.as_slice());
+    }
+    if saved {
+      if !as_json {
+        print("saved baseline: ");
+        with bp = &bpath { print(bp.as_slice()); }
+        print("\n");
+      }
+    } else {
+      print("hermit perf: failed to write baseline ");
+      with bp = &bpath { print(bp.as_slice()); }
+      print("\n");
+      ByteBuffer.free(jbuf);
+      ByteBuffer.free(bpath);
+      PerfReport.free(report);
+      return 1;
+    }
+    ByteBuffer.free(jbuf);
+    ByteBuffer.free(bpath);
+  }
+
+  var exit_code: i32 = 0;
+
+  if as_json {
+    var jbuf = ByteBuffer.new();
+    emit_report_json(&report, &!jbuf);
+    with jb = &jbuf { print(jb.as_slice()); }
+    ByteBuffer.free(jbuf);
+  } else if !compare_name.is_empty() {
+    var bpath = ByteBuffer.new();
+    resolve_baseline_path(compare_name, &!bpath);
+    var raw: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var read_ok = false;
+    with bp = &bpath {
+      read_ok = read_file(bp.as_slice(), &!raw);
+    }
+    if !read_ok {
+      print("hermit perf: failed to read baseline ");
+      with bp = &bpath { print(bp.as_slice()); }
+      print("\n");
+      Vec.free(raw);
+      ByteBuffer.free(bpath);
+      PerfReport.free(report);
+      return 1;
+    }
+    var base_rep = PerfReport.new();
+    var parsed_ok = false;
+    with rr = &raw {
+      parsed_ok = parse_report_json(rr.as_slice(), &!base_rep);
+    }
+    Vec.free(raw);
+    ByteBuffer.free(bpath);
+    if !parsed_ok {
+      print("hermit perf: invalid baseline JSON\n");
+      PerfReport.free(base_rep);
+      PerfReport.free(report);
+      return 1;
+    }
+    if !print_compare_table(compare_name, opt_flag, &base_rep, &report, fail_pct, has_fail_gate) {
+      exit_code = 1;
+    }
+    PerfReport.free(base_rep);
+  }
+
+  PerfReport.free(report);
+  return exit_code;
+}

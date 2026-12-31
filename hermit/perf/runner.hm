@@ -1,0 +1,1070 @@
+//! Driver synthesis, compilation, execution, and protocol parsing for
+//! `hermit perf`.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.ast;
+import compiler.parser;
+import compiler.cimport;
+import compiler.loader;
+import compiler.llvm;
+import perf.stats;
+
+export {
+  PerfRunConfig,
+  run_perf_file,
+}
+
+struct PerfRunConfig : Free {
+  warmup_ms: u64,
+  measure_ms: u64,
+}
+
+struct PerfItem : Free {
+  suite: SymId,
+  fn_idx: u32,
+  cases: Range,
+}
+
+struct PerfCaseJob : Free {
+  suite: SymId,
+  fn_idx: u32,
+  name_start: u32,
+  name_len: u32,
+  args_start: u32,
+  args_len: u32,
+}
+
+fn perf_push_sym_buf(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return;
+  }
+  with it = &interner {
+    let _ = out.push_slice(it.get(sym));
+  }
+}
+
+fn perf_sym_eq_str(interner: Ref<Interner>, sym: SymId, s: Slice<u8, Static>) -> bool {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return false;
+  }
+  var eq = false;
+  with it = &interner {
+    eq = slice_eq(it.get(sym), s);
+  }
+  return eq;
+}
+
+fn slice_contains<R1: Region, R2: Region>(hay: Slice<u8, R1>, needle: Slice<u8, R2>) -> bool {
+  if needle.is_empty() {
+    return true;
+  }
+  if needle.len() > hay.len() {
+    return false;
+  }
+  let limit = hay.len() - needle.len();
+  var i: usize = 0;
+  while i <= limit
+    invariant i <= hay.len()
+  {
+    if slice_eq(hay.slice(i, i + needle.len()), needle) {
+      return true;
+    }
+    if i == limit {
+      break;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn dir_of_slice_perf<R: Region>(path: Slice<u8, R>, out: Mut<ByteBuffer>) {
+  out.clear();
+  var i = path.len();
+  while i > 0
+    invariant i <= path.len()
+  {
+    i = i - 1;
+    if path.get(i) == '/' {
+      if i == 0 {
+        let _ = out.push_slice("/");
+      } else {
+        let _ = out.push_slice(path.slice(0, i));
+      }
+      return;
+    }
+  }
+  let _ = out.push_slice(".");
+}
+
+fn resolve_perf_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer>) uses Fs, Process {
+  var rt = ByteBuffer.new();
+  resolve_runtime_path(explicit_runtime, &!rt);
+  var rt_dir = ByteBuffer.new();
+  with r = &rt {
+    dir_of_slice_perf(r.as_slice(), &!rt_dir);
+  }
+  out.clear();
+  with d = &rt_dir {
+    let _ = out.push_slice(d.as_slice());
+  }
+  let _ = out.push_slice("/hermit_perf_rt.c");
+  ByteBuffer.free(rt_dir);
+  ByteBuffer.free(rt);
+}
+
+fn push_escaped_str<R: Region>(out: Mut<ByteBuffer>, s: Slice<u8, R>) {
+  let _ = out.push('"');
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b == '\n' { let _ = out.push_slice("\\n"); }
+    else if b == '\t' { let _ = out.push_slice("\\t"); }
+    else if b == '\r' { let _ = out.push_slice("\\r"); }
+    else if b == '\\' { let _ = out.push_slice("\\\\"); }
+    else if b == '"' { let _ = out.push_slice("\\\""); }
+    else { let _ = out.push(b); }
+    i = i + 1;
+  }
+  let _ = out.push('"');
+}
+
+fn emit_perf_type_ref(out: Mut<ByteBuffer>, ast: Ref<Ast>, interner: Ref<Interner>, tid: TypeRefId, depth: u32) {
+  if depth > 16 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return;
+  }
+  let tr = ast.type_ref(tid);
+  match tr.kind {
+    Named { name, args } => {
+      perf_push_sym_buf(out, interner, name);
+      if args.len() > 0 {
+        let _ = out.push('<');
+        var i: u32 = 0;
+        while i < args.len()
+          invariant i <= args.len()
+        {
+          if i > 0 { let _ = out.push_slice(", "); }
+          if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+            emit_perf_type_ref(out, ast, interner, ast_type_id(ast, args, i), depth + 1);
+          }
+          i = i + 1;
+        }
+        let _ = out.push('>');
+      }
+    }
+    CAbi { name } => {
+      let _ = out.push_slice("C.");
+      perf_push_sym_buf(out, interner, name);
+    }
+    SelfType => { let _ = out.push_slice("Self"); }
+    Void => {}
+  }
+}
+
+fn emit_perf_expr(out: Mut<ByteBuffer>, ast: Ref<Ast>, interner: Ref<Interner>, eid: ExprId, depth: u32) {
+  if depth > 32 || !eid.is_valid() || (eid.index() as usize) >= ast.expr_count() {
+    let _ = out.push('0');
+    return;
+  }
+  let ex = ast.expr(eid);
+  match ex.kind {
+    Ident { name } => { perf_push_sym_buf(out, interner, name); }
+    IntLit { value } => { let _ = out.push_u64(value); }
+    ByteLit { value } => { let _ = out.push_u64(value); }
+    BoolLit { value } => {
+      if value { let _ = out.push_slice("true"); } else { let _ = out.push_slice("false"); }
+    }
+    StrLit { bytes } => {
+      with ar = &ast {
+        push_escaped_str(out, ar.string_slice(bytes));
+      }
+    }
+    Unary { op, operand } => {
+      let _ = out.push('(');
+      match op {
+        Not => { let _ = out.push('!'); }
+        Plus => { let _ = out.push('+'); }
+        Neg => { let _ = out.push('-'); }
+        BitNot => { let _ = out.push('~'); }
+      }
+      emit_perf_expr(out, ast, interner, operand, depth + 1);
+      let _ = out.push(')');
+    }
+    Cast { operand, target } => {
+      let _ = out.push('(');
+      emit_perf_expr(out, ast, interner, operand, depth + 1);
+      let _ = out.push_slice(" as ");
+      emit_perf_type_ref(out, ast, interner, target, 0);
+      let _ = out.push(')');
+    }
+    Binary { op, left, right } => {
+      let _ = out.push('(');
+      emit_perf_expr(out, ast, interner, left, depth + 1);
+      match op {
+        Or => { let _ = out.push_slice(" || "); }
+        And => { let _ = out.push_slice(" && "); }
+        Eq => { let _ = out.push_slice(" == "); }
+        Ne => { let _ = out.push_slice(" != "); }
+        Lt => { let _ = out.push_slice(" < "); }
+        Le => { let _ = out.push_slice(" <= "); }
+        Gt => { let _ = out.push_slice(" > "); }
+        Ge => { let _ = out.push_slice(" >= "); }
+        BitOr => { let _ = out.push_slice(" | "); }
+        BitXor => { let _ = out.push_slice(" ^ "); }
+        BitAnd => { let _ = out.push_slice(" & "); }
+        Shl => { let _ = out.push_slice(" << "); }
+        Shr => { let _ = out.push_slice(" >> "); }
+        Add => { let _ = out.push_slice(" + "); }
+        Sub => { let _ = out.push_slice(" - "); }
+        Mul => { let _ = out.push_slice(" * "); }
+        Div => { let _ = out.push_slice(" / "); }
+        Mod => { let _ = out.push_slice(" % "); }
+      }
+      emit_perf_expr(out, ast, interner, right, depth + 1);
+      let _ = out.push(')');
+    }
+    Field { object, field } => {
+      emit_perf_expr(out, ast, interner, object, depth + 1);
+      let _ = out.push('.');
+      perf_push_sym_buf(out, interner, field);
+    }
+    Call { callee, args, is_unsafe } => {
+      if is_unsafe { let _ = out.push_slice("unsafe "); }
+      emit_perf_expr(out, ast, interner, callee, depth + 1);
+      let _ = out.push('(');
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if i > 0 { let _ = out.push_slice(", "); }
+        if (args.start() as usize) + (i as usize) < ast.expr_id_count() {
+          emit_perf_expr(out, ast, interner, ast_expr_id(ast, args, i), depth + 1);
+        }
+        i = i + 1;
+      }
+      let _ = out.push(')');
+    }
+    EnumCtor { enum_name, variant, fields, has_fields } => {
+      perf_push_sym_buf(out, interner, enum_name);
+      let _ = out.push('.');
+      perf_push_sym_buf(out, interner, variant);
+      if has_fields {
+        let _ = out.push_slice(" { ");
+        var i: u32 = 0;
+        while i < fields.len()
+          invariant i <= fields.len()
+        {
+          if i > 0 { let _ = out.push_slice(", "); }
+          if (fields.start() as usize) + (i as usize) < ast_field_init_count(ast) {
+            let fi = ast_field_init(ast, fields, i);
+            perf_push_sym_buf(out, interner, fi.name);
+            let _ = out.push_slice(": ");
+            emit_perf_expr(out, ast, interner, fi.value, depth + 1);
+          }
+          i = i + 1;
+        }
+        let _ = out.push_slice(" }");
+      }
+    }
+    _ => { let _ = out.push('0'); }
+  }
+}
+
+/// Format a case expression as a compact human-readable display suffix
+/// (e.g. `64`, `-1`, `small`, `true`).
+fn emit_case_label(out: Mut<ByteBuffer>, ast: Ref<Ast>, interner: Ref<Interner>, eid: ExprId) {
+  if !eid.is_valid() || (eid.index() as usize) >= ast.expr_count() {
+    let _ = out.push('0');
+    return;
+  }
+  let ex = ast.expr(eid);
+  match ex.kind {
+    IntLit { value } => { let _ = out.push_u64(value); }
+    ByteLit { value } => { let _ = out.push_u64(value); }
+    BoolLit { value } => {
+      if value { let _ = out.push_slice("true"); } else { let _ = out.push_slice("false"); }
+    }
+    StrLit { bytes } => {
+      with ar = &ast {
+        let _ = out.push_slice(ar.string_slice(bytes));
+      }
+    }
+    Ident { name } => { perf_push_sym_buf(out, interner, name); }
+    Unary { op, operand } => {
+      match op {
+        Neg => { let _ = out.push('-'); }
+        _ => {}
+      }
+      emit_case_label(out, ast, interner, operand);
+    }
+    _ => { emit_perf_expr(out, ast, interner, eid, 0); }
+  }
+}
+
+fn collect_perf_items(
+  ast: Ref<Ast>,
+  sources: Ref<SourceMap>,
+  items: Mut<Vec<PerfItem, SystemAllocator>>
+) {
+  var di: usize = 0;
+  while di < ast.decl_count()
+    invariant di <= ast.decl_count()
+  {
+    let mod_i = sources.module_for_decl(di);
+    let in_scope = mod_i >= 0 && (mod_i as usize) < sources.module_count()
+                && sources.module_at(mod_i as usize).is_entry;
+    if in_scope {
+      let decl = ast.decl_at(di);
+      match decl.kind {
+        Perf { fn_idx, cases } => {
+          let _ = items.push(PerfItem { suite: SymId.invalid(), fn_idx: fn_idx, cases: cases });
+        }
+        Suite { name, entries } => {
+          var ei: u32 = 0;
+          while ei < entries.len()
+            invariant ei <= entries.len()
+          {
+            if (entries.start() as usize) + (ei as usize) < ast_perf_entry_count(ast) {
+              let pe = ast_perf_entry(ast, entries, ei);
+              let _ = items.push(PerfItem { suite: name, fn_idx: pe.fn_idx, cases: pe.cases });
+            }
+            ei = ei + 1;
+          }
+        }
+        _ => {}
+      }
+    }
+    di = di + 1;
+  }
+}
+
+fn job_matches_filter<R1: Region, R2: Region>(
+  interner: Ref<Interner>,
+  suite: SymId,
+  name: Slice<u8, R1>,
+  filter: Slice<u8, R2>
+) -> bool {
+  if filter.is_empty() {
+    return true;
+  }
+  if slice_contains(name, filter) {
+    return true;
+  }
+  if suite.is_valid() {
+    var full = ByteBuffer.new();
+    perf_push_sym_buf(&!full, interner, suite);
+    let _ = full.push('/');
+    let _ = full.push_slice(name);
+    var ok = false;
+    with fr = &full {
+      ok = slice_contains(fr.as_slice(), filter);
+    }
+    ByteBuffer.free(full);
+    return ok;
+  }
+  return false;
+}
+
+fn build_perf_jobs<R: Region>(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  items: Ref<Vec<PerfItem, SystemAllocator>>,
+  filter: Slice<u8, R>,
+  job_strings: Mut<ByteBuffer>,
+  job_args: Mut<Vec<ExprId, SystemAllocator>>,
+  jobs: Mut<Vec<PerfCaseJob, SystemAllocator>>
+) {
+  var ii: usize = 0;
+  while ii < items.len()
+    invariant ii <= items.len()
+  {
+    let item = items.get(ii);
+    if (item.fn_idx as usize) < ast.fn_count() {
+      let f = ast.fn_decl(item.fn_idx);
+      var extra_params: u32 = 0;
+      if f.params.len() > 1 {
+        extra_params = f.params.len() - 1;
+      }
+
+      if extra_params == 0 || item.cases.len() == 0 {
+        var name_buf = ByteBuffer.new();
+        perf_push_sym_buf(&!name_buf, interner, f.name);
+        var matched = false;
+        with nr = &name_buf {
+          matched = job_matches_filter(interner, item.suite, nr.as_slice(), filter);
+        }
+        if matched {
+          let ns = job_strings.len() as u32;
+          with nr = &name_buf { let _ = job_strings.push_slice(nr.as_slice()); }
+          let nl = (job_strings.len() as u32) - ns;
+          let _ = jobs.push(PerfCaseJob {
+            suite: item.suite,
+            fn_idx: item.fn_idx,
+            name_start: ns,
+            name_len: nl,
+            args_start: 0,
+            args_len: 0,
+          });
+        }
+        ByteBuffer.free(name_buf);
+      } else {
+        let num_cases = item.cases.len() / extra_params;
+        var ci: u32 = 0;
+        while ci < num_cases
+          invariant ci <= num_cases
+        {
+          var name_buf = ByteBuffer.new();
+          perf_push_sym_buf(&!name_buf, interner, f.name);
+          var ai: u32 = 0;
+          while ai < extra_params
+            invariant ai <= extra_params
+          {
+            let off = ci * extra_params + ai;
+            if (item.cases.start() as usize) + (off as usize) < ast.expr_id_count() {
+              let _ = name_buf.push('/');
+              emit_case_label(&!name_buf, ast, interner, ast_expr_id(ast, item.cases, off));
+            }
+            ai = ai + 1;
+          }
+
+          var matched = false;
+          with nr = &name_buf {
+            matched = job_matches_filter(interner, item.suite, nr.as_slice(), filter);
+          }
+          if matched {
+            let ns = job_strings.len() as u32;
+            with nr = &name_buf { let _ = job_strings.push_slice(nr.as_slice()); }
+            let nl = (job_strings.len() as u32) - ns;
+
+            let a_start = job_args.len() as u32;
+            ai = 0;
+            while ai < extra_params
+              invariant ai <= extra_params
+            {
+              let off = ci * extra_params + ai;
+              if (item.cases.start() as usize) + (off as usize) < ast.expr_id_count() {
+                let _ = job_args.push(ast_expr_id(ast, item.cases, off));
+              }
+              ai = ai + 1;
+            }
+            let a_len = (job_args.len() as u32) - a_start;
+            let _ = jobs.push(PerfCaseJob {
+              suite: item.suite,
+              fn_idx: item.fn_idx,
+              name_start: ns,
+              name_len: nl,
+              args_start: a_start,
+              args_len: a_len,
+            });
+          }
+          ByteBuffer.free(name_buf);
+          ci = ci + 1;
+        }
+      }
+    }
+    ii = ii + 1;
+  }
+}
+
+fn generate_perf_driver(
+  ast: Ref<Ast>,
+  interner: Ref<Interner>,
+  jobs: Ref<Vec<PerfCaseJob, SystemAllocator>>,
+  job_strings: Ref<ByteBuffer>,
+  job_args: Ref<Vec<ExprId, SystemAllocator>>,
+  cfg: PerfRunConfig,
+  out: Mut<ByteBuffer>
+) {
+  let _ = out.push_slice("struct Pause : Linear {\n");
+  let _ = out.push_slice("  token: u64,\n");
+  let _ = out.push_slice("}\n\n");
+
+  let _ = out.push_slice("struct Bench : Free {\n");
+  let _ = out.push_slice("  rem: u64,\n\n");
+  let _ = out.push_slice("  fn step(self: Mut<Self>) -> bool {\n");
+  let _ = out.push_slice("    if self.rem > 0 {\n");
+  let _ = out.push_slice("      self.rem = self.rem - 1;\n");
+  let _ = out.push_slice("      return true;\n");
+  let _ = out.push_slice("    }\n");
+  let _ = out.push_slice("    let n = perf_next_batch();\n");
+  let _ = out.push_slice("    if n == 0 {\n");
+  let _ = out.push_slice("      return false;\n");
+  let _ = out.push_slice("    }\n");
+  let _ = out.push_slice("    self.rem = n - 1;\n");
+  let _ = out.push_slice("    return true;\n");
+  let _ = out.push_slice("  }\n\n");
+  let _ = out.push_slice("  fn pause(self: Mut<Self>) -> Pause {\n");
+  let _ = out.push_slice("    return Pause { token: perf_pause_begin() };\n");
+  let _ = out.push_slice("  }\n\n");
+  let _ = out.push_slice("  fn resume(self: Mut<Self>, p: Pause) {\n");
+  let _ = out.push_slice("    match p {\n");
+  let _ = out.push_slice("      Pause { token } => { perf_pause_end(token); }\n");
+  let _ = out.push_slice("    }\n");
+  let _ = out.push_slice("  }\n\n");
+  let _ = out.push_slice("  fn bytes(self: Mut<Self>, n: u64) {\n");
+  let _ = out.push_slice("    perf_set_bytes(n);\n");
+  let _ = out.push_slice("  }\n\n");
+  let _ = out.push_slice("  fn items(self: Mut<Self>, n: u64) {\n");
+  let _ = out.push_slice("    perf_set_items(n);\n");
+  let _ = out.push_slice("  }\n");
+  let _ = out.push_slice("}\n\n");
+
+  var ji: usize = 0;
+  while ji < jobs.len()
+    invariant ji <= jobs.len()
+  {
+    let job = jobs.get(ji);
+    var uses_fs = false;
+    var uses_proc = false;
+    if (job.fn_idx as usize) < ast.fn_count() {
+      let f = ast.fn_decl(job.fn_idx);
+      var ei: u32 = 0;
+      while ei < f.effects.len()
+        invariant ei <= f.effects.len()
+      {
+        if (f.effects.start() as usize) + (ei as usize) < ast_sym_id_count(ast) {
+          let esym = ast_sym_id(ast, f.effects, ei);
+          if perf_sym_eq_str(interner, esym, "Fs") { uses_fs = true; }
+          if perf_sym_eq_str(interner, esym, "Process") { uses_proc = true; }
+        }
+        ei = ei + 1;
+      }
+    }
+
+    let _ = out.push_slice("fn perf_case_");
+    let _ = out.push_u64(ji as u64);
+    let _ = out.push_slice("() {\n  var b = Bench { rem: 0 };\n");
+    if uses_fs && uses_proc {
+      let _ = out.push_slice("  let perf_fs = SystemFs.new();\n  let perf_proc = SystemProcess.new();\n  with perf_fs: Fs, perf_proc: Process {\n  ");
+    } else if uses_fs {
+      let _ = out.push_slice("  let perf_fs = SystemFs.new();\n  with perf_fs: Fs {\n  ");
+    } else if uses_proc {
+      let _ = out.push_slice("  let perf_proc = SystemProcess.new();\n  with perf_proc: Process {\n  ");
+    }
+    let _ = out.push_slice("  perf_fn_");
+    let _ = out.push_u64(job.fn_idx as u64);
+    let _ = out.push_slice("(&!b");
+    var ai: u32 = 0;
+    while ai < job.args_len
+      invariant ai <= job.args_len
+    {
+      let idx = (job.args_start as usize) + (ai as usize);
+      if idx < job_args.len() {
+        let _ = out.push_slice(", ");
+        emit_perf_expr(out, ast, interner, job_args.get(idx), 0);
+      }
+      ai = ai + 1;
+    }
+    let _ = out.push_slice(");\n");
+    if uses_fs || uses_proc {
+      let _ = out.push_slice("  }\n");
+    }
+    let _ = out.push_slice("}\n\n");
+    ji = ji + 1;
+  }
+
+  let _ = out.push_slice("fn perf_main() {\n  perf_emit_meta();\n");
+  ji = 0;
+  while ji < jobs.len()
+    invariant ji <= jobs.len()
+  {
+    let job = jobs.get(ji);
+    let _ = out.push_slice("  perf_run(");
+    if job.suite.is_valid() && (job.suite.index() as usize) < interner.len() {
+      with it = &interner {
+        push_escaped_str(out, it.get(job.suite));
+      }
+    } else {
+      let _ = out.push_slice("\"\"");
+    }
+    let _ = out.push_slice(", ");
+    with js = &job_strings {
+      let all = js.as_slice();
+      let ns = job.name_start as usize;
+      let nl = job.name_len as usize;
+      if ns <= all.len() && nl <= all.len() - ns {
+        push_escaped_str(out, all.slice(ns, ns + nl));
+      } else {
+        let _ = out.push_slice("\"\"");
+      }
+    }
+    let _ = out.push_slice(", \"perf_case_");
+    let _ = out.push_u64(ji as u64);
+    let _ = out.push_slice("\", ");
+    let _ = out.push_u64(cfg.warmup_ms);
+    let _ = out.push_slice(", ");
+    let _ = out.push_u64(cfg.measure_ms);
+    let _ = out.push_slice(");\n");
+    ji = ji + 1;
+  }
+  let _ = out.push_slice("}\n");
+}
+
+fn invoke_clang_perf<R1: Region, R2: Region, R3: Region, R4: Region, R5: Region>(
+  ir: Slice<u8, R1>,
+  rt_path: Slice<u8, R2>,
+  perf_rt_path: Slice<u8, R3>,
+  opt_flag: Slice<u8, R4>,
+  out_bin: Slice<u8, R5>
+) uses Process -> i32 {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("clang"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-x"); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len(); let _ = arg_bytes.push_slice("ir"); let e2 = arg_bytes.len();
+  let s3 = arg_bytes.len(); let _ = arg_bytes.push_slice("-"); let e3 = arg_bytes.len();
+  let s4 = arg_bytes.len(); let _ = arg_bytes.push_slice("-x"); let e4 = arg_bytes.len();
+  let s5 = arg_bytes.len(); let _ = arg_bytes.push_slice("c"); let e5 = arg_bytes.len();
+  let s6 = arg_bytes.len(); let _ = arg_bytes.push_slice(rt_path); let e6 = arg_bytes.len();
+  let s7 = arg_bytes.len(); let _ = arg_bytes.push_slice(perf_rt_path); let e7 = arg_bytes.len();
+  let s8 = arg_bytes.len(); let _ = arg_bytes.push_slice(opt_flag); let e8 = arg_bytes.len();
+  let s9 = arg_bytes.len(); let _ = arg_bytes.push_slice("-Wno-override-module"); let e9 = arg_bytes.len();
+  let s10 = arg_bytes.len(); let _ = arg_bytes.push_slice("-o"); let e10 = arg_bytes.len();
+  let s11 = arg_bytes.len(); let _ = arg_bytes.push_slice(out_bin); let e11 = arg_bytes.len();
+
+  var status: i32 = 1;
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    if s3 <= e3 && e3 <= raw.len() { let _ = argv.push(raw.slice(s3, e3)); }
+    if s4 <= e4 && e4 <= raw.len() { let _ = argv.push(raw.slice(s4, e4)); }
+    if s5 <= e5 && e5 <= raw.len() { let _ = argv.push(raw.slice(s5, e5)); }
+    if s6 <= e6 && e6 <= raw.len() { let _ = argv.push(raw.slice(s6, e6)); }
+    if s7 <= e7 && e7 <= raw.len() { let _ = argv.push(raw.slice(s7, e7)); }
+    if s8 <= e8 && e8 <= raw.len() { let _ = argv.push(raw.slice(s8, e8)); }
+    if s9 <= e9 && e9 <= raw.len() { let _ = argv.push(raw.slice(s9, e9)); }
+    if s10 <= e10 && e10 <= raw.len() { let _ = argv.push(raw.slice(s10, e10)); }
+    if s11 <= e11 && e11 <= raw.len() { let _ = argv.push(raw.slice(s11, e11)); }
+    with av = &argv {
+      status = Process.run(av.as_slice(), ir);
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+  return status;
+}
+
+fn make_temp_bin_path(out: Mut<ByteBuffer>) uses Fs {
+  out.clear();
+  var tag: u64 = 0;
+  match Fs.open("/dev/urandom", OpenMode.Read) {
+    Ok { file } => {
+      var f = file;
+      var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+      if buf.resize(8, 0) {
+        var got: usize = 0;
+        with m = &!buf {
+          var ms = m.as_mut_slice();
+          match f.read(&!ms) {
+            Ok { count } => { got = count; }
+            Err { .. } => {}
+          }
+          MutSlice.release(ms);
+        }
+        if got >= 8 && buf.len() >= 8 {
+          var i: usize = 0;
+          while i < 8
+            invariant i <= 8 && buf.len() >= 8
+          {
+            tag = (tag << 8) | (buf.get(i) as u64);
+            i = i + 1;
+          }
+        }
+      }
+      Vec.free(buf);
+      let _ = File.close(f);
+    }
+    Err { .. } => {}
+  }
+  if tag == 0 {
+    tag = 4294967291;
+  }
+  let _ = out.push_slice("/tmp/hermit_perf_");
+  let _ = out.push_u64(tag);
+}
+
+fn run_perf_binary_capture(
+  bin_path: Ref<ByteBuffer>,
+  out_bytes: Mut<Vec<u8, SystemAllocator>>
+) uses Process -> i32 {
+  var status: i32 = 1;
+  with bp = &bin_path {
+    var argv: Vec<Slice<u8, bp>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let _ = argv.push(bp.as_slice());
+    with av = &argv {
+      match Process.spawn(av.as_slice()) {
+        Ok { child } => {
+          var ch = child;
+          var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          if chunk.resize(4096, 0) {
+            while true {
+              var n: i64 = 0;
+              with m = &!chunk {
+                var ms = m.as_mut_slice();
+                n = ch.read(&!ms);
+                MutSlice.release(ms);
+              }
+              if n <= 0 {
+                break;
+              }
+              var k: usize = 0;
+              let un = n as usize;
+              while k < un && k < chunk.len()
+                invariant k <= chunk.len()
+              {
+                let _ = out_bytes.push(chunk.get(k));
+                k = k + 1;
+              }
+            }
+          }
+          Vec.free(chunk);
+          status = Child.wait(ch);
+        }
+        Err => {
+          status = 127;
+        }
+      }
+    }
+    Vec.free(argv);
+  }
+  return status;
+}
+
+fn rm_file_perf(path: Ref<ByteBuffer>) uses Process {
+  var arg_bytes = ByteBuffer.new();
+  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("rm"); let e0 = arg_bytes.len();
+  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-f"); let e1 = arg_bytes.len();
+  let s2 = arg_bytes.len();
+  with p = &path { let _ = arg_bytes.push_slice(p.as_slice()); }
+  let e2 = arg_bytes.len();
+  with ab = &arg_bytes {
+    let raw = ab.as_slice();
+    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      let _ = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(arg_bytes);
+}
+
+// ---- Protocol Parsing ----
+
+fn find_byte_perf<R: Region>(s: Slice<u8, R>, start: usize, needle: u8) -> r: usize
+  requires start <= s.len()
+  ensures start <= r && r <= s.len()
+{
+  var i = start;
+  while i < s.len()
+    invariant start <= i && i <= s.len()
+  {
+    if s.get(i) == needle {
+      return i;
+    }
+    i = i + 1;
+  }
+  return s.len();
+}
+
+fn starts_with_perf<R: Region>(s: Slice<u8, R>, prefix: Slice<u8, Static>) -> bool {
+  if s.len() < prefix.len() {
+    return false;
+  }
+  return slice_eq(s.slice(0, prefix.len()), prefix);
+}
+
+fn parse_u64_field<R: Region>(s: Slice<u8, R>) -> u64 {
+  var val: u64 = 0;
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b >= '0' && b <= '9' {
+      val = val * 10 + ((b - '0') as u64);
+    } else {
+      break;
+    }
+    i = i + 1;
+  }
+  return val;
+}
+
+fn next_tab_field<R: Region>(line: Slice<u8, R>, pos: Mut<usize>) -> Slice<u8, R>
+  requires pos <= line.len()
+  ensures pos <= line.len()
+{
+  let start = pos;
+  let end = find_byte_perf(line, start, '\t');
+  if end < line.len() {
+    pos = end + 1;
+  } else {
+    pos = line.len();
+  }
+  return line.slice(start, end);
+}
+
+fn parse_perf_output<R: Region>(raw: Slice<u8, R>, report: Mut<PerfReport>) {
+  var has_pending = false;
+  var pending = PerfResult {
+    suite_start: 0, suite_len: 0,
+    name_start: 0, name_len: 0,
+    p50_ps: 0, p75_ps: 0, p99_ps: 0, min_ps: 0, max_ps: 0, mean_ps: 0,
+    bytes: 0, items: 0, allocs: 0, alloc_bytes: 0,
+    has_hw: false, insns_x100: 0, cycles_x100: 0,
+    iters: 0, sample_count: 0,
+    h0: 0, h1: 0, h2: 0, h3: 0, h4: 0, h5: 0, h6: 0,
+    warn_dce: false,
+    samples_start: 0, samples_len: 0,
+  };
+
+  var pos: usize = 0;
+  while pos < raw.len()
+    invariant pos <= raw.len()
+  {
+    let line_start = pos;
+    let nl = find_byte_perf(raw, pos, '\n');
+    var line_end = nl;
+    if nl < raw.len() {
+      pos = nl + 1;
+    } else {
+      pos = raw.len();
+    }
+    if line_end > line_start && raw.get(line_end - 1) == '\r' {
+      line_end = line_end - 1;
+    }
+    let line = raw.slice(line_start, line_end);
+
+    if starts_with_perf(line, "@HERMIT_PERF_META\t") && line.len() >= 18 {
+      var fp: usize = 18;
+      let os_s = next_tab_field(line, &!fp);
+      let arch_s = next_tab_field(line, &!fp);
+      let hw_s = next_tab_field(line, &!fp);
+      report.set_meta(os_s, arch_s, parse_u64_field(hw_s) != 0);
+    } else if starts_with_perf(line, "@HERMIT_PERF_RESULT\t") && line.len() >= 20 {
+      if has_pending {
+        report.add_result(pending);
+      }
+      var fp: usize = 20;
+      let suite_s = next_tab_field(line, &!fp);
+      let name_s = next_tab_field(line, &!fp);
+      let p50 = parse_u64_field(next_tab_field(line, &!fp));
+      let p75 = parse_u64_field(next_tab_field(line, &!fp));
+      let p99 = parse_u64_field(next_tab_field(line, &!fp));
+      let mn = parse_u64_field(next_tab_field(line, &!fp));
+      let mx = parse_u64_field(next_tab_field(line, &!fp));
+      let mean = parse_u64_field(next_tab_field(line, &!fp));
+      let bytes = parse_u64_field(next_tab_field(line, &!fp));
+      let items = parse_u64_field(next_tab_field(line, &!fp));
+      let allocs = parse_u64_field(next_tab_field(line, &!fp));
+      let alloc_bytes = parse_u64_field(next_tab_field(line, &!fp));
+      let hw = parse_u64_field(next_tab_field(line, &!fp)) != 0;
+      let insns = parse_u64_field(next_tab_field(line, &!fp));
+      let cycles = parse_u64_field(next_tab_field(line, &!fp));
+      let iters = parse_u64_field(next_tab_field(line, &!fp));
+      let scnt = parse_u64_field(next_tab_field(line, &!fp));
+      let hist_s = next_tab_field(line, &!fp);
+      let warn = parse_u64_field(next_tab_field(line, &!fp)) != 0;
+
+      var h0: u32 = 0; var h1: u32 = 0; var h2: u32 = 0; var h3: u32 = 0;
+      var h4: u32 = 0; var h5: u32 = 0; var h6: u32 = 0;
+      var hp: usize = 0;
+      var bi: u32 = 0;
+      while hp <= hist_s.len() && bi < 7
+        invariant hp <= hist_s.len()
+      {
+        let cm = find_byte_perf(hist_s, hp, ',');
+        let hv = parse_u64_field(hist_s.slice(hp, cm)) as u32;
+        if bi == 0 { h0 = hv; }
+        else if bi == 1 { h1 = hv; }
+        else if bi == 2 { h2 = hv; }
+        else if bi == 3 { h3 = hv; }
+        else if bi == 4 { h4 = hv; }
+        else if bi == 5 { h5 = hv; }
+        else if bi == 6 { h6 = hv; }
+        bi = bi + 1;
+        if cm < hist_s.len() { hp = cm + 1; } else { break; }
+      }
+
+      var ss: u32 = 0; var sl: u32 = 0;
+      report.add_string(suite_s, &!ss, &!sl);
+      var ns: u32 = 0; var nl: u32 = 0;
+      report.add_string(name_s, &!ns, &!nl);
+
+      pending = PerfResult {
+        suite_start: ss, suite_len: sl,
+        name_start: ns, name_len: nl,
+        p50_ps: p50, p75_ps: p75, p99_ps: p99, min_ps: mn, max_ps: mx, mean_ps: mean,
+        bytes: bytes, items: items, allocs: allocs, alloc_bytes: alloc_bytes,
+        has_hw: hw, insns_x100: insns, cycles_x100: cycles,
+        iters: iters, sample_count: scnt,
+        h0: h0, h1: h1, h2: h2, h3: h3, h4: h4, h5: h5, h6: h6,
+        warn_dce: warn,
+        samples_start: 0, samples_len: 0,
+      };
+      has_pending = true;
+    } else if starts_with_perf(line, "@HERMIT_PERF_SAMPLES\t") && line.len() >= 21 && has_pending {
+      var sm: Vec<u64, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var sp: usize = 21;
+      while sp < line.len()
+        invariant sp <= line.len()
+      {
+        let cm = find_byte_perf(line, sp, ',');
+        let _ = sm.push(parse_u64_field(line.slice(sp, cm)));
+        if cm < line.len() { sp = cm + 1; } else { break; }
+      }
+      var sms: u32 = 0; var sml: u32 = 0;
+      with sv = &sm {
+        report.add_samples(sv.as_slice(), &!sms, &!sml);
+      }
+      Vec.free(sm);
+      pending.samples_start = sms;
+      pending.samples_len = sml;
+      report.add_result(pending);
+      has_pending = false;
+    }
+  }
+  if has_pending {
+    report.add_result(pending);
+  }
+}
+
+/// Load `file_path` (plus its companion `_perf.hm` or `.hm`), compile any
+/// matching `perf` / `suite` declarations at `opt_flag`, run them, and append
+/// results to `report`. Returns `0` on success, `1` on compile/runtime error,
+/// and `2` when the file contained no matching benchmarks.
+fn run_perf_file<R1: Region, R2: Region, R3: Region>(
+  file_path: Slice<u8, R1>,
+  filter: Slice<u8, R2>,
+  opt_flag: Slice<u8, R3>,
+  explicit_runtime: Slice<u8, Static>,
+  cfg: PerfRunConfig,
+  report: Mut<PerfReport>
+) uses Fs, Process -> i32 {
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  var sources = SourceMap.new();
+  var c_headers = CHeaderList.new();
+
+  if !load_program_with_sources_and_perfs(file_path, true, &!ast, &!interner, &!diags, &!sources, &!c_headers) {
+    CHeaderList.free(c_headers);
+    SourceMap.free(sources);
+    DiagBag.free(diags);
+    Interner.free(interner);
+    Ast.free(ast);
+    return 1;
+  }
+
+  var items: Vec<PerfItem, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_perf_items(&ast, &sources, &!items);
+
+  var job_strings = ByteBuffer.new();
+  var job_args: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var jobs: Vec<PerfCaseJob, SystemAllocator> = Vec.new(SystemAllocator.new());
+  build_perf_jobs(&ast, &interner, &items, filter, &!job_strings, &!job_args, &!jobs);
+  Vec.free(items);
+
+  if jobs.is_empty() {
+    Vec.free(jobs);
+    Vec.free(job_args);
+    ByteBuffer.free(job_strings);
+    CHeaderList.free(c_headers);
+    SourceMap.free(sources);
+    DiagBag.free(diags);
+    Interner.free(interner);
+    Ast.free(ast);
+    return 2;
+  }
+
+  var driver_src = ByteBuffer.new();
+  generate_perf_driver(&ast, &interner, &jobs, &job_strings, &job_args, cfg, &!driver_src);
+  Vec.free(jobs);
+  Vec.free(job_args);
+  ByteBuffer.free(job_strings);
+
+  var exit_code: i32 = 0;
+  var parsed = false;
+  with ds = &driver_src {
+    parsed = parse_source(ds.as_slice(), &!ast, &!interner, &!diags);
+  }
+  ByteBuffer.free(driver_src);
+
+  var c_env = CEnv.new();
+  var empty_cflags = ArgList.new();
+  if !parsed {
+    print("hermit perf: internal error parsing generated perf driver\n");
+    CEnv.free(c_env);
+    exit_code = 1;
+  } else if !load_c_headers(&c_headers, &empty_cflags, &!interner, &!c_env) {
+    CEnv.free(c_env);
+    exit_code = 1;
+  } else {
+    var ir = ByteBuffer.new();
+    if !emit_llvm_perf_module(&ast, &!interner, &!diags, c_env, &!ir) {
+      var dbuf = ByteBuffer.new();
+      diags.format_all(file_path, "", &!dbuf);
+      with dr = &dbuf { print(dr.as_slice()); }
+      ByteBuffer.free(dbuf);
+      exit_code = 1;
+    } else {
+      var rt_path = ByteBuffer.new();
+      var perf_rt_path = ByteBuffer.new();
+      var bin_path = ByteBuffer.new();
+      resolve_runtime_path(explicit_runtime, &!rt_path);
+      resolve_perf_runtime_path(explicit_runtime, &!perf_rt_path);
+      make_temp_bin_path(&!bin_path);
+
+      var cc_rc: i32 = 1;
+      with ir_r = &ir, rt_r = &rt_path, prt_r = &perf_rt_path, bp_r = &bin_path {
+        cc_rc = invoke_clang_perf(ir_r.as_slice(), rt_r.as_slice(), prt_r.as_slice(), opt_flag, bp_r.as_slice());
+      }
+      if cc_rc != 0 {
+        print("hermit perf: clang failed to compile benchmark runner for ");
+        print(file_path);
+        print("\n");
+        exit_code = 1;
+      } else {
+        var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+        let run_rc = run_perf_binary_capture(&bin_path, &!raw_out);
+        with ro = &raw_out {
+          parse_perf_output(ro.as_slice(), report);
+        }
+        Vec.free(raw_out);
+        if run_rc != 0 {
+          print("hermit perf: benchmark runner exited with non-zero status for ");
+          print(file_path);
+          print("\n");
+          exit_code = 1;
+        }
+      }
+
+      rm_file_perf(&bin_path);
+      ByteBuffer.free(bin_path);
+      ByteBuffer.free(perf_rt_path);
+      ByteBuffer.free(rt_path);
+    }
+    ByteBuffer.free(ir);
+  }
+
+  ArgList.free(empty_cflags);
+  CHeaderList.free(c_headers);
+  SourceMap.free(sources);
+  DiagBag.free(diags);
+  Interner.free(interner);
+  Ast.free(ast);
+  return exit_code;
+}
