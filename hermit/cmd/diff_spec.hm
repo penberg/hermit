@@ -49,9 +49,9 @@ prop parse_usize_arg_rejects_non_digits(s: Slice<u8>) {
 /// For any two line-oriented byte slices, `compute_line_diff` emits a valid
 /// edit script that reconstructs both inputs in order and matches equal lines.
 prop compute_line_diff_roundtrip(a: Slice<u8>, b: Slice<u8>) {
-  var a_lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
-  var b_lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
-  var ops: Vec<EditOp, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var a_lines = Vec.new(SystemAllocator.new());
+  var b_lines = Vec.new(SystemAllocator.new());
+  var ops = Vec.new(SystemAllocator.new());
   split_lines(a, &!a_lines);
   split_lines(b, &!b_lines);
   compute_line_diff(a, &a_lines, b, &b_lines, &!ops);
@@ -90,8 +90,8 @@ prop compute_line_diff_roundtrip(a: Slice<u8>, b: Slice<u8>) {
 
 /// Diffing a buffer against itself produces zero insertions and zero deletions.
 prop compute_line_diff_identical_no_edits(a: Slice<u8>) {
-  var lines: Vec<Span, SystemAllocator> = Vec.new(SystemAllocator.new());
-  var ops: Vec<EditOp, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var lines = Vec.new(SystemAllocator.new());
+  var ops = Vec.new(SystemAllocator.new());
   split_lines(a, &!lines);
   compute_line_diff(a, &lines, a, &lines, &!ops);
   let counts = count_edits(&ops);
