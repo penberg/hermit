@@ -152,10 +152,7 @@ fn make_temp_path(out: Mut<ByteBuffer>) uses Fs, Process {
         var count_read: usize = 0;
         with m = &!rnd {
           var ms = m.as_mut_slice();
-          match Fs.read(&!f, &!ms) {
-            Ok { count } => { count_read = count; }
-            Err { .. } => {}
-          }
+          count_read = match Fs.read(&!f, &!ms) { Ok { count } => count, Err { .. } => 0 };
           MutSlice.release(ms);
         }
         if count_read >= 8 {

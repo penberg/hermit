@@ -386,55 +386,53 @@ fn parse_type_params<R1: Region, R2: Region>(
 // =========================================================================
 
 fn binary_prec(kind: TokenKind) -> i32 {
-  match kind {
-    Punct { p } => {
-      match p {
-        PipePipe => { return 1; }
-        AmpAmp   => { return 2; }
-        EqEq     => { return 3; }
-        BangEq   => { return 3; }
-        Lt       => { return 3; }
-        LtEq     => { return 3; }
-        Gt       => { return 3; }
-        GtEq     => { return 3; }
-        Pipe     => { return 4; }
-        Caret    => { return 5; }
-        Amp      => { return 6; }
-        Shl      => { return 7; }
-        Shr      => { return 7; }
-        Plus     => { return 8; }
-        Minus    => { return 8; }
-        Star     => { return 9; }
-        Slash    => { return 9; }
-        Percent  => { return 9; }
-        _        => { return 0; }
-      }
-    }
-    _ => { return 0; }
-  }
+  return match kind {
+    Punct { p } => match p {
+      PipePipe => 1,
+      AmpAmp   => 2,
+      EqEq     => 3,
+      BangEq   => 3,
+      Lt       => 3,
+      LtEq     => 3,
+      Gt       => 3,
+      GtEq     => 3,
+      Pipe     => 4,
+      Caret    => 5,
+      Amp      => 6,
+      Shl      => 7,
+      Shr      => 7,
+      Plus     => 8,
+      Minus    => 8,
+      Star     => 9,
+      Slash    => 9,
+      Percent  => 9,
+      _        => 0,
+    },
+    _ => 0,
+  };
 }
 
 fn punct_to_binop(p: Punct) -> BinaryOp {
-  match p {
-    PipePipe => { return BinaryOp.Or; }
-    AmpAmp   => { return BinaryOp.And; }
-    EqEq     => { return BinaryOp.Eq; }
-    BangEq   => { return BinaryOp.Ne; }
-    Lt       => { return BinaryOp.Lt; }
-    LtEq     => { return BinaryOp.Le; }
-    Gt       => { return BinaryOp.Gt; }
-    GtEq     => { return BinaryOp.Ge; }
-    Pipe     => { return BinaryOp.BitOr; }
-    Caret    => { return BinaryOp.BitXor; }
-    Amp      => { return BinaryOp.BitAnd; }
-    Shl      => { return BinaryOp.Shl; }
-    Shr      => { return BinaryOp.Shr; }
-    Plus     => { return BinaryOp.Add; }
-    Minus    => { return BinaryOp.Sub; }
-    Star     => { return BinaryOp.Mul; }
-    Slash    => { return BinaryOp.Div; }
-    _        => { return BinaryOp.Mod; }
-  }
+  return match p {
+    PipePipe => BinaryOp.Or,
+    AmpAmp   => BinaryOp.And,
+    EqEq     => BinaryOp.Eq,
+    BangEq   => BinaryOp.Ne,
+    Lt       => BinaryOp.Lt,
+    LtEq     => BinaryOp.Le,
+    Gt       => BinaryOp.Gt,
+    GtEq     => BinaryOp.Ge,
+    Pipe     => BinaryOp.BitOr,
+    Caret    => BinaryOp.BitXor,
+    Amp      => BinaryOp.BitAnd,
+    Shl      => BinaryOp.Shl,
+    Shr      => BinaryOp.Shr,
+    Plus     => BinaryOp.Add,
+    Minus    => BinaryOp.Sub,
+    Star     => BinaryOp.Mul,
+    Slash    => BinaryOp.Div,
+    _        => BinaryOp.Mod,
+  };
 }
 
 fn parse_field_inits<R1: Region, R2: Region>(
@@ -694,45 +692,34 @@ fn parse_unary<R1: Region, R2: Region>(
       span: tok.span.merge(op_span),
     });
   }
-  var has_op = false;
-  var op = UnaryOp.Not;
-  match tok.kind {
-    Punct { p } => {
-      match p {
-        Bang  => { has_op = true;
-                   op = UnaryOp.Not; }
-        Plus  => { has_op = true;
-                   op = UnaryOp.Plus; }
-        Minus => { has_op = true;
-                   op = UnaryOp.Neg; }
-        Tilde => { has_op = true;
-                   op = UnaryOp.BitNot; }
-        _     => {}
-      }
-    }
-    _ => {}
+  let op = match tok.kind {
+    Punct { p } => match p {
+      Bang  => UnaryOp.Not,
+      Plus  => UnaryOp.Plus,
+      Minus => UnaryOp.Neg,
+      Tilde => UnaryOp.BitNot,
+      _     => { return parse_postfix(c, ast, interner, diags, false); }
+    },
+    _ => { return parse_postfix(c, ast, interner, diags, false); }
+  };
+  // A chain of unary operators recurses once per operator, so it counts
+  // against the expression nesting limit like any other nesting.
+  if c.expr_depth >= MAX_EXPR_DEPTH {
+    nesting_limit_exceeded(c, diags, tok.span, "expression nesting limit exceeded");
+    return ExprId.invalid();
   }
-  if has_op {
-    // A chain of unary operators recurses once per operator, so it counts
-    // against the expression nesting limit like any other nesting.
-    if c.expr_depth >= MAX_EXPR_DEPTH {
-      nesting_limit_exceeded(c, diags, tok.span, "expression nesting limit exceeded");
-      return ExprId.invalid();
-    }
-    c.advance();
-    c.expr_depth = c.expr_depth + 1;
-    let operand = parse_unary(c, ast, interner, diags);
-    c.expr_depth = c.expr_depth - 1;
-    if !operand.is_valid() || (operand.index() as usize) >= ast.expr_count() {
-      return operand;
-    }
-    let op_span = ast.expr(operand).span;
-    return ast.add_expr(Expr {
-      kind: ExprKind.Unary { op: op, operand: operand },
-      span: tok.span.merge(op_span),
-    });
+  c.advance();
+  c.expr_depth = c.expr_depth + 1;
+  let operand = parse_unary(c, ast, interner, diags);
+  c.expr_depth = c.expr_depth - 1;
+  if !operand.is_valid() || (operand.index() as usize) >= ast.expr_count() {
+    return operand;
   }
-  return parse_postfix(c, ast, interner, diags, false);
+  let op_span = ast.expr(operand).span;
+  return ast.add_expr(Expr {
+    kind: ExprKind.Unary { op: op, operand: operand },
+    span: tok.span.merge(op_span),
+  });
 }
 
 fn parse_cast<R1: Region, R2: Region>(
@@ -780,11 +767,10 @@ fn parse_expr_prec<R1: Region, R2: Region>(
       break;
     }
     c.advance();
-    var binop = BinaryOp.Add;
-    match tok.kind {
-      Punct { p } => { binop = punct_to_binop(p); }
-      _ => {}
-    }
+    let binop = match tok.kind {
+      Punct { p } => punct_to_binop(p),
+      _ => BinaryOp.Add,
+    };
     let rhs = parse_expr_prec(c, ast, interner, diags, prec + 1);
     if !rhs.is_valid() || (lhs.index() as usize) >= ast.expr_count() || (rhs.index() as usize) >= ast.expr_count() {
       break;

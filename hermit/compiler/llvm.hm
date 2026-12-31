@@ -1074,12 +1074,11 @@ fn find_spec_prop_on_decl(ast: Ref<Ast>, decl_idx: u32, prop_name: SymId) -> u32
     return TY_INVALID;
   }
   let d = ast.decl_at(decl_idx as usize);
-  var target_name = SymId.invalid();
-  match d.kind {
-    Struct { name, .. } => { target_name = name; }
-    Enum { name, .. } => { target_name = name; }
+  let target_name = match d.kind {
+    Struct { name, .. } => name,
+    Enum { name, .. } => name,
     _ => { return TY_INVALID; }
-  }
+  };
   var di: usize = 0;
   while di < ast.decl_count()
     invariant di <= ast.decl_count()
@@ -1113,12 +1112,11 @@ fn find_method_on_decl(ast: Ref<Ast>, decl_idx: u32, method_name: SymId) -> u32 
     return TY_INVALID;
   }
   let d = ast.decl_at(decl_idx as usize);
-  var mlist = Range.empty();
-  match d.kind {
-    Struct { methods, .. } => { mlist = methods; }
-    Enum { methods, .. } => { mlist = methods; }
+  let mlist = match d.kind {
+    Struct { methods, .. } => methods,
+    Enum { methods, .. } => methods,
     _ => { return TY_INVALID; }
-  }
+  };
   var i: u32 = 0;
   while i < mlist.len()
   {
@@ -1765,11 +1763,11 @@ fn resolve_type_ref_with(
         let didx = e.type_decls.get(td_idx as usize).decl_idx;
         if (didx as usize) < ast.decl_count() {
           let d = ast.decl_at(didx as usize);
-          match d.kind {
-            Struct { type_params, .. } => { tparams = type_params; }
-            Enum { type_params, .. } => { tparams = type_params; }
-            _ => {}
-          }
+          tparams = match d.kind {
+            Struct { type_params, .. } => type_params,
+            Enum { type_params, .. } => type_params,
+            _ => Range.empty(),
+          };
         }
       }
       var concrete: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
@@ -1833,11 +1831,11 @@ fn unify_type_ref(
       var tparams = Range.empty();
       if (info.decl_idx as usize) < ast.decl_count() {
         let d = ast.decl_at(info.decl_idx as usize);
-        match d.kind {
-          Struct { type_params, .. } => { tparams = type_params; }
-          Enum { type_params, .. } => { tparams = type_params; }
-          _ => {}
-        }
+        tparams = match d.kind {
+          Struct { type_params, .. } => type_params,
+          Enum { type_params, .. } => type_params,
+          _ => Range.empty(),
+        };
       }
       var non_reg_i: u32 = 0;
       var ai: u32 = 0;
@@ -3370,12 +3368,11 @@ fn infer_and_call_type_method(
     return val_undef(TY_VOID);
   }
   let decl = ast.decl_at(didx as usize);
-  var tparams = Range.empty();
-  match decl.kind {
-    Struct { type_params, .. } => { tparams = type_params; }
-    Enum { type_params, .. } => { tparams = type_params; }
-    _ => {}
-  }
+  let tparams = match decl.kind {
+    Struct { type_params, .. } => type_params,
+    Enum { type_params, .. } => type_params,
+    _ => Range.empty(),
+  };
 
   // Collect non-region type params on the type.
   var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
@@ -4214,18 +4211,17 @@ fn expr_is_untyped(ast: Ref<Ast>, id: ExprId, depth: u32) -> bool {
       return expr_is_untyped(ast, operand, depth + 1);
     }
     Binary { op, left, right } => {
-      match op {
-        Or => { return false; }
-        And => { return false; }
-        Eq => { return false; }
-        Ne => { return false; }
-        Lt => { return false; }
-        Le => { return false; }
-        Gt => { return false; }
-        Ge => { return false; }
-        _ => {}
-      }
-      return expr_is_untyped(ast, left, depth + 1) && expr_is_untyped(ast, right, depth + 1);
+      return match op {
+        Or => false,
+        And => false,
+        Eq => false,
+        Ne => false,
+        Lt => false,
+        Le => false,
+        Gt => false,
+        Ge => false,
+        _ => expr_is_untyped(ast, left, depth + 1) && expr_is_untyped(ast, right, depth + 1),
+      };
     }
     _ => { return false; }
   }
@@ -5038,11 +5034,10 @@ fn match_arm_is_untyped(ast: Ref<Ast>, arm: MatchArm) -> bool {
     return false;
   }
   let st = ast.stmt(last_sid);
-  match st.kind {
-    Expr { expr } => { return expr_is_untyped(ast, expr, 0); }
-    _ => { return false; }
-  }
-  return false;
+  return match st.kind {
+    Expr { expr } => expr_is_untyped(ast, expr, 0),
+    _ => false,
+  };
 }
 
 fn emit_match_arm_val(
@@ -5083,19 +5078,14 @@ fn emit_match_arm_val(
     return val_undef(TY_VOID);
   }
   let st = ast.stmt(last_sid);
-  match st.kind {
-    Expr { expr } => {
-      return emit_expr(e, ast, interner, diags, expr, expected_ty);
-    }
-    Match { subject, arms } => {
-      return emit_match_expr(e, ast, interner, diags, subject, arms, expected_ty);
-    }
+  return match st.kind {
+    Expr { expr } => emit_expr(e, ast, interner, diags, expr, expected_ty),
+    Match { subject, arms } => emit_match_expr(e, ast, interner, diags, subject, arms, expected_ty),
     _ => {
       emit_stmt(e, ast, interner, diags, last_sid);
-      return val_undef(TY_VOID);
+      val_undef(TY_VOID);
     }
-  }
-  return val_undef(TY_VOID);
+  };
 }
 
 fn emit_match_struct_bindings(
