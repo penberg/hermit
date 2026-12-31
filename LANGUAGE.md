@@ -2013,13 +2013,17 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
   - `enum ParseIntError : Free + Eq` (`Empty`, `InvalidDigit`, `Overflow`) and `enum ParseIntResult<T: Free + Eq> : Free + Eq` (`Ok { value: T }`, `Err { err: ParseIntError }`).
   - `parse_u64`, `parse_u32`, `parse_usize`, `parse_i64`, `parse_i32`, and `parse_isize` — parse ASCII decimal strings (`Slice<u8, R>`) with exact overflow checking; signed parsers accept an optional leading `'-'` or `'+'`.
   - `format_u64<A: Allocator>(value: u64, out: Mut<Vec<u8, A>>) -> bool` and `format_i64<A: Allocator>(value: i64, out: Mut<Vec<u8, A>>) -> bool` — append canonical base-10 digits in place without auxiliary allocation, restoring `out` on allocation failure.
+- `std.tempfile` — provides `temp_dir`, `trim_temp_dir`, and the `Linear` `TempFile` handle built on `std.fs` and `std.process`:
+  - `temp_dir<A: Allocator>(out: Mut<Vec<u8, A>>) uses Process -> bool` — appends `TMPDIR` (with redundant trailing slashes stripped) or `"/tmp"` when unset or empty.
+  - `struct TempFile : Linear` — created atomically via `TempFile.create(prefix: Slice<u8, Static>) uses Fs, Process -> TempFileResult` or `create_temp_file<R: Region>(prefix: Slice<u8, R>) uses Fs, Process -> TempFileResult` (`OpenMode.CreateNew`, mode `0600`, descriptor closed before returning). Borrow the path via `f.path<R: Region>(self: Ref<Self, R>) -> Slice<u8, R>` and consume the handle via `TempFile.remove(f) uses Fs -> bool` or `TempFile.persist(f) -> Vec<u8, SystemAllocator>`.
+  - `enum TempFileResult` (`Ok { file: TempFile }`, `Err { err: IoError }`, virally `Linear`).
 
 ### Freestanding mode
 
 When compiled with `--freestanding`, a program targets an environment without a hosted operating system or C standard library:
 
 - All prelude modules (`unsafe`, `allocator`, `eq`, `slice`), `std.vec`, and `std.strconv` are available.
-- The built-in `print` function is unavailable (a module may define its own `fn print`), and importing the hosted standard library modules `std.alloc`, `std.fs`, or `std.process` is a compile-time error.
+- The built-in `print` function is unavailable (a module may define its own `fn print`), and importing the hosted standard library modules `std.alloc`, `std.fs`, `std.process`, or `std.tempfile` is a compile-time error.
 - An entry `main` function is optional; top-level Hermit functions may be called directly from boot or runtime code.
 - Generated C depends only on C17 freestanding headers (`<stdbool.h>`, `<stdint.h>`, `<stddef.h>`) plus any explicitly imported C headers (parsed with `-ffreestanding`).
 - Runtime failures (`assert`, division or remainder by zero, and unreachable enum tags) call `_Noreturn void hermit_panic(const char *msg)`. The compiler emits a weak default implementation that traps (`__builtin_trap()`); kernel or runtime code may define a strong `hermit_panic` symbol to override it.

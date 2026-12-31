@@ -1,0 +1,84 @@
+// RUN: %hc %s -o %t && TMPDIR=%T/ %t
+// CHECK: ok
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import std.tempfile;
+
+fn main() {
+  let fs = SystemFs.new();
+  let proc = SystemProcess.new();
+
+  with fs: Fs, proc: Process {
+    assert(slice_eq(trim_temp_dir(""), ""));
+    assert(slice_eq(trim_temp_dir("/"), "/"));
+    assert(slice_eq(trim_temp_dir("///"), "/"));
+    assert(slice_eq(trim_temp_dir("/tmp///"), "/tmp"));
+
+    var dir: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    assert(temp_dir(&!dir));
+
+    // Create two temporary files; they must live in TMPDIR, have distinct
+    // paths, support normal I/O, and disappear on TempFile.remove.
+    match TempFile.create("hermit_tf_") {
+      Ok { file as f1 } => {
+        match TempFile.create("hermit_tf_") {
+          Ok { file as f2 } => {
+            with d = &dir, p1 = &f1, p2 = &f2 {
+              let s1 = p1.path();
+              let s2 = p2.path();
+              assert(slice_starts_with(s1, d.as_slice()));
+              assert(slice_starts_with(s2, d.as_slice()));
+              assert(!slice_eq(s1, s2));
+              assert(Fs.exists(s1));
+              assert(Fs.exists(s2));
+              assert(write_file(s1, "hello tempfile\n"));
+              var content: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+              assert(read_file(s1, &!content));
+              with c = &content {
+                assert(slice_eq(c.as_slice(), "hello tempfile\n"));
+              }
+              Vec.free(content);
+            }
+
+            // Persist f2 and verify the file stays on disk until removed.
+            let kept = TempFile.persist(f2);
+            with k = &kept {
+              assert(Fs.exists(k.as_slice()));
+              assert(Fs.remove(k.as_slice()));
+              assert(!Fs.exists(k.as_slice()));
+            }
+            Vec.free(kept);
+
+            // Remove f1 and verify it is gone.
+            var p1_copy: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+            with p1 = &f1 {
+              let s1 = p1.path();
+              var i: usize = 0;
+              while i < s1.len() {
+                assert(p1_copy.push(s1.get(i)));
+                i = i + 1;
+              }
+            }
+            assert(TempFile.remove(f1));
+            with pc = &p1_copy {
+              assert(!Fs.exists(pc.as_slice()));
+            }
+            Vec.free(p1_copy);
+          }
+          Err { .. } => {
+            let _ = TempFile.remove(f1);
+            assert(false);
+          }
+        }
+      }
+      Err { .. } => {
+        assert(false);
+      }
+    }
+    Vec.free(dir);
+  }
+  print("ok\n");
+}

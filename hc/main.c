@@ -472,7 +472,8 @@ static bool is_hosted_std_module(const char *import_name)
 {
 	return strcmp(import_name, "std.alloc") == 0 ||
 	       strcmp(import_name, "std.fs") == 0 ||
-	       strcmp(import_name, "std.process") == 0;
+	       strcmp(import_name, "std.process") == 0 ||
+	       strcmp(import_name, "std.tempfile") == 0;
 }
 
 static void load_module_recursive(const char *path,

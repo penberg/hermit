@@ -1,0 +1,19 @@
+// RUN: ! %hc %s -o %t
+
+import std.fs;
+import std.process;
+import std.tempfile;
+
+fn main() {
+  let fs = SystemFs.new();
+  let proc = SystemProcess.new();
+  with fs: Fs, proc: Process {
+    match TempFile.create("dbl_") {
+      Ok { file } => {
+        let _ = TempFile.remove(file);
+        let _ = TempFile.remove(file);
+      }
+      Err { .. } => {}
+    }
+  }
+}

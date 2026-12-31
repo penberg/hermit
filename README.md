@@ -284,7 +284,8 @@ fn main() {
 A program can span files: `import geometry` brings in `geometry.hm`, and
 `import compiler.parser` brings in `compiler/parser.hm`, both found from the
 directory of the file being compiled. Standard library modules live under
-`std.*`, including `std.alloc`, `std.vec`, `std.fs`, and `std.process`:
+`std.*`, including `std.alloc`, `std.vec`, `std.fs`, `std.process`, and
+`std.tempfile`:
 
 ```
 import std.alloc;
