@@ -4,13 +4,9 @@
   <p>A fast and safe programming language that enables correct and verifiable code.</p>
 </div>
 
-Read the [blog post](https://penberg.org/blog/hermit.html) for the motivation
-behind Hermit.
-
 > [!NOTE]
-> Hermit is experimental. Syntax, semantics, and the compiler are subject to
-> change without notice. See [hermit-doom](https://github.com/penberg/hermit-doom)
-> for a Doom port written in Hermit.
+> Hermit is experimental: syntax, semantics, and the compiler are subject to
+> change without notice.
 
 ## Getting Started
 
@@ -36,6 +32,10 @@ Build it into an executable and run it:
 hermit build hello.hm -o hello
 ./hello
 ```
+
+Read the [blog post](https://penberg.org/blog/hermit.html) for the motivation
+behind Hermit, or see [hermit-doom](https://github.com/penberg/hermit-doom) for
+a Doom port written in Hermit.
 
 ## Why Hermit?
 
