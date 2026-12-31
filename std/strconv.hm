@@ -1,0 +1,259 @@
+//! Decimal string-to-integer parsing and integer-to-string formatting.
+//!
+//! Pure, freestanding-safe conversions between ASCII byte slices (`Slice<u8, R>`)
+//! and primitive integer types, with exact overflow and syntax checking.
+
+import std.vec;
+
+export {
+  ParseIntError,
+  ParseIntResult,
+  parse_u64,
+  parse_u32,
+  parse_usize,
+  parse_i64,
+  parse_i32,
+  parse_isize,
+  format_u64,
+  format_i64,
+}
+
+/// Error returned by decimal integer parsing functions.
+enum ParseIntError : Free + Eq {
+  /// The input slice was empty.
+  Empty,
+  /// The input contained a non-digit byte or malformed sign.
+  InvalidDigit,
+  /// The parsed value fell outside the target integer type's range.
+  Overflow,
+}
+
+/// Outcome of parsing a decimal integer of type `T`.
+enum ParseIntResult<T: Free + Eq> : Free + Eq {
+  Ok { value: T },
+  Err { err: ParseIntError },
+}
+
+/// Parse an unsigned base-10 integer into `u64`.
+///
+/// Rejects empty slices with `Empty`, any non-ASCII-digit byte with
+/// `InvalidDigit`, and digit sequences exceeding `u64::MAX` with `Overflow`.
+fn parse_u64<R: Region>(s: Slice<u8, R>) -> ParseIntResult<u64> {
+  if s.is_empty() {
+    return ParseIntResult.Err { err: ParseIntError.Empty };
+  }
+  var val: u64 = 0;
+  var overflow = false;
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    let b = s.get(i);
+    if b < '0' || b > '9' {
+      return ParseIntResult.Err { err: ParseIntError.InvalidDigit };
+    }
+    let digit = (b - '0') as u64;
+    if !overflow {
+      // u64::MAX = 18446744073709551615
+      if val > 1844674407370955161 || (val == 1844674407370955161 && digit > 5) {
+        overflow = true;
+      } else {
+        val = val * 10 + digit;
+      }
+    }
+    i = i + 1;
+  }
+  if overflow {
+    return ParseIntResult.Err { err: ParseIntError.Overflow };
+  }
+  return ParseIntResult.Ok { value: val };
+}
+
+/// Parse an unsigned base-10 integer into `u32`.
+fn parse_u32<R: Region>(s: Slice<u8, R>) -> ParseIntResult<u32> {
+  match parse_u64(s) {
+    Ok { value } => {
+      if value > 4294967295 {
+        return ParseIntResult.Err { err: ParseIntError.Overflow };
+      }
+      return ParseIntResult.Ok { value: value as u32 };
+    }
+    Err { err } => {
+      return ParseIntResult.Err { err: err };
+    }
+  }
+}
+
+/// Parse an unsigned base-10 integer into `usize`.
+fn parse_usize<R: Region>(s: Slice<u8, R>) -> ParseIntResult<usize> {
+  let max_usize: usize = -1 as usize;
+  match parse_u64(s) {
+    Ok { value } => {
+      if value > (max_usize as u64) {
+        return ParseIntResult.Err { err: ParseIntError.Overflow };
+      }
+      return ParseIntResult.Ok { value: value as usize };
+    }
+    Err { err } => {
+      return ParseIntResult.Err { err: err };
+    }
+  }
+}
+
+/// Parse a signed base-10 integer into `i64`.
+///
+/// Accepts an optional leading `'-'` or `'+'` sign followed by one or more
+/// ASCII digits. Rejects bare signs with `InvalidDigit` and values outside
+/// `[i64::MIN, i64::MAX]` with `Overflow`.
+fn parse_i64<R: Region>(s: Slice<u8, R>) -> ParseIntResult<i64> {
+  if s.is_empty() {
+    return ParseIntResult.Err { err: ParseIntError.Empty };
+  }
+  var neg = false;
+  var start: usize = 0;
+  let first = s.get(0);
+  if first == '-' {
+    neg = true;
+    start = 1;
+  } else if first == '+' {
+    start = 1;
+  }
+  if start >= s.len() {
+    return ParseIntResult.Err { err: ParseIntError.InvalidDigit };
+  }
+  match parse_u64(s.slice(start, s.len())) {
+    Ok { value } => {
+      if neg {
+        // |i64::MIN| = 9223372036854775808
+        if value > 9223372036854775808 {
+          return ParseIntResult.Err { err: ParseIntError.Overflow };
+        }
+        if value == 9223372036854775808 {
+          return ParseIntResult.Ok { value: -9223372036854775807 - 1 };
+        }
+        return ParseIntResult.Ok { value: -(value as i64) };
+      }
+      if value > 9223372036854775807 {
+        return ParseIntResult.Err { err: ParseIntError.Overflow };
+      }
+      return ParseIntResult.Ok { value: value as i64 };
+    }
+    Err { err } => {
+      return ParseIntResult.Err { err: err };
+    }
+  }
+}
+
+/// Parse a signed base-10 integer into `i32`.
+fn parse_i32<R: Region>(s: Slice<u8, R>) -> ParseIntResult<i32> {
+  match parse_i64(s) {
+    Ok { value } => {
+      if value < -2147483648 || value > 2147483647 {
+        return ParseIntResult.Err { err: ParseIntError.Overflow };
+      }
+      return ParseIntResult.Ok { value: value as i32 };
+    }
+    Err { err } => {
+      return ParseIntResult.Err { err: err };
+    }
+  }
+}
+
+/// Parse a signed base-10 integer into `isize`.
+fn parse_isize<R: Region>(s: Slice<u8, R>) -> ParseIntResult<isize> {
+  let max_usize: usize = -1 as usize;
+  let max_isize: i64 = ((max_usize >> 1) as u64) as i64;
+  let min_isize: i64 = -max_isize - 1;
+  match parse_i64(s) {
+    Ok { value } => {
+      if value < min_isize || value > max_isize {
+        return ParseIntResult.Err { err: ParseIntError.Overflow };
+      }
+      return ParseIntResult.Ok { value: value as isize };
+    }
+    Err { err } => {
+      return ParseIntResult.Err { err: err };
+    }
+  }
+}
+
+/// Append the canonical base-10 representation of `value` to `out`.
+///
+/// Reverses digits in place without auxiliary allocation. On allocation
+/// failure, restores `out` to its original length and returns `false`.
+fn format_u64<A: Allocator>(value: u64, out: Mut<Vec<u8, A>>) -> ok: bool
+  ensures ok || out.len() == old(out.len())
+  ensures !ok || out.len() > old(out.len())
+{
+  let start = out.len();
+  let max_usize: usize = -1 as usize;
+  if value == 0 {
+    if out.len() == max_usize {
+      return false;
+    }
+    return out.push('0');
+  }
+  var v = value;
+  while v > 0
+    invariant out.len() >= start
+    invariant v > 0 || out.len() > start
+  {
+    if out.len() == max_usize {
+      out.truncate(start);
+      return false;
+    }
+    let digit: u8 = ((v % 10) as u8) + '0';
+    if !out.push(digit) {
+      out.truncate(start);
+      return false;
+    }
+    v = v / 10;
+  }
+  var lo = start;
+  var hi = out.len();
+  while lo < hi
+    invariant start <= lo && lo <= hi && hi <= out.len()
+    invariant out.len() > start
+  {
+    hi = hi - 1;
+    if lo < hi {
+      let tmp = out.get(lo);
+      out.set(lo, out.get(hi));
+      out.set(hi, tmp);
+      lo = lo + 1;
+    }
+  }
+  return true;
+}
+
+/// Append the canonical signed base-10 representation of `value` to `out`.
+///
+/// Handles `i64::MIN` without overflow. On allocation failure, restores `out`
+/// to its original length and returns `false`.
+fn format_i64<A: Allocator>(value: i64, out: Mut<Vec<u8, A>>) -> ok: bool
+  ensures ok || out.len() == old(out.len())
+  ensures !ok || out.len() > old(out.len())
+{
+  if value < 0 {
+    let start = out.len();
+    let max_usize: usize = -1 as usize;
+    if start == max_usize {
+      return false;
+    }
+    if !out.push('-') {
+      return false;
+    }
+    var mag: u64 = 0;
+    if value == -9223372036854775807 - 1 {
+      mag = 9223372036854775808;
+    } else {
+      mag = (-value) as u64;
+    }
+    if !format_u64(mag, out) {
+      out.truncate(start);
+      return false;
+    }
+    return true;
+  }
+  return format_u64(value as u64, out);
+}

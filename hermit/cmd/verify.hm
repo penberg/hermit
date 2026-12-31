@@ -10,6 +10,7 @@ import std.alloc;
 import std.vec;
 import std.fs;
 import std.process;
+import std.strconv;
 import compiler.span;
 import compiler.buffer;
 import compiler.interner;
@@ -45,54 +46,6 @@ fn print_verify_usage() {
   print("  --check-overflow   Assert no integer overflow on +, -, *, /\n");
   print("  --dump-smt <dir>   Write .smt2 queries to directory\n");
   print("  --json             Emit JSON output (contracts only)\n");
-}
-
-fn parse_u32_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> u32 {
-  if s.is_empty() {
-    ok_out = false;
-    return 0;
-  }
-  var val: u64 = 0;
-  var i: usize = 0;
-  while i < s.len()
-    invariant i <= s.len()
-  {
-    let b = s.get(i);
-    if b < '0' || b > '9' {
-      ok_out = false;
-      return 0;
-    }
-    val = val * 10 + ((b - '0') as u64);
-    if val > 4294967295 {
-      ok_out = false;
-      return 0;
-    }
-    i = i + 1;
-  }
-  ok_out = true;
-  return val as u32;
-}
-
-fn parse_u64_slice<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> u64 {
-  if s.is_empty() {
-    ok_out = false;
-    return 0;
-  }
-  var val: u64 = 0;
-  var i: usize = 0;
-  while i < s.len()
-    invariant i <= s.len()
-  {
-    let b = s.get(i);
-    if b < '0' || b > '9' {
-      ok_out = false;
-      return 0;
-    }
-    val = val * 10 + ((b - '0') as u64);
-    i = i + 1;
-  }
-  ok_out = true;
-  return val;
 }
 
 fn ensure_dir_exists<R: Region>(dir: Slice<u8, R>) uses Fs, Process -> bool {
@@ -759,12 +712,13 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
         print("hermit verify: missing value after --timeout\n");
         return 2;
       }
-      var ok = false;
-      timeout_ms = parse_u32_arg(Process.arg(i + 1), &!ok);
-      if !ok {
-        Vec.free(raw_inputs);
-        print("hermit verify: invalid --timeout value\n");
-        return 2;
+      match parse_u32(Process.arg(i + 1)) {
+        Ok { value } => { timeout_ms = value; }
+        Err { .. } => {
+          Vec.free(raw_inputs);
+          print("hermit verify: invalid --timeout value\n");
+          return 2;
+        }
       }
       i = i + 2;
       continue;
@@ -795,12 +749,13 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
         print("hermit verify: missing value after --seed\n");
         return 2;
       }
-      var ok = false;
-      seed = parse_u64_slice(Process.arg(i + 1), &!ok);
-      if !ok {
-        Vec.free(raw_inputs);
-        print("hermit verify: invalid --seed value\n");
-        return 2;
+      match parse_u64(Process.arg(i + 1)) {
+        Ok { value } => { seed = value; }
+        Err { .. } => {
+          Vec.free(raw_inputs);
+          print("hermit verify: invalid --seed value\n");
+          return 2;
+        }
       }
       i = i + 2;
       continue;
@@ -811,12 +766,20 @@ fn cmd_verify(start_idx: usize) uses Fs, Process -> i32 {
         print("hermit verify: missing value after --runs\n");
         return 2;
       }
-      var ok = false;
-      runs = parse_u64_slice(Process.arg(i + 1), &!ok);
-      if !ok || runs == 0 {
-        Vec.free(raw_inputs);
-        print("hermit verify: invalid --runs value\n");
-        return 2;
+      match parse_u64(Process.arg(i + 1)) {
+        Ok { value } => {
+          if value == 0 {
+            Vec.free(raw_inputs);
+            print("hermit verify: invalid --runs value\n");
+            return 2;
+          }
+          runs = value;
+        }
+        Err { .. } => {
+          Vec.free(raw_inputs);
+          print("hermit verify: invalid --runs value\n");
+          return 2;
+        }
       }
       i = i + 2;
       continue;

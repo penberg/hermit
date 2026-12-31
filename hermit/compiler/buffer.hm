@@ -2,6 +2,7 @@
 
 import std.alloc;
 import std.vec;
+import std.strconv;
 
 export {
   ByteBuffer,
@@ -77,46 +78,11 @@ struct ByteBuffer : Linear {
   }
 
   fn push_u64(self: Mut<Self>, value: u64) -> bool {
-    if value == 0 {
-      return self.bytes.push('0');
-    }
-    var tmp: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
-    var v = value;
-    var ok = true;
-    while v > 0 {
-      let digit: u8 = ((v % 10) as u8) + '0';
-      if !tmp.push(digit) {
-        ok = false;
-        break;
-      }
-      v = v / 10;
-    }
-    if ok {
-      var i = tmp.len();
-      while i > 0
-        invariant i <= tmp.len()
-      {
-        i = i - 1;
-        if !self.bytes.push(tmp.get(i)) {
-          ok = false;
-          break;
-        }
-      }
-    }
-    Vec.free(tmp);
-    return ok;
+    return format_u64(value, &!self.bytes);
   }
 
   fn push_i64(self: Mut<Self>, value: i64) -> bool {
-    if value < 0 {
-      if !self.bytes.push('-') {
-        return false;
-      }
-      // Compute magnitude in u64 without overflowing on i64::MIN.
-      let mag: u64 = (0 as u64) - (value as u64);
-      return self.push_u64(mag);
-    }
-    return self.push_u64(value as u64);
+    return format_i64(value, &!self.bytes);
   }
 
   fn push_hex_u8(self: Mut<Self>, byte: u8) -> bool {

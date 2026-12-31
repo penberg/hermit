@@ -8,6 +8,7 @@ import std.alloc;
 import std.vec;
 import std.fs;
 import std.process;
+import std.strconv;
 import compiler.span;
 import compiler.buffer;
 import compiler.interner;
@@ -46,32 +47,6 @@ fn print_diff_usage() {
   print("\n");
   print("Other git diff options and revision ranges (e.g. HEAD, main...HEAD,\n");
   print("commit1..commit2, -M, -R, -- <paths>) are forwarded to git.\n");
-}
-
-fn parse_usize_arg<R: Region>(s: Slice<u8, R>, ok_out: Mut<bool>) -> usize {
-  if s.is_empty() {
-    ok_out = false;
-    return 0;
-  }
-  var val: u64 = 0;
-  var i: usize = 0;
-  while i < s.len()
-    invariant i <= s.len()
-  {
-    let b = s.get(i);
-    if b < '0' || b > '9' {
-      ok_out = false;
-      return 0;
-    }
-    if val > 100000000 {
-      ok_out = false;
-      return 0;
-    }
-    val = val * 10 + ((b - '0') as u64);
-    i = i + 1;
-  }
-  ok_out = true;
-  return val as usize;
 }
 
 // =========================================================================
@@ -2097,34 +2072,37 @@ fn cmd_diff(start_idx: usize) uses Fs, Process -> i32 {
         print("hermit diff: missing value after -U\n");
         return 2;
       }
-      var ok = false;
-      context = parse_usize_arg(Process.arg(i + 1), &!ok);
-      if !ok {
-        ArgList.free(git_args);
-        print("hermit diff: invalid context line count after -U\n");
-        return 2;
+      match parse_usize(Process.arg(i + 1)) {
+        Ok { value } => { context = value; }
+        Err { .. } => {
+          ArgList.free(git_args);
+          print("hermit diff: invalid context line count after -U\n");
+          return 2;
+        }
       }
       i = i + 2;
       continue;
     }
     if slice_starts_with(arg, "-U") {
-      var ok = false;
-      context = parse_usize_arg(arg.slice(2, arg.len()), &!ok);
-      if !ok {
-        ArgList.free(git_args);
-        print("hermit diff: invalid -U value\n");
-        return 2;
+      match parse_usize(arg.slice(2, arg.len())) {
+        Ok { value } => { context = value; }
+        Err { .. } => {
+          ArgList.free(git_args);
+          print("hermit diff: invalid -U value\n");
+          return 2;
+        }
       }
       i = i + 1;
       continue;
     }
     if slice_starts_with(arg, "--unified=") {
-      var ok = false;
-      context = parse_usize_arg(arg.slice(10, arg.len()), &!ok);
-      if !ok {
-        ArgList.free(git_args);
-        print("hermit diff: invalid --unified value\n");
-        return 2;
+      match parse_usize(arg.slice(10, arg.len())) {
+        Ok { value } => { context = value; }
+        Err { .. } => {
+          ArgList.free(git_args);
+          print("hermit diff: invalid --unified value\n");
+          return 2;
+        }
       }
       i = i + 1;
       continue;

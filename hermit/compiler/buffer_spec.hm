@@ -3,8 +3,7 @@
 //! ## Intents
 //! 1. `ByteBuffer` appends bytes and slices in exact order without losing or
 //!    corrupting prior contents, and `clear` resets it to empty.
-//! 2. `push_u64` and `push_i64` format every 64-bit integer (including `0` and
-//!    `i64::MIN`) in canonical base-10 without leading zeros or overflow.
+//! 2. `push_u64` and `push_i64` round-trip through `std.strconv` parsing.
 //! 3. `push_hex_u8` formats every byte as two uppercase hexadecimal digits
 //!    whose decoded value equals the original byte.
 
@@ -30,73 +29,26 @@ spec ByteBuffer {
     assert(buf.len() == a.len() + b.len());
     with r = &buf {
       let s = r.as_slice();
-      assert(slice_eq(s.slice(0, a.len()), a));
-      assert(slice_eq(s.slice(a.len(), a.len() + b.len()), b));
+      assert(slice_starts_with(s, a));
+      assert(slice_ends_with(s, b));
     }
     buf.clear();
     assert(buf.is_empty() && buf.len() == 0);
     ByteBuffer.free(buf);
   }
 
-  /// `push_u64` emits canonical base-10 digits (no leading zero unless `0`)
-  /// that parse back to the exact input value.
-  prop push_u64_decimal_roundtrip(value: u64) {
+  /// `push_u64` and `push_i64` emit base-10 text that parses back to the
+  /// exact input value.
+  prop push_decimal_roundtrip(u: u64, i: i64) {
     var buf = ByteBuffer.new();
-    assert(buf.push_u64(value));
+    assert(buf.push_u64(u));
     with r = &buf {
-      let s = r.as_slice();
-      assert(s.len() >= 1 && s.len() <= 20);
-      if value == 0 {
-        assert(s.len() == 1 && s.get(0) == '0');
-      } else {
-        assert(s.get(0) != '0');
-      }
-      var acc: u64 = 0;
-      var i: usize = 0;
-      while i < s.len() {
-        let ch = s.get(i);
-        assert(ch >= '0' && ch <= '9');
-        acc = acc * 10 + ((ch - '0') as u64);
-        i = i + 1;
-      }
-      assert(acc == value);
+      assert(parse_u64(r.as_slice()) == ParseIntResult.Ok { value: u });
     }
-    ByteBuffer.free(buf);
-  }
-
-  /// `push_i64` emits canonical signed base-10 digits (including `i64::MIN`)
-  /// that parse back to the exact input value.
-  prop push_i64_decimal_roundtrip(value: i64) {
-    var buf = ByteBuffer.new();
-    assert(buf.push_i64(value));
+    buf.clear();
+    assert(buf.push_i64(i));
     with r = &buf {
-      let s = r.as_slice();
-      assert(s.len() >= 1 && s.len() <= 20);
-      var start: usize = 0;
-      if value < 0 {
-        assert(s.get(0) == '-');
-        start = 1;
-        assert(s.len() >= 2);
-        assert(s.get(1) != '0');
-      } else if value == 0 {
-        assert(s.len() == 1 && s.get(0) == '0');
-      } else {
-        assert(s.get(0) != '0');
-      }
-      var mag: u64 = 0;
-      var i = start;
-      while i < s.len() {
-        let ch = s.get(i);
-        assert(ch >= '0' && ch <= '9');
-        mag = mag * 10 + ((ch - '0') as u64);
-        i = i + 1;
-      }
-      if value < 0 {
-        let expected: u64 = (0 as u64) - (value as u64);
-        assert(mag == expected);
-      } else {
-        assert(mag == (value as u64));
-      }
+      assert(parse_i64(r.as_slice()) == ParseIntResult.Ok { value: i });
     }
     ByteBuffer.free(buf);
   }

@@ -1,0 +1,101 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: strconv pass
+
+import std.alloc;
+import std.vec;
+import std.strconv;
+
+fn check_u64_ok<R: Region>(s: Slice<u8, R>, expected: u64) {
+  match parse_u64(s) {
+    Ok { value } => { assert(value == expected); }
+    Err { .. } => { assert(false); }
+  }
+}
+
+fn check_u64_err<R: Region>(s: Slice<u8, R>, expected: ParseIntError) {
+  match parse_u64(s) {
+    Ok { .. } => { assert(false); }
+    Err { err } => { assert(err == expected); }
+  }
+}
+
+fn check_i64_ok<R: Region>(s: Slice<u8, R>, expected: i64) {
+  match parse_i64(s) {
+    Ok { value } => { assert(value == expected); }
+    Err { .. } => { assert(false); }
+  }
+}
+
+fn check_i64_err<R: Region>(s: Slice<u8, R>, expected: ParseIntError) {
+  match parse_i64(s) {
+    Ok { .. } => { assert(false); }
+    Err { err } => { assert(err == expected); }
+  }
+}
+
+fn main() {
+  // Unsigned boundaries and error cases.
+  check_u64_ok("0", 0);
+  check_u64_ok("007", 7);
+  check_u64_ok("42", 42);
+  check_u64_ok("18446744073709551615", 18446744073709551615);
+  check_u64_err("", ParseIntError.Empty);
+  check_u64_err("-1", ParseIntError.InvalidDigit);
+  check_u64_err("+1", ParseIntError.InvalidDigit);
+  check_u64_err("12a", ParseIntError.InvalidDigit);
+  check_u64_err("18446744073709551616", ParseIntError.Overflow);
+  check_u64_err("99999999999999999999999", ParseIntError.Overflow);
+  // Syntax error beats overflow on trailing non-digit.
+  check_u64_err("99999999999999999999999x", ParseIntError.InvalidDigit);
+
+  // u32 & usize
+  assert(parse_u32("4294967295") == ParseIntResult.Ok { value: 4294967295 });
+  assert(parse_u32("4294967296") == ParseIntResult.Err { err: ParseIntError.Overflow });
+  assert(parse_usize("0") == ParseIntResult.Ok { value: 0 });
+  assert(parse_usize("123456") == ParseIntResult.Ok { value: 123456 });
+  assert(parse_usize("") == ParseIntResult.Err { err: ParseIntError.Empty });
+
+  // Signed boundaries and error cases.
+  check_i64_ok("0", 0);
+  check_i64_ok("-0", 0);
+  check_i64_ok("+42", 42);
+  check_i64_ok("-42", -42);
+  check_i64_ok("9223372036854775807", 9223372036854775807);
+  check_i64_ok("-9223372036854775808", -9223372036854775807 - 1);
+  check_i64_err("", ParseIntError.Empty);
+  check_i64_err("-", ParseIntError.InvalidDigit);
+  check_i64_err("+", ParseIntError.InvalidDigit);
+  check_i64_err("--1", ParseIntError.InvalidDigit);
+  check_i64_err("9223372036854775808", ParseIntError.Overflow);
+  check_i64_err("-9223372036854775809", ParseIntError.Overflow);
+
+  // i32 & isize
+  assert(parse_i32("2147483647") == ParseIntResult.Ok { value: 2147483647 });
+  assert(parse_i32("-2147483648") == ParseIntResult.Ok { value: -2147483648 });
+  assert(parse_i32("2147483648") == ParseIntResult.Err { err: ParseIntError.Overflow });
+  assert(parse_i32("-2147483649") == ParseIntResult.Err { err: ParseIntError.Overflow });
+  assert(parse_isize("-123") == ParseIntResult.Ok { value: -123 });
+
+  // Formatting into Vec<u8, A> (including appending to existing content).
+  var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(format_u64(0, &!buf));
+  with r = &buf { assert(slice_eq(r.as_slice(), "0")); }
+
+  buf.clear();
+  assert(format_u64(18446744073709551615, &!buf));
+  with r = &buf { assert(slice_eq(r.as_slice(), "18446744073709551615")); }
+
+  buf.clear();
+  assert(format_i64(-9223372036854775807 - 1, &!buf));
+  with r = &buf { assert(slice_eq(r.as_slice(), "-9223372036854775808")); }
+
+  // Preserves prefix bytes when appending.
+  buf.clear();
+  assert(buf.push('x'));
+  assert(buf.push('='));
+  assert(format_i64(-98765, &!buf));
+  with r = &buf { assert(slice_eq(r.as_slice(), "x=-98765")); }
+
+  Vec.free(buf);
+  print("strconv pass\n");
+}

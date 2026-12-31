@@ -1,0 +1,15 @@
+// RUN: %hc --freestanding -E %s -o %t.c
+// RUN: ! grep -E 'stdio\.h|stdlib\.h|string\.h|unistd\.h|fcntl\.h' %t.c
+// RUN: cc -ffreestanding -fno-stack-protector -c %t.c -o %t.o
+// RUN: test -z "$(nm -u %t.o)"
+// RUN: echo "strconv freestanding ok"
+// CHECK: strconv freestanding ok
+
+import std.strconv;
+
+fn parse_port(s: Slice<u8, Static>) -> u32 {
+  match parse_u32(s) {
+    Ok { value } => { return value; }
+    Err { .. } => { return 0; }
+  }
+}

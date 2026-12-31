@@ -275,6 +275,7 @@ fn unwrap_nonneg(m: MaybePos) -> r: i32
             "prelude/slice.hm",
             "std/alloc.hm",
             "std/vec.hm",
+            "std/strconv.hm",
         ):
             res = verify_file(str(ROOT / rel))
             self.assertTrue(all(r.status == "proved" for r in res), (rel, res))
@@ -1587,7 +1588,7 @@ prop double_even(x: i32) {
         # Verify submodules that use root-relative imports (`import compiler.*;`)
         # and imported struct invariants (e.g. `Span` in `diag_spec.hm`, `ast_spec.hm`).
         for rel, expected in [
-            ("hermit/compiler/buffer.hm", "tested     ByteBuffer.push_i64_decimal_roundtrip"),
+            ("hermit/compiler/buffer.hm", "tested     ByteBuffer.push_decimal_roundtrip"),
             ("hermit/compiler/diag.hm", "tested     DiagBag.format_all_preserves_path_severity_and_msg"),
             ("hermit/compiler/ast.hm", "proved     ExprId.valid_iff_not_invalid"),
             ("hermit/compiler/lexer.hm", "tested     lex_and_decode_string_roundtrip"),
