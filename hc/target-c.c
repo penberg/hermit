@@ -2257,6 +2257,42 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 				fprintf(out, "\treturn 1;\n");
 			}
 		}
+	} else if (strcmp(intr, "host_alloc") == 0) {
+		fprintf(out, "\tif (align == 0 || (align & (align - 1)) != 0) return NULL;\n");
+		fprintf(out, "\tif (align <= 8) return malloc((size_t)size);\n");
+		fprintf(out, "\tsize_t eff = (size_t)size;\n");
+		fprintf(out, "\tsize_t rem = eff %% (size_t)align;\n");
+		fprintf(out, "\tif (rem != 0) {\n");
+		fprintf(out, "\t\tsize_t pad = (size_t)align - rem;\n");
+		fprintf(out, "\t\tif (eff > SIZE_MAX - pad) return NULL;\n");
+		fprintf(out, "\t\teff += pad;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\treturn aligned_alloc((size_t)align, eff);\n");
+	} else if (strcmp(intr, "host_realloc") == 0) {
+		fprintf(out, "\tif (align == 0 || (align & (align - 1)) != 0) return NULL;\n");
+		fprintf(out, "\tif (align <= 8) {\n");
+		fprintf(out, "\t\t(void)old_size;\n");
+		fprintf(out, "\t\treturn realloc(ptr, (size_t)new_size);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tsize_t eff = (size_t)new_size;\n");
+		fprintf(out, "\tsize_t rem = eff %% (size_t)align;\n");
+		fprintf(out, "\tif (rem != 0) {\n");
+		fprintf(out, "\t\tsize_t pad = (size_t)align - rem;\n");
+		fprintf(out, "\t\tif (eff > SIZE_MAX - pad) return NULL;\n");
+		fprintf(out, "\t\teff += pad;\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\tvoid *next = aligned_alloc((size_t)align, eff);\n");
+		fprintf(out, "\tif (!next) return NULL;\n");
+		fprintf(out, "\tif (ptr) {\n");
+		fprintf(out, "\t\tsize_t copy_len = (size_t)old_size < (size_t)new_size ? (size_t)old_size : (size_t)new_size;\n");
+		fprintf(out, "\t\tif (copy_len > 0) memcpy(next, ptr, copy_len);\n");
+		fprintf(out, "\t\tfree(ptr);\n");
+		fprintf(out, "\t}\n");
+		fprintf(out, "\treturn next;\n");
+	} else if (strcmp(intr, "host_free") == 0) {
+		fprintf(out, "\t(void)size;\n");
+		fprintf(out, "\t(void)align;\n");
+		fprintf(out, "\tfree(ptr);\n");
 	} else if (strcmp(intr, "host_fs_open") == 0) {
 		fprintf(out, "\tif (path_len == 0) return -3;\n");
 		fprintf(out, "\tchar *p = hermit_cstr(path, (size_t)path_len);\n");

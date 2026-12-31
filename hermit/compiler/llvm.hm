@@ -5581,6 +5581,21 @@ fn emit_intrinsic_ptr_body<R: Region>(e: Mut<Emitter>, iname: Slice<u8, R>, owne
 }
 
 fn emit_intrinsic_host_body<R: Region>(e: Mut<Emitter>, iname: Slice<u8, R>) -> bool {
+  if slice_eq(iname, "host_alloc") {
+    e.body.push_slice("  %r = call ptr @hermit_alloc(i64 %p0, i64 %p1)\n  ret ptr %r\n");
+    e.terminated = true;
+    return true;
+  }
+  if slice_eq(iname, "host_realloc") {
+    e.body.push_slice("  %r = call ptr @hermit_realloc(ptr %p0, i64 %p1, i64 %p2, i64 %p3)\n  ret ptr %r\n");
+    e.terminated = true;
+    return true;
+  }
+  if slice_eq(iname, "host_free") {
+    e.body.push_slice("  call void @hermit_free(ptr %p0, i64 %p1, i64 %p2)\n  ret void\n");
+    e.terminated = true;
+    return true;
+  }
   if slice_eq(iname, "host_fs_open") {
     e.body.push_slice("  %r = call i64 @hermit_fs_open(ptr %p0, i64 %p1, i32 %p2)\n  ret i64 %r\n");
     e.terminated = true;
@@ -6132,6 +6147,9 @@ fn emit_runtime_decls(out: Mut<ByteBuffer>, pbt_mode: bool) {
   out.push_slice("declare ptr @aligned_alloc(i64, i64) nounwind\n");
   out.push_slice("declare ptr @realloc(ptr, i64) nounwind\n");
   out.push_slice("declare void @free(ptr) nounwind\n");
+  out.push_slice("declare ptr @hermit_alloc(i64, i64) nounwind\n");
+  out.push_slice("declare ptr @hermit_realloc(ptr, i64, i64, i64) nounwind\n");
+  out.push_slice("declare void @hermit_free(ptr, i64, i64) nounwind\n");
   out.push_slice("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n");
   out.push_slice("declare i64 @hermit_fs_open(ptr, i64, i32) nounwind\n");
   out.push_slice("declare i64 @hermit_fs_read(i32, ptr, i64) nounwind\n");

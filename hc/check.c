@@ -4945,7 +4945,10 @@ static void check_function(struct checker *c, struct function_decl *func,
 	if (func->intrinsic[0]) {
 		if (c->mod->freestanding &&
 		    (strncmp(func->intrinsic, "host_fs_", 8) == 0 ||
-		     strncmp(func->intrinsic, "host_process_", 13) == 0)) {
+		     strncmp(func->intrinsic, "host_process_", 13) == 0 ||
+		     strcmp(func->intrinsic, "host_alloc") == 0 ||
+		     strcmp(func->intrinsic, "host_realloc") == 0 ||
+		     strcmp(func->intrinsic, "host_free") == 0)) {
 			check_error(c, func->line, func->column,
 			            "hosted intrinsic '%s' is not available in --freestanding mode",
 			            func->intrinsic);

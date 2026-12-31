@@ -44,6 +44,53 @@ void hermit_print(const uint8_t *ptr, uint64_t len) {
   }
 }
 
+void *hermit_alloc(size_t size, size_t align) {
+  if (align == 0 || (align & (align - 1)) != 0) {
+    return NULL;
+  }
+  if (align <= 8) {
+    return malloc(size);
+  }
+  size_t eff = size;
+  size_t rem = eff % align;
+  if (rem != 0) {
+    size_t pad = align - rem;
+    if (eff > SIZE_MAX - pad) {
+      return NULL;
+    }
+    eff += pad;
+  }
+  return aligned_alloc(align, eff);
+}
+
+void *hermit_realloc(void *ptr, size_t old_size, size_t new_size, size_t align) {
+  if (align == 0 || (align & (align - 1)) != 0) {
+    return NULL;
+  }
+  if (align <= 8) {
+    (void)old_size;
+    return realloc(ptr, new_size);
+  }
+  void *next = hermit_alloc(new_size, align);
+  if (!next) {
+    return NULL;
+  }
+  if (ptr) {
+    size_t copy_len = old_size < new_size ? old_size : new_size;
+    if (copy_len > 0) {
+      memcpy(next, ptr, copy_len);
+    }
+    free(ptr);
+  }
+  return next;
+}
+
+void hermit_free(void *ptr, size_t size, size_t align) {
+  (void)size;
+  (void)align;
+  free(ptr);
+}
+
 static int64_t hermit_errno_to_io(int err) {
   switch (err) {
   case ENOENT:
