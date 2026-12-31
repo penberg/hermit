@@ -13,6 +13,9 @@ install:
 	@install -m 644 $(filter-out %_spec.hm,$(wildcard prelude/*.hm)) $(BINDIR)/../share/hermit/prelude/
 	@install -m 644 $(filter-out %_spec.hm,$(wildcard std/*.hm)) $(BINDIR)/../share/hermit/std/
 	@install -m 644 hermit/runtime/hermit_rt.c $(BINDIR)/../share/hermit/runtime/
+	@install -m 644 hermit/runtime/hermit_rt_linux.c $(BINDIR)/../share/hermit/runtime/
+	@install -m 644 hermit/runtime/hermit_rt_darwin.c $(BINDIR)/../share/hermit/runtime/
+	@install -m 644 hermit/runtime/libSystem.B.tbd $(BINDIR)/../share/hermit/runtime/
 	@install -m 644 hermit/runtime/hermit_pbt_rt.c $(BINDIR)/../share/hermit/runtime/
 
 conformance:
