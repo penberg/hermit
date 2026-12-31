@@ -241,6 +241,11 @@ fn sym_set_add(list: Mut<Vec<SymId, SystemAllocator>>, sym: SymId) {
 // Function Verification Context
 // =========================================================================
 
+struct VcInferredStmt : Free {
+  stmt_id: u32,
+  ty: SymId,
+}
+
 struct FnCtx : Linear {
   fn_idx: u32,
   owner_type_idx: i32,
@@ -290,6 +295,7 @@ struct FnCtx : Linear {
   loops: Vec<LoopFrame, SystemAllocator>,
   breaks: Vec<BreakState, SystemAllocator>,
   break_envs: Vec<EnvEntry, SystemAllocator>,
+  inferred_stmts: Vec<VcInferredStmt, SystemAllocator>,
 
   fn new(
     ast: Ref<Ast>,
@@ -386,6 +392,7 @@ struct FnCtx : Linear {
       loops: Vec.new(SystemAllocator.new()),
       breaks: Vec.new(SystemAllocator.new()),
       break_envs: Vec.new(SystemAllocator.new()),
+      inferred_stmts: Vec.new(SystemAllocator.new()),
     };
   }
 
@@ -394,7 +401,7 @@ struct FnCtx : Linear {
       FnCtx {
         type_params, declared_datatypes, declared_funs, inlining_stack,
         old_env, frames, frame_saved, frame_muts, frame_handlers, chains,
-        loops, breaks, break_envs, ..
+        loops, breaks, break_envs, inferred_stmts, ..
       } => {
         Vec.free(type_params);
         Vec.free(declared_datatypes);
@@ -409,6 +416,7 @@ struct FnCtx : Linear {
         Vec.free(loops);
         Vec.free(breaks);
         Vec.free(break_envs);
+        Vec.free(inferred_stmts);
       }
     }
   }
@@ -4668,10 +4676,10 @@ fn walk_block(
         let st = ast.stmt(sid);
         match st.kind {
           Let { name, ty, init } => {
-            pc = walk_binding(ctx, ast, sources, idx, interner, z3, report, frame_idx, name, ty, init, env, pc);
+            pc = walk_binding(ctx, ast, sources, idx, interner, z3, report, frame_idx, sid.index(), name, ty, init, env, pc);
           }
           Var { name, ty, init } => {
-            pc = walk_binding(ctx, ast, sources, idx, interner, z3, report, frame_idx, name, ty, init, env, pc);
+            pc = walk_binding(ctx, ast, sources, idx, interner, z3, report, frame_idx, sid.index(), name, ty, init, env, pc);
           }
           Assign { lhs, rhs } => {
             let lv = extract_lvalue_chain(ctx, ast, lhs);
@@ -4851,6 +4859,20 @@ fn walk_block(
   return pc;
 }
 
+fn lookup_vc_inferred_stmt(ctx: Ref<FnCtx>, stmt_id: u32) -> SymId {
+  var i: usize = 0;
+  while i < ctx.inferred_stmts.len()
+    invariant i <= ctx.inferred_stmts.len()
+  {
+    let entry = ctx.inferred_stmts.get(i);
+    if entry.stmt_id == stmt_id {
+      return entry.ty;
+    }
+    i = i + 1;
+  }
+  return SymId.invalid();
+}
+
 fn walk_binding(
   ctx: Mut<FnCtx>,
   ast: Ref<Ast>,
@@ -4860,6 +4882,7 @@ fn walk_binding(
   z3: Mut<Z3Session>,
   report: Mut<VerifyReport>,
   frame_idx: usize,
+  stmt_id: u32,
   name: SymId,
   ty_ref: TypeRefId,
   init: ExprId,
@@ -4869,6 +4892,8 @@ fn walk_binding(
   var ann_ty = SymId.invalid();
   if ty_ref.is_valid() {
     ann_ty = format_type_ref_sym(ast, interner, ty_ref, ctx.self_type_name);
+  } else if !ctx.inferred_stmts.is_empty() {
+    ann_ty = lookup_vc_inferred_stmt(&ctx, stmt_id);
   }
   let er = encode_expr(ctx, ast, sources, idx, interner, z3, report, init, env, pc_in, true, ann_ty, true);
   let pc = er.pc;
@@ -5502,6 +5527,1223 @@ fn walk_with(
   return pc;
 }
 
+// ---- Per-Function Local Type Inference for VC Generation ----
+
+enum VcITyKind : Free {
+  Unknown,
+  IntLit,
+  Named { sym: SymId },
+  Var { id: u32 },
+  Applied { base: SymId, args_start: u32, args_len: u32 },
+}
+
+struct VcIVar : Free {
+  parent: u32,
+  rank: u8,
+  bound: bool,
+  val: u32,
+}
+
+struct VcILocal : Free {
+  name: SymId,
+  ity: u32,
+}
+
+struct VcIRec : Free {
+  stmt_id: u32,
+  ity: u32,
+}
+
+const VC_ITY_UNKNOWN: u32 = 0;
+const VC_ITY_INTLIT: u32 = 1;
+
+struct VcInferCtx : Linear {
+  nodes: Vec<VcITyKind, SystemAllocator>,
+  args: Vec<u32, SystemAllocator>,
+  vars: Vec<VcIVar, SystemAllocator>,
+  locals: Vec<VcILocal, SystemAllocator>,
+  recs: Vec<VcIRec, SystemAllocator>,
+  self_ty: SymId,
+  ret_ity: u32,
+
+  fn new(self_ty: SymId) -> VcInferCtx {
+    var nodes: Vec<VcITyKind, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let _ = nodes.push(VcITyKind.Unknown);
+    let _ = nodes.push(VcITyKind.IntLit);
+    return VcInferCtx {
+      nodes: nodes,
+      args: Vec.new(SystemAllocator.new()),
+      vars: Vec.new(SystemAllocator.new()),
+      locals: Vec.new(SystemAllocator.new()),
+      recs: Vec.new(SystemAllocator.new()),
+      self_ty: self_ty,
+      ret_ity: VC_ITY_UNKNOWN,
+    };
+  }
+
+  fn free(ic: VcInferCtx) {
+    match ic {
+      VcInferCtx { nodes, args, vars, locals, recs, .. } => {
+        Vec.free(nodes);
+        Vec.free(args);
+        Vec.free(vars);
+        Vec.free(locals);
+        Vec.free(recs);
+      }
+    }
+  }
+}
+
+fn vc_expr_trivially_concrete(ast: Ref<Ast>, eid: ExprId) -> bool {
+  if !eid.is_valid() || (eid.index() as usize) >= ast.expr_count() {
+    return true;
+  }
+  let ex = ast.expr(eid);
+  match ex.kind {
+    IntLit { .. } => { return true; }
+    ByteLit { .. } => { return true; }
+    BoolLit { .. } => { return true; }
+    StrLit { .. } => { return true; }
+    Cast { .. } => { return true; }
+    _ => { return false; }
+  }
+  return false;
+}
+
+fn vc_block_may_need_infer(ast: Ref<Ast>, stmts: Range, depth: u32) -> bool {
+  if depth > 32 {
+    return true;
+  }
+  var i: u32 = 0;
+  while i < stmts.len()
+    invariant i <= stmts.len()
+  {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      let sid = ast_stmt_id(ast, stmts, i);
+      if sid.is_valid() && (sid.index() as usize) < ast.stmt_count() {
+        let st = ast.stmt(sid);
+        match st.kind {
+          Let { ty, init, .. } => {
+            if !ty.is_valid() && !vc_expr_trivially_concrete(ast, init) {
+              return true;
+            }
+          }
+          Var { ty, init, .. } => {
+            if !ty.is_valid() && !vc_expr_trivially_concrete(ast, init) {
+              return true;
+            }
+          }
+          If { then_stmts, else_stmts, .. } => {
+            if vc_block_may_need_infer(ast, then_stmts, depth + 1) ||
+               vc_block_may_need_infer(ast, else_stmts, depth + 1) {
+              return true;
+            }
+          }
+          While { body, .. } => {
+            if vc_block_may_need_infer(ast, body, depth + 1) {
+              return true;
+            }
+          }
+          With { body, .. } => {
+            if vc_block_may_need_infer(ast, body, depth + 1) {
+              return true;
+            }
+          }
+          Match { arms, .. } => {
+            var ai: u32 = 0;
+            while ai < arms.len()
+              invariant ai <= arms.len()
+            {
+              if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+                let arm = ast_match_arm(ast, arms, ai);
+                if vc_block_may_need_infer(ast, arm.body, depth + 1) {
+                  return true;
+                }
+              }
+              ai = ai + 1;
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn vc_ity_named(ic: Mut<VcInferCtx>, sym: SymId) -> u32 {
+  if !sym.is_valid() {
+    return VC_ITY_UNKNOWN;
+  }
+  let id = ic.nodes.len() as u32;
+  let _ = ic.nodes.push(VcITyKind.Named { sym: sym });
+  return id;
+}
+
+fn vc_ity_fresh(ic: Mut<VcInferCtx>) -> u32 {
+  let vid = ic.vars.len() as u32;
+  let _ = ic.vars.push(VcIVar { parent: vid, rank: 0, bound: false, val: VC_ITY_UNKNOWN });
+  let id = ic.nodes.len() as u32;
+  let _ = ic.nodes.push(VcITyKind.Var { id: vid });
+  return id;
+}
+
+fn vc_ity_applied(ic: Mut<VcInferCtx>, base: SymId, args: Ref<Vec<u32, SystemAllocator>>) -> u32 {
+  let start = ic.args.len() as u32;
+  var i: usize = 0;
+  while i < args.len()
+    invariant i <= args.len()
+  {
+    let _ = ic.args.push(args.get(i));
+    i = i + 1;
+  }
+  let id = ic.nodes.len() as u32;
+  let _ = ic.nodes.push(VcITyKind.Applied { base: base, args_start: start, args_len: args.len() as u32 });
+  return id;
+}
+
+fn vc_ivar_find(ic: Mut<VcInferCtx>, v: u32) -> u32 {
+  let n = ic.vars.len();
+  if (v as usize) >= n {
+    return v;
+  }
+  var root = v;
+  var hops: usize = 0;
+  while hops < n && (root as usize) < ic.vars.len() {
+    let p = ic.vars.get(root as usize).parent;
+    if p == root {
+      break;
+    }
+    root = p;
+    hops = hops + 1;
+  }
+  var cur = v;
+  hops = 0;
+  while hops < n && (cur as usize) < ic.vars.len() && cur != root {
+    var e = ic.vars.get(cur as usize);
+    let next = e.parent;
+    if next != root {
+      e.parent = root;
+      ic.vars.set(cur as usize, e);
+    }
+    cur = next;
+    hops = hops + 1;
+  }
+  return root;
+}
+
+fn vc_ity_resolve(ic: Mut<VcInferCtx>, ity: u32) -> u32 {
+  var cur = ity;
+  var hops: usize = 0;
+  let limit = ic.vars.len() + 2;
+  while hops < limit && (cur as usize) < ic.nodes.len() {
+    match ic.nodes.get(cur as usize) {
+      Var { id } => {
+        let root = vc_ivar_find(ic, id);
+        if (root as usize) < ic.vars.len() {
+          let rv = ic.vars.get(root as usize);
+          if rv.bound {
+            cur = rv.val;
+            hops = hops + 1;
+            continue;
+          }
+          if root != id {
+            let nid = ic.nodes.len() as u32;
+            let _ = ic.nodes.push(VcITyKind.Var { id: root });
+            return nid;
+          }
+        }
+        return cur;
+      }
+      _ => { return cur; }
+    }
+  }
+  return cur;
+}
+
+fn vc_ity_is_open(ic: Mut<VcInferCtx>, ity: u32, depth: u32) -> bool {
+  if depth > 24 {
+    return false;
+  }
+  let r = vc_ity_resolve(ic, ity);
+  if (r as usize) >= ic.nodes.len() {
+    return false;
+  }
+  match ic.nodes.get(r as usize) {
+    Var { .. } => { return true; }
+    Applied { args_start, args_len, .. } => {
+      var i: u32 = 0;
+      while i < args_len
+        invariant i <= args_len
+      {
+        let idx = (args_start as usize) + (i as usize);
+        if idx < ic.args.len() {
+          if vc_ity_is_open(ic, ic.args.get(idx), depth + 1) {
+            return true;
+          }
+        }
+        i = i + 1;
+      }
+      return false;
+    }
+    _ => { return false; }
+  }
+  return false;
+}
+
+fn vc_ity_occurs(ic: Mut<VcInferCtx>, root_v: u32, ity: u32, depth: u32) -> bool {
+  if depth > 24 {
+    return true;
+  }
+  let r = vc_ity_resolve(ic, ity);
+  if (r as usize) >= ic.nodes.len() {
+    return false;
+  }
+  match ic.nodes.get(r as usize) {
+    Var { id } => { return vc_ivar_find(ic, id) == root_v; }
+    Applied { args_start, args_len, .. } => {
+      var i: u32 = 0;
+      while i < args_len
+        invariant i <= args_len
+      {
+        let idx = (args_start as usize) + (i as usize);
+        if idx < ic.args.len() {
+          if vc_ity_occurs(ic, root_v, ic.args.get(idx), depth + 1) {
+            return true;
+          }
+        }
+        i = i + 1;
+      }
+      return false;
+    }
+    _ => { return false; }
+  }
+  return false;
+}
+
+fn vc_ity_unify(
+  ic: Mut<VcInferCtx>,
+  interner: Mut<Interner>,
+  a: u32,
+  b: u32,
+  depth: u32
+) {
+  if depth > 24 {
+    return;
+  }
+  let ra = vc_ity_resolve(ic, a);
+  let rb = vc_ity_resolve(ic, b);
+  if ra == rb || (ra as usize) >= ic.nodes.len() || (rb as usize) >= ic.nodes.len() {
+    return;
+  }
+  let na = ic.nodes.get(ra as usize);
+  let nb = ic.nodes.get(rb as usize);
+  match na {
+    Unknown => { return; }
+    IntLit => { return; }
+    Var { id } => {
+      let r1 = vc_ivar_find(ic, id);
+      match nb {
+        Unknown => { return; }
+        IntLit => { return; }
+        Var { id } => {
+          let r2 = vc_ivar_find(ic, id);
+          if r1 == r2 || (r1 as usize) >= ic.vars.len() || (r2 as usize) >= ic.vars.len() {
+            return;
+          }
+          var v1 = ic.vars.get(r1 as usize);
+          var v2 = ic.vars.get(r2 as usize);
+          if v1.rank < v2.rank {
+            v1.parent = r2;
+            ic.vars.set(r1 as usize, v1);
+          } else {
+            v2.parent = r1;
+            if v1.rank == v2.rank { v1.rank = v1.rank + 1; }
+            ic.vars.set(r1 as usize, v1);
+            ic.vars.set(r2 as usize, v2);
+          }
+          return;
+        }
+        _ => {
+          let occ = vc_ity_occurs(ic, r1, rb, 0);
+          if !occ && (r1 as usize) < ic.vars.len() {
+            var v1 = ic.vars.get(r1 as usize);
+            v1.bound = true;
+            v1.val = rb;
+            ic.vars.set(r1 as usize, v1);
+          }
+          return;
+        }
+      }
+    }
+    Applied { base, args_start, args_len } => {
+      let b1 = base;
+      let s1 = args_start;
+      let l1 = args_len;
+      match nb {
+        Unknown => { return; }
+        IntLit => { return; }
+        Var { id } => {
+          let r2 = vc_ivar_find(ic, id);
+          let occ = vc_ity_occurs(ic, r2, ra, 0);
+          if !occ && (r2 as usize) < ic.vars.len() {
+            var v2 = ic.vars.get(r2 as usize);
+            v2.bound = true;
+            v2.val = ra;
+            ic.vars.set(r2 as usize, v2);
+          }
+          return;
+        }
+        Named { sym } => {
+          var sargs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+          let b2 = split_generic_type(interner, sym, &!sargs);
+          if b1 == b2 && (l1 as usize) == sargs.len() {
+            var i: u32 = 0;
+            while i < l1
+              invariant i <= l1
+            {
+              let ai = (s1 as usize) + (i as usize);
+              if ai < ic.args.len() && (i as usize) < sargs.len() {
+                let a1 = ic.args.get(ai);
+                let n2 = vc_ity_named(ic, sargs.get(i as usize));
+                vc_ity_unify(ic, interner, a1, n2, depth + 1);
+              }
+              i = i + 1;
+            }
+          }
+          Vec.free(sargs);
+          return;
+        }
+        Applied { base, args_start, args_len } => {
+          if b1 == base && l1 == args_len {
+            var i: u32 = 0;
+            while i < l1
+              invariant i <= l1
+            {
+              let i1 = (s1 as usize) + (i as usize);
+              let i2 = (args_start as usize) + (i as usize);
+              if i1 < ic.args.len() && i2 < ic.args.len() {
+                vc_ity_unify(ic, interner, ic.args.get(i1), ic.args.get(i2), depth + 1);
+              }
+              i = i + 1;
+            }
+          }
+          return;
+        }
+      }
+    }
+    Named { sym } => {
+      let s1 = sym;
+      match nb {
+        Unknown => { return; }
+        IntLit => { return; }
+        Var { id } => {
+          let r2 = vc_ivar_find(ic, id);
+          let occ = vc_ity_occurs(ic, r2, ra, 0);
+          if !occ && (r2 as usize) < ic.vars.len() {
+            var v2 = ic.vars.get(r2 as usize);
+            v2.bound = true;
+            v2.val = ra;
+            ic.vars.set(r2 as usize, v2);
+          }
+          return;
+        }
+        Applied { base, args_start, args_len } => {
+          var sargs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+          let b1 = split_generic_type(interner, s1, &!sargs);
+          if b1 == base && (args_len as usize) == sargs.len() {
+            var i: u32 = 0;
+            while i < args_len
+              invariant i <= args_len
+            {
+              let ai = (args_start as usize) + (i as usize);
+              if ai < ic.args.len() && (i as usize) < sargs.len() {
+                let a2 = ic.args.get(ai);
+                let n1 = vc_ity_named(ic, sargs.get(i as usize));
+                vc_ity_unify(ic, interner, n1, a2, depth + 1);
+              }
+              i = i + 1;
+            }
+          }
+          Vec.free(sargs);
+          return;
+        }
+        Named { .. } => { return; }
+      }
+    }
+  }
+}
+
+fn vc_lookup_local(ic: Ref<VcInferCtx>, name: SymId) -> i32 {
+  var i = ic.locals.len();
+  while i > 0
+    invariant i <= ic.locals.len()
+  {
+    i = i - 1;
+    if ic.locals.get(i).name == name {
+      return i as i32;
+    }
+  }
+  return -1;
+}
+
+fn vc_ity_from_type_ref(
+  ic: Mut<VcInferCtx>,
+  ast: Ref<Ast>,
+  idx: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  tid: TypeRefId,
+  self_ity: u32,
+  pnames: Ref<Vec<SymId, SystemAllocator>>,
+  pitys: Ref<Vec<u32, SystemAllocator>>,
+  depth: u32
+) -> u32 {
+  if depth > 24 || !tid.is_valid() || (tid.index() as usize) >= ast.type_ref_count() {
+    return VC_ITY_UNKNOWN;
+  }
+  let tr = ast.type_ref(tid);
+  match tr.kind {
+    Void => { return VC_ITY_UNKNOWN; }
+    SelfType => {
+      if self_ity != VC_ITY_UNKNOWN {
+        return self_ity;
+      }
+      if ic.self_ty.is_valid() {
+        return vc_ity_named(ic, ic.self_ty);
+      }
+      return VC_ITY_UNKNOWN;
+    }
+    CAbi { .. } => {
+      let sym = format_type_ref_sym(ast, interner, tid, ic.self_ty);
+      return vc_ity_named(ic, sym);
+    }
+    Named { name, args } => {
+      var pi: usize = 0;
+      while pi < pnames.len() && pi < pitys.len()
+        invariant pi <= pnames.len()
+      {
+        if pnames.get(pi) == name {
+          return pitys.get(pi);
+        }
+        pi = pi + 1;
+      }
+      if args.len() > 0 {
+        var sub_itys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+        var any_open = false;
+        var ai: u32 = 0;
+        while ai < args.len()
+          invariant ai <= args.len()
+        {
+          if (args.start() as usize) + (ai as usize) < ast_type_id_count(ast) {
+            let sub_tid = ast_type_id(ast, args, ai);
+            let sity = vc_ity_from_type_ref(ic, ast, idx, interner, sub_tid, self_ity, pnames, pitys, depth + 1);
+            if vc_ity_is_open(ic, sity, 0) {
+              any_open = true;
+            }
+            let _ = sub_itys.push(sity);
+          }
+          ai = ai + 1;
+        }
+        if any_open {
+          let res = vc_ity_applied(ic, name, &sub_itys);
+          Vec.free(sub_itys);
+          return res;
+        }
+        Vec.free(sub_itys);
+      }
+      let sym = format_type_ref_sym(ast, interner, tid, ic.self_ty);
+      return vc_ity_named(ic, sym);
+    }
+  }
+  return VC_ITY_UNKNOWN;
+}
+
+fn vc_infer_expr(
+  ic: Mut<VcInferCtx>,
+  ast: Ref<Ast>,
+  idx: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  eid: ExprId,
+  exp_ity: u32,
+  depth: u32
+) -> u32 {
+  if depth > 40 || !eid.is_valid() || (eid.index() as usize) >= ast.expr_count() {
+    return VC_ITY_UNKNOWN;
+  }
+  let ex = ast.expr(eid);
+  match ex.kind {
+    IntLit { .. } => { return VC_ITY_INTLIT; }
+    ByteLit { .. } => { return VC_ITY_INTLIT; }
+    BoolLit { .. } => { return vc_ity_named(ic, interner.intern("bool")); }
+    StrLit { .. } => { return vc_ity_named(ic, interner.intern("Slice<u8,Static>")); }
+    Ident { name } => {
+      let li = vc_lookup_local(&ic, name);
+      if li >= 0 && (li as usize) < ic.locals.len() {
+        return ic.locals.get(li as usize).ity;
+      }
+      let ci = idx.lookup_const(name);
+      if ci >= 0 && (ci as usize) < idx.const_count() {
+        let csym = format_type_ref_sym(ast, interner, idx.const_at(ci as usize).ty, ic.self_ty);
+        return vc_ity_named(ic, csym);
+      }
+      return VC_ITY_UNKNOWN;
+    }
+    Borrow { operand, .. } => {
+      return vc_infer_expr(ic, ast, idx, interner, operand, exp_ity, depth + 1);
+    }
+    Old { operand } => {
+      return vc_infer_expr(ic, ast, idx, interner, operand, exp_ity, depth + 1);
+    }
+    Cast { operand, target } => {
+      let _ = vc_infer_expr(ic, ast, idx, interner, operand, VC_ITY_UNKNOWN, depth + 1);
+      let sym = format_type_ref_sym(ast, interner, target, ic.self_ty);
+      return vc_ity_named(ic, sym);
+    }
+    Unary { op, operand } => {
+      if op == UnaryOp.Not {
+        let b = vc_ity_named(ic, interner.intern("bool"));
+        let ot = vc_infer_expr(ic, ast, idx, interner, operand, b, depth + 1);
+        vc_ity_unify(ic, interner, ot, b, 0);
+        return b;
+      }
+      return vc_infer_expr(ic, ast, idx, interner, operand, exp_ity, depth + 1);
+    }
+    Binary { op, left, right } => {
+      match op {
+        Eq => {
+          let lt = vc_infer_expr(ic, ast, idx, interner, left, VC_ITY_UNKNOWN, depth + 1);
+          let rt = vc_infer_expr(ic, ast, idx, interner, right, lt, depth + 1);
+          vc_ity_unify(ic, interner, lt, rt, 0);
+          return vc_ity_named(ic, interner.intern("bool"));
+        }
+        Ne => {
+          let lt = vc_infer_expr(ic, ast, idx, interner, left, VC_ITY_UNKNOWN, depth + 1);
+          let rt = vc_infer_expr(ic, ast, idx, interner, right, lt, depth + 1);
+          vc_ity_unify(ic, interner, lt, rt, 0);
+          return vc_ity_named(ic, interner.intern("bool"));
+        }
+        And => { return vc_ity_named(ic, interner.intern("bool")); }
+        Or => { return vc_ity_named(ic, interner.intern("bool")); }
+        Lt => { return vc_ity_named(ic, interner.intern("bool")); }
+        Le => { return vc_ity_named(ic, interner.intern("bool")); }
+        Gt => { return vc_ity_named(ic, interner.intern("bool")); }
+        Ge => { return vc_ity_named(ic, interner.intern("bool")); }
+        _ => {
+          let lt = vc_infer_expr(ic, ast, idx, interner, left, exp_ity, depth + 1);
+          let rt = vc_infer_expr(ic, ast, idx, interner, right, lt, depth + 1);
+          vc_ity_unify(ic, interner, lt, rt, 0);
+          if lt != VC_ITY_INTLIT && lt != VC_ITY_UNKNOWN { return lt; }
+          return rt;
+        }
+      }
+    }
+    Field { object, field } => {
+      if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+        let oe = ast.expr(object);
+        match oe.kind {
+          Ident { name } => {
+            if vc_lookup_local(&ic, name) < 0 {
+              let ti = idx.lookup_type_idx(interner, name);
+              if ti >= 0 && (ti as usize) < idx.type_count() && idx.type_at(ti as usize).is_enum {
+                let t = idx.type_at(ti as usize);
+                if t.type_params.len() == 0 {
+                  return vc_ity_named(ic, t.name);
+                }
+                var pvars: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+                var pi: u32 = 0;
+                while pi < t.type_params.len()
+                  invariant pi <= t.type_params.len()
+                {
+                  let _ = pvars.push(vc_ity_fresh(ic));
+                  pi = pi + 1;
+                }
+                let res = vc_ity_applied(ic, t.name, &pvars);
+                Vec.free(pvars);
+                if exp_ity != VC_ITY_UNKNOWN {
+                  vc_ity_unify(ic, interner, res, exp_ity, 0);
+                }
+                return res;
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      let _ = vc_infer_expr(ic, ast, idx, interner, object, VC_ITY_UNKNOWN, depth + 1);
+      return VC_ITY_UNKNOWN;
+    }
+    StructLit { type_name, fields } => {
+      let ti = idx.lookup_type_idx(interner, type_name);
+      if ti < 0 || (ti as usize) >= idx.type_count() {
+        return VC_ITY_UNKNOWN;
+      }
+      let t = idx.type_at(ti as usize);
+      var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var pvars: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var pi: u32 = 0;
+      while pi < t.type_params.len()
+        invariant pi <= t.type_params.len()
+      {
+        if (t.type_params.start() as usize) + (pi as usize) < ast_type_param_count(ast) {
+          let tp = ast_type_param(ast, t.type_params, pi);
+          let _ = pnames.push(tp.name);
+          let _ = pvars.push(vc_ity_fresh(ic));
+        }
+        pi = pi + 1;
+      }
+      var res = VC_ITY_UNKNOWN;
+      if pnames.is_empty() {
+        res = vc_ity_named(ic, t.name);
+      } else {
+        res = vc_ity_applied(ic, t.name, &pvars);
+        if exp_ity != VC_ITY_UNKNOWN {
+          vc_ity_unify(ic, interner, res, exp_ity, 0);
+        }
+      }
+      var fi: u32 = 0;
+      while fi < fields.len()
+        invariant fi <= fields.len()
+      {
+        if (fields.start() as usize) + (fi as usize) < ast_field_init_count(ast) {
+          let finit = ast_field_init(ast, fields, fi);
+          var ftid = TypeRefId.invalid();
+          var dfi: u32 = 0;
+          while dfi < t.fields.len()
+            invariant dfi <= t.fields.len()
+          {
+            if (t.fields.start() as usize) + (dfi as usize) < ast_field_count(ast) {
+              let fd = ast_field(ast, t.fields, dfi);
+              if fd.name == finit.name {
+                ftid = fd.ty;
+                break;
+              }
+            }
+            dfi = dfi + 1;
+          }
+          let fexp = vc_ity_from_type_ref(ic, ast, idx, interner, ftid, res, &pnames, &pvars, 0);
+          let fval = vc_infer_expr(ic, ast, idx, interner, finit.value, fexp, depth + 1);
+          vc_ity_unify(ic, interner, fexp, fval, 0);
+        }
+        fi = fi + 1;
+      }
+      Vec.free(pnames);
+      Vec.free(pvars);
+      return res;
+    }
+    EnumCtor { enum_name, variant, fields, .. } => {
+      let ti = idx.lookup_type_idx(interner, enum_name);
+      if ti < 0 || (ti as usize) >= idx.type_count() {
+        return VC_ITY_UNKNOWN;
+      }
+      let t = idx.type_at(ti as usize);
+      var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var pvars: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+      var pi: u32 = 0;
+      while pi < t.type_params.len()
+        invariant pi <= t.type_params.len()
+      {
+        if (t.type_params.start() as usize) + (pi as usize) < ast_type_param_count(ast) {
+          let tp = ast_type_param(ast, t.type_params, pi);
+          let _ = pnames.push(tp.name);
+          let _ = pvars.push(vc_ity_fresh(ic));
+        }
+        pi = pi + 1;
+      }
+      var res = VC_ITY_UNKNOWN;
+      if pnames.is_empty() {
+        res = vc_ity_named(ic, t.name);
+      } else {
+        res = vc_ity_applied(ic, t.name, &pvars);
+        if exp_ity != VC_ITY_UNKNOWN {
+          vc_ity_unify(ic, interner, res, exp_ity, 0);
+        }
+      }
+      var vfields = Range.empty();
+      var vi: u32 = 0;
+      while vi < t.variants.len()
+        invariant vi <= t.variants.len()
+      {
+        if (t.variants.start() as usize) + (vi as usize) < ast_variant_count(ast) {
+          let vd = ast_variant(ast, t.variants, vi);
+          if vd.name == variant {
+            vfields = vd.fields;
+            break;
+          }
+        }
+        vi = vi + 1;
+      }
+      var fi: u32 = 0;
+      while fi < fields.len()
+        invariant fi <= fields.len()
+      {
+        if (fields.start() as usize) + (fi as usize) < ast_field_init_count(ast) {
+          let finit = ast_field_init(ast, fields, fi);
+          var ftid = TypeRefId.invalid();
+          var dfi: u32 = 0;
+          while dfi < vfields.len()
+            invariant dfi <= vfields.len()
+          {
+            if (vfields.start() as usize) + (dfi as usize) < ast_field_count(ast) {
+              let fd = ast_field(ast, vfields, dfi);
+              if fd.name == finit.name {
+                ftid = fd.ty;
+                break;
+              }
+            }
+            dfi = dfi + 1;
+          }
+          let fexp = vc_ity_from_type_ref(ic, ast, idx, interner, ftid, res, &pnames, &pvars, 0);
+          let fval = vc_infer_expr(ic, ast, idx, interner, finit.value, fexp, depth + 1);
+          vc_ity_unify(ic, interner, fexp, fval, 0);
+        }
+        fi = fi + 1;
+      }
+      Vec.free(pnames);
+      Vec.free(pvars);
+      return res;
+    }
+    Call { callee, args, .. } => {
+      if !callee.is_valid() || (callee.index() as usize) >= ast.expr_count() {
+        return VC_ITY_UNKNOWN;
+      }
+      let ce = ast.expr(callee);
+      match ce.kind {
+        Ident { name } => {
+          let fidx = idx.lookup_function(name);
+          if fidx >= 0 && (fidx as usize) < ast.fn_count() {
+            let f = ast.fn_decl(fidx as u32);
+            var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+            var pvars: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+            var pi: u32 = 0;
+            while pi < f.type_params.len()
+              invariant pi <= f.type_params.len()
+            {
+              if (f.type_params.start() as usize) + (pi as usize) < ast_type_param_count(ast) {
+                let tp = ast_type_param(ast, f.type_params, pi);
+                let _ = pnames.push(tp.name);
+                let _ = pvars.push(vc_ity_fresh(ic));
+              }
+              pi = pi + 1;
+            }
+            let ret_ity = vc_ity_from_type_ref(ic, ast, idx, interner, f.ret_type, VC_ITY_UNKNOWN, &pnames, &pvars, 0);
+            if exp_ity != VC_ITY_UNKNOWN && ret_ity != VC_ITY_UNKNOWN {
+              vc_ity_unify(ic, interner, ret_ity, exp_ity, 0);
+            }
+            var ai: u32 = 0;
+            while ai < args.len() && ai < f.params.len()
+              invariant ai <= args.len()
+            {
+              if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+                 (f.params.start() as usize) + (ai as usize) < ast.param_count() {
+                let p = ast_param(ast, f.params, ai);
+                let pexp = vc_ity_from_type_ref(ic, ast, idx, interner, p.ty, VC_ITY_UNKNOWN, &pnames, &pvars, 0);
+                let aval = vc_infer_expr(ic, ast, idx, interner, ast_expr_id(ast, args, ai), pexp, depth + 1);
+                vc_ity_unify(ic, interner, pexp, aval, 0);
+              }
+              ai = ai + 1;
+            }
+            Vec.free(pnames);
+            Vec.free(pvars);
+            return ret_ity;
+          }
+          return VC_ITY_UNKNOWN;
+        }
+        Field { object, field } => {
+          if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+            let oe = ast.expr(object);
+            match oe.kind {
+              Ident { name } => {
+                if vc_lookup_local(&ic, name) < 0 {
+                  let ti = idx.lookup_type_idx(interner, name);
+                  if ti >= 0 && (ti as usize) < idx.type_count() {
+                    let t = idx.type_at(ti as usize);
+                    var mid: i32 = -1;
+                    var mi: u32 = 0;
+                    while mi < t.methods.len()
+                      invariant mi <= t.methods.len()
+                    {
+                      if (t.methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+                        let mf = ast_u32_id(ast, t.methods, mi);
+                        if (mf as usize) < ast.fn_count() && ast.fn_decl(mf).name == field {
+                          mid = mf as i32;
+                          break;
+                        }
+                      }
+                      mi = mi + 1;
+                    }
+                    if mid >= 0 && (mid as usize) < ast.fn_count() {
+                      let mfn = ast.fn_decl(mid as u32);
+                      var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+                      var pvars: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+                      var pi: u32 = 0;
+                      while pi < t.type_params.len()
+                        invariant pi <= t.type_params.len()
+                      {
+                        if (t.type_params.start() as usize) + (pi as usize) < ast_type_param_count(ast) {
+                          let tp = ast_type_param(ast, t.type_params, pi);
+                          let _ = pnames.push(tp.name);
+                          let _ = pvars.push(vc_ity_fresh(ic));
+                        }
+                        pi = pi + 1;
+                      }
+                      var self_ity = VC_ITY_UNKNOWN;
+                      if pnames.is_empty() {
+                        self_ity = vc_ity_named(ic, t.name);
+                      } else {
+                        self_ity = vc_ity_applied(ic, t.name, &pvars);
+                      }
+                      let ret_ity = vc_ity_from_type_ref(ic, ast, idx, interner, mfn.ret_type, self_ity, &pnames, &pvars, 0);
+                      if exp_ity != VC_ITY_UNKNOWN && ret_ity != VC_ITY_UNKNOWN {
+                        vc_ity_unify(ic, interner, ret_ity, exp_ity, 0);
+                      }
+                      var ai: u32 = 0;
+                      while ai < args.len() && ai < mfn.params.len()
+                        invariant ai <= args.len()
+                      {
+                        if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+                           (mfn.params.start() as usize) + (ai as usize) < ast.param_count() {
+                          let p = ast_param(ast, mfn.params, ai);
+                          let pexp = vc_ity_from_type_ref(ic, ast, idx, interner, p.ty, self_ity, &pnames, &pvars, 0);
+                          let aval = vc_infer_expr(ic, ast, idx, interner, ast_expr_id(ast, args, ai), pexp, depth + 1);
+                          vc_ity_unify(ic, interner, pexp, aval, 0);
+                        }
+                        ai = ai + 1;
+                      }
+                      Vec.free(pnames);
+                      Vec.free(pvars);
+                      return ret_ity;
+                    }
+                  }
+                }
+              }
+              _ => {}
+            }
+          }
+          // Instance method call on `object`.
+          let recv_ity = vc_infer_expr(ic, ast, idx, interner, object, VC_ITY_UNKNOWN, depth + 1);
+          let rr = vc_ity_resolve(ic, recv_ity);
+          var recv_base = SymId.invalid();
+          var pnames: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+          var pitys: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+          if (rr as usize) < ic.nodes.len() {
+            match ic.nodes.get(rr as usize) {
+              Applied { base, args_start, args_len } => {
+                recv_base = base;
+                let ti = idx.lookup_type_idx(interner, recv_base);
+                if ti >= 0 && (ti as usize) < idx.type_count() {
+                  let t = idx.type_at(ti as usize);
+                  var pi: u32 = 0;
+                  while pi < t.type_params.len() && pi < args_len
+                    invariant pi <= t.type_params.len()
+                  {
+                    if (t.type_params.start() as usize) + (pi as usize) < ast_type_param_count(ast) &&
+                       (args_start as usize) + (pi as usize) < ic.args.len() {
+                      let tp = ast_type_param(ast, t.type_params, pi);
+                      let _ = pnames.push(tp.name);
+                      let _ = pitys.push(ic.args.get((args_start as usize) + (pi as usize)));
+                    }
+                    pi = pi + 1;
+                  }
+                }
+              }
+              Named { sym } => {
+                var sargs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+                recv_base = split_generic_type(interner, sym, &!sargs);
+                let ti = idx.lookup_type_idx(interner, recv_base);
+                if ti >= 0 && (ti as usize) < idx.type_count() {
+                  let t = idx.type_at(ti as usize);
+                  var pi: u32 = 0;
+                  while pi < t.type_params.len() && (pi as usize) < sargs.len()
+                    invariant pi <= t.type_params.len()
+                  {
+                    if (t.type_params.start() as usize) + (pi as usize) < ast_type_param_count(ast) {
+                      let tp = ast_type_param(ast, t.type_params, pi);
+                      let _ = pnames.push(tp.name);
+                      let _ = pitys.push(vc_ity_named(ic, sargs.get(pi as usize)));
+                    }
+                    pi = pi + 1;
+                  }
+                }
+                Vec.free(sargs);
+              }
+              _ => {}
+            }
+          }
+          if recv_base.is_valid() {
+            let ti = idx.lookup_type_idx(interner, recv_base);
+            if ti >= 0 && (ti as usize) < idx.type_count() {
+              let t = idx.type_at(ti as usize);
+              var mid: i32 = -1;
+              var mi: u32 = 0;
+              while mi < t.methods.len()
+                invariant mi <= t.methods.len()
+              {
+                if (t.methods.start() as usize) + (mi as usize) < ast_u32_id_count(ast) {
+                  let mf = ast_u32_id(ast, t.methods, mi);
+                  if (mf as usize) < ast.fn_count() && ast.fn_decl(mf).name == field {
+                    mid = mf as i32;
+                    break;
+                  }
+                }
+                mi = mi + 1;
+              }
+              if mid >= 0 && (mid as usize) < ast.fn_count() {
+                let mfn = ast.fn_decl(mid as u32);
+                let ret_ity = vc_ity_from_type_ref(ic, ast, idx, interner, mfn.ret_type, rr, &pnames, &pitys, 0);
+                if exp_ity != VC_ITY_UNKNOWN && ret_ity != VC_ITY_UNKNOWN {
+                  vc_ity_unify(ic, interner, ret_ity, exp_ity, 0);
+                }
+                var ai: u32 = 0;
+                while ai < args.len() && ai < mfn.params.len()
+                  invariant ai <= args.len()
+                {
+                  if (args.start() as usize) + (ai as usize) < ast.expr_id_count() &&
+                     (mfn.params.start() as usize) + (ai as usize) < ast.param_count() {
+                    let p = ast_param(ast, mfn.params, ai);
+                    let pexp = vc_ity_from_type_ref(ic, ast, idx, interner, p.ty, rr, &pnames, &pitys, 0);
+                    let aval = vc_infer_expr(ic, ast, idx, interner, ast_expr_id(ast, args, ai), pexp, depth + 1);
+                    vc_ity_unify(ic, interner, pexp, aval, 0);
+                  }
+                  ai = ai + 1;
+                }
+                Vec.free(pnames);
+                Vec.free(pitys);
+                return ret_ity;
+              }
+            }
+          }
+          Vec.free(pnames);
+          Vec.free(pitys);
+          return VC_ITY_UNKNOWN;
+        }
+        _ => { return VC_ITY_UNKNOWN; }
+      }
+    }
+  }
+  return VC_ITY_UNKNOWN;
+}
+
+fn vc_infer_block(
+  ic: Mut<VcInferCtx>,
+  ast: Ref<Ast>,
+  idx: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  stmts: Range,
+  depth: u32
+) {
+  if depth > 40 {
+    return;
+  }
+  var i: u32 = 0;
+  while i < stmts.len()
+    invariant i <= stmts.len()
+  {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      let sid = ast_stmt_id(ast, stmts, i);
+      if sid.is_valid() && (sid.index() as usize) < ast.stmt_count() {
+        let st = ast.stmt(sid);
+        match st.kind {
+          Let { name, ty, init } => {
+            if ty.is_valid() {
+              let sym = format_type_ref_sym(ast, interner, ty, ic.self_ty);
+              let exp = vc_ity_named(ic, sym);
+              let ity = vc_infer_expr(ic, ast, idx, interner, init, exp, 0);
+              vc_ity_unify(ic, interner, exp, ity, 0);
+              let _ = ic.locals.push(VcILocal { name: name, ity: exp });
+            } else {
+              let ity = vc_infer_expr(ic, ast, idx, interner, init, VC_ITY_UNKNOWN, 0);
+              if vc_ity_is_open(ic, ity, 0) {
+                let _ = ic.recs.push(VcIRec { stmt_id: sid.index(), ity: ity });
+              }
+              let _ = ic.locals.push(VcILocal { name: name, ity: ity });
+            }
+          }
+          Var { name, ty, init } => {
+            if ty.is_valid() {
+              let sym = format_type_ref_sym(ast, interner, ty, ic.self_ty);
+              let exp = vc_ity_named(ic, sym);
+              let ity = vc_infer_expr(ic, ast, idx, interner, init, exp, 0);
+              vc_ity_unify(ic, interner, exp, ity, 0);
+              let _ = ic.locals.push(VcILocal { name: name, ity: exp });
+            } else {
+              let ity = vc_infer_expr(ic, ast, idx, interner, init, VC_ITY_UNKNOWN, 0);
+              if vc_ity_is_open(ic, ity, 0) {
+                let _ = ic.recs.push(VcIRec { stmt_id: sid.index(), ity: ity });
+              }
+              let _ = ic.locals.push(VcILocal { name: name, ity: ity });
+            }
+          }
+          Assign { lhs, rhs } => {
+            let lt = vc_infer_expr(ic, ast, idx, interner, lhs, VC_ITY_UNKNOWN, 0);
+            let rt = vc_infer_expr(ic, ast, idx, interner, rhs, lt, 0);
+            vc_ity_unify(ic, interner, lt, rt, 0);
+          }
+          If { cond, then_stmts, else_stmts } => {
+            let _ = vc_infer_expr(ic, ast, idx, interner, cond, VC_ITY_UNKNOWN, 0);
+            let sl1 = ic.locals.len();
+            vc_infer_block(ic, ast, idx, interner, then_stmts, depth + 1);
+            ic.locals.truncate(sl1);
+            if else_stmts.len() > 0 {
+              let sl2 = ic.locals.len();
+              vc_infer_block(ic, ast, idx, interner, else_stmts, depth + 1);
+              ic.locals.truncate(sl2);
+            }
+          }
+          While { cond, body, .. } => {
+            let _ = vc_infer_expr(ic, ast, idx, interner, cond, VC_ITY_UNKNOWN, 0);
+            let sl = ic.locals.len();
+            vc_infer_block(ic, ast, idx, interner, body, depth + 1);
+            ic.locals.truncate(sl);
+          }
+          With { borrows, body, .. } => {
+            let sl = ic.locals.len();
+            var bi: u32 = 0;
+            while bi < borrows.len()
+              invariant bi <= borrows.len()
+            {
+              if (borrows.start() as usize) + (bi as usize) < ast_borrow_count(ast) {
+                let bb = ast_borrow(ast, borrows, bi);
+                let bt = vc_infer_expr(ic, ast, idx, interner, bb.target, VC_ITY_UNKNOWN, 0);
+                let _ = ic.locals.push(VcILocal { name: bb.name, ity: bt });
+              }
+              bi = bi + 1;
+            }
+            vc_infer_block(ic, ast, idx, interner, body, depth + 1);
+            ic.locals.truncate(sl);
+          }
+          Match { subject, arms } => {
+            let _ = vc_infer_expr(ic, ast, idx, interner, subject, VC_ITY_UNKNOWN, 0);
+            var ai: u32 = 0;
+            while ai < arms.len()
+              invariant ai <= arms.len()
+            {
+              if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+                let arm = ast_match_arm(ast, arms, ai);
+                let sl = ic.locals.len();
+                vc_infer_block(ic, ast, idx, interner, arm.body, depth + 1);
+                ic.locals.truncate(sl);
+              }
+              ai = ai + 1;
+            }
+          }
+          Return { value } => {
+            if value.is_valid() {
+              let vt = vc_infer_expr(ic, ast, idx, interner, value, ic.ret_ity, 0);
+              if ic.ret_ity != VC_ITY_UNKNOWN {
+                vc_ity_unify(ic, interner, ic.ret_ity, vt, 0);
+              }
+            }
+          }
+          Expr { expr } => {
+            let _ = vc_infer_expr(ic, ast, idx, interner, expr, VC_ITY_UNKNOWN, 0);
+          }
+          Break => {}
+          Continue => {}
+        }
+      }
+    }
+    i = i + 1;
+  }
+}
+
+fn vc_ity_zonk_sym(
+  ic: Mut<VcInferCtx>,
+  interner: Mut<Interner>,
+  ity: u32,
+  depth: u32
+) -> SymId {
+  if depth > 24 {
+    return SymId.invalid();
+  }
+  let r = vc_ity_resolve(ic, ity);
+  if (r as usize) >= ic.nodes.len() {
+    return SymId.invalid();
+  }
+  match ic.nodes.get(r as usize) {
+    Unknown => { return SymId.invalid(); }
+    IntLit => { return interner.intern("i32"); }
+    Var { .. } => { return SymId.invalid(); }
+    Named { sym } => { return sym; }
+    Applied { base, args_start, args_len } => {
+      var buf = ByteBuffer.new();
+      vpush_sym(&!buf, &interner, base);
+      let _ = buf.push('<');
+      var ok = true;
+      var i: u32 = 0;
+      while i < args_len
+        invariant i <= args_len
+      {
+        if i > 0 { let _ = buf.push(','); }
+        let idx = (args_start as usize) + (i as usize);
+        if idx < ic.args.len() {
+          let sub = vc_ity_zonk_sym(ic, interner, ic.args.get(idx), depth + 1);
+          if !sub.is_valid() {
+            ok = false;
+            break;
+          }
+          vpush_sym(&!buf, &interner, sub);
+        } else {
+          ok = false;
+          break;
+        }
+        i = i + 1;
+      }
+      let _ = buf.push('>');
+      var out = SymId.invalid();
+      if ok {
+        out = intern_buf(interner, &buf);
+      }
+      ByteBuffer.free(buf);
+      return out;
+    }
+  }
+  return SymId.invalid();
+}
+
+fn vc_infer_fn_body(
+  ctx: Mut<FnCtx>,
+  ast: Ref<Ast>,
+  idx: Ref<ProgramIndex>,
+  interner: Mut<Interner>,
+  f: FnDecl
+) {
+  if !f.has_body || !vc_block_may_need_infer(ast, f.body, 0) {
+    return;
+  }
+  var ic = VcInferCtx.new(ctx.self_type_name);
+  let ret_sym = format_type_ref_sym(ast, interner, f.ret_type, ctx.self_type_name);
+  if ret_sym != ctx.sym_void {
+    ic.ret_ity = vc_ity_named(&!ic, ret_sym);
+  }
+  if f.has_self && ctx.self_type_name.is_valid() {
+    let _ = ic.locals.push(VcILocal { name: ctx.sym_self, ity: vc_ity_named(&!ic, ctx.self_type_name) });
+  }
+  var pi: u32 = 0;
+  while pi < f.params.len()
+    invariant pi <= f.params.len()
+  {
+    if (f.params.start() as usize) + (pi as usize) < ast.param_count() {
+      let p = ast_param(ast, f.params, pi);
+      let pty = format_type_ref_sym(ast, interner, p.ty, ctx.self_type_name);
+      let _ = ic.locals.push(VcILocal { name: p.name, ity: vc_ity_named(&!ic, pty) });
+    }
+    pi = pi + 1;
+  }
+  vc_infer_block(&!ic, ast, idx, interner, f.body, 0);
+  var ri: usize = 0;
+  while ri < ic.recs.len() {
+    let rec = ic.recs.get(ri);
+    let sym = vc_ity_zonk_sym(&!ic, interner, rec.ity, 0);
+    if sym.is_valid() {
+      let _ = ctx.inferred_stmts.push(VcInferredStmt { stmt_id: rec.stmt_id, ty: sym });
+    }
+    ri = ri + 1;
+  }
+  VcInferCtx.free(ic);
+}
+
+
 // =========================================================================
 // Single-Function & Whole-Program Entry Points
 // =========================================================================
@@ -5616,6 +6858,7 @@ fn verify_one_function(
     }
   }
 
+  vc_infer_fn_body(&!ctx, ast, idx, interner, f);
   ctx.old_env.replace_from(&env);
 
   pc = walk_block(&!ctx, ast, sources, idx, interner, z3, report, f.body, &!env, pc);
