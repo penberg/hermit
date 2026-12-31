@@ -104,11 +104,7 @@ struct File : Linear {
   }
 
   unsafe fn into_raw_fd(f: File) -> i32 {
-    match f {
-      File { fd } => {
-        return fd;
-      }
-    }
+    return match f { File { fd } => fd };
   }
 
   fn read<R: Region>(self: Mut<Self>, buf: Mut<MutSlice<u8, R>>) uses Fs -> IoResult {
@@ -163,12 +159,7 @@ struct SystemFs : Fs {
   }
 
   fn open<R: Region>(self: Ref<Self>, path: Slice<u8, R>, mode: OpenMode) -> OpenResult {
-    var m: i32 = 0;
-    match mode {
-      Read      => { m = 0; }
-      Write     => { m = 1; }
-      ReadWrite => { m = 2; }
-    }
+    let m: i32 = match mode { Read => 0, Write => 1, ReadWrite => 2 };
     let p = unsafe path.as_ptr();
     let res = unsafe host_fs_open(p.to_raw(), path.len(), m);
     if res < 0 {
@@ -199,12 +190,7 @@ struct SystemFs : Fs {
 
   fn seek(self: Ref<Self>, file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult {
     let fd = unsafe file.as_raw_fd();
-    var whence: i32 = 0;
-    match from {
-      Start   => { whence = 0; }
-      Current => { whence = 1; }
-      End     => { whence = 2; }
-    }
+    let whence: i32 = match from { Start => 0, Current => 1, End => 2 };
     let res = unsafe host_fs_seek(fd, offset, whence);
     if res < 0 {
       return SeekResult.Err { err: io_error_from_code(res) };
