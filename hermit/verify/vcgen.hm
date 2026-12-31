@@ -1199,6 +1199,8 @@ fn check_assert(
       column: loc.column,
       ce_start: 0,
       ce_len: 0,
+      pc: pc,
+      goal: goal,
     });
     ctx.ob_count = ctx.ob_count + 1;
     z3.send("(pop 1)");
@@ -1214,6 +1216,8 @@ fn check_assert(
       column: loc.column,
       ce_start: ce_start,
       ce_len: ce_len,
+      pc: pc,
+      goal: goal,
     });
     ctx.ob_count = ctx.ob_count + 1;
     z3.send("(pop 1)");
@@ -1226,6 +1230,8 @@ fn check_assert(
       column: loc.column,
       ce_start: 0,
       ce_len: 0,
+      pc: pc,
+      goal: goal,
     });
     ctx.ob_count = ctx.ob_count + 1;
     z3.send("(pop 1)");
@@ -1255,6 +1261,8 @@ fn record_unsupported(
     column: loc.column,
     ce_start: 0,
     ce_len: 0,
+    pc: SymId.invalid(),
+    goal: SymId.invalid(),
   });
   ctx.ob_count = ctx.ob_count + 1;
 }
@@ -6134,6 +6142,13 @@ fn verify_one_function(
     oi = oi + 1;
   }
 
+  var smt_log_sym = SymId.invalid();
+  if z3.is_recording() {
+    with zr = &z3 {
+      smt_log_sym = interner.intern(zr.log_slice());
+    }
+  }
+
   let loc = sources.location(mod_idx, f.span);
   report.add_function(FunctionResult {
     name: display_name,
@@ -6143,6 +6158,7 @@ fn verify_one_function(
     ob_start: ob_start,
     ob_len: ctx.ob_count,
     has_unmodeled: ctx.has_unmodeled,
+    smt_log: smt_log_sym,
   });
 
   Env.free(env);

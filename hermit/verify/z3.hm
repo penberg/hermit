@@ -20,6 +20,7 @@ export {
   Z3Session.send,
   Z3Session.check_sat,
   Z3Session.get_values,
+  Z3Session.is_recording,
   Z3Session.log_slice,
   Z3Session.close,
 }
@@ -379,6 +380,10 @@ struct Z3Session : Linear {
       parse_get_value_response(rr.as_slice(), interner, out_vals);
     }
     ByteBuffer.free(resp);
+  }
+
+  fn is_recording(self: Ref<Self>) -> bool {
+    return self.record_log;
   }
 
   fn log_slice<R: Region>(self: Ref<Self, R>) -> Slice<u8, R> {
