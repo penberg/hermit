@@ -468,10 +468,7 @@ fn generate_random_seed() uses Fs -> u64 {
         var got: usize = 0;
         with m = &!buf {
           var ms = m.as_mut_slice();
-          match f.read(&!ms) {
-            Ok { count } => { got = count; }
-            Err { .. } => {}
-          }
+          got = match f.read(&!ms) { Ok { count } => count, Err { .. } => 0 };
           MutSlice.release(ms);
         }
         if got >= 8 && buf.len() >= 8 {

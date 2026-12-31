@@ -102,12 +102,7 @@ fn invoke_clang<R1: Region, R2: Region, R3: Region, R4: Region>(
   // clang builds for the system it runs on, which is the one this compiler
   // was built for. The Darwin linker takes none of the GNU linker options,
   // and Mach-O has no PLT, ELF segments, .eh_frame_hdr, or build ID to tune.
-  var darwin = false;
-  match target_os() {
-    Darwin => { darwin = true; }
-    Linux  => {}
-    Other  => {}
-  }
+  let darwin = match target_os() { Darwin => true, _ => false };
 
   args.push("clang");
   args.push("-x");
