@@ -115,11 +115,11 @@ int type_name__depth(const char *name)
 	return max;
 }
 
-/* A C ABI type is named `C.Int`, so a dot is part of a name here. */
+/* A C ABI type is named `C.Int`, and inference variables are `?0`, `?1`, ... */
 static bool is_name_char(char ch)
 {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-	       (ch >= '0' && ch <= '9') || ch == '_' || ch == '.';
+	       (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '?';
 }
 
 bool type_name__mentions(const char *name, const char *ident)

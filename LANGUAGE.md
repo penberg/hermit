@@ -787,7 +787,9 @@ Every other use is a compile error: any other operator (including `<`, `+`, and 
 
 Type arguments are written only in type references. An expression never contains them: a struct literal, an enum constructor, a type method call, and a call to a generic function name the generic declaration alone, and the type arguments are _inferred_. Writing `Pair<i32, bool> { ... }`, `Option<u8>.None`, or `swap<i32, bool>(p)` is a compile error.
 
-Each type parameter is determined from two sources.
+Inference is **scoped to each function body** (function and method signatures remain explicit). Within a function body, any type parameter not determined immediately by an expression's own operands or immediate expected type stays open as a local inference variable and is unified across subsequent statements in the same function body.
+
+Type parameters are determined from three sources:
 
 **The operands.** The type of each field initializer or argument is matched against the declared type of its field or parameter. In `Pair { first: 1, second: true }`, `B` is `bool`. In `swap(p)` with `p` a `Pair<i32, bool>`, the parameter type `Pair<A, B>` gives `A` as `i32` and `B` as `bool`.
 
@@ -801,21 +803,25 @@ Each type parameter is determined from two sources.
 
 The expected type is matched against the type the expression would have: the instantiation, for a struct literal or an enum constructor, and the declared return type, for a call. In `let none: Option<u8> = Option.None`, the annotation gives `T` as `u8`.
 
+**Subsequent uses in the same function body.** When an expression leaves a type parameter unconstrained (such as `var xs = Vec.new(SystemAllocator.new());` or `var opt = Option.None;`), the compiler introduces a local unification variable for it and unifies it against later uses in the same function: method calls (`xs.push(span)`), function arguments (`split_lines(a, &!xs)`), assignments (`opt = Option.Some { value: true }`), `return` statements, `match` patterns, `==`/`!=` comparisons, and field accesses.
+
 The following rules complete the inference:
 
-- Every type parameter must be determined. Otherwise the expression is a compile error, and the remedy is a type annotation on the binding that receives it.
-- If both sources determine a parameter, or two operands do, they must agree; otherwise the expression is a compile error. Nothing is converted to make them agree.
-- An integer literal has no type of its own and determines nothing. If its field or parameter type is a type parameter that something else determines, the literal takes that type, which must be an integer type or a C ABI numeric type, and must fit. If nothing else determines that parameter, it is `i32`, as for a `let` without an annotation.
-- An expected type that still contains an undetermined type parameter determines nothing. In `swap(Pair { first: 1, second: Option.None })`, the inner `Option.None` has nothing to determine its `T`, which is a compile error.
+- Every type parameter must be determined by the end of its enclosing function body. Otherwise the expression is a compile error, and the remedy is a type annotation on the binding that receives it.
+- If multiple sources determine a parameter, they must agree; otherwise the expression is a compile error. Nothing is converted to make them agree. Recursive (infinite) types such as unifying `T` with `Option<T>` are rejected.
+- An integer literal has no type of its own and determines nothing. If its field or parameter type is a type parameter that something else determines (in the same expression or in a later statement when attached to an open inference variable), the literal takes that type, which must be an integer type or a C ABI numeric type, and must fit. If nothing else determines that parameter, it defaults to `i32`, as for a `let` without an annotation.
+- Bounds (`Free`, interface conformance), universe/move checking, and lexical region scoping are enforced on the resolved concrete types.
 
 ```hermit
 let a = Option.Some { value: 3 };                // Option<i32>
 let b: Option<u8> = Option.Some { value: 3 };    // Option<u8>
-let c = Option.None;                             // ERROR: cannot infer 'T'; annotate 'c'
+var c = Option.None;                             // OK if constrained later in the function:
+c = Option.Some { value: true };                 // c: Option<bool>
+let u = Option.None;                             // ERROR: cannot infer 'T'; never constrained
 let d: Option<u8> = Option.Some { value: a };    // ERROR: 'value' has type 'Option<i32>', expected 'u8'
 ```
 
-An instance method call infers nothing: the type of the receiver is an instantiation, and it fixes the type arguments. A `match` pattern names a struct or a variant without type arguments, as for a type that is not generic.
+An instance method call on a concrete type infers nothing (the receiver fixes the type arguments); on a generic type with open inference variables (such as `Vec<?0, SystemAllocator>`), calling a method like `push` unifies its arguments and return type with those open variables. A `match` pattern names a struct or a variant without type arguments, as for a type that is not generic.
 
 ### Instantiation
 

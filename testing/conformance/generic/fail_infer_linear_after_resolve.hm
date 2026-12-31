@@ -1,0 +1,31 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: use of moved value 'a'
+// CHECK: exit=1
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+struct Handle : Linear {
+  fd: i32,
+}
+
+fn consume(o: Option<Handle>) {
+  match o {
+    None => {}
+    Some { value } => {
+      match value {
+        Handle { fd } => { let _ = fd; }
+      }
+    }
+  }
+}
+
+fn main() {
+  let a = Option.None;
+  let b = a;
+  let c = a;
+  consume(b);
+  consume(c);
+}

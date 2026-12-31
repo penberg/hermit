@@ -86,6 +86,78 @@ struct event {
 	int column;
 };
 
+/* ======================================================================== */
+/* Per-function Hindley-Milner local type inference state                   */
+/* ======================================================================== */
+
+struct infer_var {
+	int parent;
+	int rank;
+	bool bound;
+	struct type_ref value;
+	bool has_literal;
+	bool is_region;
+	bool is_bitcast;
+	char param_name[MAX_IDENT_LEN];
+	char decl_name[MAX_TYPE_NAME];
+	int line;
+	int column;
+};
+
+struct infer_lit {
+	struct expression *expr;
+	int var_id;
+};
+
+enum ast_rewrite_kind {
+	RW_BINDING,
+	RW_STRUCT_LITERAL,
+	RW_ENUM_CONSTRUCTOR,
+	RW_ENUM_UNIT,
+	RW_TYPE_METHOD,
+	RW_GENERIC_CALL,
+	RW_MATCH_STRUCT,
+};
+
+struct ast_rewrite {
+	enum ast_rewrite_kind kind;
+	void *node;
+	struct type_ref ty;
+};
+
+enum infer_ob_kind {
+	OB_FIELD_ACCESS,
+	OB_METHOD_CALL,
+};
+
+struct infer_ob {
+	enum infer_ob_kind kind;
+	bool solved;
+	struct expression *expr;
+	struct type_ref recv_ty;
+	char member[MAX_IDENT_LEN];
+	struct type_ref result_ty;
+	int argc;
+	struct type_ref arg_tys[MAX_ARGS];
+	struct expression *arg_exprs[MAX_ARGS];
+};
+
+struct fn_infer {
+	bool active;
+	struct infer_var *vars;
+	int nr_vars;
+	int cap_vars;
+	struct infer_lit *lits;
+	int nr_lits;
+	int cap_lits;
+	struct ast_rewrite *rewrites;
+	int nr_rewrites;
+	int cap_rewrites;
+	struct infer_ob *obs;
+	int nr_obs;
+	int cap_obs;
+};
+
 struct checker {
 	struct module *mod;
 	struct scope *scope;
@@ -132,6 +204,8 @@ struct checker {
 	bool in_old;
 	/* Name of the return binding while checking `ensures`, if any. */
 	const char *ensures_return_name;
+	/* Per-function HM local inference table (zero-cost when nr_vars == 0). */
+	struct fn_infer fn_inf;
 };
 
 struct snap_entry {
@@ -678,6 +752,9 @@ static void check_not_opaque_c_type(struct checker *c, const struct type_ref *ty
 	if (!ty || ty->primitive != TYPE_STRUCT) {
 		return;
 	}
+	if (c->fn_inf.nr_vars > 0 && strchr(ty->struct_name, '?')) {
+		return;
+	}
 	struct type_decl *t = lookup_type(c, ty->struct_name);
 	if (t && t->is_c_opaque) {
 		check_error(c, line, column,
@@ -688,6 +765,9 @@ static void check_not_opaque_c_type(struct checker *c, const struct type_ref *ty
 
 static struct type_decl *lookup_type(struct checker *c, const char *name)
 {
+	if (strchr(name, '?')) {
+		return NULL;
+	}
 	for (int i = 0; i < c->mod->nr_types; i++) {
 		struct type_decl *t = c->mod->types[i];
 		if (strcmp(t->name, name) == 0 && (!t->scope || t->scope == c->tscope)) {
@@ -705,6 +785,9 @@ static struct type_decl *lookup_type(struct checker *c, const char *name)
 
 static struct function_decl *lookup_function(struct checker *c, const char *name)
 {
+	if (strchr(name, '?')) {
+		return NULL;
+	}
 	for (int i = 0; i < c->mod->nr_functions; i++) {
 		struct function_decl *f = c->mod->functions[i];
 		if (strcmp(f->name, name) == 0 && (!f->scope || f->scope == c->tscope)) {
@@ -1346,6 +1429,9 @@ static void check_block(struct checker *c, struct statement *stmt);
  */
 static void check_scope_exit(struct checker *c)
 {
+	if (c->fn_inf.active && c->fn_inf.nr_vars > 0) {
+		return;
+	}
 	struct scope *sc = c->scope;
 	for (int i = 0; i < sc->nr_bindings; i++) {
 		struct binding *b = &sc->bindings[i];
@@ -1361,6 +1447,9 @@ static void check_scope_exit(struct checker *c)
 /* `return` leaves every enclosing scope at once, so none may hold a live Linear binding. */
 static void check_return(struct checker *c, struct statement *stmt)
 {
+	if (c->fn_inf.active && c->fn_inf.nr_vars > 0) {
+		return;
+	}
 	for (struct scope *sc = c->scope; sc; sc = sc->parent) {
 		for (int i = 0; i < sc->nr_bindings; i++) {
 			struct binding *b = &sc->bindings[i];
@@ -1382,6 +1471,9 @@ static void check_return(struct checker *c, struct statement *stmt)
 static void check_linear_temporary(struct checker *c, struct expression *expr,
                                    const struct type_ref *type)
 {
+	if (c->fn_inf.active && c->fn_inf.nr_vars > 0) {
+		return;
+	}
 	if (expr->type != EXPR_IDENT && type_is_linear(c, type)) {
 		check_error(c, expr->line, expr->column,
 		            "Linear temporary would be discarded; bind it to a name first");
@@ -1403,6 +1495,9 @@ static void log_event(struct checker *c, struct binding *b, bool is_move, int li
 /* If expr is an identifier referring to a Linear binding, mark consumed. */
 static void consume_if_ident(struct checker *c, struct expression *expr)
 {
+	if (c->fn_inf.active && c->fn_inf.nr_vars > 0) {
+		return;
+	}
 	if (!expr || expr->type != EXPR_IDENT) {
 		return;
 	}
@@ -1514,6 +1609,515 @@ static void require_effect(struct checker *c, const char *effect, int line, int 
 }
 
 /* ======================================================================== */
+/* Per-function Hindley-Milner local type inference                         */
+/* ======================================================================== */
+
+static void resolve_int_literal_expr(struct expression *expr, struct type_ref ty);
+
+static void fn_infer_init(struct fn_infer *fi)
+{
+	memset(fi, 0, sizeof(*fi));
+}
+
+static void fn_infer_free(struct fn_infer *fi)
+{
+	free(fi->vars);
+	free(fi->lits);
+	free(fi->rewrites);
+	free(fi->obs);
+	memset(fi, 0, sizeof(*fi));
+}
+
+static int infer_var_id(const struct type_ref *ty)
+{
+	if (!ty || ty->primitive != TYPE_STRUCT) {
+		return -1;
+	}
+	const char *s = ty->struct_name;
+	if (s[0] != '?' || s[1] < '0' || s[1] > '9') {
+		return -1;
+	}
+	int id = 0;
+	for (int i = 1; s[i]; i++) {
+		if (s[i] < '0' || s[i] > '9') {
+			return -1;
+		}
+		id = id * 10 + (s[i] - '0');
+	}
+	return id;
+}
+
+static struct type_ref infer_var_type_ref(int id)
+{
+	struct type_ref t = {0};
+	t.primitive = TYPE_STRUCT;
+	snprintf(t.struct_name, sizeof(t.struct_name), "?%d", id);
+	return t;
+}
+
+static bool type_has_infer_var(const struct checker *c, const struct type_ref *ty)
+{
+	if (c->fn_inf.nr_vars == 0 || !ty || ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	const char *p = strchr(ty->struct_name, '?');
+	return p && p[1] >= '0' && p[1] <= '9';
+}
+
+static int fn_infer_fresh(struct checker *c, const char *param_name, const char *decl_name,
+                          bool is_region, bool is_bitcast, int line, int column)
+{
+	struct fn_infer *fi = &c->fn_inf;
+	if (fi->nr_vars == fi->cap_vars) {
+		fi->cap_vars = fi->cap_vars ? fi->cap_vars * 2 : 16;
+		fi->vars = realloc(fi->vars, (size_t)fi->cap_vars * sizeof(*fi->vars));
+		if (!fi->vars) {
+			error("out of memory");
+		}
+	}
+	int id = fi->nr_vars++;
+	struct infer_var *v = &fi->vars[id];
+	memset(v, 0, sizeof(*v));
+	v->parent = id;
+	v->rank = 0;
+	v->is_region = is_region;
+	v->is_bitcast = is_bitcast;
+	copy_str(v->param_name, sizeof(v->param_name), param_name ? param_name : "");
+	copy_str(v->decl_name, sizeof(v->decl_name), decl_name ? decl_name : "");
+	v->line = line;
+	v->column = column;
+	return id;
+}
+
+/* Iterative two-pass union-find root lookup with path compression. */
+static int fn_infer_find(struct fn_infer *fi, int id)
+{
+	if (id < 0 || id >= fi->nr_vars) {
+		return id;
+	}
+	int root = id;
+	while (fi->vars[root].parent != root) {
+		root = fi->vars[root].parent;
+	}
+	int cur = id;
+	while (fi->vars[cur].parent != root) {
+		int next = fi->vars[cur].parent;
+		fi->vars[cur].parent = root;
+		cur = next;
+	}
+	return root;
+}
+
+static void fn_infer_add_literal(struct checker *c, int id, struct expression *lit)
+{
+	if (!lit) {
+		return;
+	}
+	struct fn_infer *fi = &c->fn_inf;
+	int root = fn_infer_find(fi, id);
+	if (root < 0 || root >= fi->nr_vars) {
+		return;
+	}
+	fi->vars[root].has_literal = true;
+	if (fi->nr_lits == fi->cap_lits) {
+		fi->cap_lits = fi->cap_lits ? fi->cap_lits * 2 : 16;
+		fi->lits = realloc(fi->lits, (size_t)fi->cap_lits * sizeof(*fi->lits));
+		if (!fi->lits) {
+			error("out of memory");
+		}
+	}
+	fi->lits[fi->nr_lits].expr = lit;
+	fi->lits[fi->nr_lits].var_id = root;
+	fi->nr_lits++;
+}
+
+static void fn_infer_record_rewrite(struct checker *c, enum ast_rewrite_kind kind,
+                                    void *node, struct type_ref ty)
+{
+	struct fn_infer *fi = &c->fn_inf;
+	if (fi->nr_rewrites == fi->cap_rewrites) {
+		fi->cap_rewrites = fi->cap_rewrites ? fi->cap_rewrites * 2 : 32;
+		fi->rewrites = realloc(fi->rewrites, (size_t)fi->cap_rewrites * sizeof(*fi->rewrites));
+		if (!fi->rewrites) {
+			error("out of memory");
+		}
+	}
+	fi->rewrites[fi->nr_rewrites].kind = kind;
+	fi->rewrites[fi->nr_rewrites].node = node;
+	fi->rewrites[fi->nr_rewrites].ty = ty;
+	fi->nr_rewrites++;
+}
+
+static struct infer_ob *fn_infer_add_ob(struct checker *c, enum infer_ob_kind kind)
+{
+	struct fn_infer *fi = &c->fn_inf;
+	if (fi->nr_obs == fi->cap_obs) {
+		fi->cap_obs = fi->cap_obs ? fi->cap_obs * 2 : 16;
+		fi->obs = realloc(fi->obs, (size_t)fi->cap_obs * sizeof(*fi->obs));
+		if (!fi->obs) {
+			error("out of memory");
+		}
+	}
+	struct infer_ob *ob = &fi->obs[fi->nr_obs++];
+	memset(ob, 0, sizeof(*ob));
+	ob->kind = kind;
+	return ob;
+}
+
+/* Follow head bindings of `ty` to a non-bound inference var or concrete head. */
+static struct type_ref fn_infer_resolve(struct checker *c, const struct type_ref *ty)
+{
+	if (c->fn_inf.nr_vars == 0 || !ty || ty->primitive != TYPE_STRUCT) {
+		return ty ? *ty : free_type();
+	}
+	struct type_ref cur = *ty;
+	int hops = c->fn_inf.nr_vars + 2;
+	while (hops-- > 0) {
+		int vid = infer_var_id(&cur);
+		if (vid < 0 || vid >= c->fn_inf.nr_vars) {
+			break;
+		}
+		int root = fn_infer_find(&c->fn_inf, vid);
+		if (c->fn_inf.vars[root].bound) {
+			cur = c->fn_inf.vars[root].value;
+		} else {
+			return infer_var_type_ref(root);
+		}
+	}
+	return cur;
+}
+
+/* Replace all bound `?k` recursively; unbound vars become their canonical `?root`. */
+static struct type_ref fn_infer_zonk_depth(struct checker *c, const struct type_ref *ty, int depth)
+{
+	if (c->fn_inf.nr_vars == 0 || !ty || ty->primitive != TYPE_STRUCT || depth > MAX_TYPE_DEPTH * 2) {
+		return ty ? *ty : free_type();
+	}
+	struct type_ref head = fn_infer_resolve(c, ty);
+	if (head.primitive != TYPE_STRUCT) {
+		return head;
+	}
+	if (!strchr(head.struct_name, '?')) {
+		return head;
+	}
+	if (infer_var_id(&head) >= 0) {
+		return head;
+	}
+	char base[MAX_TYPE_NAME];
+	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(head.struct_name, base, args, &nr_args)) {
+		return head;
+	}
+	char out[MAX_TYPE_NAME];
+	size_t len = (size_t)snprintf(out, sizeof(out), "%s<", base);
+	for (int i = 0; i < nr_args; i++) {
+		struct type_ref a = type_ref__from_name(args[i]);
+		struct type_ref za = fn_infer_zonk_depth(c, &a, depth + 1);
+		const char *aname = type_ref__name(&za);
+		if (len + strlen(aname) + 2 >= sizeof(out)) {
+			return head;
+		}
+		len += (size_t)snprintf(out + len, sizeof(out) - len, "%s%s", i ? "," : "", aname);
+	}
+	snprintf(out + len, sizeof(out) - len, ">");
+	return struct_type_ref(out);
+}
+
+static struct type_ref fn_infer_zonk_partial(struct checker *c, const struct type_ref *ty)
+{
+	if (c->fn_inf.nr_vars == 0 || !ty || ty->primitive != TYPE_STRUCT) {
+		return ty ? *ty : free_type();
+	}
+	if (!strchr(ty->struct_name, '?')) {
+		return *ty;
+	}
+	return fn_infer_zonk_depth(c, ty, 0);
+}
+
+/* Occurs check: does `root_id` appear anywhere inside `ty`? */
+static bool fn_infer_occurs_depth(struct checker *c, int root_id, const struct type_ref *ty,
+                                  int depth)
+{
+	if (depth > MAX_TYPE_DEPTH * 2) {
+		return true;
+	}
+	struct type_ref head = fn_infer_resolve(c, ty);
+	if (head.primitive != TYPE_STRUCT) {
+		return false;
+	}
+	int vid = infer_var_id(&head);
+	if (vid >= 0) {
+		return fn_infer_find(&c->fn_inf, vid) == root_id;
+	}
+	if (!strchr(head.struct_name, '?')) {
+		return false;
+	}
+	char base[MAX_TYPE_NAME];
+	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(head.struct_name, base, args, &nr_args)) {
+		return false;
+	}
+	for (int i = 0; i < nr_args; i++) {
+		struct type_ref a = type_ref__from_name(args[i]);
+		if (fn_infer_occurs_depth(c, root_id, &a, depth + 1)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool fn_infer_unify(struct checker *c, const struct type_ref *a, const struct type_ref *b,
+                           struct expression *at);
+
+static bool fn_infer_bind(struct checker *c, int var_id, const struct type_ref *ty,
+                          struct expression *at)
+{
+	struct fn_infer *fi = &c->fn_inf;
+	int root = fn_infer_find(fi, var_id);
+	struct type_ref target = fn_infer_resolve(c, ty);
+	int other = infer_var_id(&target);
+	if (other >= 0) {
+		int rother = fn_infer_find(fi, other);
+		if (root == rother) {
+			return true;
+		}
+		if (fi->vars[root].bound && fi->vars[rother].bound) {
+			struct type_ref v1 = fi->vars[root].value;
+			struct type_ref v2 = fi->vars[rother].value;
+			return fn_infer_unify(c, &v1, &v2, at);
+		}
+		if (fi->vars[root].bound) {
+			struct type_ref v1 = fi->vars[root].value;
+			return fn_infer_bind(c, rother, &v1, at);
+		}
+		if (fi->vars[rother].bound) {
+			struct type_ref v2 = fi->vars[rother].value;
+			return fn_infer_bind(c, root, &v2, at);
+		}
+		/* Union by rank; preserve has_literal on surviving root. */
+		if (fi->vars[root].rank < fi->vars[rother].rank) {
+			int tmp = root;
+			root = rother;
+			rother = tmp;
+		}
+		fi->vars[rother].parent = root;
+		if (fi->vars[rother].has_literal) {
+			fi->vars[root].has_literal = true;
+		}
+		if (fi->vars[root].rank == fi->vars[rother].rank) {
+			fi->vars[root].rank++;
+		}
+		return true;
+	}
+	if (fi->vars[root].bound) {
+		struct type_ref existing = fi->vars[root].value;
+		return fn_infer_unify(c, &existing, &target, at);
+	}
+	if (fn_infer_occurs_depth(c, root, &target, 0)) {
+		if (at) {
+			check_error(c, at->line, at->column,
+			            "cannot infer infinite recursive type for type parameter '%s' of '%s'",
+			            fi->vars[root].param_name, fi->vars[root].decl_name);
+		}
+		return false;
+	}
+	fi->vars[root].bound = true;
+	fi->vars[root].value = target;
+	return true;
+}
+
+static bool fn_infer_unify(struct checker *c, const struct type_ref *a, const struct type_ref *b,
+                           struct expression *at)
+{
+	struct type_ref ra = fn_infer_resolve(c, a);
+	struct type_ref rb = fn_infer_resolve(c, b);
+
+	if (ra.primitive == TYPE_UNKNOWN || rb.primitive == TYPE_UNKNOWN ||
+	    ra.primitive == TYPE_VOID || rb.primitive == TYPE_VOID) {
+		return true;
+	}
+	int va = infer_var_id(&ra);
+	int vb = infer_var_id(&rb);
+	if (ra.primitive == TYPE_INT_LITERAL) {
+		if (vb >= 0) {
+			fn_infer_add_literal(c, vb, at);
+			return true;
+		}
+		return type_is_numeric(&rb) || rb.primitive == TYPE_INT_LITERAL;
+	}
+	if (rb.primitive == TYPE_INT_LITERAL) {
+		if (va >= 0) {
+			fn_infer_add_literal(c, va, at);
+			return true;
+		}
+		return type_is_numeric(&ra) || ra.primitive == TYPE_INT_LITERAL;
+	}
+	if (ra.primitive == TYPE_STRING_LITERAL || rb.primitive == TYPE_STRING_LITERAL) {
+		return true;
+	}
+	if (va >= 0) {
+		return fn_infer_bind(c, va, &rb, at);
+	}
+	if (vb >= 0) {
+		return fn_infer_bind(c, vb, &ra, at);
+	}
+	if (type_ref__equal(&ra, &rb)) {
+		return true;
+	}
+	if (ra.primitive != TYPE_STRUCT || rb.primitive != TYPE_STRUCT) {
+		return false;
+	}
+	char abase[MAX_TYPE_NAME];
+	char bbase[MAX_TYPE_NAME];
+	char aargs[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	char bargs[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int an = 0;
+	int bn = 0;
+	if (!type_name__split(ra.struct_name, abase, aargs, &an) ||
+	    !type_name__split(rb.struct_name, bbase, bargs, &bn) ||
+	    strcmp(abase, bbase) != 0 || an != bn) {
+		return false;
+	}
+	for (int i = 0; i < an; i++) {
+		struct type_ref pa = type_ref__from_name(aargs[i]);
+		struct type_ref pb = type_ref__from_name(bargs[i]);
+		if (!fn_infer_unify(c, &pa, &pb, at)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Template lookup helpers for headed generic types whose arguments still
+ * contain open inference variables (e.g. `Vec<?0,SystemAllocator>`).
+ * These never instantiate or mutate `c->mod->types`.
+ */
+static bool lookup_open_struct_field(struct checker *c, const struct type_ref *ty,
+                                     const char *field_name, struct type_ref *out_ty)
+{
+	if (!ty || ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(ty->struct_name, base, arg_names, &nr_args)) {
+		return false;
+	}
+	struct type_decl *g = lookup_generic_type_template(c, base);
+	if (!g || g->kind != TYPE_KIND_STRUCT || nr_args != g->nr_type_params) {
+		return false;
+	}
+	struct type_ref args[MAX_TYPE_PARAMS];
+	for (int i = 0; i < nr_args; i++) {
+		args[i] = type_ref__from_name(arg_names[i]);
+	}
+	struct variant_decl *body = &g->variants[0];
+	for (int i = 0; i < body->nr_fields; i++) {
+		if (strcmp(body->fields[i].name, field_name) == 0) {
+			*out_ty = type_ref__subst(&body->fields[i].type, g->type_params, args, nr_args);
+			*out_ty = fn_infer_zonk_partial(c, out_ty);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool lookup_open_method(struct checker *c, const struct type_ref *ty, const char *member,
+                               struct function_decl *out_sig, struct type_decl **out_template)
+{
+	if (!ty || ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(ty->struct_name, base, arg_names, &nr_args)) {
+		return false;
+	}
+	struct type_decl *g = lookup_generic_type_template(c, base);
+	if (!g || nr_args != g->nr_type_params) {
+		return false;
+	}
+	struct function_decl *m = lookup_method(g, member);
+	if (!m) {
+		return false;
+	}
+	struct type_ref args[MAX_TYPE_PARAMS];
+	for (int i = 0; i < nr_args; i++) {
+		args[i] = type_ref__from_name(arg_names[i]);
+	}
+	memset(out_sig, 0, sizeof(*out_sig));
+	*out_sig = *m;
+	out_sig->body = NULL;
+	out_sig->nr_requires = 0;
+	out_sig->nr_ensures = 0;
+	for (int i = 0; i < out_sig->nr_params; i++) {
+		out_sig->params[i].type = type_ref__subst(&m->params[i].type, g->type_params,
+		                                          args, nr_args);
+		out_sig->params[i].type = fn_infer_zonk_partial(c, &out_sig->params[i].type);
+	}
+	out_sig->return_type = type_ref__subst(&m->return_type, g->type_params, args, nr_args);
+	out_sig->return_type = fn_infer_zonk_partial(c, &out_sig->return_type);
+	if (out_template) {
+		*out_template = g;
+	}
+	return true;
+}
+
+static bool lookup_open_variant(struct checker *c, const struct type_ref *ty,
+                                const char *variant_name, struct variant_decl *out_v,
+                                struct type_decl **out_template)
+{
+	if (!ty || ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	char base[MAX_TYPE_NAME];
+	char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(ty->struct_name, base, arg_names, &nr_args)) {
+		return false;
+	}
+	struct type_decl *g = lookup_generic_type_template(c, base);
+	if (!g || nr_args != g->nr_type_params) {
+		return false;
+	}
+	struct variant_decl *src = NULL;
+	if (g->kind == TYPE_KIND_STRUCT) {
+		if (strcmp(variant_name, g->name) == 0) {
+			src = &g->variants[0];
+		}
+	} else {
+		for (int i = 0; i < g->nr_variants; i++) {
+			if (strcmp(g->variants[i].name, variant_name) == 0) {
+				src = &g->variants[i];
+				break;
+			}
+		}
+	}
+	if (!src) {
+		return false;
+	}
+	struct type_ref args[MAX_TYPE_PARAMS];
+	for (int i = 0; i < nr_args; i++) {
+		args[i] = type_ref__from_name(arg_names[i]);
+	}
+	*out_v = *src;
+	for (int f = 0; f < out_v->nr_fields; f++) {
+		out_v->fields[f].type = type_ref__subst(&src->fields[f].type, g->type_params,
+		                                        args, nr_args);
+		out_v->fields[f].type = fn_infer_zonk_partial(c, &out_v->fields[f].type);
+	}
+	if (out_template) {
+		*out_template = g;
+	}
+	return true;
+}
+
+/* ======================================================================== */
 /* Inference of type arguments                                              */
 /* ======================================================================== */
 
@@ -1547,6 +2151,19 @@ struct inference {
  * No type has this name.
  */
 #define LITERAL_HOLE "?"
+
+static bool type_has_literal_hole(const struct type_ref *ty)
+{
+	if (!ty || ty->primitive != TYPE_STRUCT) {
+		return false;
+	}
+	for (const char *p = ty->struct_name; *p; p++) {
+		if (*p == '?' && !(p[1] >= '0' && p[1] <= '9')) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static bool is_literal_hole(const struct type_ref *ty)
 {
@@ -1582,23 +2199,33 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
                         const struct type_ref *actual, struct expression *at)
 {
 	if (pattern->primitive != TYPE_STRUCT) {
+		if (c->fn_inf.active && infer_var_id(actual) >= 0) {
+			return fn_infer_unify(c, pattern, actual, at);
+		}
 		return true;
 	}
 	if (actual->primitive == TYPE_UNKNOWN || actual->primitive == TYPE_VOID) {
 		return true;
 	}
+	struct type_ref resolved_actual =
+		c->fn_inf.nr_vars > 0 ? fn_infer_zonk_partial(c, actual) : *actual;
+	actual = &resolved_actual;
 	int idx = infer_param_index(inf, pattern->struct_name);
 	if (idx >= 0) {
-		if (is_literal_hole(actual)) {
-			inf->literal_expected[idx] = true;
-			return true;
-		}
-		if (actual->primitive == TYPE_STRUCT && strstr(actual->struct_name, LITERAL_HOLE)) {
-			/* A type that is still open somewhere determines nothing. */
+		if (is_literal_hole(actual) || type_has_literal_hole(actual)) {
+			if (is_literal_hole(actual)) {
+				inf->literal_expected[idx] = true;
+			}
+			/* A type that is still open with a literal hole determines nothing. */
 			return true;
 		}
 		if (actual->primitive == TYPE_INT_LITERAL) {
-			/* A literal has no type of its own and determines nothing. */
+			/* A literal has no type of its own and determines nothing, unless
+			 * this parameter is already bound to an HM inference variable. */
+			if (inf->bound[idx] && infer_var_id(&inf->args[idx]) >= 0) {
+				fn_infer_add_literal(c, infer_var_id(&inf->args[idx]), at);
+				return true;
+			}
 			if (at && inf->nr_literals < MAX_OPERANDS) {
 				inf->has_literal[idx] = true;
 				inf->literals[inf->nr_literals] = at;
@@ -1611,8 +2238,18 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 			inf->bound[idx] = true;
 			return true;
 		}
+		struct type_ref existing =
+			c->fn_inf.nr_vars > 0 ? fn_infer_zonk_partial(c, &inf->args[idx]) : inf->args[idx];
+		inf->args[idx] = existing;
 		if (type_ref__equal(&inf->args[idx], actual)) {
 			return true;
+		}
+		if (c->fn_inf.active &&
+		    (type_has_infer_var(c, &inf->args[idx]) || type_has_infer_var(c, actual))) {
+			if (fn_infer_unify(c, &inf->args[idx], actual, at)) {
+				inf->args[idx] = fn_infer_zonk_partial(c, &inf->args[idx]);
+				return true;
+			}
 		}
 		if (at) {
 			check_error(c, at->line, at->column,
@@ -1621,6 +2258,24 @@ static bool infer_unify(struct checker *c, struct inference *inf, const struct t
 			            type_ref_name(&inf->args[idx]));
 		}
 		return false;
+	}
+
+	/* If `actual` is a bare HM inference variable `?k`, materialize any
+	 * unbound params of `inf` mentioned by `pattern` and unify `?k` with
+	 * the instantiated pattern. */
+	if (c->fn_inf.active && infer_var_id(actual) >= 0) {
+		for (int i = 0; i < inf->n; i++) {
+			if (!inf->bound[i] && type_name__mentions(pattern->struct_name, inf->params[i].name)) {
+				int line = at ? at->line : c->line;
+				int col = at ? at->column : c->column;
+				int vid = fn_infer_fresh(c, inf->params[i].name, inf->what,
+				                         inf->params[i].is_region, false, line, col);
+				inf->args[i] = infer_var_type_ref(vid);
+				inf->bound[i] = true;
+			}
+		}
+		struct type_ref inst_pat = type_ref__subst(pattern, inf->params, inf->args, inf->n);
+		return fn_infer_unify(c, &inst_pat, actual, at);
 	}
 
 	char pbase[MAX_TYPE_NAME];
@@ -1677,12 +2332,12 @@ static void infer_operand(struct checker *c, struct inference *inf, const struct
  * `literal_holes`, a type parameter that only integer literals have had so
  * far is left open in the expected type, for the operand to determine.
  */
-static bool infer_expected(struct inference *inf, const struct type_ref *pattern,
+static bool infer_expected(struct checker *c, struct inference *inf, const struct type_ref *pattern,
                            bool literal_holes, struct type_ref *out)
 {
 	struct type_ref args[MAX_TYPE_PARAMS];
 	for (int i = 0; i < inf->n; i++) {
-		args[i] = inf->args[i];
+		args[i] = c->fn_inf.nr_vars > 0 ? fn_infer_zonk_partial(c, &inf->args[i]) : inf->args[i];
 		if (inf->bound[i] || pattern->primitive != TYPE_STRUCT ||
 		    !type_name__mentions(pattern->struct_name, inf->params[i].name)) {
 			continue;
@@ -1770,18 +2425,18 @@ static void resolve_int_literal_expr(struct expression *expr, struct type_ref ty
 	}
 }
 
-/* An integer literal takes the type inferred for its type parameter. */
-static void check_inferred_literal(struct checker *c, struct inference *inf,
-                                   struct expression *lit, int idx)
+static void check_literal_against_type(struct checker *c, struct expression *lit,
+                                       const struct type_ref *ty, const char *param_name,
+                                       const char *what)
 {
-	const struct type_ref *ty = &inf->args[idx];
 	unsigned long long max;
 	bool is_unsigned;
 
-	if (ty->primitive == TYPE_BOOL || ty->primitive == TYPE_STRUCT) {
+	if (ty->primitive == TYPE_BOOL || ty->primitive == TYPE_C_BOOL ||
+	    ty->primitive == TYPE_C_STR || ty->primitive == TYPE_STRUCT) {
 		check_error(c, lit->line, lit->column,
 		            "an integer cannot have type '%s', which is type parameter '%s' of '%s' here",
-		            type_ref_name(ty), inf->params[idx].name, inf->what);
+		            type_ref_name(ty), param_name, what);
 	}
 	if (type_is_integer(ty)) {
 		resolve_int_literal_expr(lit, *ty);
@@ -1794,32 +2449,55 @@ static void check_inferred_literal(struct checker *c, struct inference *inf,
 	if (negated && is_unsigned) {
 		check_error(c, lit->line, lit->column,
 		            "type parameter '%s' of '%s' is '%s', which is unsigned, but this value is negative",
-		            inf->params[idx].name, inf->what, type_ref_name(ty));
+		            param_name, what, type_ref_name(ty));
 	}
 	if (negated && lit->unary_expression.operand->integer_expression.value > max + 1) {
 		check_error(c, lit->line, lit->column,
 		            "integer literal -%llu does not fit '%s', the type of type parameter '%s' of '%s'",
 		            lit->unary_expression.operand->integer_expression.value,
-		            type_ref_name(ty), inf->params[idx].name, inf->what);
+		            type_ref_name(ty), param_name, what);
 	}
 	if (lit->type == EXPR_INTEGER && lit->integer_expression.value > max) {
 		check_error(c, lit->line, lit->column,
 		            "integer literal %llu does not fit '%s', the type of type parameter '%s' of '%s'",
-		            lit->integer_expression.value, type_ref_name(ty),
-		            inf->params[idx].name, inf->what);
+		            lit->integer_expression.value, type_ref_name(ty), param_name, what);
 	}
 }
 
+/* An integer literal takes the type inferred for its type parameter. */
+static void check_inferred_literal(struct checker *c, struct inference *inf,
+                                   struct expression *lit, int idx)
+{
+	const struct type_ref *ty = &inf->args[idx];
+	if (c->fn_inf.active && infer_var_id(ty) >= 0) {
+		fn_infer_add_literal(c, infer_var_id(ty), lit);
+		return;
+	}
+	check_literal_against_type(c, lit, ty, inf->params[idx].name, inf->what);
+}
+
 /*
- * Every type parameter must be determined by now. Writes the name of the
- * instantiation, `Base<Args>`, to `name`.
+ * Every type parameter must be determined by now, or (during Pass 1 of a
+ * function body) left as an open inference variable `?k` to be constrained
+ * by subsequent statements. Writes `Base<Args>` to `name`.
  */
 static void infer_finish(struct checker *c, struct inference *inf, const char *base,
                          struct expression *at, char *name)
 {
 	for (int i = 0; i < inf->n; i++) {
+		if (inf->bound[i] && c->fn_inf.nr_vars > 0) {
+			inf->args[i] = fn_infer_zonk_partial(c, &inf->args[i]);
+		}
 		if (!inf->bound[i]) {
 			if (!inf->has_literal[i] && !inf->literal_expected[i]) {
+				if (c->fn_inf.active) {
+					int vid = fn_infer_fresh(c, inf->params[i].name, inf->what,
+					                         inf->params[i].is_region, false,
+					                         at->line, at->column);
+					inf->args[i] = infer_var_type_ref(vid);
+					inf->bound[i] = true;
+					continue;
+				}
 				check_error(c, at->line, at->column,
 				            "cannot infer type parameter '%s' of '%s'; add a type annotation to the binding that receives this value",
 				            inf->params[i].name, inf->what);
@@ -1845,6 +2523,203 @@ static void infer_finish(struct checker *c, struct inference *inf, const char *b
 	snprintf(name + len, MAX_TYPE_NAME - len, ">");
 	c->line = at->line;
 	c->column = at->column;
+}
+
+/*
+ * Solves deferred field/method obligations on bare inference variables in a
+ * bounded fixpoint loop, defaults literal-only variables to `i32`, rejects
+ * any remaining unconstrained variables, checks deferred literals, and
+ * rewrites all recorded AST sites to their concrete types before Pass 2.
+ */
+static void fn_infer_solve_obligations(struct checker *c)
+{
+	struct fn_infer *fi = &c->fn_inf;
+	if (fi->nr_obs == 0) {
+		return;
+	}
+	int max_passes = fi->nr_obs * 4 + 16;
+	for (int pass = 0; pass < max_passes; pass++) {
+		bool progress = false;
+		for (int i = 0; i < fi->nr_obs; i++) {
+			struct infer_ob *ob = &fi->obs[i];
+			if (ob->solved) {
+				continue;
+			}
+			struct type_ref rty = fn_infer_zonk_partial(c, &ob->recv_ty);
+			if (infer_var_id(&rty) >= 0) {
+				continue;
+			}
+			ob->solved = true;
+			progress = true;
+			if (ob->kind == OB_FIELD_ACCESS) {
+				struct type_ref fty = free_type();
+				bool ok = false;
+				if (type_has_infer_var(c, &rty)) {
+					ok = lookup_open_struct_field(c, &rty, ob->member, &fty);
+				} else {
+					struct field_decl *fd = lookup_struct_field(c, &rty, ob->member);
+					if (fd) {
+						fty = fd->type;
+						ok = true;
+					}
+				}
+				if (ok) {
+					if (!fn_infer_unify(c, &ob->result_ty, &fty, ob->expr)) {
+						struct type_ref zr = fn_infer_zonk_partial(c, &ob->result_ty);
+						struct type_ref zf = fn_infer_zonk_partial(c, &fty);
+						check_error(c, ob->expr->line, ob->expr->column,
+						            "expected a value of type '%s', found '%s'",
+						            type_ref_name(&zr), type_ref_name(&zf));
+					}
+				}
+			} else if (ob->kind == OB_METHOD_CALL) {
+				struct function_decl sig = {0};
+				struct function_decl *fn = NULL;
+				if (type_has_infer_var(c, &rty)) {
+					if (lookup_open_method(c, &rty, ob->member, &sig, NULL)) {
+						fn = &sig;
+					}
+				} else if (rty.primitive == TYPE_STRUCT) {
+					struct type_decl *td = lookup_type(c, rty.struct_name);
+					if (td) {
+						fn = lookup_method(td, ob->member);
+					}
+				}
+				if (fn) {
+					for (int a = 0; a < ob->argc && a < fn->nr_params; a++) {
+						if (!fn_infer_unify(c, &fn->params[a].type, &ob->arg_tys[a],
+						                    ob->arg_exprs[a])) {
+							struct type_ref zp = fn_infer_zonk_partial(c, &fn->params[a].type);
+							struct type_ref za = fn_infer_zonk_partial(c, &ob->arg_tys[a]);
+							check_error(c, ob->arg_exprs[a]->line, ob->arg_exprs[a]->column,
+							            "expected a value of type '%s', found '%s'",
+							            type_ref_name(&zp), type_ref_name(&za));
+						}
+					}
+					if (fn->return_type.primitive != TYPE_VOID) {
+						if (!fn_infer_unify(c, &ob->result_ty, &fn->return_type, ob->expr)) {
+							struct type_ref zr = fn_infer_zonk_partial(c, &ob->result_ty);
+							struct type_ref zf = fn_infer_zonk_partial(c, &fn->return_type);
+							check_error(c, ob->expr->line, ob->expr->column,
+							            "expected a value of type '%s', found '%s'",
+							            type_ref_name(&zr), type_ref_name(&zf));
+						}
+					} else if (infer_var_id(&ob->result_ty) >= 0) {
+						int rroot = fn_infer_find(fi, infer_var_id(&ob->result_ty));
+						fi->vars[rroot].bound = true;
+						fi->vars[rroot].value = primitive_type_ref(TYPE_VOID);
+					}
+				}
+			}
+		}
+		if (!progress) {
+			break;
+		}
+	}
+}
+
+static void fn_infer_finalize(struct checker *c)
+{
+	struct fn_infer *fi = &c->fn_inf;
+	fn_infer_solve_obligations(c);
+
+	/* Default any unbound equivalence class with integer literals to `i32`. */
+	bool defaulted = false;
+	for (int i = 0; i < fi->nr_vars; i++) {
+		int root = fn_infer_find(fi, i);
+		if (root == i && !fi->vars[i].bound && fi->vars[i].has_literal) {
+			fi->vars[i].bound = true;
+			fi->vars[i].value = primitive_type_ref(TYPE_I32);
+			defaulted = true;
+		}
+	}
+	if (defaulted) {
+		fn_infer_solve_obligations(c);
+	}
+
+	/* Every inference variable must now be determined. */
+	for (int i = 0; i < fi->nr_vars; i++) {
+		int root = fn_infer_find(fi, i);
+		if (!fi->vars[root].bound) {
+			struct infer_var *v = &fi->vars[i];
+			if (v->is_bitcast) {
+				check_error(c, v->line, v->column,
+				            "cannot infer target type of bitcast(); annotate the binding or return type");
+			}
+			if (v->is_region) {
+				check_error(c, v->line, v->column,
+				            "cannot infer region parameter '%s' of '%s'",
+				            v->param_name, v->decl_name);
+			}
+			check_error(c, v->line, v->column,
+			            "cannot infer type parameter '%s' of '%s'; add a type annotation to the binding that receives this value",
+			            v->param_name, v->decl_name);
+		}
+	}
+
+	/* Check every integer literal attached to an inference variable. */
+	for (int i = 0; i < fi->nr_lits; i++) {
+		int root = fn_infer_find(fi, fi->lits[i].var_id);
+		struct type_ref resolved = fn_infer_zonk_partial(c, &fi->vars[root].value);
+		struct infer_var *v = &fi->vars[fi->lits[i].var_id];
+		check_literal_against_type(c, fi->lits[i].expr, &resolved, v->param_name, v->decl_name);
+	}
+
+	/* Stamp all concrete zonked types/names onto the AST before Pass 2. */
+	for (int i = 0; i < fi->nr_rewrites; i++) {
+		struct ast_rewrite *rw = &fi->rewrites[i];
+		struct type_ref z = fn_infer_zonk_partial(c, &rw->ty);
+		switch (rw->kind) {
+		case RW_BINDING: {
+			struct statement *stmt = (struct statement *)rw->node;
+			if (z.primitive != TYPE_VOID && z.primitive != TYPE_UNKNOWN) {
+				stmt->binding_statement.has_type = true;
+				stmt->binding_statement.type = z;
+			}
+			break;
+		}
+		case RW_STRUCT_LITERAL: {
+			struct expression *expr = (struct expression *)rw->node;
+			snprintf(expr->struct_literal_expression.type_name,
+			         sizeof(expr->struct_literal_expression.type_name),
+			         "%s", z.struct_name);
+			break;
+		}
+		case RW_ENUM_CONSTRUCTOR: {
+			struct expression *expr = (struct expression *)rw->node;
+			snprintf(expr->enum_constructor_expression.enum_name,
+			         sizeof(expr->enum_constructor_expression.enum_name),
+			         "%s", z.struct_name);
+			break;
+		}
+		case RW_ENUM_UNIT: {
+			struct expression *expr = (struct expression *)rw->node;
+			struct expression *obj = expr->field_access_expression.object;
+			snprintf(obj->ident_expression.name, sizeof(obj->ident_expression.name),
+			         "%s", z.struct_name);
+			break;
+		}
+		case RW_TYPE_METHOD: {
+			struct expression *expr = (struct expression *)rw->node;
+			struct expression *recv = expr->call_expression.callee->field_access_expression.object;
+			snprintf(recv->ident_expression.name, sizeof(recv->ident_expression.name),
+			         "%s", z.struct_name);
+			break;
+		}
+		case RW_GENERIC_CALL: {
+			struct expression *expr = (struct expression *)rw->node;
+			struct expression *callee = expr->call_expression.callee;
+			snprintf(callee->ident_expression.name, sizeof(callee->ident_expression.name),
+			         "%s", z.struct_name);
+			break;
+		}
+		case RW_MATCH_STRUCT: {
+			struct match_arm *arm = (struct match_arm *)rw->node;
+			snprintf(arm->variant_name, sizeof(arm->variant_name), "%s", z.struct_name);
+			break;
+		}
+		}
+	}
 }
 
 static struct type_ref check_expr_expecting(struct checker *c, struct expression *expr,
@@ -1913,6 +2788,19 @@ static void check_param_slot(struct checker *c, const struct type_ref *slot,
 	    type_ref__equal(slot, actual)) {
 		return;
 	}
+	if (c->fn_inf.active && (type_has_infer_var(c, slot) || type_has_infer_var(c, actual))) {
+		if (!fn_infer_unify(c, slot, actual, at)) {
+			char sbuf[MAX_TYPE_NAME];
+			char abuf[MAX_TYPE_NAME];
+			struct type_ref zs = fn_infer_zonk_partial(c, slot);
+			struct type_ref za = fn_infer_zonk_partial(c, actual);
+			check_error(c, at->line, at->column,
+			            "expected a value of type '%s', found '%s'",
+			            display_type_name(sbuf, sizeof(sbuf), type_ref_name(&zs)),
+			            display_type_name(abuf, sizeof(abuf), type_ref_name(&za)));
+		}
+		return;
+	}
 	if (type_is_param(c, slot)) {
 		check_error(c, at->line, at->column,
 		            "expected a value of type parameter '%s', found %s%s%s", slot->struct_name,
@@ -1924,6 +2812,14 @@ static void check_param_slot(struct checker *c, const struct type_ref *slot,
 		check_error(c, at->line, at->column,
 		            "expected a value of type '%s', found a value of type parameter '%s'",
 		            type_ref_name(slot), actual->struct_name);
+	}
+	if ((slot->primitive == TYPE_BOOL && actual->primitive != TYPE_C_BOOL &&
+	     actual->primitive != TYPE_INT_LITERAL) ||
+	    (actual->primitive == TYPE_BOOL && slot->primitive != TYPE_C_BOOL &&
+	     slot->primitive != TYPE_INT_LITERAL)) {
+		check_error(c, at->line, at->column,
+		            "expected a value of type '%s', found '%s'",
+		            type_ref_name(slot), type_ref_name(actual));
 	}
 	if (type_has_region(c, slot) || type_has_region(c, actual)) {
 		char sbuf[MAX_TYPE_NAME];
@@ -2070,7 +2966,7 @@ static void check_field_inits(struct checker *c, struct inference *inf, struct v
 			struct type_ref expected;
 			bool has_expected = false;
 			if (fd && inf) {
-				has_expected = infer_expected(inf, &fd->type, pass == 1, &expected);
+				has_expected = infer_expected(c, inf, &fd->type, pass == 1, &expected);
 			} else if (fd) {
 				expected = fd->type;
 				has_expected = true;
@@ -2171,7 +3067,7 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 			struct type_ref expected;
 			bool has_expected = false;
 			if (pattern && inf) {
-				has_expected = infer_expected(inf, pattern, pass == 1, &expected);
+				has_expected = infer_expected(c, inf, pattern, pass == 1, &expected);
 			} else if (pattern) {
 				expected = *pattern;
 				has_expected = true;
@@ -2280,7 +3176,7 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 static void check_generic_call(struct checker *c, struct expression *call, const char *base,
                                const struct type_param *params, int nr_params,
                                struct function_decl *fn, const struct type_ref *expected,
-                               char *name)
+                               char *name, struct type_ref *out_ret)
 {
 	struct inference inf;
 	infer_init(&inf, base, params, nr_params);
@@ -2293,6 +3189,12 @@ static void check_generic_call(struct checker *c, struct expression *call, const
 	}
 	check_args(c, &inf, fn, call, false);
 	infer_finish(c, &inf, base, call, name);
+	if (out_ret) {
+		*out_ret = type_ref__subst(&fn->return_type, inf.params, inf.args, inf.n);
+		if (c->fn_inf.nr_vars > 0) {
+			*out_ret = fn_infer_zonk_partial(c, out_ret);
+		}
+	}
 }
 
 static struct type_ref check_builtin_call(struct checker *c, struct expression *call,
@@ -2443,6 +3345,27 @@ static struct type_ref check_borrow_expr_expecting(struct checker *c, struct exp
 		if (root->type == EXPR_IDENT && lookup_binding(c, root->ident_expression.name)) {
 			struct type_ref obj_type = check_borrow_expr_expecting(
 				c, recv->field_access_expression.object, NULL);
+			if (c->fn_inf.active && type_has_infer_var(c, &obj_type)) {
+				obj_type = fn_infer_zonk_partial(c, &obj_type);
+				if (infer_var_id(&obj_type) >= 0) {
+					int rvid = fn_infer_fresh(c, recv->field_access_expression.field_name,
+					                          "field", false, false, recv->line, recv->column);
+					struct type_ref res = infer_var_type_ref(rvid);
+					struct infer_ob *ob = fn_infer_add_ob(c, OB_FIELD_ACCESS);
+					ob->expr = recv;
+					ob->recv_ty = obj_type;
+					copy_str(ob->member, sizeof(ob->member),
+					         recv->field_access_expression.field_name);
+					ob->result_ty = res;
+					return res;
+				}
+				struct type_ref fty;
+				if (lookup_open_struct_field(c, &obj_type,
+				                             recv->field_access_expression.field_name, &fty)) {
+					return fty;
+				}
+				return free_type();
+			}
 			if (type_is_param(c, &obj_type)) {
 				check_error(c, recv->line, recv->column,
 				            "a value of type parameter '%s' has no fields",
@@ -2804,6 +3727,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 	struct expression *method_recv = NULL;
 	struct function_decl *fn = NULL;
 	struct function_decl param_method_sig = {0};
+	struct function_decl open_method_sig = {0};
 	/* Set once the arguments of a generic call have been checked. */
 	bool args_done = false;
 	bool strict_args = false;
@@ -2914,8 +3838,13 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				}
 				check_method_visible(c, recv_type, tm, expr->line, expr->column);
 				char name[MAX_TYPE_NAME];
+				struct type_ref open_ret = free_type();
 				check_generic_call(c, expr, recv_type->name, recv_type->type_params,
-				                   recv_type->nr_type_params, tm, expected, name);
+				                   recv_type->nr_type_params, tm, expected, name, &open_ret);
+				if (c->fn_inf.active && strchr(name, '?')) {
+					fn_infer_record_rewrite(c, RW_TYPE_METHOD, expr, struct_type_ref(name));
+					return open_ret;
+				}
 				recv_type = lookup_type(c, name);
 				snprintf(recv->ident_expression.name, sizeof(recv->ident_expression.name),
 				         "%s", name);
@@ -2930,8 +3859,44 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 		} else {
 			struct type_ref rt = check_method_receiver(c, recv);
+			if (c->fn_inf.nr_vars > 0) {
+				rt = fn_infer_zonk_partial(c, &rt);
+			}
 			method_recv = recv;
-			if (rt.primitive == TYPE_STRUCT) {
+			if (c->fn_inf.active && infer_var_id(&rt) >= 0) {
+				/* Receiver is a bare unbound inference variable `?k`: check
+				 * arguments now and defer method resolution to fixpoint. */
+				struct infer_ob *ob = fn_infer_add_ob(c, OB_METHOD_CALL);
+				ob->expr = expr;
+				ob->recv_ty = rt;
+				copy_str(ob->member, sizeof(ob->member), member);
+				ob->argc = expr->call_expression.argc;
+				for (int a = 0; a < ob->argc; a++) {
+					struct expression *arg = expr->call_expression.args[a];
+					struct expression *inner =
+						arg->type == EXPR_BORROW ? arg->borrow_expression.operand : arg;
+					ob->arg_exprs[a] = inner;
+					ob->arg_tys[a] = arg->type == EXPR_BORROW
+						? check_borrow_expr_expecting(c, inner, NULL)
+						: check_expr(c, inner);
+				}
+				int rvid = fn_infer_fresh(c, member, "method", false, false,
+				                          expr->line, expr->column);
+				struct type_ref res = infer_var_type_ref(rvid);
+				ob->result_ty = res;
+				if (expected && expected->primitive != TYPE_VOID &&
+				    expected->primitive != TYPE_UNKNOWN) {
+					fn_infer_unify(c, &res, expected, expr);
+				}
+				return res;
+			}
+			if (c->fn_inf.active && type_has_infer_var(c, &rt)) {
+				struct type_decl *tmpl = NULL;
+				if (lookup_open_method(c, &rt, member, &open_method_sig, &tmpl)) {
+					fn = &open_method_sig;
+					recv_name = tmpl->name;
+				}
+			} else if (rt.primitive == TYPE_STRUCT) {
 				recv_type = lookup_type(c, rt.struct_name);
 			}
 			if (recv_type && recv_type->is_param) {
@@ -3034,7 +3999,8 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			}
 			struct expression *arg = expr->call_expression.args[0];
 			struct type_ref arg_type = check_expr(c, arg);
-			if (type_universe(c, &arg_type) == UNIV_FREE && !c->in_instance) {
+			if (!type_has_infer_var(c, &arg_type) &&
+			    type_universe(c, &arg_type) == UNIV_FREE && !c->in_instance) {
 				check_error(c, arg->line, arg->column,
 				            "forget() requires a Linear value");
 			}
@@ -3051,9 +4017,20 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				            "bitcast() takes 1 argument(s), but %d given",
 				            expr->call_expression.argc);
 			}
+			struct type_ref target_ty;
+			bool open_target = false;
 			if (!expected || expected->primitive == TYPE_UNKNOWN || expected->primitive == TYPE_VOID) {
-				check_error(c, expr->line, expr->column,
-				            "cannot infer target type of bitcast(); annotate the binding or return type");
+				if (c->fn_inf.active) {
+					int vid = fn_infer_fresh(c, "T", "bitcast", false, true,
+					                         expr->line, expr->column);
+					target_ty = infer_var_type_ref(vid);
+					open_target = true;
+				} else {
+					check_error(c, expr->line, expr->column,
+					            "cannot infer target type of bitcast(); annotate the binding or return type");
+				}
+			} else {
+				target_ty = *expected;
 			}
 			struct expression *arg = expr->call_expression.args[0];
 			struct type_ref arg_type = check_expr(c, arg);
@@ -3068,15 +4045,23 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			if (type_is_linear(c, &arg_type)) {
 				consume_if_ident(c, arg);
 			}
-			expr->call_expression.is_bitcast = true;
-			expr->call_expression.bitcast_from = arg_type;
-			expr->call_expression.bitcast_to = *expected;
-			return *expected;
+			if (!open_target && !type_has_infer_var(c, &arg_type) &&
+			    !type_has_infer_var(c, &target_ty)) {
+				expr->call_expression.is_bitcast = true;
+				expr->call_expression.bitcast_from = arg_type;
+				expr->call_expression.bitcast_to = target_ty;
+			}
+			return target_ty;
 		}
 		if (fn && fn->nr_type_params > 0) {
 			char name[MAX_TYPE_NAME];
+			struct type_ref open_ret = free_type();
 			check_generic_call(c, expr, fn->name, fn->type_params, fn->nr_type_params,
-			                   fn, expected, name);
+			                   fn, expected, name, &open_ret);
+			if (c->fn_inf.active && strchr(name, '?')) {
+				fn_infer_record_rewrite(c, RW_GENERIC_CALL, expr, struct_type_ref(name));
+				return open_ret;
+			}
 			fn = lookup_function(c, name);
 			snprintf(callee->ident_expression.name, sizeof(callee->ident_expression.name),
 			         "%s", name);
@@ -3104,6 +4089,23 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		}
 		struct expression *arg = expr->call_expression.args[0];
 		struct type_ref arg_type = check_expr(c, arg);
+		if (c->fn_inf.active && type_has_infer_var(c, &arg_type)) {
+			arg_type = fn_infer_zonk_partial(c, &arg_type);
+			if (infer_var_id(&arg_type) >= 0) {
+				return primitive_type_ref(TYPE_VOID);
+			}
+			char pbase[MAX_TYPE_NAME];
+			char pargs[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+			int pnr = 0;
+			if (type_name__split(arg_type.struct_name, pbase, pargs, &pnr) &&
+			    strcmp(pbase, "Slice") == 0 && pnr == 2) {
+				struct type_ref elem = type_ref__from_name(pargs[0]);
+				struct type_ref u8_ty = primitive_type_ref(TYPE_U8);
+				if (fn_infer_unify(c, &elem, &u8_ty, arg)) {
+					return primitive_type_ref(TYPE_VOID);
+				}
+			}
+		}
 		char base[MAX_TYPE_NAME];
 		char arg_names[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
 		int nr_args = 0;
@@ -3161,7 +4163,11 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			               "call to", call_name);
 		}
 		struct type_ref ret = type_ref__subst(&fn->return_type, inf.params, inf.args, inf.n);
-		check_type_ref(c, &ret, expr->line, expr->column);
+		if (!type_has_infer_var(c, &ret)) {
+			check_type_ref(c, &ret, expr->line, expr->column);
+		} else {
+			ret = fn_infer_zonk_partial(c, &ret);
+		}
 		return ret;
 	}
 
@@ -3275,6 +4281,11 @@ static struct type_ref check_struct_literal(struct checker *c, struct expression
 	infer_from_expected(c, &inf, t->name, expected);
 	check_field_inits(c, &inf, &t->variants[0], lit->fields, lit->nr_fields, t->name);
 	infer_finish(c, &inf, t->name, expr, name);
+	if (c->fn_inf.active && strchr(name, '?')) {
+		struct type_ref open_ty = struct_type_ref(name);
+		fn_infer_record_rewrite(c, RW_STRUCT_LITERAL, expr, open_ty);
+		return open_ty;
+	}
 	lookup_type(c, name);
 	snprintf(lit->type_name, sizeof(lit->type_name), "%s", name);
 	return struct_type_ref(name);
@@ -3328,6 +4339,13 @@ static struct type_ref check_enum_value(struct checker *c, struct expression *ex
 	infer_from_expected(c, &inf, t->name, expected);
 	check_field_inits(c, &inf, v, inits, nr_inits, variant_name);
 	infer_finish(c, &inf, t->name, expr, name);
+	if (c->fn_inf.active && strchr(name, '?')) {
+		struct type_ref open_ty = struct_type_ref(name);
+		fn_infer_record_rewrite(c,
+		                        expr->type == EXPR_ENUM_CONSTRUCTOR ? RW_ENUM_CONSTRUCTOR : RW_ENUM_UNIT,
+		                        expr, open_ty);
+		return open_ty;
+	}
 	lookup_type(c, name);
 	snprintf(enum_name, enum_name_size, "%s", name);
 	return struct_type_ref(name);
@@ -3386,6 +4404,19 @@ static struct type_ref check_eq_expr(struct checker *c, struct expression *expr)
 	operands_end(c, &ops);
 
 	if (left.primitive == TYPE_UNKNOWN || right.primitive == TYPE_UNKNOWN) {
+		return primitive_type_ref(TYPE_BOOL);
+	}
+	if (c->fn_inf.active &&
+	    (type_has_infer_var(c, &left) || type_has_infer_var(c, &right))) {
+		struct expression *lit_at = left.primitive == TYPE_INT_LITERAL ? lhs :
+		                            (right.primitive == TYPE_INT_LITERAL ? rhs : expr);
+		if (!fn_infer_unify(c, &left, &right, lit_at)) {
+			struct type_ref zl = fn_infer_zonk_partial(c, &left);
+			struct type_ref zr = fn_infer_zonk_partial(c, &right);
+			check_error(c, expr->line, expr->column,
+			            "cannot compare values of different types '%s' and '%s'",
+			            type_ref_name(&zl), type_ref_name(&zr));
+		}
 		return primitive_type_ref(TYPE_BOOL);
 	}
 	if (left.primitive == TYPE_STRING_LITERAL && right.primitive == TYPE_STRING_LITERAL) {
@@ -3552,7 +4583,7 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		if (binding_is_tracked(c, b)) {
 			log_event(c, b, false, expr->line, expr->column);
 		}
-		return b->type;
+		return c->fn_inf.nr_vars > 0 ? fn_infer_zonk_partial(c, &b->type) : b->type;
 	}
 	case EXPR_STRING: {
 		if (c->in_const) {
@@ -3586,6 +4617,18 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			op_expected = expected;
 		}
 		struct type_ref operand = check_expr_expecting(c, expr->unary_expression.operand, op_expected);
+		if (c->fn_inf.active && infer_var_id(&operand) >= 0) {
+			if (strcmp(op, "!") == 0) {
+				struct type_ref bty = primitive_type_ref(TYPE_BOOL);
+				fn_infer_unify(c, &operand, &bty, expr->unary_expression.operand);
+				return bty;
+			}
+			if (op_expected) {
+				fn_infer_unify(c, &operand, op_expected, expr->unary_expression.operand);
+				return *op_expected;
+			}
+			return operand;
+		}
 		check_operand_not_param(c, &operand, expr->unary_expression.operand, op);
 		if (strcmp(op, "!") == 0) {
 			return primitive_type_ref(TYPE_BOOL);
@@ -3628,6 +4671,9 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 			            type_ref_name(target));
 		}
 		/* An operand whose type is not determined is left to the C backend. */
+		if (c->fn_inf.active && infer_var_id(&operand) >= 0) {
+			return *target;
+		}
 		if (operand.primitive != TYPE_UNKNOWN && operand.primitive != TYPE_INT_LITERAL &&
 		    !type_is_integer(&operand)) {
 			check_error(c, expr->cast_expression.operand->line,
@@ -3692,6 +4738,44 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		}
 		check_operand_not_param(c, &left, lhs, op);
 		check_operand_not_param(c, &right, rhs, op);
+		if (c->fn_inf.active && (infer_var_id(&left) >= 0 || infer_var_id(&right) >= 0)) {
+			if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+				struct type_ref bty = primitive_type_ref(TYPE_BOOL);
+				if (infer_var_id(&left) >= 0) {
+					fn_infer_unify(c, &left, &bty, lhs);
+				}
+				if (infer_var_id(&right) >= 0) {
+					fn_infer_unify(c, &right, &bty, rhs);
+				}
+				return bty;
+			}
+			if (is_shift) {
+				if (infer_var_id(&left) >= 0 && int_expected) {
+					fn_infer_unify(c, &left, int_expected, lhs);
+					left = fn_infer_zonk_partial(c, &left);
+				}
+				return left;
+			}
+			struct expression *lit_at = left.primitive == TYPE_INT_LITERAL ? lhs :
+			                            (right.primitive == TYPE_INT_LITERAL ? rhs : expr);
+			if (!fn_infer_unify(c, &left, &right, lit_at)) {
+				struct type_ref zl = fn_infer_zonk_partial(c, &left);
+				struct type_ref zr = fn_infer_zonk_partial(c, &right);
+				check_error(c, expr->line, expr->column,
+				            "cannot apply operator '%s' to values of different types '%s' and '%s'",
+				            op, type_ref_name(&zl), type_ref_name(&zr));
+			}
+			left = fn_infer_zonk_partial(c, &left);
+			if (strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+			    strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+				return primitive_type_ref(TYPE_BOOL);
+			}
+			if (infer_var_id(&left) >= 0 && int_expected) {
+				fn_infer_unify(c, &left, int_expected, expr);
+				left = fn_infer_zonk_partial(c, &left);
+			}
+			return left.primitive == TYPE_INT_LITERAL ? fn_infer_zonk_partial(c, &right) : left;
+		}
 		if (left.primitive == TYPE_STRUCT) {
 			check_error(c, expr->line, expr->column,
 			            "operator '%s' is not defined for type '%s'",
@@ -3863,6 +4947,35 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 		}
 		struct type_ref obj_type = check_expr(c, expr->field_access_expression.object);
 		check_linear_temporary(c, expr->field_access_expression.object, &obj_type);
+		if (c->fn_inf.active && type_has_infer_var(c, &obj_type)) {
+			obj_type = fn_infer_zonk_partial(c, &obj_type);
+			if (infer_var_id(&obj_type) >= 0) {
+				int rvid = fn_infer_fresh(c, expr->field_access_expression.field_name,
+				                          "field", false, false, expr->line, expr->column);
+				struct type_ref res = infer_var_type_ref(rvid);
+				struct infer_ob *ob = fn_infer_add_ob(c, OB_FIELD_ACCESS);
+				ob->expr = expr;
+				ob->recv_ty = obj_type;
+				copy_str(ob->member, sizeof(ob->member),
+				         expr->field_access_expression.field_name);
+				ob->result_ty = res;
+				if (expected && expected->primitive != TYPE_VOID &&
+				    expected->primitive != TYPE_UNKNOWN) {
+					fn_infer_unify(c, &res, expected, expr);
+				}
+				return res;
+			}
+			struct type_ref fty;
+			if (lookup_open_struct_field(c, &obj_type,
+			                             expr->field_access_expression.field_name, &fty)) {
+				return fty;
+			}
+			char tbuf[MAX_TYPE_NAME];
+			check_error(c, expr->line, expr->column,
+			            "a value of type '%s' has no field '%s'",
+			            display_type_name(tbuf, sizeof(tbuf), type_ref_name(&obj_type)),
+			            expr->field_access_expression.field_name);
+		}
 		if (type_is_param(c, &obj_type)) {
 			check_error(c, expr->line, expr->column,
 			            "a value of type parameter '%s' has no fields", obj_type.struct_name);
@@ -4047,7 +5160,11 @@ static void check_function_contracts(struct checker *c, struct function_decl *fu
 
 static void check_if(struct checker *c, struct if_statement *iff)
 {
-	check_expr(c, iff->condition);
+	struct type_ref cond_ty = check_expr(c, iff->condition);
+	if (c->fn_inf.active && infer_var_id(&cond_ty) >= 0) {
+		struct type_ref bty = primitive_type_ref(TYPE_BOOL);
+		fn_infer_unify(c, &cond_ty, &bty, iff->condition);
+	}
 
 	struct snap pre;
 	snap_take(c, &pre);
@@ -4159,8 +5276,42 @@ static void check_match(struct checker *c, struct match_statement *m)
 		consume_if_ident(c, m->subject);
 	}
 
+	bool open_subject = c->fn_inf.active && type_has_infer_var(c, &st);
+	if (open_subject) {
+		st = fn_infer_zonk_partial(c, &st);
+		if (infer_var_id(&st) >= 0 && m->nr_arms == 1 &&
+		    strcmp(m->arms[0].variant_name, "_") != 0) {
+			/* Struct pattern on a bare `?k`: instantiate its params as fresh vars. */
+			struct type_decl *g = lookup_generic_type_template(c, m->arms[0].variant_name);
+			if (g && g->kind == TYPE_KIND_STRUCT) {
+				char sname[MAX_TYPE_NAME];
+				size_t len = (size_t)snprintf(sname, sizeof(sname), "%s<", g->name);
+				for (int p = 0; p < g->nr_type_params; p++) {
+					int vid = fn_infer_fresh(c, g->type_params[p].name, g->name,
+					                         g->type_params[p].is_region, false,
+					                         m->subject->line, m->subject->column);
+					len += (size_t)snprintf(sname + len, sizeof(sname) - len, "%s?%d",
+					                        p ? "," : "", vid);
+				}
+				snprintf(sname + len, sizeof(sname) - len, ">");
+				struct type_ref pattern_ty = struct_type_ref(sname);
+				fn_infer_unify(c, &st, &pattern_ty, m->subject);
+				st = fn_infer_zonk_partial(c, &st);
+			} else {
+				struct type_decl *plain = lookup_type(c, m->arms[0].variant_name);
+				if (plain && plain->kind == TYPE_KIND_STRUCT && plain->nr_type_params == 0) {
+					struct type_ref pattern_ty = struct_type_ref(plain->name);
+					fn_infer_unify(c, &st, &pattern_ty, m->subject);
+					st = fn_infer_zonk_partial(c, &st);
+					open_subject = false;
+				}
+			}
+		}
+		open_subject = type_has_infer_var(c, &st);
+	}
+
 	struct type_decl *subject_decl = NULL;
-	if (st.primitive == TYPE_STRUCT) {
+	if (!open_subject && st.primitive == TYPE_STRUCT) {
 		subject_decl = lookup_type(c, st.struct_name);
 	}
 	if (subject_decl && subject_decl->is_param) {
@@ -4200,24 +5351,46 @@ static void check_match(struct checker *c, struct match_statement *m)
 			            universe_name(type_universe(c, &st)), st.struct_name);
 		}
 
-		struct variant_decl *v = find_pattern_shape(subject_decl, arm->variant_name);
+		struct variant_decl open_v = {0};
+		struct type_decl *open_tmpl = NULL;
+		struct variant_decl *v = NULL;
+		if (open_subject) {
+			if (strcmp(arm->variant_name, "_") != 0 &&
+			    lookup_open_variant(c, &st, arm->variant_name, &open_v, &open_tmpl)) {
+				v = &open_v;
+			}
+		} else {
+			v = find_pattern_shape(subject_decl, arm->variant_name);
+		}
 		if (!v && strcmp(arm->variant_name, "_") != 0) {
+			if (open_subject && infer_var_id(&st) >= 0) {
+				/* Bare unresolved enum subject: check arm body without bindings
+				 * so constraints inside can still fire, or let finalize report. */
+				check_block(c, arm->body);
+				terminates[i] = body_terminates(arm->body);
+				pop_scope(c);
+				snap_restore(&pre);
+				continue;
+			}
 			/* Without a shape the pattern binds nothing, and the arm
 			 * body could not be checked against its bindings. */
-			if (!subject_decl) {
+			struct type_decl *diag_decl = open_subject ? open_tmpl : subject_decl;
+			if (!diag_decl) {
 				check_error(c, m->subject->line, m->subject->column,
 				            "match subject is not an enum or struct type");
 			}
-			if (subject_decl->kind == TYPE_KIND_STRUCT) {
+			if (diag_decl->kind == TYPE_KIND_STRUCT) {
 				check_error(c, m->subject->line, m->subject->column,
 				            "match on struct '%s' takes exactly one arm, with pattern '%s { ... }'",
-				            subject_decl->name, subject_decl->name);
+				            diag_decl->name, diag_decl->name);
 			}
 			check_error(c, m->subject->line, m->subject->column,
 			            "unknown variant '%s' in match on enum '%s'",
-			            arm->variant_name, subject_decl->name);
+			            arm->variant_name, diag_decl->name);
 		}
-		if (v && subject_decl->kind == TYPE_KIND_STRUCT) {
+		if (v && open_subject && open_tmpl && open_tmpl->kind == TYPE_KIND_STRUCT) {
+			fn_infer_record_rewrite(c, RW_MATCH_STRUCT, arm, st);
+		} else if (v && subject_decl && subject_decl->kind == TYPE_KIND_STRUCT) {
 			/* From here on the pattern names the instantiation itself. */
 			snprintf(arm->variant_name, sizeof(arm->variant_name), "%s", subject_decl->name);
 		}
@@ -4248,20 +5421,21 @@ static void check_match(struct checker *c, struct match_statement *m)
 						break;
 					}
 				}
-				if (!bound && subject_decl->kind == TYPE_KIND_STRUCT) {
+				struct type_decl *diag_decl = open_subject ? open_tmpl : subject_decl;
+				if (!bound && diag_decl && diag_decl->kind == TYPE_KIND_STRUCT) {
 					check_error(c, m->subject->line, m->subject->column,
 					            "unknown field '%s' in struct '%s'",
-					            fname, subject_decl->name);
+					            fname, diag_decl->name);
 				}
 				if (!bound && v->nr_fields == 0) {
 					check_error(c, m->subject->line, m->subject->column,
 					            "unit variant '%s' of enum '%s' takes no pattern braces — write '%s' instead",
-					            arm->variant_name, subject_decl->name, arm->variant_name);
+					            arm->variant_name, diag_decl ? diag_decl->name : "", arm->variant_name);
 				}
 				if (!bound) {
 					check_error(c, m->subject->line, m->subject->column,
 					            "unknown field '%s' in variant '%s' of enum '%s'",
-					            fname, arm->variant_name, subject_decl->name);
+					            fname, arm->variant_name, diag_decl ? diag_decl->name : "");
 				}
 			}
 		}
@@ -4312,6 +5486,9 @@ static void check_match(struct checker *c, struct match_statement *m)
 static void check_loop_state(struct checker *c, const struct snap *entry,
                              int line, int column, const char *where)
 {
+	if (c->fn_inf.active && c->fn_inf.nr_vars > 0) {
+		return;
+	}
 	for (int i = 0; i < entry->n; i++) {
 		struct binding *b = entry->entries[i].b;
 		if (b->is_consumed != entry->entries[i].consumed) {
@@ -4355,7 +5532,11 @@ static void check_while(struct checker *c, struct statement *stmt)
 	snap_take(c, &entry);
 
 	/* The condition is evaluated before every iteration. */
-	check_expr(c, w->condition);
+	struct type_ref cond_ty = check_expr(c, w->condition);
+	if (c->fn_inf.active && infer_var_id(&cond_ty) >= 0) {
+		struct type_ref bty = primitive_type_ref(TYPE_BOOL);
+		fn_infer_unify(c, &cond_ty, &bty, w->condition);
+	}
 	check_loop_state(c, &entry, w->condition->line, w->condition->column, "a loop condition");
 
 	for (int i = 0; i < w->nr_invariants; i++) {
@@ -4438,6 +5619,11 @@ static void check_with(struct checker *c, struct with_statement *w)
 			check_error(c, h->line, h->column, "use of moved value '%s'", h->binding);
 		}
 
+		if (c->fn_inf.active && type_has_infer_var(c, &b->type)) {
+			/* Handler type still has open inference variables; Pass 2 verifies it. */
+			bindings[i] = b;
+			continue;
+		}
 		struct type_decl *t = b->type.primitive == TYPE_STRUCT
 		                          ? lookup_type(c, b->type.struct_name) : NULL;
 		if (!t) {
@@ -4634,6 +5820,19 @@ static void check_annotation(struct checker *c, struct statement *stmt,
 	if (init_type->primitive == TYPE_UNKNOWN) {
 		return;
 	}
+	if (c->fn_inf.active && type_has_infer_var(c, init_type)) {
+		if (!fn_infer_unify(c, ann, init_type, init)) {
+			char abuf[MAX_TYPE_NAME];
+			char ibuf[MAX_TYPE_NAME];
+			struct type_ref zi = fn_infer_zonk_partial(c, init_type);
+			check_error(c, init->line, init->column,
+			            "%s binding '%s' is annotated '%s' but its initializer has type '%s'",
+			            keyword, name,
+			            display_type_name(abuf, sizeof(abuf), type_ref_name(ann)),
+			            display_type_name(ibuf, sizeof(ibuf), type_ref_name(&zi)));
+		}
+		return;
+	}
 
 	if (init_type->primitive == TYPE_INT_LITERAL) {
 		if (ann->primitive == TYPE_BOOL || ann->primitive == TYPE_C_BOOL ||
@@ -4723,6 +5922,8 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			}
 		} else if (rt.primitive == TYPE_STRING_LITERAL && c->func && c->func->import_c) {
 			rt = primitive_type_ref(TYPE_C_STR);
+		} else if (c->fn_inf.active && type_has_infer_var(c, &rt)) {
+			fn_infer_record_rewrite(c, RW_BINDING, stmt, rt);
 		} else if (rt.primitive == TYPE_STRUCT && strchr(rt.struct_name, '<')) {
 			/* Record the inferred instantiation, so the emitter need
 			 * not work it out again. */
@@ -4800,7 +6001,7 @@ static void check_statement(struct checker *c, struct statement *stmt)
 	case STMT_EXPRESSION: {
 		struct expression *e = stmt->expression_statement.expr;
 		struct type_ref t = check_expr_any(c, e);
-		if (type_is_linear(c, &t)) {
+		if (!(c->fn_inf.active && c->fn_inf.nr_vars > 0) && type_is_linear(c, &t)) {
 			check_error(c, e->line, e->column,
 			            "Linear value discarded by expression statement");
 		}
@@ -4837,6 +6038,35 @@ static void check_block(struct checker *c, struct statement *stmt)
  * A type reference must name a type. Naming an instantiation creates it; a
  * generic type without type arguments is not a type.
  */
+static void check_type_regions_in_scope(struct checker *c, const char *name,
+                                        int line, int column)
+{
+	char base[MAX_TYPE_NAME];
+	char args[MAX_TYPE_PARAMS][MAX_TYPE_NAME];
+	int nr_args = 0;
+	if (!type_name__split(name, base, args, &nr_args)) {
+		return;
+	}
+	struct type_decl *g = lookup_generic_type_template(c, base);
+	if (!g) {
+		return;
+	}
+	for (int i = 0; i < nr_args && i < g->nr_type_params; i++) {
+		if (g->type_params[i].is_region) {
+			if (!lookup_region(c, args[i], NULL, 0, NULL)) {
+				char rbuf[MAX_TYPE_NAME];
+				char tbuf[MAX_TYPE_NAME];
+				check_error(c, line, column,
+				            "unknown region '%s' in the type arguments of '%s'",
+				            display_type_name(rbuf, sizeof(rbuf), args[i]),
+				            display_type_name(tbuf, sizeof(tbuf), name));
+			}
+		} else {
+			check_type_regions_in_scope(c, args[i], line, column);
+		}
+	}
+}
+
 static void check_type_ref(struct checker *c, const struct type_ref *ty, int line, int column)
 {
 	if (ty->primitive != TYPE_STRUCT) {
@@ -4856,6 +6086,9 @@ static void check_type_ref(struct checker *c, const struct type_ref *ty, int lin
 		            t->name, t->name);
 	}
 	check_type_visible(c, t, line, column);
+	if (!c->in_instance && strchr(ty->struct_name, '<')) {
+		check_type_regions_in_scope(c, ty->struct_name, line, column);
+	}
 	if (!c->in_instance && t && t->generic) {
 		for (int i = 0; i < t->nr_type_args && i < t->generic->nr_type_params; i++) {
 			if (t->generic->type_params[i].is_region) {
@@ -4953,6 +6186,10 @@ static void check_function(struct checker *c, struct function_decl *func,
 		c->tscope = saved_tscope;
 		return;
 	}
+	int regions_after_header = c->nr_regions;
+	fn_infer_init(&c->fn_inf);
+	c->fn_inf.active = true;
+
 	push_scope(c);
 	if (func->has_self && self_type_name) {
 		struct binding *b = add_binding(c, "self",
@@ -4971,15 +6208,60 @@ static void check_function(struct checker *c, struct function_decl *func,
 		copy_str(b->region, sizeof(b->region), param_reg_canon[i]);
 	}
 	check_block(c, func->body);
-	if (func->return_type.primitive != TYPE_VOID && body_falls_through(func->body)) {
-		check_error(c, func->line, func->column,
-		            "function '%s' can reach the end of its body without returning a value of type '%s'",
-		            func->name, type_ref_name(&func->return_type));
+	bool had_open_vars = (c->fn_inf.nr_vars > 0);
+	if (!had_open_vars) {
+		if (func->return_type.primitive != TYPE_VOID && body_falls_through(func->body)) {
+			check_error(c, func->line, func->column,
+			            "function '%s' can reach the end of its body without returning a value of type '%s'",
+			            func->name, type_ref_name(&func->return_type));
+		}
+		if (!body_terminates(func->body)) {
+			check_scope_exit(c);
+		}
+		pop_scope(c);
+		fn_infer_free(&c->fn_inf);
+	} else {
+		pop_scope(c);
+		fn_infer_finalize(c);
+		fn_infer_free(&c->fn_inf);
+
+		/* Pass 2: exact concrete check on the now-fully-typed AST. */
+		c->next_region_id = 0;
+		c->nr_regions = regions_after_header;
+		c->loop = NULL;
+		c->nr_handled = 0;
+		c->nr_events = 0;
+		for (int i = 0; i < func->nr_effects; i++) {
+			c->effect_used[i] = false;
+		}
+		push_scope(c);
+		if (func->has_self && self_type_name) {
+			struct binding *b = add_binding(c, "self",
+			                                struct_type_ref(self_type_name),
+			                                func->self_mut, 0, 0);
+			b->is_borrow = true;
+			snprintf(b->region, sizeof(b->region), "%s", self_reg_canon);
+		}
+		for (int i = 0; i < func->nr_params; i++) {
+			bool is_mut_borrow = func->params[i].is_borrow && func->params[i].is_mut;
+			struct binding *b = add_binding(c, func->params[i].name, func->params[i].type,
+			                                is_mut_borrow,
+			                                func->params[i].line, func->params[i].column);
+			b->is_param = true;
+			b->is_borrow = func->params[i].is_borrow;
+			copy_str(b->region, sizeof(b->region), param_reg_canon[i]);
+		}
+		check_block(c, func->body);
+		if (func->return_type.primitive != TYPE_VOID && body_falls_through(func->body)) {
+			check_error(c, func->line, func->column,
+			            "function '%s' can reach the end of its body without returning a value of type '%s'",
+			            func->name, type_ref_name(&func->return_type));
+		}
+		if (!body_terminates(func->body)) {
+			check_scope_exit(c);
+		}
+		pop_scope(c);
 	}
-	if (!body_terminates(func->body)) {
-		check_scope_exit(c);
-	}
-	pop_scope(c);
 	c->nr_regions = saved_regions;
 	c->tscope = saved_tscope;
 

@@ -1,0 +1,13 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected a value of type 'u8', found 'bool'
+// CHECK: exit=1
+
+import std.alloc;
+import std.vec;
+
+fn main() {
+  var v = Vec.new(SystemAllocator.new());
+  let _ = v.push(1 as u8);
+  let _ = v.push(true);
+  Vec.free(v);
+}
