@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -1661,6 +1662,46 @@ prop double_even(x: i32) {
         self.assertIn("proved     ExprId.valid_iff_not_invalid", p_all.stdout)
         self.assertIn("tested     Interner.rehash_preserves_lookup (x20)", p_all.stdout)
         self.assertIn("contracts proved", p_all.stdout)
+
+    def test_pbt_runner_respects_tmpdir_and_concurrency(self):
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src"
+            tmp_dir = Path(td) / "tmp"
+            src_dir.mkdir()
+            tmp_dir.mkdir()
+            impl = src_dir / "mod.hm"
+            spec = src_dir / "mod_spec.hm"
+            impl.write_text(
+                "fn add_one(x: i32) -> i32 { return x + 1; }\n",
+                encoding="utf-8",
+            )
+            spec.write_text(
+                "prop add_one_gt(x: i32) requires x < 1000000 { assert(add_one(x) > x); }\n",
+                encoding="utf-8",
+            )
+
+            env = dict(os.environ)
+            env["TMPDIR"] = str(tmp_dir)
+            cmd = [str(HERMIT_PATH), "verify", "--no-z3", "--seed", "42", "--runs", "50", str(impl)]
+
+            procs = [
+                subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                for _ in range(4)
+            ]
+            for idx, proc in enumerate(procs):
+                stdout, stderr = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, f"worker {idx} failed:\n{stdout}\n{stderr}")
+                self.assertIn("1 prop tested (x50, seed 42)", stdout)
+
+            leftovers = list(tmp_dir.iterdir())
+            self.assertEqual(leftovers, [], f"leftover temp files in TMPDIR: {leftovers}")
+
+            # Verify TMPDIR is actually used by pointing it to a nonexistent directory.
+            bad_env = dict(os.environ)
+            bad_env["TMPDIR"] = str(Path(td) / "does_not_exist")
+            bad = subprocess.run(cmd, capture_output=True, text=True, env=bad_env, check=False)
+            self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+            self.assertIn("failed to create temporary PBT runner file", bad.stdout)
 
 
 if __name__ == "__main__":

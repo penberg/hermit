@@ -10,6 +10,7 @@ import std.vec;
 import std.fs;
 import std.process;
 import std.strconv;
+import std.tempfile;
 import compiler.span;
 import compiler.buffer;
 import compiler.interner;
@@ -126,110 +127,6 @@ struct ArgList : Linear {
   }
 }
 
-fn make_temp_path(out: Mut<ByteBuffer>) uses Fs, Process {
-  out.clear();
-  var has_tmp = false;
-  match Process.env("TMPDIR") {
-    Found { value } => {
-      if !value.is_empty() {
-        out.push_slice(value);
-        has_tmp = true;
-      }
-    }
-    NotSet => {}
-  }
-  if !has_tmp {
-    out.push_slice("/tmp");
-  }
-  out.push_slice("/hermit_cap_");
-
-  // Try 8 bytes from /dev/urandom for a race-free unique filename.
-  var got_rand = false;
-  match Fs.open("/dev/urandom", OpenMode.Read) {
-    Ok { file } => {
-      var f = file;
-      var rnd: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
-      if rnd.resize(8, 0) {
-        var count_read: usize = 0;
-        with m = &!rnd {
-          var ms = m.as_mut_slice();
-          count_read = match Fs.read(&!f, &!ms) { Ok { count } => count, Err { .. } => 0 };
-          MutSlice.release(ms);
-        }
-        if count_read >= 8 {
-          var i: usize = 0;
-          while i < 8 && i < rnd.len()
-            invariant i <= 8
-          {
-            out.push_hex_u8(rnd.get(i));
-            i = i + 1;
-          }
-          got_rand = true;
-        }
-      }
-      Vec.free(rnd);
-      Fs.close(f);
-    }
-    Err { .. } => {}
-  }
-  if got_rand {
-    return;
-  }
-
-  // Deterministic fallback if /dev/urandom is unavailable.
-  let prefix_len = out.len();
-  var n: u64 = 0;
-  while n < 100000 {
-    var cand = ByteBuffer.new();
-    with o = &out {
-      let s = o.as_slice();
-      if prefix_len <= s.len() {
-        cand.push_slice(s.slice(0, prefix_len));
-      }
-    }
-    cand.push_u64(n);
-    var exists = false;
-    with c = &cand {
-      exists = Fs.exists(c.as_slice());
-    }
-    if !exists {
-      out.clear();
-      with c = &cand {
-        out.push_slice(c.as_slice());
-      }
-      ByteBuffer.free(cand);
-      return;
-    }
-    ByteBuffer.free(cand);
-    n = n + 1;
-  }
-  out.push_u64(0);
-}
-
-fn remove_temp_file(path: Ref<ByteBuffer>) uses Process {
-  var rm_args = ArgList.new();
-  rm_args.push("rm");
-  rm_args.push("-f");
-  with p = &path {
-    rm_args.push(p.as_slice());
-  }
-  with ra = &rm_args {
-    var argv: Vec<Slice<u8, ra>, SystemAllocator> = Vec.new(SystemAllocator.new());
-    var i: usize = 0;
-    while i < ra.len()
-      invariant i <= ra.len()
-    {
-      argv.push(ra.get(i));
-      i = i + 1;
-    }
-    with av = &argv {
-      Process.run(av.as_slice(), "");
-    }
-    Vec.free(argv);
-  }
-  ArgList.free(rm_args);
-}
-
 /// Run `cmd_args` with `input` on stdin and capture its stdout into `out`.
 /// Uses POSIX `sh -c 'exec "$@" > "$0"'` so arguments are passed verbatim
 /// without shell quoting or injection risks, and stdout goes to a regular
@@ -240,53 +137,56 @@ fn run_capture<R: Region>(
   out: Mut<Vec<u8, SystemAllocator>>,
   silence_stderr: bool
 ) uses Fs, Process -> i32 {
-  var tmp_path = ByteBuffer.new();
-  make_temp_path(&!tmp_path);
-
-  var sh_args = ArgList.new();
-  sh_args.push("sh");
-  sh_args.push("-c");
-  if silence_stderr {
-    sh_args.push("exec \"$@\" > \"$0\" 2>/dev/null");
-  } else {
-    sh_args.push("exec \"$@\" > \"$0\"");
-  }
-  with tp = &tmp_path {
-    sh_args.push(tp.as_slice());
-  }
-  with ca = &cmd_args {
-    var i: usize = 0;
-    while i < ca.len()
-      invariant i <= ca.len()
-    {
-      sh_args.push(ca.get(i));
-      i = i + 1;
-    }
-  }
-
   var status: i32 = 127;
-  with sa = &sh_args {
-    var argv: Vec<Slice<u8, sa>, SystemAllocator> = Vec.new(SystemAllocator.new());
-    var i: usize = 0;
-    while i < sa.len()
-      invariant i <= sa.len()
-    {
-      argv.push(sa.get(i));
-      i = i + 1;
+  match TempFile.create("hermit_cap_") {
+    Err { .. } => {
+      return status;
     }
-    with av = &argv {
-      status = Process.run(av.as_slice(), input);
-    }
-    Vec.free(argv);
-  }
+    Ok { file } => {
+      var sh_args = ArgList.new();
+      sh_args.push("sh");
+      sh_args.push("-c");
+      if silence_stderr {
+        sh_args.push("exec \"$@\" > \"$0\" 2>/dev/null");
+      } else {
+        sh_args.push("exec \"$@\" > \"$0\"");
+      }
+      with tp = &file {
+        sh_args.push(tp.path());
+      }
+      with ca = &cmd_args {
+        var i: usize = 0;
+        while i < ca.len()
+          invariant i <= ca.len()
+        {
+          sh_args.push(ca.get(i));
+          i = i + 1;
+        }
+      }
 
-  out.clear();
-  with tp = &tmp_path {
-    read_file(tp.as_slice(), out);
+      with sa = &sh_args {
+        var argv: Vec<Slice<u8, sa>, SystemAllocator> = Vec.new(SystemAllocator.new());
+        var i: usize = 0;
+        while i < sa.len()
+          invariant i <= sa.len()
+        {
+          argv.push(sa.get(i));
+          i = i + 1;
+        }
+        with av = &argv {
+          status = Process.run(av.as_slice(), input);
+        }
+        Vec.free(argv);
+      }
+
+      out.clear();
+      with tp = &file {
+        read_file(tp.path(), out);
+      }
+      let _ = TempFile.remove(file);
+      ArgList.free(sh_args);
+    }
   }
-  remove_temp_file(&tmp_path);
-  ArgList.free(sh_args);
-  ByteBuffer.free(tmp_path);
   return status;
 }
 
