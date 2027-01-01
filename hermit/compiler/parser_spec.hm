@@ -309,3 +309,93 @@ prop parse_lookahead_and_gt_split(val: u32) {
   Ast.free(ast);
   ByteBuffer.free(src);
 }
+
+/// Binary operators obey the 9-level precedence hierarchy (`||`, `&&`,
+/// comparison, `|`, `^`, `&`, shift, additive, multiplicative) and associate
+/// to the left.
+prop parse_binary_precedence_and_assoc(a: u32, b: u32, c: u32) {
+  var src = ByteBuffer.new();
+  assert(src.push_slice("fn f() -> u32 {\n  let x = "));
+  assert(src.push_u64(a as u64));
+  assert(src.push_slice(" + "));
+  assert(src.push_u64(b as u64));
+  assert(src.push_slice(" * "));
+  assert(src.push_u64(c as u64));
+  assert(src.push_slice(";\n  let y = "));
+  assert(src.push_u64(a as u64));
+  assert(src.push_slice(" - "));
+  assert(src.push_u64(b as u64));
+  assert(src.push_slice(" - "));
+  assert(src.push_u64(c as u64));
+  assert(src.push_slice(";\n  let z = a || b && c == d | e ^ f & g << h + i * j;\n  return x + y;\n}\n"));
+
+  var ast = Ast.new();
+  var it = Interner.new();
+  var diags = DiagBag.new();
+  with r = &src {
+    assert(parse_source(r.as_slice(), &!ast, &!it, &!diags));
+  }
+  assert(!diags.has_errors());
+  assert(ast.fn_count() == 1);
+  let body = ast.fn_decl(0).body;
+  assert(body.len() == 4);
+
+  // `a + b * c` -> `Add(a, Mul(b, c))`
+  let s0 = ast.stmt(ast_stmt_id(&ast, body, 0));
+  match s0.kind {
+    Let { init, .. } => {
+      match ast.expr(init).kind {
+        Binary { op, right, .. } => {
+          assert(op == BinaryOp.Add);
+          match ast.expr(right).kind {
+            Binary { op as rop, .. } => { assert(rop == BinaryOp.Mul); }
+            _ => { assert(false); }
+          }
+        }
+        _ => { assert(false); }
+      }
+    }
+    _ => { assert(false); }
+  }
+
+  // `a - b - c` -> `Sub(Sub(a, b), c)`
+  let s1 = ast.stmt(ast_stmt_id(&ast, body, 1));
+  match s1.kind {
+    Let { init, .. } => {
+      match ast.expr(init).kind {
+        Binary { op, left, .. } => {
+          assert(op == BinaryOp.Sub);
+          match ast.expr(left).kind {
+            Binary { op as lop, .. } => { assert(lop == BinaryOp.Sub); }
+            _ => { assert(false); }
+          }
+        }
+        _ => { assert(false); }
+      }
+    }
+    _ => { assert(false); }
+  }
+
+  // `a || b && c == d | e ^ f & g << h + i * j`
+  let s2 = ast.stmt(ast_stmt_id(&ast, body, 2));
+  match s2.kind {
+    Let { init, .. } => {
+      var cur = init;
+      match ast.expr(cur).kind { Binary { op, right, .. } => { assert(op == BinaryOp.Or); cur = right; } _ => { assert(false); } }
+      match ast.expr(cur).kind { Binary { op, right, .. } => { assert(op == BinaryOp.And); cur = right; } _ => { assert(false); } }
+      match ast.expr(cur).kind { Binary { op, right, .. } => { assert(op == BinaryOp.Eq); cur = right; } _ => { assert(false); } }
+      match ast.expr(cur).kind { Binary { op, right, .. } => { assert(op == BinaryOp.BitOr); cur = right; } _ => { assert(false); } }
+      match ast.expr(cur).kind { Binary { op, right, .. } => { assert(op == BinaryOp.BitXor); cur = right; } _ => { assert(false); } }
+      match ast.expr(cur).kind { Binary { op, right, .. } => { assert(op == BinaryOp.BitAnd); cur = right; } _ => { assert(false); } }
+      match ast.expr(cur).kind { Binary { op, right, .. } => { assert(op == BinaryOp.Shl); cur = right; } _ => { assert(false); } }
+      match ast.expr(cur).kind { Binary { op, right, .. } => { assert(op == BinaryOp.Add); cur = right; } _ => { assert(false); } }
+      match ast.expr(cur).kind { Binary { op, .. } => { assert(op == BinaryOp.Mul); } _ => { assert(false); } }
+    }
+    _ => { assert(false); }
+  }
+
+  DiagBag.free(diags);
+  Interner.free(it);
+  Ast.free(ast);
+  ByteBuffer.free(src);
+}
