@@ -227,3 +227,17 @@ prop decode_string_literal_short_rejected(raw: Slice<u8>)
   assert(out.is_empty());
   ByteBuffer.free(out);
 }
+
+/// `Lexer.stop` advances immediately to `src.len()`, and `Lexer.next`
+/// thereafter returns `TokenKind.Eof` at `eof_span` with zero diagnostics.
+prop lex_stop_reaches_eof(src: Slice<u8>) {
+  var lex = Lexer.new(src);
+  var diags = DiagBag.new();
+  lex.stop();
+  assert(lex.pos() == src.len());
+  let tok = lex.next(&!diags);
+  assert(!diags.has_errors());
+  assert(tok.kind == TokenKind.Eof);
+  assert(tok.span == lex.eof_span());
+  DiagBag.free(diags);
+}

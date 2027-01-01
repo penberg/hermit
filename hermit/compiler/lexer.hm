@@ -1,7 +1,7 @@
 //! Zero-copy lexical analyzer for Hermit source code.
 //!
 //! Operates directly over a borrowed `Slice<u8, R>` and guarantees via
-//! contracts that its cursor stays within bounds (`self.pos <= self.src.len()`)
+//! contracts that its position stays within bounds (`self.pos <= self.src.len()`)
 //! and advances monotonically.
 
 import compiler.span;
@@ -14,6 +14,9 @@ export {
   Lexer.new,
   Lexer.pos,
   Lexer.next,
+  Lexer.text_of,
+  Lexer.eof_span,
+  Lexer.stop,
   decode_string_literal,
 }
 
@@ -70,6 +73,29 @@ struct Lexer<R: Region> : Free {
     ensures p == self.pos
   {
     return self.pos;
+  }
+
+  /// Return the source slice covered by `span`, or an empty slice if out of bounds.
+  fn text_of(self: Ref<Self>, span: Span) -> Slice<u8, R> {
+    let s = span.start() as usize;
+    let e = span.end() as usize;
+    if s <= e && e <= self.src.len() {
+      return self.src.slice(s, e);
+    }
+    return self.src.slice(0, 0);
+  }
+
+  /// Return the empty span at the end of the source buffer.
+  fn eof_span(self: Ref<Self>) -> Span {
+    return Span.empty(self.src.len() as u32);
+  }
+
+  /// Advance directly to the end of input so subsequent `next` calls return `Eof`.
+  fn stop(self: Mut<Self>)
+    ensures self.pos == self.src.len()
+    ensures self.pos >= old(self.pos)
+  {
+    self.pos = self.src.len();
   }
 
   fn at_end(self: Ref<Self>) -> b: bool
