@@ -4099,7 +4099,13 @@ fn collect_mutated_roots(
               invariant hi <= handlers.len()
             {
               if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
-                sym_set_add(out, ast_handler(ast, handlers, hi).binding);
+                let hb = ast_handler(ast, handlers, hi);
+                if hb.expr.is_valid() && (hb.expr.index() as usize) < ast.expr_count() {
+                  match ast.expr(hb.expr).kind {
+                    Ident { name } => { sym_set_add(out, name); }
+                    _ => { collect_mutated_in_expr(ctx, ast, idx, interner, z3, hb.expr, env, out); }
+                  }
+                }
               }
               hi = hi + 1;
             }
@@ -5887,6 +5893,37 @@ fn walk_with(
   let handler_base = ctx.frame_handlers.len() as u32;
   var handler_len: u32 = 0;
 
+  var hi: u32 = 0;
+  while hi < handlers.len()
+    invariant hi <= handlers.len()
+  {
+    if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
+      let h = ast_handler(ast, handlers, hi);
+      if h.expr.is_valid() && (h.expr.index() as usize) < ast.expr_count() {
+        var is_ident = false;
+        var ident_name = SymId.invalid();
+        match ast.expr(h.expr).kind {
+          Ident { name } => {
+            is_ident = true;
+            ident_name = name;
+          }
+          _ => {}
+        }
+        if is_ident {
+          let _ = ctx.frame_handlers.push(ident_name);
+          handler_len = handler_len + 1;
+        } else {
+          let hr = encode_expr(
+            ctx, ast, sources, idx, interner, z3, report,
+            h.expr, &!with_env, pc, true, SymId.invalid(), true
+          );
+          pc = hr.pc;
+        }
+      }
+    }
+    hi = hi + 1;
+  }
+
   var bi: u32 = 0;
   while bi < borrows.len()
     invariant bi <= borrows.len()
@@ -5931,18 +5968,6 @@ fn walk_with(
       }
     }
     bi = bi + 1;
-  }
-
-  var hi: u32 = 0;
-  while hi < handlers.len()
-    invariant hi <= handlers.len()
-  {
-    if (handlers.start() as usize) + (hi as usize) < ast_handler_count(ast) {
-      let h = ast_handler(ast, handlers, hi);
-      let _ = ctx.frame_handlers.push(h.binding);
-      handler_len = handler_len + 1;
-    }
-    hi = hi + 1;
   }
 
   let frame_idx = ctx.frames.len();

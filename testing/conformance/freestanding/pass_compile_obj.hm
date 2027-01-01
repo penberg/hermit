@@ -99,7 +99,7 @@ fn kcompute(arena: RawPtr, arena_len: usize) -> u64 {
   let _ = Vec.free(xs);
 
   var con = ByteCounter { count: 0 };
-  with con: Console {
+  with con as Console {
     print("boot");
   }
   return sum + (con.count as u64);

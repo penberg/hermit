@@ -936,7 +936,7 @@ struct FakeClock : Clock {
 
 fn test_elapsed() -> bool {
   var fake = FakeClock { t: 100, calls: 0 };
-  with fake: Clock {
+  with fake {
     assert(elapsed(40) == 60);
   }
   return fake.calls == 1;
@@ -1456,11 +1456,11 @@ with-item-list ::=
   with-item-list ',' with-item
 
 with-item ::=
-  handler-binding
+  handler-item
   borrow-binding
 
-handler-binding ::=
-  identifier ':' effect-sum
+handler-item ::=
+  unary-expr ('as' effect-sum)?
 
 effect-sum ::=
   identifier
@@ -1470,15 +1470,22 @@ borrow-binding ::=
   identifier '=' '&' '!'? lvalue
 ```
 
-In each `handler-binding` of the form `b: E₁ + ... + Eₖ`, the first identifier names the _handler binding_ `b` — a `let` or `var` binding, a value parameter, or a `match` payload binding that is in scope — and each `Eᵢ` after `:` names a declared effect. Borrowed bindings (`self`, `Ref<T>`, `Mut<T>`, and `with` borrows) are not permitted as handlers. The type of the handler binding must be a [handler](#handlers) for every `Eᵢ` listed after `:`; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method.
+In each `handler-item` of the form `expr` or `expr as E₁ + ... + Eₖ`, `expr` is a unary expression (with bare struct literals disallowed, as in `if`/`while`/`match` headers — parenthesize a struct literal such as `(FakeClock { t: 100 })`):
 
-If any method that implements an operation of a handled effect `Eᵢ` has a `self: Mut<Self>` receiver, the handler binding must be a `var` binding, as for any call to a `self: Mut<Self>` method; see [Assignment statement](#assignment-statement).
+- When `expr` is a bare identifier, it borrows an existing _handler binding_ — a `let` or `var` binding, a value parameter, or a `match` payload binding in scope. Borrowed bindings (`self`, `Ref<T>`, `Mut<T>`, and `with` borrows) are not permitted as handlers. If any method implementing a handled effect operation has a `self: Mut<Self>` receiver, the binding must be a `var` binding, as for any call to a `self: Mut<Self>` method; see [Assignment statement](#assignment-statement).
+- Otherwise, `expr` is evaluated once before the block (in the enclosing effect scope) into a fresh temporary owned by the `with` statement for the duration of the block. A temporary handler expression may not have `Linear` type (bind a `Linear` handler to a local variable so it can be consumed after the block), and borrow expressions (`&e`, `&!e`) are not permitted as handlers. Because the temporary is owned exclusively by the `with` block, `self: Mut<Self>` operations are permitted on it.
 
-Naming the same effect twice in one `with` statement (within one `effect-sum` or across items of the `with-item-list`) is a compile error. One handler binding may handle several effects with `+`:
+When `as E₁ + ... + Eₖ` is present, each `Eᵢ` names a declared effect and the type of `expr` must be a [handler](#handlers) for every `Eᵢ` listed; otherwise the statement is a compile error, and the diagnostic names each operation that has no matching method. When `as ...` is omitted, the handled effects are inferred from the effects declared in the handler type's `:` conformance clause (such as `struct SystemFs : Fs` or `struct Host : Fs + Net`); if the type declares no effects, the statement is a compile error.
+
+Naming or inferring the same effect twice in one `with` statement (within one `effect-sum` or across items of the `with-item-list`) is a compile error. One handler may handle several effects via its declared conformances or explicitly with `as` and `+`:
 
 ```hermit
-with host: Fs + Net {
+with SystemFs.new(), SystemProcess.new() {
   run();
+}
+
+with host as Fs + Net {
+  sync();
 }
 ```
 

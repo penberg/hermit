@@ -17,7 +17,7 @@ struct Narrow {
 
 fn main() {
   let narrow = Narrow { t: 1 };
-  with narrow: Clock {
+  with narrow as Clock {
     assert(Clock.now() == 1);
   }
 }

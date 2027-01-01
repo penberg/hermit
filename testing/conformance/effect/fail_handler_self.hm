@@ -14,7 +14,7 @@ struct Owner {
   }
 
   fn run(self: Ref<Self>) -> u64 {
-    with self: Clock {
+    with self as Clock {
       return Clock.now();
     }
   }

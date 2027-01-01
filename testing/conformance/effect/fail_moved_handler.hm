@@ -24,7 +24,7 @@ fn main() {
   let clock = OwnedClock { t: 1 };
   take(clock);
   // ERROR: the handler was moved away.
-  with clock: Clock {
+  with clock as Clock {
     assert(Clock.now() == 1);
   }
 }

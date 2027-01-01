@@ -4,7 +4,7 @@ import std.fs;
 
 fn main() {
   let fs = SystemFs.new();
-  with fs: Fs {
+  with fs as Fs {
     match Fs.open("hermit_leak_test", OpenMode.Write) {
       Ok { file } => {
         // Compile error: Linear File is never closed.

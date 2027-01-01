@@ -4,7 +4,7 @@ import std.fs;
 
 fn main() {
   let fs = SystemFs.new();
-  with fs: Fs {
+  with fs as Fs {
     match Fs.open("hermit_use_after_close_test", OpenMode.Write) {
       Ok { file } => {
         var f = file;

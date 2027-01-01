@@ -18,7 +18,7 @@ struct Counting {
 
 fn main() {
   var c = Counting { n: 0 };
-  with c: Log {
+  with c as Log {
     Log.write(1);
   }
 }

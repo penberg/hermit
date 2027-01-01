@@ -30,7 +30,7 @@ struct token {
 struct parser {
 	struct stream *stream;
 	int nr_lookahead;
-	struct token lookahead[2];
+	struct token lookahead[4];
 	/* How many expressions and blocks enclose the one being parsed. */
 	/* 1 after the token `C`, 2 after `C` `.`, else 0. */
 	int c_member_state;
@@ -900,7 +900,7 @@ static bool parser_peek(struct parser *parser, struct token *out)
 
 static void parser_unget(struct parser *parser, struct token *token)
 {
-	if (parser->nr_lookahead >= 2) {
+	if (parser->nr_lookahead >= 4) {
 		error("internal error: parser lookahead overflow");
 	}
 	parser->lookahead[parser->nr_lookahead++] = *token;
@@ -2195,12 +2195,12 @@ static struct statement *parse_block(struct parser *parser);
 
 /*
  * with-stmt ::= 'with' with-item-list block
- * with-item ::= identifier ':' effect-sum
- *             | identifier '=' '&' '!'? lvalue
+ * with-item ::= identifier '=' '&' '!'? lvalue
+ *             | unary-expr ('as' effect-sum)?
  *
- * Each item either supplies a handler binding for one or more `+`-separated
- * effects (`fake: Clock`, `host: Fs + Net`) or introduces a lexical regional
- * borrow (`r = &x`, `m = &!x`).
+ * Each item either introduces a lexical regional borrow (`r = &x`, `m = &!x`)
+ * or supplies a handler expression (`fake`, `SystemFs.new()`,
+ * `host as Fs + Net`) for its declared or explicitly listed effects.
  */
 static struct statement *parse_with_statement(struct parser *parser)
 {
@@ -2210,28 +2210,32 @@ static struct statement *parse_with_statement(struct parser *parser)
 	struct with_statement *w = &stmt->with_statement;
 
 	while (1) {
-		struct token lhs;
-		if (!parser_next(parser, &lhs) || lhs.type != TOKEN_IDENT ||
-		    is_reserved_ident(lhs.value)) {
-			parse_error(parser, &lhs, "expected handler or borrow name after 'with'");
+		struct token first;
+		if (!parser_next(parser, &first)) {
+			parse_error(parser, NULL, "expected handler or borrow after 'with'");
+		}
+		if (token_is_op(&first, "{")) {
+			parse_error(parser, &first, "expected handler or borrow after 'with'");
 		}
 
-		struct token op;
-		if (!parser_next(parser, &op) ||
-		    (!token_is_op(&op, ":") && !token_is_op(&op, "="))) {
-			parse_error(parser, &op,
-			            "expected ':' or '=' after name in 'with' statement");
+		bool is_borrow = false;
+		if (first.type == TOKEN_IDENT && !is_reserved_ident(first.value)) {
+			struct token second;
+			if (parser_peek(parser, &second) && token_is_op(&second, "=")) {
+				parser_next(parser, &second);
+				is_borrow = true;
+			}
 		}
 
-		if (token_is_op(&op, "=")) {
+		if (is_borrow) {
 			struct token amp;
 			if (!parser_next(parser, &amp) || !token_is_op(&amp, "&")) {
 				parse_error(parser, &amp,
-				            "expected '&' after '=' in 'with' statement; for an effect handler write 'with binding: Effect'");
+				            "expected '&' after '=' in 'with' statement; for an effect handler write 'with expr' or 'with expr as Effect'");
 			}
-			if (is_builtin_region_name(lhs.value) || is_builtin_borrow_name(lhs.value) ||
-			    strcmp(lhs.value, "self") == 0) {
-				parse_error(parser, &lhs, "invalid borrow name in 'with' statement");
+			if (is_builtin_region_name(first.value) || is_builtin_borrow_name(first.value) ||
+			    strcmp(first.value, "self") == 0) {
+				parse_error(parser, &first, "invalid borrow name in 'with' statement");
 			}
 			bool is_mut = false;
 			struct token maybe_bang;
@@ -2270,54 +2274,79 @@ static struct statement *parse_with_statement(struct parser *parser)
 			}
 
 			if (w->nr_borrows >= MAX_EFFECTS) {
-				parse_error(parser, &lhs, "too many borrows in 'with' statement");
+				parse_error(parser, &first, "too many borrows in 'with' statement");
 			}
 			for (int i = 0; i < w->nr_borrows; i++) {
-				if (strcmp(w->borrows[i].name, lhs.value) == 0) {
-					parse_error(parser, &lhs,
+				if (strcmp(w->borrows[i].name, first.value) == 0) {
+					parse_error(parser, &first,
 					            "borrow name is named twice in 'with' statement");
 				}
 			}
 			struct borrow_binding *bb = &w->borrows[w->nr_borrows++];
-			copy_str(bb->name, sizeof(bb->name), lhs.value);
+			copy_str(bb->name, sizeof(bb->name), first.value);
 			bb->is_mut = is_mut;
 			bb->target = target;
-			bb->line = lhs.line;
-			bb->column = lhs.column;
+			bb->line = first.line;
+			bb->column = first.column;
 		} else {
-			char binding_name[MAX_IDENT_LEN] = "";
-			copy_str(binding_name, sizeof(binding_name), lhs.value);
+			parser_unget(parser, &first);
+			bool saved_no_struct_literal = parser->no_struct_literal;
+			parser->no_struct_literal = true;
+			struct expression *expr = parse_unary(parser);
+			parser->no_struct_literal = saved_no_struct_literal;
 
-			bool first_effect = true;
-			while (1) {
-				struct token effect;
-				if (!parser_next(parser, &effect) || effect.type != TOKEN_IDENT ||
-				    is_reserved_ident(effect.value)) {
-					parse_error(parser, &effect,
-					            first_effect ? "expected effect name after ':'"
-					                         : "expected effect name after '+'");
-				}
-				first_effect = false;
-				if (w->nr_handlers >= MAX_EFFECTS) {
-					parse_error(parser, &effect, "too many effects in 'with' statement");
-				}
-				for (int i = 0; i < w->nr_handlers; i++) {
-					if (strcmp(w->handlers[i].effect, effect.value) == 0) {
+			struct token next;
+			if (parser_peek(parser, &next) && token_is_op(&next, ":")) {
+				parse_error(parser, &next,
+				            "unexpected ':' in 'with' statement; write 'with expr' or 'with expr as Effect'");
+			}
+
+			if (w->nr_handlers >= MAX_EFFECTS) {
+				parse_error(parser, &first, "too many handlers in 'with' statement");
+			}
+			struct handler_binding *h = &w->handlers[w->nr_handlers++];
+			h->expr = expr;
+			h->explicit_effects = false;
+			h->nr_effects = 0;
+			h->line = expr->line;
+			h->column = expr->column;
+
+			if (parser_peek(parser, &next) && token_is_ident(&next, "as")) {
+				parser_next(parser, &next);
+				h->explicit_effects = true;
+				bool first_effect = true;
+				while (1) {
+					struct token effect;
+					if (!parser_next(parser, &effect) || effect.type != TOKEN_IDENT ||
+					    is_reserved_ident(effect.value)) {
 						parse_error(parser, &effect,
-						            "effect is named twice in 'with' statement");
+						            first_effect ? "expected effect name after 'as'"
+						                         : "expected effect name after '+'");
 					}
-				}
-				struct handler_binding *h = &w->handlers[w->nr_handlers++];
-				copy_str(h->effect, sizeof(h->effect), effect.value);
-				copy_str(h->binding, sizeof(h->binding), binding_name);
-				h->line = effect.line;
-				h->column = effect.column;
+					first_effect = false;
+					if (h->nr_effects >= MAX_EFFECTS) {
+						parse_error(parser, &effect,
+						            "too many effects in 'with' statement");
+					}
+					for (int i = 0; i < w->nr_handlers; i++) {
+						for (int j = 0; j < w->handlers[i].nr_effects; j++) {
+							if (strcmp(w->handlers[i].effects[j], effect.value) == 0) {
+								parse_error(parser, &effect,
+								            "effect is named twice in 'with' statement");
+							}
+						}
+					}
+					int idx = h->nr_effects++;
+					copy_str(h->effects[idx], sizeof(h->effects[idx]), effect.value);
+					h->effect_lines[idx] = effect.line;
+					h->effect_columns[idx] = effect.column;
 
-				struct token plus;
-				if (!parser_peek(parser, &plus) || !token_is_op(&plus, "+")) {
-					break;
+					struct token plus;
+					if (!parser_peek(parser, &plus) || !token_is_op(&plus, "+")) {
+						break;
+					}
+					parser_next(parser, &plus);
 				}
-				parser_next(parser, &plus);
 			}
 		}
 

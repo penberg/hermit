@@ -5,7 +5,7 @@
 //! execution path and cannot be closed twice or used after close.
 //!
 //! `Fs` is a normal handleable effect: programs wire `SystemFs.new()` at their
-//! entry point with `with fs: Fs { ... }`, and tests can substitute an
+//! entry point with `with SystemFs.new() { ... }`, and tests can substitute an
 //! in-memory handler without touching disk.
 
 import unsafe;

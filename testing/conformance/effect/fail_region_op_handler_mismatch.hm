@@ -13,7 +13,7 @@ struct StaticOnly {
 
 fn main() {
   let r = StaticOnly {};
-  with r: Reader {
+  with r as Reader {
     let n = Reader.measure("abc");
     assert(n == 3);
   }

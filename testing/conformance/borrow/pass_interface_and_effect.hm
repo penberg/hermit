@@ -58,7 +58,7 @@ fn main() {
   assert(b.v == 11);
 
   let insp = SimpleInspector {};
-  with insp: Inspector {
+  with insp as Inspector {
     assert(check_box(&b) == 22);
   }
 

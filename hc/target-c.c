@@ -864,6 +864,10 @@ static void collect_helpers_stmts(struct statement *stmt, struct bitcast_list *b
 			}
 			break;
 		case STMT_WITH:
+			for (int i = 0; i < stmt->with_statement.nr_handlers; i++) {
+				collect_helpers_expr(stmt->with_statement.handlers[i].expr,
+				                     bitcasts, shifts);
+			}
 			collect_helpers_stmts(stmt->with_statement.body, bitcasts, shifts);
 			break;
 		case STMT_RETURN:
@@ -2150,30 +2154,62 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 	case STMT_WITH: {
 		struct with_statement *w = &stmt->with_statement;
 		fprintf(out, "{\n");
+		char handler_selfs[MAX_EFFECTS][MAX_C_NAME_LEN + 16];
+		struct type_decl *handler_types[MAX_EFFECTS];
 		for (int i = 0; i < w->nr_handlers; i++) {
 			struct handler_binding *h = &w->handlers[i];
-			struct effect_decl *e = module__lookup_effect(ctx->mod, h->effect);
-			struct symbol *sym = ctx__lookup(ctx, h->binding);
-			if (!e || !sym || sym->type.primitive != TYPE_STRUCT) {
-				error("cannot resolve handler '%s' for effect '%s'", h->binding, h->effect);
+			if (h->is_binding) {
+				const char *bname = h->expr->ident_expression.name;
+				struct symbol *sym = ctx__lookup(ctx, bname);
+				if (!sym || sym->type.primitive != TYPE_STRUCT) {
+					error("cannot resolve handler '%s'", bname);
+				}
+				handler_types[i] = module__lookup_type(ctx->mod, sym->type.struct_name);
+				snprintf(handler_selfs[i], sizeof(handler_selfs[i]), "(void *)%s%s",
+				         sym->is_pointer ? "" : "&", sym->c_name);
+			} else {
+				struct type_ref hty = h->type.primitive != TYPE_UNKNOWN
+				                          ? h->type
+				                          : infer_type(h->expr, ctx);
+				if (hty.primitive != TYPE_STRUCT) {
+					error("cannot resolve handler expression type");
+				}
+				handler_types[i] = module__lookup_type(ctx->mod, hty.struct_name);
+				char tmp_name[MAX_C_NAME_LEN];
+				snprintf(tmp_name, sizeof(tmp_name), "hm__h__l%d",
+				         ctx__next_local_id(ctx));
+				for (int k = 0; k < indent + 1; k++) {
+					fprintf(out, "\t");
+				}
+				fprintf(out, "%s %s = ", type_ref_c_name(&hty), tmp_name);
+				emit_expression(h->expr, ctx, out);
+				fprintf(out, ";\n");
+				snprintf(handler_selfs[i], sizeof(handler_selfs[i]), "(void *)&%s",
+				         tmp_name);
 			}
-			struct type_decl *t = module__lookup_type(ctx->mod, sym->type.struct_name);
-			if (!t || !type_decl__handles(t, e)) {
-				error("type '%s' is not a handler for effect '%s'",
-				      sym->type.struct_name, h->effect);
+		}
+		for (int i = 0; i < w->nr_handlers; i++) {
+			struct handler_binding *h = &w->handlers[i];
+			struct type_decl *t = handler_types[i];
+			for (int ei = 0; ei < h->nr_effects; ei++) {
+				struct effect_decl *e = module__lookup_effect(ctx->mod, h->effects[ei]);
+				if (!e || !t || !type_decl__handles(t, e)) {
+					error("type '%s' is not a handler for effect '%s'",
+					      t ? t->name : "<unknown>", h->effects[ei]);
+				}
+				for (int k = 0; k < indent + 1; k++) {
+					fprintf(out, "\t");
+				}
+				/* The compound literal lives as long as this block, and the new
+				 * `E__h` shadows any handler from the caller or an outer `with`. */
+				fprintf(out, "const hm__%s__handler *hm__%s__h = &(hm__%s__handler){ .__hc_self = %s",
+				        e->name, e->name, e->name, handler_selfs[i]);
+				for (int j = 0; j < e->nr_operations; j++) {
+					const char *op = e->operations[j]->name;
+					fprintf(out, ", .%s__f = hm__%s__%s__%s", op, e->name, t->name, op);
+				}
+				fprintf(out, " };\n");
 			}
-			for (int k = 0; k < indent + 1; k++) {
-				fprintf(out, "\t");
-			}
-			/* The compound literal lives as long as this block, and the new
-			 * `E__h` shadows any handler from the caller or an outer `with`. */
-			fprintf(out, "const hm__%s__handler *hm__%s__h = &(hm__%s__handler){ .__hc_self = (void *)%s%s",
-			        e->name, e->name, e->name, sym->is_pointer ? "" : "&", sym->c_name);
-			for (int j = 0; j < e->nr_operations; j++) {
-				const char *op = e->operations[j]->name;
-				fprintf(out, ", .%s__f = hm__%s__%s__%s", op, e->name, t->name, op);
-			}
-			fprintf(out, " };\n");
 		}
 		int saved = ctx->nr_locals;
 		char borrow_c_names[MAX_EFFECTS][MAX_C_NAME_LEN];

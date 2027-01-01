@@ -21,7 +21,7 @@ fn main() {
   assert(raw.push(42));
   assert(raw.push(99));
 
-  with fs: Fs {
+  with fs as Fs {
     // Write binary payload via File.write + File.close.
     match Fs.open(path, OpenMode.Write) {
       Ok { file } => {

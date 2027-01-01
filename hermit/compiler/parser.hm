@@ -1048,33 +1048,12 @@ fn parse_with_stmt<R1: Region, R2: Region>(
 
   while !c.at_eof() && !c.is_punct(Punct.LBrace) {
     let item_span = c.peek().span;
-    let name = expect_ident(c, interner, diags, "expected binding name in 'with' clause");
-    if !name.is_valid() {
-      break;
-    }
-    if c.eat_punct(Punct.Colon) {
-      var effs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
-      while !c.at_eof() {
-        let e = expect_ident(c, interner, diags, "expected effect name in 'with' handler");
-        if !e.is_valid() {
-          break;
-        }
-        effs.push(e);
-        if !c.eat_punct(Punct.Plus) {
-          break;
-        }
+    if c.peek().kind == TokenKind.Ident && c.peek_at(1).kind == (TokenKind.Punct { p: Punct.Eq }) {
+      let name = expect_ident(c, interner, diags, "expected binding name in 'with' clause");
+      if !name.is_valid() {
+        break;
       }
-      var eff_range = Range.empty();
-      with er = &effs {
-        eff_range = ast_push_sym_ids(ast, er.as_slice());
-      }
-      Vec.free(effs);
-      handlers.push(HandlerBinding {
-        binding: name,
-        effects: eff_range,
-        span: item_span.merge(c.cur_span()),
-      });
-    } else if c.eat_punct(Punct.Eq) {
+      c.advance();
       expect_punct(c, diags, Punct.Amp, "expected '&' in 'with' borrow");
       let is_mut = c.eat_punct(Punct.Bang);
       let target = parse_cond_expr(c, ast, interner, diags);
@@ -1085,8 +1064,40 @@ fn parse_with_stmt<R1: Region, R2: Region>(
         span: item_span.merge(c.cur_span()),
       });
     } else {
-      diags.error(c.peek().span, "expected ':' or '=' in 'with' clause");
-      break;
+      let saved_no_struct = c.no_struct_lit;
+      c.no_struct_lit = true;
+      let expr = parse_unary(c, ast, interner, diags);
+      c.no_struct_lit = saved_no_struct;
+      if !expr.is_valid() {
+        break;
+      }
+      if c.is_punct(Punct.Colon) {
+        diags.error(c.peek().span, "unexpected ':' in 'with' statement; write 'with expr' or 'with expr as Effect'");
+        break;
+      }
+      var eff_range = Range.empty();
+      if c.eat_kw(Keyword.As) {
+        var effs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+        while !c.at_eof() {
+          let e = expect_ident(c, interner, diags, "expected effect name after 'as' in 'with' handler");
+          if !e.is_valid() {
+            break;
+          }
+          effs.push(e);
+          if !c.eat_punct(Punct.Plus) {
+            break;
+          }
+        }
+        with er = &effs {
+          eff_range = ast_push_sym_ids(ast, er.as_slice());
+        }
+        Vec.free(effs);
+      }
+      handlers.push(HandlerBinding {
+        expr: expr,
+        effects: eff_range,
+        span: item_span.merge(c.cur_span()),
+      });
     }
     if !c.eat_punct(Punct.Comma) {
       break;

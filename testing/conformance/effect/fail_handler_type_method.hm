@@ -17,7 +17,7 @@ struct StaticClock {
 
 fn main() {
   let s = StaticClock { t: 0 };
-  with s: Clock {
+  with s as Clock {
     assert(Clock.now() == 0);
   }
 }

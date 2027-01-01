@@ -18,7 +18,7 @@ fn main() {
   assert(buf.push('x'));
   let h = IdentitySlicer {};
   var escaped: Slice<u8, Static> = "";
-  with h: Slicer {
+  with h as Slicer {
     with v = &buf {
       escaped = Slicer.head(v.as_slice());
     }

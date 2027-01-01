@@ -20,7 +20,7 @@ fn read() uses Clock -> u64 {
 
 fn main() {
   let clock = FixedClock { t: 1 };
-  with clock: Clock {
+  with clock as Clock {
     assert(read() == 1);
   }
   // ERROR: the effect is available only inside the block.

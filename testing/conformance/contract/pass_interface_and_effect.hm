@@ -42,7 +42,7 @@ fn query() uses Store -> i32 {
 fn main() {
   let f = Fixed { n: 7 };
   assert(read_bound(&f) == 7);
-  with f: Store {
+  with f as Store {
     assert(query() == 7);
   }
 }

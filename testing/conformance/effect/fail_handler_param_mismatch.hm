@@ -17,7 +17,7 @@ struct Wrong {
 
 fn main() {
   let wrong = Wrong { sum: 0 };
-  with wrong: Counter {
+  with wrong as Counter {
     assert(Counter.bump(1) == 0);
   }
 }

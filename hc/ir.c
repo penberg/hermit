@@ -278,13 +278,25 @@ static void dump_stmt(const struct statement *s, FILE *out)
 	case STMT_WITH:
 		fputs("\"kind\":\"with\",\"handlers\":[", out);
 		for (int i = 0; i < s->with_statement.nr_handlers; i++) {
+			const struct handler_binding *h = &s->with_statement.handlers[i];
 			if (i > 0) {
 				fputc(',', out);
 			}
-			fputs("{\"effect\":", out);
-			json_string(out, s->with_statement.handlers[i].effect);
-			fputs(",\"binding\":", out);
-			json_string(out, s->with_statement.handlers[i].binding);
+			fputs("{\"effects\":[", out);
+			for (int ei = 0; ei < h->nr_effects; ei++) {
+				if (ei > 0) {
+					fputc(',', out);
+				}
+				json_string(out, h->effects[ei]);
+			}
+			fputs("],\"binding\":", out);
+			if (h->is_binding && h->expr && h->expr->type == EXPR_IDENT) {
+				json_string(out, h->expr->ident_expression.name);
+			} else {
+				fputs("null", out);
+			}
+			fputs(",\"expr\":", out);
+			dump_expr(h->expr, out);
 			fputc('}', out);
 		}
 		fputs("],\"borrows\":[", out);

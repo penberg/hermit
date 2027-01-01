@@ -44,7 +44,7 @@ fn stamp_twice() uses Counter, Clock -> u64 {
 fn main() {
   let clock = FixedClock { t: 5 };
   var tally = Tally { sum: 0 };
-  with clock: Clock, tally: Counter {
+  with clock as Clock, tally as Counter {
     assert(stamp() == 5);
     assert(stamp_twice() == 15);
     assert(Counter.total() == 15);
@@ -52,8 +52,8 @@ fn main() {
   assert(tally.sum == 15);
 
   // The same statement nested, one effect each, and in the other order.
-  with tally: Counter {
-    with clock: Clock {
+  with tally as Counter {
+    with clock as Clock {
       assert(stamp() == 20);
     }
   }

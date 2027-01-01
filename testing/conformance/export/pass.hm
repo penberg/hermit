@@ -61,7 +61,7 @@ fn main() {
 
   // Exported effect with local handler.
   let clk = LocalClock { t: 123 };
-  with clk: Clock {
+  with clk as Clock {
     assert(read_clock() == 123);
   }
 

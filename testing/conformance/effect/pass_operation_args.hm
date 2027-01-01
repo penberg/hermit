@@ -48,7 +48,7 @@ fn draw() uses Canvas -> i32 {
 
 fn main() {
   var rec = Recorder { plots: 0 };
-  with rec: Canvas {
+  with rec as Canvas {
     assert(draw() == 69);
   }
   assert(rec.plots == 1);

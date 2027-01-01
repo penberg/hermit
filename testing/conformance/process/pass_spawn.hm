@@ -54,7 +54,7 @@ fn run_cat() uses Process {
 
 fn main() {
   let proc = SystemProcess.new();
-  with proc: Process {
+  with proc as Process {
     run_cat();
   }
   print("ok\n");

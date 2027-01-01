@@ -44,9 +44,7 @@ fn dispatch() uses Fs, Process -> i32 {
 }
 
 fn main() {
-  let fs = SystemFs.new();
-  let proc = SystemProcess.new();
-  with fs: Fs, proc: Process {
+  with SystemFs.new(), SystemProcess.new() {
     let code = dispatch();
     if code != 0 {
       Process.exit(code);

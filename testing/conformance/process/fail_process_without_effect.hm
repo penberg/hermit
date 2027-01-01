@@ -8,7 +8,7 @@ fn count_args() -> usize {
 
 fn main() {
   let proc = SystemProcess.new();
-  with proc: Process {
+  with proc as Process {
     assert(count_args() >= 1);
   }
 }

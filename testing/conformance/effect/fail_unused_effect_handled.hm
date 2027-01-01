@@ -17,7 +17,7 @@ struct FixedClock {
 // ERROR: the only use of Clock is inside a 'with' block that handles it, so
 // local never uses the handler its caller would pass.
 fn local(clock: FixedClock) uses Clock -> u64 {
-  with clock: Clock {
+  with clock as Clock {
     return Clock.now();
   }
 }

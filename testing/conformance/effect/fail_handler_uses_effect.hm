@@ -22,7 +22,7 @@ struct Chatty {
 
 fn main() {
   let chatty = Chatty { t: 0 };
-  with chatty: Clock {
+  with chatty as Clock {
     assert(Clock.now() == 0);
   }
 }

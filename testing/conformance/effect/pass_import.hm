@@ -8,7 +8,7 @@ import clock;
 
 fn main() {
   let fixed = FixedClock.new(41);
-  with fixed: Clock {
+  with fixed as Clock {
     assert(tick() == 42);
     assert(Clock.now() == 41);
   }

@@ -293,7 +293,7 @@ struct MatchArm : Free + Eq {
 }
 
 struct HandlerBinding : Free + Eq {
-  binding: SymId,
+  expr: ExprId,
   effects: Range,
   span: Span,
 }

@@ -27,7 +27,7 @@ fn read() uses Clock -> u64 {
 }
 
 fn with_param(clock: FixedClock) -> u64 {
-  with clock: Clock {
+  with clock as Clock {
     return read();
   }
 }
@@ -35,7 +35,7 @@ fn with_param(clock: FixedClock) -> u64 {
 fn with_payload(b: Box) -> u64 {
   match b {
     Box { clock, bias } => {
-      with clock: Clock {
+      with clock as Clock {
         return read() + bias;
       }
     }
@@ -44,7 +44,7 @@ fn with_payload(b: Box) -> u64 {
 
 fn main() {
   let fixed = FixedClock { t: 3 };
-  with fixed: Clock {
+  with fixed as Clock {
     assert(read() == 3);
   }
   assert(with_param(FixedClock { t: 4 }) == 4);

@@ -1,0 +1,21 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: 'FakeClock' is a type, not a handler value; construct a value such as 'FakeClock.new()'
+// CHECK: exit=1
+
+effect Clock {
+  fn now() -> u64;
+}
+
+struct FakeClock : Clock {
+  t: u64,
+
+  fn now(self: Ref<Self>) -> u64 {
+    return self.t;
+  }
+}
+
+fn main() {
+  with FakeClock {
+    assert(Clock.now() == 1);
+  }
+}

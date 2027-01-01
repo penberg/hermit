@@ -253,3 +253,37 @@ prop parse_match_expr_succeeds(val: u32) {
   Interner.free(bad_it);
   Ast.free(bad_ast);
 }
+
+/// Parsing `with` handler expressions (`with H.new()`, `with h as C`) succeeds
+/// and rejecting the legacy `with h: C` syntax reports an error.
+prop parse_with_handlers(val: u32) {
+  var good = ByteBuffer.new();
+  assert(good.push_slice("effect C { fn f() -> u32; }\nstruct H : C { fn new() -> H { return H {}; } fn f(self: Ref<Self>) -> u32 { return "));
+  assert(good.push_u64(val as u64));
+  assert(good.push_slice("; } }\nfn main() { with H.new() { assert(C.f() == "));
+  assert(good.push_u64(val as u64));
+  assert(good.push_slice("); } let h = H.new(); with h as C { assert(C.f() == "));
+  assert(good.push_u64(val as u64));
+  assert(good.push_slice("); } }\n"));
+
+  var ast1 = Ast.new();
+  var it1 = Interner.new();
+  var d1 = DiagBag.new();
+  with r = &good {
+    assert(parse_source(r.as_slice(), &!ast1, &!it1, &!d1));
+  }
+  assert(!d1.has_errors());
+  DiagBag.free(d1);
+  Interner.free(it1);
+  Ast.free(ast1);
+  ByteBuffer.free(good);
+
+  var ast2 = Ast.new();
+  var it2 = Interner.new();
+  var d2 = DiagBag.new();
+  assert(!parse_source("effect C { fn f() -> u32; }\nstruct H : C { fn f(self: Ref<Self>) -> u32 { return 1; } }\nfn main() { let h = H {}; with h: C { assert(C.f() == 1); } }\n", &!ast2, &!it2, &!d2));
+  assert(d2.has_errors());
+  DiagBag.free(d2);
+  Interner.free(it2);
+  Ast.free(ast2);
+}

@@ -32,7 +32,7 @@ fn sync(block: u64) uses Fs, Net -> u64 {
 
 fn main() {
   var host = FakeHost { reads: 0, sent: 0 };
-  with host: Fs + Net {
+  with host as Fs + Net {
     assert(sync(3) == 6);
     assert(sync(4) == 14);
   }

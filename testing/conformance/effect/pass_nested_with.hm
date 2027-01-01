@@ -23,7 +23,7 @@ fn read() uses Clock -> u64 {
 fn read_overridden(inner: FixedClock) uses Clock -> u64 {
   let before = Clock.now();
   var during: u64 = 0;
-  with inner: Clock {
+  with inner as Clock {
     during = read() + Clock.now();
   }
   return before + during + read();
@@ -32,9 +32,9 @@ fn read_overridden(inner: FixedClock) uses Clock -> u64 {
 fn main() {
   let outer = FixedClock { t: 1 };
   let inner = FixedClock { t: 10 };
-  with outer: Clock {
+  with outer as Clock {
     assert(read() == 1);
-    with inner: Clock {
+    with inner as Clock {
       assert(read() == 10);
     }
     assert(read() == 1);
