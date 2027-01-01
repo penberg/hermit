@@ -59,3 +59,48 @@ jobs:
 
       - name: Run tools unit tests
         run: make test-tools
+
+  darwin:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Z3
+        run: brew install z3
+
+      - name: Build hc
+        run: |
+          set -o pipefail
+          build_log="$(mktemp)"
+          trap 'rm -f "$build_log"' EXIT
+          LC_ALL=C make -C hc clean
+          LC_ALL=C make -C hc 2>&1 | tee "$build_log"
+          if grep -qiE '(^|[:[:space:]])warning:' "$build_log"; then
+            echo "Build emitted compiler warnings" >&2
+            exit 1
+          fi
+
+      - name: Run conformance tests
+        run: make conformance
+
+      - name: Run fuzz tests
+        run: make fuzz
+
+      - name: Verify standard library and compiler contracts
+        run: make verify
+
+      - name: Verify make install
+        run: |
+          install_prefix="$(mktemp -d)"
+          trap 'rm -rf "$install_prefix"' EXIT
+          make install BINDIR="$install_prefix/bin"
+          "$install_prefix/bin/hermit" build \
+            testing/conformance/hello/hello.hm \
+            -o "$install_prefix/test_hello"
+          "$install_prefix/test_hello"
+          "$install_prefix/bin/hermit" verify \
+            "$install_prefix/share/hermit/std/vec.hm"
+
+      - name: Run tools unit tests
+        run: make test-tools
