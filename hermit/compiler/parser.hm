@@ -1,4 +1,4 @@
-//! Recursive-descent and Pratt parser for Hermit.
+//! Recursive-descent parser for Hermit.
 //!
 //! Streams tokens directly from `Lexer` with two-token lookahead and parses
 //! the full Hermit grammar into a `Linear` `Ast` arena while interning
@@ -26,56 +26,6 @@ fn is_primitive_type_name<R: Region>(s: Slice<u8, R>) -> bool {
          slice_eq(s, "i32") || slice_eq(s, "i64") || slice_eq(s, "isize") ||
          slice_eq(s, "u8") || slice_eq(s, "u16") || slice_eq(s, "u32") ||
          slice_eq(s, "u64") || slice_eq(s, "usize");
-}
-
-fn binary_prec(kind: TokenKind) -> i32 {
-  return match kind {
-    Punct { p } => match p {
-      PipePipe => 1,
-      AmpAmp   => 2,
-      EqEq     => 3,
-      BangEq   => 3,
-      Lt       => 3,
-      LtEq     => 3,
-      Gt       => 3,
-      GtEq     => 3,
-      Pipe     => 4,
-      Caret    => 5,
-      Amp      => 6,
-      Shl      => 7,
-      Shr      => 7,
-      Plus     => 8,
-      Minus    => 8,
-      Star     => 9,
-      Slash    => 9,
-      Percent  => 9,
-      _        => 0,
-    },
-    _ => 0,
-  };
-}
-
-fn punct_to_binop(p: Punct) -> BinaryOp {
-  return match p {
-    PipePipe => BinaryOp.Or,
-    AmpAmp   => BinaryOp.And,
-    EqEq     => BinaryOp.Eq,
-    BangEq   => BinaryOp.Ne,
-    Lt       => BinaryOp.Lt,
-    LtEq     => BinaryOp.Le,
-    Gt       => BinaryOp.Gt,
-    GtEq     => BinaryOp.Ge,
-    Pipe     => BinaryOp.BitOr,
-    Caret    => BinaryOp.BitXor,
-    Amp      => BinaryOp.BitAnd,
-    Shl      => BinaryOp.Shl,
-    Shr      => BinaryOp.Shr,
-    Plus     => BinaryOp.Add,
-    Minus    => BinaryOp.Sub,
-    Star     => BinaryOp.Mul,
-    Slash    => BinaryOp.Div,
-    _        => BinaryOp.Mod,
-  };
 }
 
 struct Parser<R: Region> : Free {
@@ -442,7 +392,7 @@ fn parse_type_params<R: Region>(
 }
 
 // =========================================================================
-// Expressions (Pratt parser)
+// Expressions
 // =========================================================================
 
 fn parse_field_inits<R: Region>(
@@ -757,42 +707,215 @@ fn parse_cast<R: Region>(
   return expr;
 }
 
-fn parse_expr_prec<R: Region>(
+fn make_binary_expr(
+  ast: Mut<Ast>,
+  op: BinaryOp,
+  lhs: ExprId,
+  rhs: ExprId
+) -> ExprId {
+  if (lhs.index() as usize) >= ast.expr_count() || (rhs.index() as usize) >= ast.expr_count() {
+    return lhs;
+  }
+  let lspan = ast.expr(lhs).span;
+  let rspan = ast.expr(rhs).span;
+  return ast.add_expr(Expr {
+    kind: ExprKind.Binary { op: op, left: lhs, right: rhs },
+    span: lspan.merge(rspan),
+  });
+}
+
+fn parse_multiplicative<R: Region>(
   p: Mut<Parser<R>>,
   ast: Mut<Ast>,
   interner: Mut<Interner>,
-  diags: Mut<DiagBag>,
-  min_prec: i32
+  diags: Mut<DiagBag>
 ) -> ExprId {
-  if p.expr_depth >= MAX_EXPR_DEPTH {
-    p.nesting_limit_exceeded(diags, p.peek().span, "expression nesting limit exceeded");
-    return ExprId.invalid();
-  }
-  p.expr_depth = p.expr_depth + 1;
   var lhs = parse_cast(p, ast, interner, diags);
   while lhs.is_valid() {
-    let tok = p.peek();
-    let prec = binary_prec(tok.kind);
-    if prec == 0 || prec < min_prec {
+    var op = BinaryOp.Mul;
+    if p.eat_punct(Punct.Star, diags) {
+      op = BinaryOp.Mul;
+    } else if p.eat_punct(Punct.Slash, diags) {
+      op = BinaryOp.Div;
+    } else if p.eat_punct(Punct.Percent, diags) {
+      op = BinaryOp.Mod;
+    } else {
       break;
     }
-    p.advance(diags);
-    let binop = match tok.kind {
-      Punct { p } => punct_to_binop(p),
-      _ => BinaryOp.Add,
-    };
-    let rhs = parse_expr_prec(p, ast, interner, diags, prec + 1);
-    if !rhs.is_valid() || (lhs.index() as usize) >= ast.expr_count() || (rhs.index() as usize) >= ast.expr_count() {
+    let rhs = parse_cast(p, ast, interner, diags);
+    if !rhs.is_valid() {
       break;
     }
-    let lspan = ast.expr(lhs).span;
-    let rspan = ast.expr(rhs).span;
-    lhs = ast.add_expr(Expr {
-      kind: ExprKind.Binary { op: binop, left: lhs, right: rhs },
-      span: lspan.merge(rspan),
-    });
+    lhs = make_binary_expr(ast, op, lhs, rhs);
   }
-  p.expr_depth = p.expr_depth - 1;
+  return lhs;
+}
+
+fn parse_additive<R: Region>(
+  p: Mut<Parser<R>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  var lhs = parse_multiplicative(p, ast, interner, diags);
+  while lhs.is_valid() {
+    var op = BinaryOp.Add;
+    if p.eat_punct(Punct.Plus, diags) {
+      op = BinaryOp.Add;
+    } else if p.eat_punct(Punct.Minus, diags) {
+      op = BinaryOp.Sub;
+    } else {
+      break;
+    }
+    let rhs = parse_multiplicative(p, ast, interner, diags);
+    if !rhs.is_valid() {
+      break;
+    }
+    lhs = make_binary_expr(ast, op, lhs, rhs);
+  }
+  return lhs;
+}
+
+fn parse_shift<R: Region>(
+  p: Mut<Parser<R>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  var lhs = parse_additive(p, ast, interner, diags);
+  while lhs.is_valid() {
+    var op = BinaryOp.Shl;
+    if p.eat_punct(Punct.Shl, diags) {
+      op = BinaryOp.Shl;
+    } else if p.eat_punct(Punct.Shr, diags) {
+      op = BinaryOp.Shr;
+    } else {
+      break;
+    }
+    let rhs = parse_additive(p, ast, interner, diags);
+    if !rhs.is_valid() {
+      break;
+    }
+    lhs = make_binary_expr(ast, op, lhs, rhs);
+  }
+  return lhs;
+}
+
+fn parse_bitwise_and<R: Region>(
+  p: Mut<Parser<R>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  var lhs = parse_shift(p, ast, interner, diags);
+  while lhs.is_valid() && p.eat_punct(Punct.Amp, diags) {
+    let rhs = parse_shift(p, ast, interner, diags);
+    if !rhs.is_valid() {
+      break;
+    }
+    lhs = make_binary_expr(ast, BinaryOp.BitAnd, lhs, rhs);
+  }
+  return lhs;
+}
+
+fn parse_bitwise_xor<R: Region>(
+  p: Mut<Parser<R>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  var lhs = parse_bitwise_and(p, ast, interner, diags);
+  while lhs.is_valid() && p.eat_punct(Punct.Caret, diags) {
+    let rhs = parse_bitwise_and(p, ast, interner, diags);
+    if !rhs.is_valid() {
+      break;
+    }
+    lhs = make_binary_expr(ast, BinaryOp.BitXor, lhs, rhs);
+  }
+  return lhs;
+}
+
+fn parse_bitwise_or<R: Region>(
+  p: Mut<Parser<R>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  var lhs = parse_bitwise_xor(p, ast, interner, diags);
+  while lhs.is_valid() && p.eat_punct(Punct.Pipe, diags) {
+    let rhs = parse_bitwise_xor(p, ast, interner, diags);
+    if !rhs.is_valid() {
+      break;
+    }
+    lhs = make_binary_expr(ast, BinaryOp.BitOr, lhs, rhs);
+  }
+  return lhs;
+}
+
+fn parse_comparison<R: Region>(
+  p: Mut<Parser<R>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  var lhs = parse_bitwise_or(p, ast, interner, diags);
+  while lhs.is_valid() {
+    var op = BinaryOp.Eq;
+    if p.eat_punct(Punct.EqEq, diags) {
+      op = BinaryOp.Eq;
+    } else if p.eat_punct(Punct.BangEq, diags) {
+      op = BinaryOp.Ne;
+    } else if p.eat_punct(Punct.Lt, diags) {
+      op = BinaryOp.Lt;
+    } else if p.eat_punct(Punct.LtEq, diags) {
+      op = BinaryOp.Le;
+    } else if p.eat_punct(Punct.Gt, diags) {
+      op = BinaryOp.Gt;
+    } else if p.eat_punct(Punct.GtEq, diags) {
+      op = BinaryOp.Ge;
+    } else {
+      break;
+    }
+    let rhs = parse_bitwise_or(p, ast, interner, diags);
+    if !rhs.is_valid() {
+      break;
+    }
+    lhs = make_binary_expr(ast, op, lhs, rhs);
+  }
+  return lhs;
+}
+
+fn parse_logical_and<R: Region>(
+  p: Mut<Parser<R>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  var lhs = parse_comparison(p, ast, interner, diags);
+  while lhs.is_valid() && p.eat_punct(Punct.AmpAmp, diags) {
+    let rhs = parse_comparison(p, ast, interner, diags);
+    if !rhs.is_valid() {
+      break;
+    }
+    lhs = make_binary_expr(ast, BinaryOp.And, lhs, rhs);
+  }
+  return lhs;
+}
+
+fn parse_logical_or<R: Region>(
+  p: Mut<Parser<R>>,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>
+) -> ExprId {
+  var lhs = parse_logical_and(p, ast, interner, diags);
+  while lhs.is_valid() && p.eat_punct(Punct.PipePipe, diags) {
+    let rhs = parse_logical_and(p, ast, interner, diags);
+    if !rhs.is_valid() {
+      break;
+    }
+    lhs = make_binary_expr(ast, BinaryOp.Or, lhs, rhs);
+  }
   return lhs;
 }
 
@@ -802,7 +925,14 @@ fn parse_expr<R: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>
 ) -> ExprId {
-  return parse_expr_prec(p, ast, interner, diags, 1);
+  if p.expr_depth >= MAX_EXPR_DEPTH {
+    p.nesting_limit_exceeded(diags, p.peek().span, "expression nesting limit exceeded");
+    return ExprId.invalid();
+  }
+  p.expr_depth = p.expr_depth + 1;
+  let expr = parse_logical_or(p, ast, interner, diags);
+  p.expr_depth = p.expr_depth - 1;
+  return expr;
 }
 
 fn parse_cond_expr<R: Region>(
