@@ -21,14 +21,18 @@ hermit0: $(HERMIT_SRCS)
 	$(Q)$(HC) $(HCFLAGS) main.hm -o $@
 
 # Stage 1 of the self-hosted build: hermit compiled by hermit0.
+# Both stages link to "-o hermit" so Apple ld embeds the same ad-hoc
+# code-signature identifier in both binaries.
 hermit1: $(HERMIT_SRCS) hermit0
 	$(Q)printf '  %-7s %s\n' HERMIT "$@ (stage 1, $(words $(HERMIT_SRCS)) sources)"
-	$(Q)./hermit0 build main.hm -o $@
+	$(Q)./hermit0 build main.hm -o hermit
+	$(Q)mv hermit $@
 
 # Stage 2: hermit compiled by itself.
 hermit2: $(HERMIT_SRCS) hermit1
 	$(Q)printf '  %-7s %s\n' HERMIT "$@ (stage 2, $(words $(HERMIT_SRCS)) sources)"
-	$(Q)./hermit1 build main.hm -o $@
+	$(Q)./hermit1 build main.hm -o hermit
+	$(Q)mv hermit $@
 
 # Stage gate: compiling the compiler with itself must not change the
 # binary. If cmp fails here, install is blocked.
