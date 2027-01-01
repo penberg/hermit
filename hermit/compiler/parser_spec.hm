@@ -287,3 +287,25 @@ prop parse_with_handlers(val: u32) {
   Interner.free(it2);
   Ast.free(ast2);
 }
+
+/// Nested generic `>>` / `>=` splitting and two-token lookahead (`-> r: T`
+/// named returns and `with b = &x` borrows) parse cleanly without pre-tokenizing.
+prop parse_lookahead_and_gt_split(val: u32) {
+  var src = ByteBuffer.new();
+  assert(src.push_slice("struct Box<T: Free> : Free { v: T }\nfn f(a: Box<Box<u32>>) -> r: Box<u32> ensures r.v == a.v.v {\n  let x: Box<u32>= Box { v: "));
+  assert(src.push_u64(val as u64));
+  assert(src.push_slice(" };\n  with b = &x {\n    assert(b.v == x.v);\n  }\n  return a.v;\n}\n"));
+
+  var ast = Ast.new();
+  var it = Interner.new();
+  var diags = DiagBag.new();
+  with r = &src {
+    assert(parse_source(r.as_slice(), &!ast, &!it, &!diags));
+  }
+  assert(!diags.has_errors());
+  assert(ast.decl_count() == 2);
+  DiagBag.free(diags);
+  Interner.free(it);
+  Ast.free(ast);
+  ByteBuffer.free(src);
+}
