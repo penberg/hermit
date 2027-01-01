@@ -79,8 +79,36 @@ fn main() {
         }
       }
       assert(!Fs.exists(bp.as_slice()));
+      assert(!Fs.remove(bp.as_slice()));
     }
     Vec.free(bad_path);
+
+    // CreateNew atomically creates a new file and fails with AlreadyExists
+    // if the file already exists; remove deletes it.
+    let excl_path = "exclusive.txt";
+    assert(!Fs.exists(excl_path));
+    match Fs.open(excl_path, OpenMode.CreateNew) {
+      Ok { file } => {
+        assert(Fs.close(file));
+      }
+      Err { .. } => {
+        assert(false);
+      }
+    }
+    assert(Fs.exists(excl_path));
+    match Fs.open(excl_path, OpenMode.CreateNew) {
+      Ok { file } => {
+        Fs.close(file);
+        assert(false);
+      }
+      Err { err } => {
+        assert(err == IoError.AlreadyExists);
+      }
+    }
+    assert(Fs.remove(excl_path));
+    assert(!Fs.exists(excl_path));
+    assert(!Fs.remove(excl_path));
+    assert(!Fs.remove(""));
   }
   print("ok\n");
 }

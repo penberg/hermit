@@ -1,0 +1,8 @@
+// RUN: ! %hc --freestanding %s -o %t 2>&1
+// CHECK: cannot import hosted module 'std.tempfile' in --freestanding mode
+
+import std.tempfile;
+
+fn entry() -> i32 {
+  return 0;
+}

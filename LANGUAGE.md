@@ -1996,11 +1996,11 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
   - `v.as_ptr(self: Mut<Self>) -> Ptr<T>` and `v.as_const_ptr(self: Ref<Self>) -> ConstPtr<T>` — return raw typed pointers to the backing buffer (requiring `import unsafe` to use).
   - `Vec.free(v: Vec<T, A>) -> A` — consumes the `Linear` vector, releases its backing buffer through the owned allocator if allocated, and returns `A` to the caller.
 - `std.fs` — provides the handleable `Fs` effect, the opaque `Linear` file handle `File`, and the POSIX-backed handler `SystemFs`:
-  - `enum OpenMode : Free + Eq` (`Read`, `Write`, `ReadWrite`), `enum SeekFrom : Free + Eq` (`Start`, `Current`, `End`), and `enum IoError : Free + Eq` (`NotFound`, `PermissionDenied`, `InvalidInput`, `Other`).
+  - `enum OpenMode : Free + Eq` (`Read`, `Write`, `ReadWrite`, `CreateNew`), `enum SeekFrom : Free + Eq` (`Start`, `Current`, `End`), and `enum IoError : Free + Eq` (`NotFound`, `PermissionDenied`, `InvalidInput`, `AlreadyExists`, `Other`).
   - `struct File : Linear` — opaque handle whose private `fd` field ensures every opened file is explicitly closed on every execution path. Raw descriptor conversion (`unsafe File.from_raw_fd(fd)`, `unsafe f.as_raw_fd()`, `unsafe File.into_raw_fd(f)`) requires `import unsafe`; convenience methods `f.read(buf)`, `f.write(data)`, `f.seek(offset, from)`, and `File.close(f)` delegate to `Fs`.
   - Result enums: `enum OpenResult` (`Ok { file: File }`, `Err { err: IoError }`, virally `Linear`), `enum IoResult : Free + Eq` (`Ok { count: usize }`, `Err { err: IoError }`), and `enum SeekResult : Free + Eq` (`Ok { pos: u64 }`, `Err { err: IoError }`).
-  - `effect Fs` — operations `open<R: Region>(path: Slice<u8, R>, mode: OpenMode) -> OpenResult`, `read<R: Region>(file: Mut<File>, buf: Mut<MutSlice<u8, R>>) -> IoResult`, `write<R: Region>(file: Mut<File>, data: Slice<u8, R>) -> IoResult`, `seek(file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult`, `close(file: File) -> bool`, and `exists<R: Region>(path: Slice<u8, R>) -> bool`.
-  - `struct SystemFs : Fs` (`SystemFs.new()`) — stateless host handler for `Fs` backed by POSIX file descriptors (`open`, `read`, `write`, `lseek`, `close`, `access`).
+  - `effect Fs` — operations `open<R: Region>(path: Slice<u8, R>, mode: OpenMode) -> OpenResult`, `read<R: Region>(file: Mut<File>, buf: Mut<MutSlice<u8, R>>) -> IoResult`, `write<R: Region>(file: Mut<File>, data: Slice<u8, R>) -> IoResult`, `seek(file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult`, `close(file: File) -> bool`, `exists<R: Region>(path: Slice<u8, R>) -> bool`, and `remove<R: Region>(path: Slice<u8, R>) -> bool`.
+  - `struct SystemFs : Fs` (`SystemFs.new()`) — stateless host handler for `Fs` backed by POSIX file descriptors (`open`, `read`, `write`, `lseek`, `close`, `access`, `unlink`).
   - Convenience helpers built on `Fs` and `Vec<u8, A>`: `read_all`, `write_all`, `read_file`, and `write_file`.
 - `std.process` — provides the handleable `Process` effect, `enum EnvResult : Free` (`Found { value: Slice<u8, Static> }`, `NotSet`), the POSIX-backed handler `SystemProcess : Process` (`SystemProcess.new()`), and `enum Os : Free` (`Linux`, `Darwin`, `Other`):
   - `Process.arg_count() -> usize` — number of command-line arguments.
@@ -2013,13 +2013,17 @@ The prelude brings region-scoped slice views into scope from `prelude/slice.hm`:
   - `enum ParseIntError : Free + Eq` (`Empty`, `InvalidDigit`, `Overflow`) and `enum ParseIntResult<T: Free + Eq> : Free + Eq` (`Ok { value: T }`, `Err { err: ParseIntError }`).
   - `parse_u64`, `parse_u32`, `parse_usize`, `parse_i64`, `parse_i32`, and `parse_isize` — parse ASCII decimal strings (`Slice<u8, R>`) with exact overflow checking; signed parsers accept an optional leading `'-'` or `'+'`.
   - `format_u64<A: Allocator>(value: u64, out: Mut<Vec<u8, A>>) -> bool` and `format_i64<A: Allocator>(value: i64, out: Mut<Vec<u8, A>>) -> bool` — append canonical base-10 digits in place without auxiliary allocation, restoring `out` on allocation failure.
+- `std.tempfile` — provides `temp_dir`, `trim_temp_dir`, and the `Linear` `TempFile` handle built on `std.fs` and `std.process`:
+  - `temp_dir<A: Allocator>(out: Mut<Vec<u8, A>>) uses Process -> bool` — appends `TMPDIR` (with redundant trailing slashes stripped) or `"/tmp"` when unset or empty.
+  - `struct TempFile : Linear` — created atomically via `TempFile.create(prefix: Slice<u8, Static>) uses Fs, Process -> TempFileResult` or `create_temp_file<R: Region>(prefix: Slice<u8, R>) uses Fs, Process -> TempFileResult` (`OpenMode.CreateNew`, mode `0600`, descriptor closed before returning). Borrow the path via `f.path<R: Region>(self: Ref<Self, R>) -> Slice<u8, R>` and consume the handle via `TempFile.remove(f) uses Fs -> bool` or `TempFile.persist(f) -> Vec<u8, SystemAllocator>`.
+  - `enum TempFileResult` (`Ok { file: TempFile }`, `Err { err: IoError }`, virally `Linear`).
 
 ### Freestanding mode
 
 When compiled with `--freestanding`, a program targets an environment without a hosted operating system or C standard library:
 
 - All prelude modules (`unsafe`, `allocator`, `eq`, `slice`), `std.vec`, and `std.strconv` are available.
-- The built-in `print` function is unavailable (a module may define its own `fn print`), and importing the hosted standard library modules `std.alloc`, `std.fs`, or `std.process` is a compile-time error.
+- The built-in `print` function is unavailable (a module may define its own `fn print`), and importing the hosted standard library modules `std.alloc`, `std.fs`, `std.process`, or `std.tempfile` is a compile-time error.
 - An entry `main` function is optional; top-level Hermit functions may be called directly from boot or runtime code.
 - Generated C depends only on C17 freestanding headers (`<stdbool.h>`, `<stdint.h>`, `<stddef.h>`) plus any explicitly imported C headers (parsed with `-ffreestanding`).
 - Runtime failures (`assert`, division or remainder by zero, and unreachable enum tags) call `_Noreturn void hermit_panic(const char *msg)`. The compiler emits a weak default implementation that traps (`__builtin_trap()`); kernel or runtime code may define a strong `hermit_panic` symbol to override it.

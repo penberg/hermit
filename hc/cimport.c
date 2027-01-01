@@ -417,10 +417,35 @@ static char *read_all_fd(int fd)
 	return buf;
 }
 
+static size_t format_temp_path(char *buf, size_t size, const char *name)
+{
+	const char *tmp = getenv("TMPDIR");
+	if (!tmp || !tmp[0]) {
+		tmp = "/tmp";
+	}
+	size_t len = strlen(tmp);
+	while (len > 1 && tmp[len - 1] == '/') {
+		len--;
+	}
+	int n;
+	if (len == 1 && tmp[0] == '/') {
+		n = snprintf(buf, size, "/%s", name);
+	} else {
+		n = snprintf(buf, size, "%.*s/%s", (int)len, tmp, name);
+	}
+	if (n < 0 || (size_t)n >= size) {
+		return 0;
+	}
+	return (size_t)n;
+}
+
 static int run_clang_with_input(char *const *argv, const char *input_text,
                                 char **stdout_out, char **stderr_out)
 {
-	char tmp_in[] = "/tmp/hc_cimport_in_XXXXXX";
+	char tmp_in[PATH_MAX];
+	if (format_temp_path(tmp_in, sizeof(tmp_in), "hc_cimport_in_XXXXXX") == 0) {
+		error("temporary input path too long for clang");
+	}
 	int in_fd = mkstemp(tmp_in);
 	if (in_fd < 0) {
 		error("failed to create temporary input file for clang");
@@ -439,7 +464,12 @@ static int run_clang_with_input(char *const *argv, const char *input_text,
 	}
 	lseek(in_fd, 0, SEEK_SET);
 
-	char tmp_err[] = "/tmp/hc_cimport_err_XXXXXX";
+	char tmp_err[PATH_MAX];
+	if (format_temp_path(tmp_err, sizeof(tmp_err), "hc_cimport_err_XXXXXX") == 0) {
+		close(in_fd);
+		unlink(tmp_in);
+		error("temporary stderr path too long for clang");
+	}
 	int err_fd = mkstemp(tmp_err);
 	if (err_fd < 0) {
 		close(in_fd);
@@ -1718,6 +1748,9 @@ static bool get_cache_path(const struct c_header_import *headers, int nr_headers
 		h = fnv1a_update(h, cflags[i]);
 	}
 
+	char fallback_name[64];
+	snprintf(fallback_name, sizeof(fallback_name), "hermit-c-headers-%lu", (unsigned long)getuid());
+
 	char dir[PATH_MAX];
 	const char *xdg = getenv("XDG_CACHE_HOME");
 	const char *home = getenv("HOME");
@@ -1732,10 +1765,14 @@ static bool get_cache_path(const struct c_header_import *headers, int nr_headers
 		mkdir(dir, 0755);
 		snprintf(dir, sizeof(dir), "%s/.cache/hermit/c-headers", home);
 	} else {
-		snprintf(dir, sizeof(dir), "/tmp/hermit-c-headers-%lu", (unsigned long)getuid());
+		if (format_temp_path(dir, sizeof(dir), fallback_name) == 0) {
+			return false;
+		}
 	}
 	if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
-		snprintf(dir, sizeof(dir), "/tmp/hermit-c-headers-%lu", (unsigned long)getuid());
+		if (format_temp_path(dir, sizeof(dir), fallback_name) == 0) {
+			return false;
+		}
 		if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
 			return false;
 		}

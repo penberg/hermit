@@ -1,0 +1,20 @@
+//! Specification for `std.tempfile`.
+//!
+//! ## Intents
+//! 1. `trim_temp_dir` strips redundant trailing `'/'` bytes while preserving
+//!    `"/"` and is idempotent on every byte slice.
+
+/// `trim_temp_dir` never lengthens the slice, preserves `"/"`, leaves no
+/// redundant trailing `'/'`, and is idempotent.
+prop trim_temp_dir_normalized(dir: Slice<u8>) {
+  let trimmed = trim_temp_dir(dir);
+  assert(trimmed.len() <= dir.len());
+  if dir.is_empty() {
+    assert(trimmed.is_empty());
+  } else {
+    assert(trimmed.len() >= 1);
+    assert(slice_eq(trimmed, "/") || trimmed.get(trimmed.len() - 1) != '/');
+    assert(slice_starts_with(dir, trimmed));
+  }
+  assert(slice_eq(trim_temp_dir(trimmed), trimmed));
+}

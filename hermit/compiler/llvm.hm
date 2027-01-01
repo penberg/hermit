@@ -5933,6 +5933,11 @@ fn emit_intrinsic_host_body<R: Region>(e: Mut<Emitter>, iname: Slice<u8, R>) -> 
     e.terminated = true;
     return true;
   }
+  if slice_eq(iname, "host_fs_remove") {
+    e.body.push_slice("  %raw = call i8 @hermit_fs_remove(ptr %p0, i64 %p1)\n  %r = icmp ne i8 %raw, 0\n  ret i1 %r\n");
+    e.terminated = true;
+    return true;
+  }
   if slice_eq(iname, "host_process_arg_count") {
     e.body.push_slice("  %r = call i64 @hermit_process_arg_count()\n  ret i64 %r\n");
     e.terminated = true;
@@ -6461,6 +6466,7 @@ fn emit_runtime_decls(out: Mut<ByteBuffer>, pbt_mode: bool) {
   out.push_slice("declare i64 @hermit_fs_seek(i32, i64, i32) nounwind\n");
   out.push_slice("declare i8 @hermit_fs_close(i32) nounwind\n");
   out.push_slice("declare i8 @hermit_fs_exists(ptr, i64) nounwind\n");
+  out.push_slice("declare i8 @hermit_fs_remove(ptr, i64) nounwind\n");
   out.push_slice("declare i64 @hermit_process_arg_count() nounwind\n");
   out.push_slice("declare ptr @hermit_process_arg_ptr(i64) nounwind\n");
   out.push_slice("declare i64 @hermit_process_arg_len(i64) nounwind\n");

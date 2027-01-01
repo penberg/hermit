@@ -1,4 +1,4 @@
-// RUN: %hc %s -o %t && %t
+// RUN: %hc %s -o %t && (cd %T && %t)
 // CHECK: c header stdio pass
 
 import C "<stdio.h>";
@@ -17,7 +17,7 @@ fn main() {
   assert(d.rem == 2);
 
   // Write and read back a file using <stdio.h> (WAD-style I/O).
-  let path: C.Str = "/tmp/hermit_c_header_stdio_test.bin";
+  let path: C.Str = "hermit_c_header_stdio_test.bin";
   let wf = unsafe C.fopen(path, "wb");
   assert(!wf.is_null());
   let msg: C.Str = "DOOM";

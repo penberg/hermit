@@ -9,6 +9,7 @@ import std.alloc;
 import std.vec;
 import std.fs;
 import std.process;
+import std.tempfile;
 import compiler.span;
 import compiler.buffer;
 import compiler.interner;
@@ -1236,50 +1237,48 @@ fn invoke_clang_pbt<R1: Region, R2: Region, R3: Region, R4: Region>(
   return status;
 }
 
-fn run_binary_capture(
-  bin_path: Ref<ByteBuffer>,
+fn run_binary_capture<R: Region>(
+  bin_path: Slice<u8, R>,
   out_bytes: Mut<Vec<u8, SystemAllocator>>
 ) uses Process -> i32 {
   var status: i32 = 1;
-  with bp = &bin_path {
-    var argv: Vec<Slice<u8, bp>, SystemAllocator> = Vec.new(SystemAllocator.new());
-    let _ = argv.push(bp.as_slice());
-    with av = &argv {
-      match Process.spawn(av.as_slice()) {
-        Ok { child } => {
-          var ch = child;
-          var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
-          if chunk.resize(4096, 0) {
-            while true {
-              var n: i64 = 0;
-              with m = &!chunk {
-                var ms = m.as_mut_slice();
-                n = ch.read(&!ms);
-                MutSlice.release(ms);
-              }
-              if n <= 0 {
-                break;
-              }
-              var k: usize = 0;
-              let un = n as usize;
-              while k < un && k < chunk.len()
-                invariant k <= chunk.len()
-              {
-                let _ = out_bytes.push(chunk.get(k));
-                k = k + 1;
-              }
+  var argv: Vec<Slice<u8, R>, SystemAllocator> = Vec.new(SystemAllocator.new());
+  let _ = argv.push(bin_path);
+  with av = &argv {
+    match Process.spawn(av.as_slice()) {
+      Ok { child } => {
+        var ch = child;
+        var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+        if chunk.resize(4096, 0) {
+          while true {
+            var n: i64 = 0;
+            with m = &!chunk {
+              var ms = m.as_mut_slice();
+              n = ch.read(&!ms);
+              MutSlice.release(ms);
+            }
+            if n <= 0 {
+              break;
+            }
+            var k: usize = 0;
+            let un = n as usize;
+            while k < un && k < chunk.len()
+              invariant k <= chunk.len()
+            {
+              let _ = out_bytes.push(chunk.get(k));
+              k = k + 1;
             }
           }
-          Vec.free(chunk);
-          status = Child.wait(ch);
         }
-        Err => {
-          status = 127;
-        }
+        Vec.free(chunk);
+        status = Child.wait(ch);
+      }
+      Err => {
+        status = 127;
       }
     }
-    Vec.free(argv);
   }
+  Vec.free(argv);
   return status;
 }
 
@@ -1410,27 +1409,6 @@ fn parse_pbt_output<R1: Region, R2: Region>(
   ByteBuffer.free(cur_fail_name);
 }
 
-fn run_rm_f(path: Ref<ByteBuffer>) uses Process {
-  var arg_bytes = ByteBuffer.new();
-  let s0 = arg_bytes.len(); let _ = arg_bytes.push_slice("rm"); let e0 = arg_bytes.len();
-  let s1 = arg_bytes.len(); let _ = arg_bytes.push_slice("-f"); let e1 = arg_bytes.len();
-  let s2 = arg_bytes.len();
-  with p = &path { let _ = arg_bytes.push_slice(p.as_slice()); }
-  let e2 = arg_bytes.len();
-  with ab = &arg_bytes {
-    let raw = ab.as_slice();
-    var argv: Vec<Slice<u8, ab>, SystemAllocator> = Vec.new(SystemAllocator.new());
-    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
-    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
-    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
-    with av = &argv {
-      let _ = Process.run(av.as_slice(), "");
-    }
-    Vec.free(argv);
-  }
-  ByteBuffer.free(arg_bytes);
-}
-
 /// Compile and execute PBT for all `PROP_Z3_INCONCLUSIVE` entries in `props`.
 /// Appends failures, unchecked diagnostics, and (when `verbose`) per-property
 /// `tested` lines into `detail_out`, and returns counts in `PbtSummary`.
@@ -1477,30 +1455,37 @@ fn run_pbt_on_props<R: Region>(
         resolve_runtime_path(explicit_runtime, &!rt_path);
         resolve_pbt_runtime_path(explicit_runtime, &!pbt_rt_path);
 
-        var bin_path = ByteBuffer.new();
-        let _ = bin_path.push_slice("/tmp/hermit_pbt_runner");
-
-        var cc_rc: i32 = 1;
-        with ir_r = &ir, rt_r = &rt_path, prt_r = &pbt_rt_path, bp_r = &bin_path {
-          cc_rc = invoke_clang_pbt(ir_r.as_slice(), rt_r.as_slice(), prt_r.as_slice(), bp_r.as_slice());
-        }
-        if cc_rc != 0 {
-          let _ = detail_out.push_slice("     error: clang failed to compile PBT runner\n");
-          summary.internal_err = true;
-        } else {
-          var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
-          let run_rc = run_binary_capture(&bin_path, &!raw_out);
-          with ro = &raw_out {
-            parse_pbt_output(ro.as_slice(), file_path, seed, verbose, detail_out, &!summary);
-          }
-          Vec.free(raw_out);
-          if run_rc != 0 && summary.failed == 0 && summary.unchecked == unchecked_props {
-            let _ = detail_out.push_slice("     error: PBT runner exited unexpectedly\n");
+        match TempFile.create("hermit_pbt_runner_") {
+          Err { .. } => {
+            let _ = detail_out.push_slice("     error: failed to create temporary PBT runner file\n");
             summary.internal_err = true;
           }
+          Ok { file } => {
+            var cc_rc: i32 = 1;
+            with ir_r = &ir, rt_r = &rt_path, prt_r = &pbt_rt_path, bp_r = &file {
+              cc_rc = invoke_clang_pbt(ir_r.as_slice(), rt_r.as_slice(), prt_r.as_slice(), bp_r.path());
+            }
+            if cc_rc != 0 {
+              let _ = detail_out.push_slice("     error: clang failed to compile PBT runner\n");
+              summary.internal_err = true;
+            } else {
+              var raw_out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+              var run_rc: i32 = 1;
+              with bp_r = &file {
+                run_rc = run_binary_capture(bp_r.path(), &!raw_out);
+              }
+              with ro = &raw_out {
+                parse_pbt_output(ro.as_slice(), file_path, seed, verbose, detail_out, &!summary);
+              }
+              Vec.free(raw_out);
+              if run_rc != 0 && summary.failed == 0 && summary.unchecked == unchecked_props {
+                let _ = detail_out.push_slice("     error: PBT runner exited unexpectedly\n");
+                summary.internal_err = true;
+              }
+            }
+            let _ = TempFile.remove(file);
+          }
         }
-        run_rm_f(&bin_path);
-        ByteBuffer.free(bin_path);
         ByteBuffer.free(pbt_rt_path);
         ByteBuffer.free(rt_path);
       }

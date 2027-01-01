@@ -1,0 +1,246 @@
+//! Temporary directory lookup and `Linear` temporary file handle.
+//!
+//! `TempFile` is a `Linear` handle owning the path of an atomically created
+//! temporary file (created with `OpenMode.CreateNew` inside `TMPDIR`, or
+//! `"/tmp"` when `TMPDIR` is unset or empty). Because `TempFile` is `Linear`,
+//! the compiler statically guarantees that every temporary file is explicitly
+//! removed (`TempFile.remove`) or kept (`TempFile.persist`) on every execution
+//! path, preventing leaked files on disk.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import std.strconv;
+
+export {
+  trim_temp_dir,
+  temp_dir,
+  create_temp_file,
+  TempFile,
+  TempFile.create,
+  TempFile.path,
+  TempFile.remove,
+  TempFile.persist,
+  TempFileResult,
+}
+
+/// Strip redundant trailing `'/'` bytes from `dir` while preserving `"/"`.
+fn trim_temp_dir<R: Region>(dir: Slice<u8, R>) -> r: Slice<u8, R>
+  ensures r.len() <= dir.len()
+  ensures dir.len() == 0 || r.len() >= 1
+{
+  if dir.is_empty() {
+    return dir;
+  }
+  var end = dir.len();
+  while end > 1 && dir.get(end - 1) == '/'
+    invariant 1 <= end && end <= dir.len()
+  {
+    end = end - 1;
+  }
+  return dir.slice(0, end);
+}
+
+fn push_bytes<A: Allocator, R: Region>(out: Mut<Vec<u8, A>>, s: Slice<u8, R>) -> bool {
+  let max_usize: usize = -1 as usize;
+  if !out.reserve(s.len()) {
+    return false;
+  }
+  var i: usize = 0;
+  while i < s.len()
+    invariant i <= s.len()
+  {
+    if out.len() == max_usize {
+      return false;
+    }
+    if !out.push(s.get(i)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Append the temporary directory path (`TMPDIR` with redundant trailing
+/// slashes stripped, or `"/tmp"` when `TMPDIR` is unset or empty) into `out`.
+fn temp_dir<A: Allocator>(out: Mut<Vec<u8, A>>) uses Process -> bool {
+  match Process.env("TMPDIR") {
+    Found { value } => {
+      if !value.is_empty() {
+        return push_bytes(out, trim_temp_dir(value));
+      }
+    }
+    NotSet => {}
+  }
+  return push_bytes(out, "/tmp");
+}
+
+fn hex_nibble(n: u8) -> u8
+  requires n < 16
+{
+  if n < 10 {
+    return '0' + n;
+  }
+  return 'a' + (n - 10);
+}
+
+fn push_hex_u8<A: Allocator>(out: Mut<Vec<u8, A>>, byte: u8) -> bool {
+  let hi: u8 = (byte >> 4) & 15;
+  let lo: u8 = byte & 15;
+  if !out.push(hex_nibble(hi)) {
+    return false;
+  }
+  return out.push(hex_nibble(lo));
+}
+
+fn append_random_hex(out: Mut<Vec<u8, SystemAllocator>>) uses Fs -> bool {
+  var ok = false;
+  match Fs.open("/dev/urandom", OpenMode.Read) {
+    Ok { file } => {
+      var f = file;
+      var rnd: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+      if rnd.resize(8, 0) {
+        var count_read: usize = 0;
+        with m = &!rnd {
+          var ms = m.as_mut_slice();
+          match Fs.read(&!f, &!ms) {
+            Ok { count } => { count_read = count; }
+            Err { .. } => {}
+          }
+          MutSlice.release(ms);
+        }
+        if count_read >= 8 {
+          var i: usize = 0;
+          var pushed = true;
+          while i < 8 && i < rnd.len()
+            invariant i <= 8
+          {
+            if !push_hex_u8(out, rnd.get(i)) {
+              pushed = false;
+              break;
+            }
+            i = i + 1;
+          }
+          ok = pushed;
+        }
+      }
+      Vec.free(rnd);
+      let _ = Fs.close(f);
+    }
+    Err { .. } => {}
+  }
+  return ok;
+}
+
+/// `Linear` handle to an atomically created temporary file on disk.
+///
+/// Must be consumed via `TempFile.remove` (to unlink the file and free its
+/// path) or `TempFile.persist` (to keep the file and take ownership of its
+/// path).
+struct TempFile : Linear {
+  buf: Vec<u8, SystemAllocator>,
+
+  /// Atomically create a new temporary file in `temp_dir` whose name starts
+  /// with `prefix`. Uses `OpenMode.CreateNew` (`O_CREAT | O_EXCL`, mode
+  /// `0600`) and closes the descriptor before returning so external tools
+  /// can open, write, or execute `file.path()`.
+  fn create(prefix: Slice<u8, Static>) uses Fs, Process -> TempFileResult {
+    return create_temp_file(prefix);
+  }
+
+  /// Borrow the temporary file's path as a byte slice tied to region `R`.
+  fn path<R: Region>(self: Ref<Self, R>) -> s: Slice<u8, R>
+    ensures s.len() == self.buf.len()
+  {
+    return self.buf.as_slice();
+  }
+
+  /// Delete the temporary file from the filesystem and free its path buffer.
+  fn remove(file: TempFile) uses Fs -> bool {
+    match file {
+      TempFile { buf } => {
+        var ok = false;
+        with p = &buf {
+          ok = Fs.remove(p.as_slice());
+        }
+        Vec.free(buf);
+        return ok;
+      }
+    }
+  }
+
+  /// Keep the file on disk and return its owned path buffer.
+  fn persist(file: TempFile) -> Vec<u8, SystemAllocator> {
+    match file {
+      TempFile { buf } => {
+        return buf;
+      }
+    }
+  }
+}
+
+/// Outcome of `TempFile.create` / `create_temp_file`. Virally `Linear` because
+/// `Ok` carries a `TempFile`.
+enum TempFileResult {
+  Ok { file: TempFile },
+  Err { err: IoError },
+}
+
+/// Atomically create a new temporary file in `temp_dir` with a dynamic
+/// `prefix` slice in any region `R`.
+fn create_temp_file<R: Region>(prefix: Slice<u8, R>) uses Fs, Process -> TempFileResult {
+  var path: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  if !temp_dir(&!path) {
+    Vec.free(path);
+    return TempFileResult.Err { err: IoError.Other };
+  }
+  if path.is_empty() || path.get(path.len() - 1) != '/' {
+    if !path.push('/') {
+      Vec.free(path);
+      return TempFileResult.Err { err: IoError.Other };
+    }
+  }
+  if !push_bytes(&!path, prefix) {
+    Vec.free(path);
+    return TempFileResult.Err { err: IoError.Other };
+  }
+  let base_len = path.len();
+
+  var attempt: u64 = 0;
+  while attempt < 1024 {
+    path.truncate(base_len);
+    if !append_random_hex(&!path) {
+      path.truncate(base_len);
+      if !format_u64(attempt, &!path) {
+        Vec.free(path);
+        return TempFileResult.Err { err: IoError.Other };
+      }
+    }
+
+    var opened = false;
+    var open_err = IoError.Other;
+    with p = &path {
+      match Fs.open(p.as_slice(), OpenMode.CreateNew) {
+        Ok { file } => {
+          let _ = Fs.close(file);
+          opened = true;
+        }
+        Err { err } => {
+          open_err = err;
+        }
+      }
+    }
+    if opened {
+      return TempFileResult.Ok { file: TempFile { buf: path } };
+    }
+    if open_err != IoError.AlreadyExists {
+      Vec.free(path);
+      return TempFileResult.Err { err: open_err };
+    }
+    attempt = attempt + 1;
+  }
+
+  Vec.free(path);
+  return TempFileResult.Err { err: IoError.AlreadyExists };
+}

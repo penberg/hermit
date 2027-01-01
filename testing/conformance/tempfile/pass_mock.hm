@@ -1,0 +1,129 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: ok
+
+import unsafe;
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import std.tempfile;
+
+// Mock Fs without /dev/urandom, testing deterministic CreateNew retry and remove.
+struct MockFs : Linear {
+  slot0_used: bool,
+  slot1_used: bool,
+  removes: u32,
+
+  fn new() -> MockFs {
+    return MockFs { slot0_used: true, slot1_used: false, removes: 0 };
+  }
+
+  fn open<R: Region>(self: Mut<Self>, path: Slice<u8, R>, mode: OpenMode) -> OpenResult {
+    match mode {
+      CreateNew => {
+        if slice_eq(path, "/mocktmp/p_0") {
+          if self.slot0_used {
+            return OpenResult.Err { err: IoError.AlreadyExists };
+          }
+          self.slot0_used = true;
+          return OpenResult.Ok { file: unsafe File.from_raw_fd(1) };
+        }
+        if slice_eq(path, "/mocktmp/p_1") {
+          if self.slot1_used {
+            return OpenResult.Err { err: IoError.AlreadyExists };
+          }
+          self.slot1_used = true;
+          return OpenResult.Ok { file: unsafe File.from_raw_fd(2) };
+        }
+        return OpenResult.Err { err: IoError.NotFound };
+      }
+      _ => {
+        return OpenResult.Err { err: IoError.NotFound };
+      }
+    }
+  }
+
+  fn read<R: Region>(self: Mut<Self>, file: Mut<File>, buf: Mut<MutSlice<u8, R>>) -> IoResult {
+    let _fd = unsafe file.as_raw_fd();
+    return IoResult.Ok { count: 0 };
+  }
+
+  fn write<R: Region>(self: Mut<Self>, file: Mut<File>, data: Slice<u8, R>) -> IoResult {
+    let _fd = unsafe file.as_raw_fd();
+    return IoResult.Ok { count: data.len() };
+  }
+
+  fn seek(self: Mut<Self>, file: Mut<File>, offset: i64, from: SeekFrom) -> SeekResult {
+    let _fd = unsafe file.as_raw_fd();
+    return SeekResult.Ok { pos: 0 };
+  }
+
+  fn close(self: Mut<Self>, file: File) -> bool {
+    let _fd = unsafe File.into_raw_fd(file);
+    return true;
+  }
+
+  fn exists<R: Region>(self: Ref<Self>, path: Slice<u8, R>) -> bool {
+    if slice_eq(path, "/mocktmp/p_0") { return self.slot0_used; }
+    if slice_eq(path, "/mocktmp/p_1") { return self.slot1_used; }
+    return false;
+  }
+
+  fn remove<R: Region>(self: Mut<Self>, path: Slice<u8, R>) -> bool {
+    if slice_eq(path, "/mocktmp/p_1") && self.slot1_used {
+      self.slot1_used = false;
+      self.removes = self.removes + 1;
+      return true;
+    }
+    return false;
+  }
+
+  fn free(m: MockFs) {
+    match m {
+      MockFs { .. } => {}
+    }
+  }
+}
+
+struct MockProcess : Free + Process {
+  fn arg_count(self: Ref<Self>) -> usize { return 0; }
+  fn arg(self: Ref<Self>, index: usize) -> Slice<u8, Static> { return ""; }
+  fn env<R: Region>(self: Ref<Self>, name: Slice<u8, R>) -> EnvResult {
+    if slice_eq(name, "TMPDIR") {
+      return EnvResult.Found { value: "/mocktmp//" };
+    }
+    return EnvResult.NotSet;
+  }
+  fn run<R1: Region, R2: Region, R3: Region>(self: Ref<Self>, argv: Slice<Slice<u8, R1>, R2>, input: Slice<u8, R3>) -> i32 { return 0; }
+  fn spawn<R1: Region, R2: Region>(self: Ref<Self>, argv: Slice<Slice<u8, R1>, R2>) -> SpawnResult { return SpawnResult.Err; }
+  fn write<R: Region>(self: Ref<Self>, child: Mut<Child>, data: Slice<u8, R>) -> i64 { return -1; }
+  fn read<R: Region>(self: Ref<Self>, child: Mut<Child>, buf: Mut<MutSlice<u8, R>>) -> i64 { return -1; }
+  fn wait(self: Ref<Self>, child: Child) -> i32 {
+    let _p = unsafe Child.into_raw_pid(child);
+    return 0;
+  }
+  fn exit(self: Ref<Self>, code: i32) {}
+}
+
+fn main() {
+  var fs = MockFs.new();
+  let proc = MockProcess {};
+  with fs: Fs, proc: Process {
+    match TempFile.create("p_") {
+      Ok { file } => {
+        with t = &file {
+          // Slot 0 returned AlreadyExists, so TempFile.create retried slot 1.
+          assert(slice_eq(t.path(), "/mocktmp/p_1"));
+        }
+        assert(TempFile.remove(file));
+      }
+      Err { .. } => {
+        assert(false);
+      }
+    }
+  }
+  assert(!fs.slot1_used);
+  assert(fs.removes == 1);
+  MockFs.free(fs);
+  print("ok\n");
+}
