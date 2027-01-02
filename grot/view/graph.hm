@@ -1,0 +1,240 @@
+//! Shared module ordering and topological directory layering helpers.
+
+import std.alloc;
+import std.vec;
+import compiler.interner;
+import model.workspace;
+import model.path;
+
+export {
+  collect_all_modules,
+  mod_imports_target,
+  sort_mod_ids_by_stem,
+  collect_sorted_dirs,
+}
+
+fn collect_all_modules(ws: Ref<GrotWorkspace>, out: Mut<Vec<i32, SystemAllocator>>) {
+  var i: usize = 0;
+  while i < ws.mods.len()
+    invariant i <= ws.mods.len()
+  {
+    let m = ws.mods.get(i);
+    if !(m.layer == LAYER_SPEC && m.companion_impl >= 0) {
+      let _ = out.push(m.id);
+    }
+    i = i + 1;
+  }
+}
+
+fn mod_imports_target(ws: Ref<GrotWorkspace>, mod_id: i32, target_id: i32) -> bool {
+  if mod_id < 0 || (mod_id as usize) >= ws.mods.len() { return false; }
+  let m = ws.mods.get(mod_id as usize);
+  var i: u32 = 0;
+  while i < m.imp_len
+    invariant i <= m.imp_len
+  {
+    let pos = (m.imp_start as usize) + (i as usize);
+    if pos < ws.imp_mod_pool.len() && ws.imp_mod_pool.get(pos) == target_id {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn sort_mod_ids_by_stem(ws: Ref<GrotWorkspace>, ids: Mut<Vec<i32, SystemAllocator>>) {
+  var i: usize = 1;
+  while i < ids.len()
+    invariant i <= ids.len()
+  {
+    let key = ids.get(i);
+    var j = i;
+    while j > 0
+      invariant j <= ids.len()
+    {
+      let prev = ids.get(j - 1);
+      var cmp: i32 = 0;
+      if prev >= 0 && (prev as usize) < ws.mods.len() && key >= 0 && (key as usize) < ws.mods.len() {
+        with w = &ws {
+          cmp = str_cmp_slice(w.sym_slice(w.mods.get(prev as usize).stem_name),
+                              w.sym_slice(w.mods.get(key as usize).stem_name));
+        }
+      }
+      if cmp > 0 {
+        ids.set(j, prev);
+        j = j - 1;
+      } else {
+        break;
+      }
+    }
+    ids.set(j, key);
+    i = i + 1;
+  }
+}
+
+fn dir_layer_rank(
+  ws: Ref<GrotWorkspace>,
+  dir_sym: SymId,
+  dirs: Ref<Vec<SymId, SystemAllocator>>,
+  mods: Ref<Vec<i32, SystemAllocator>>
+) -> i32 {
+  var is_pre = false;
+  var is_std = false;
+  with w = &ws {
+    let s = w.sym_slice(dir_sym);
+    is_pre = slice_eq(s, "prelude") || slice_ends_with(s, "/prelude");
+    is_std = slice_eq(s, "std") || slice_ends_with(s, "/std");
+  }
+  if is_pre { return -2; }
+  if is_std { return -1; }
+
+  let dn = dirs.len();
+  var depths: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var i: usize = 0;
+  while i < dn
+    invariant i <= dn
+  {
+    let _ = depths.push(0);
+    i = i + 1;
+  }
+  var pass: usize = 0;
+  while pass < dn && pass < 16
+    invariant pass <= dn
+  {
+    var mi: usize = 0;
+    while mi < mods.len()
+      invariant mi <= mods.len()
+    {
+      let mid = mods.get(mi);
+      if mid >= 0 && (mid as usize) < ws.mods.len() {
+        let m = ws.mods.get(mid as usize);
+        var u_idx: i32 = -1;
+        var k: usize = 0;
+        while k < dn
+          invariant k <= dn
+        {
+          if dirs.get(k) == m.dir_key { u_idx = k as i32; break; }
+          k = k + 1;
+        }
+        if u_idx >= 0 {
+          var ii: u32 = 0;
+          while ii < m.imp_len
+            invariant ii <= m.imp_len
+          {
+            let pos = (m.imp_start as usize) + (ii as usize);
+            if pos < ws.imp_mod_pool.len() {
+              let dep = ws.imp_mod_pool.get(pos);
+              if vec_i32_has(mods, dep) && dep >= 0 && (dep as usize) < ws.mods.len() {
+                let dm = ws.mods.get(dep as usize);
+                if dm.dir_key != m.dir_key {
+                  var v_idx: i32 = -1;
+                  var k2: usize = 0;
+                  while k2 < dn
+                    invariant k2 <= dn
+                  {
+                    if dirs.get(k2) == dm.dir_key { v_idx = k2 as i32; break; }
+                    k2 = k2 + 1;
+                  }
+                  if v_idx >= 0 {
+                    let cand = depths.get(v_idx as usize) + 1;
+                    if cand > depths.get(u_idx as usize) {
+                      depths.set(u_idx as usize, cand);
+                    }
+                  }
+                }
+              }
+            }
+            ii = ii + 1;
+          }
+        }
+      }
+      mi = mi + 1;
+    }
+    pass = pass + 1;
+  }
+
+  var res: i32 = 0;
+  i = 0;
+  while i < dn
+    invariant i <= dn
+  {
+    if dirs.get(i) == dir_sym {
+      res = depths.get(i);
+      break;
+    }
+    i = i + 1;
+  }
+  Vec.free(depths);
+  return res;
+}
+
+fn collect_sorted_dirs(
+  ws: Ref<GrotWorkspace>,
+  mods: Ref<Vec<i32, SystemAllocator>>,
+  dirs_out: Mut<Vec<SymId, SystemAllocator>>
+) {
+  var i: usize = 0;
+  while i < mods.len()
+    invariant i <= mods.len()
+  {
+    let mid = mods.get(i);
+    if mid >= 0 && (mid as usize) < ws.mods.len() {
+      let dk = ws.mods.get(mid as usize).dir_key;
+      var has = false;
+      var k: usize = 0;
+      while k < dirs_out.len()
+        invariant k <= dirs_out.len()
+      {
+        if dirs_out.get(k) == dk { has = true; break; }
+        k = k + 1;
+      }
+      if !has { let _ = dirs_out.push(dk); }
+    }
+    i = i + 1;
+  }
+
+  var ranks: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  i = 0;
+  while i < dirs_out.len()
+    invariant i <= dirs_out.len()
+  {
+    let _ = ranks.push(dir_layer_rank(ws, dirs_out.get(i), &dirs_out, mods));
+    i = i + 1;
+  }
+
+  var a: usize = 1;
+  while a < dirs_out.len() && a < ranks.len()
+    invariant a <= dirs_out.len()
+  {
+    let kd = dirs_out.get(a);
+    let kr = ranks.get(a);
+    var b = a;
+    while b > 0
+      invariant b <= dirs_out.len()
+    {
+      let pd = dirs_out.get(b - 1);
+      let pr = ranks.get(b - 1);
+      var swap = false;
+      if pr < kr {
+        swap = true;
+      } else if pr == kr {
+        with w = &ws {
+          if str_cmp_slice(w.sym_slice(pd), w.sym_slice(kd)) > 0 {
+            swap = true;
+          }
+        }
+      }
+      if swap {
+        dirs_out.set(b, pd);
+        ranks.set(b, pr);
+        b = b - 1;
+      } else {
+        break;
+      }
+    }
+    dirs_out.set(b, kd);
+    ranks.set(b, kr);
+    a = a + 1;
+  }
+  Vec.free(ranks);
+}

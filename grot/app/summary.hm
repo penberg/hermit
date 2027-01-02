@@ -1,0 +1,33 @@
+//! Headless `--summary` command for grot.
+
+import std.fs;
+import std.process;
+import compiler.buffer;
+import model.workspace;
+import model.loader;
+
+export {
+  run_summary,
+}
+
+fn run_summary(initial_path: Ref<ByteBuffer>) uses Fs, Process -> i32 {
+  var ws = GrotWorkspace.empty();
+  if !initial_path.is_empty() {
+    GrotWorkspace.free(ws);
+    ws = load_workspace_buf(initial_path);
+  }
+
+  var sb = ByteBuffer.new();
+  with w = &ws { let _ = sb.push_slice(w.title.as_slice()); }
+  let _ = sb.push_slice(": ");
+  let _ = sb.push_u64(ws.mods.len() as u64);
+  let _ = sb.push_slice(" modules, ");
+  let _ = sb.push_u64(ws.types.len() as u64);
+  let _ = sb.push_slice(" types, ");
+  let _ = sb.push_u64(ws.fns.len() as u64);
+  let _ = sb.push_slice(" functions\n");
+  with sr = &sb { print(sr.as_slice()); }
+  ByteBuffer.free(sb);
+  GrotWorkspace.free(ws);
+  return 0;
+}

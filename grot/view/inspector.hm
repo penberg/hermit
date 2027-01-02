@@ -1,0 +1,346 @@
+//! Right inspector projection: workspace overview, module, type, and function views.
+
+import std.alloc;
+import std.vec;
+import compiler.buffer;
+import model.workspace;
+import app.state;
+import view.graph;
+import ui.bridge;
+
+export {
+  render_inspector,
+}
+
+fn render_overview_inspector(ws: Ref<GrotWorkspace>, all_mods: Ref<Vec<i32, SystemAllocator>>) {
+  with w = &ws {
+    ui_insp_begin(w.title.as_slice(), "", ACT_NONE, -1, "");
+  }
+  var sb = ByteBuffer.new();
+  let _ = sb.push_u64(all_mods.len() as u64);
+  let _ = sb.push_slice(" modules · ");
+  let _ = sb.push_u64(ws.types.len() as u64);
+  let _ = sb.push_slice(" types · ");
+  let _ = sb.push_u64(ws.fns.len() as u64);
+  let _ = sb.push_slice(" functions.\nSelect a module on the map to inspect its exports and dependencies.");
+  with sr = &sb { ui_insp_doc(sr.as_slice()); }
+  ByteBuffer.free(sb);
+
+  ui_insp_section("Most Imported");
+  var used_top: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var rank: usize = 0;
+  while rank < 8 {
+    var best_id: i32 = -1;
+    var best_cnt: u32 = 0;
+    var i: usize = 0;
+    while i < all_mods.len()
+      invariant i <= all_mods.len()
+    {
+      let mid = all_mods.get(i);
+      if !vec_i32_has(&used_top, mid) {
+        let m = ws.mods.get(mid as usize);
+        if m.up_len > best_cnt {
+          best_cnt = m.up_len;
+          best_id = mid;
+        }
+      }
+      i = i + 1;
+    }
+    if best_id < 0 { break; }
+    let _ = used_top.push(best_id);
+    let bm = ws.mods.get(best_id as usize);
+    var dcol = DOT_DIM;
+    if bm.is_unsafe { dcol = DOT_RED; }
+    with w = &ws {
+      ui_insp_item("•", w.sym_slice(bm.short_name), dcol, ACT_MOD, bm.id);
+    }
+    rank = rank + 1;
+  }
+  Vec.free(used_top);
+  ui_insp_end();
+}
+
+fn render_type_inspector(ws: Ref<GrotWorkspace>, tid: i32) {
+  let t = ws.types.get(tid as usize);
+  let m = ws.mods.get(t.mod_id as usize);
+  var kind_s: Slice<u8, Static> = "struct";
+  if t.is_enum { kind_s = "enum"; }
+  with w = &ws {
+    ui_insp_begin(w.sym_slice(t.name), kind_s, ACT_MOD, m.id, "Map");
+    if t.doc.is_valid() { ui_insp_doc(w.sym_slice(t.doc)); }
+  }
+  if t.inv_len > 0 {
+    ui_insp_section("Invariants");
+    var i: u32 = 0;
+    while i < t.inv_len
+      invariant i <= t.inv_len
+    {
+      let pos = (t.inv_start as usize) + (i as usize);
+      if pos < ws.inv_pool.len() {
+        with w = &ws { ui_insp_clause("invariant", w.sym_slice(w.inv_pool.get(pos)), DOT_AMBER); }
+      }
+      i = i + 1;
+    }
+  }
+  if t.method_len > 0 {
+    ui_insp_section("Methods");
+    var i: u32 = 0;
+    while i < t.method_len
+      invariant i <= t.method_len
+    {
+      let pos = (t.method_start as usize) + (i as usize);
+      if pos < ws.method_id_pool.len() {
+        let fid = ws.method_id_pool.get(pos);
+        if fid >= 0 && (fid as usize) < ws.fns.len() {
+          let mf = ws.fns.get(fid as usize);
+          with w = &ws { ui_insp_item("ƒ", w.sym_slice(mf.name), DOT_DIM, ACT_FN, mf.id); }
+        }
+      }
+      i = i + 1;
+    }
+  }
+  ui_insp_end();
+}
+
+fn render_fn_inspector(ws: Ref<GrotWorkspace>, fid: i32) {
+  let f = ws.fns.get(fid as usize);
+  let m = ws.mods.get(f.mod_id as usize);
+  with w = &ws {
+    ui_insp_begin(w.sym_slice(f.qname), w.sym_slice(m.stem_name), ACT_MOD, m.id, "Map");
+    if f.doc.is_valid() { ui_insp_doc(w.sym_slice(f.doc)); }
+  }
+  if f.req_len > 0 || f.ens_len > 0 {
+    ui_insp_section("Contract");
+    var i: u32 = 0;
+    while i < f.req_len
+      invariant i <= f.req_len
+    {
+      let pos = (f.req_start as usize) + (i as usize);
+      if pos < ws.req_pool.len() {
+        with w = &ws { ui_insp_clause("requires", w.sym_slice(w.req_pool.get(pos)), DOT_AMBER); }
+      }
+      i = i + 1;
+    }
+    i = 0;
+    while i < f.ens_len
+      invariant i <= f.ens_len
+    {
+      let pos = (f.ens_start as usize) + (i as usize);
+      if pos < ws.ens_pool.len() {
+        with w = &ws { ui_insp_clause("ensures", w.sym_slice(w.ens_pool.get(pos)), DOT_GREEN); }
+      }
+      i = i + 1;
+    }
+  }
+  if f.caller_len > 0 {
+    ui_insp_section("Callers");
+    ui_insp_pills_begin();
+    var i: u32 = 0;
+    while i < f.caller_len && i < 12
+      invariant i <= f.caller_len
+    {
+      let pos = (f.caller_start as usize) + (i as usize);
+      if pos < ws.caller_pool.len() {
+        let cid = ws.caller_pool.get(pos);
+        if cid >= 0 && (cid as usize) < ws.fns.len() {
+          with w = &ws { ui_insp_pill(w.sym_slice(w.fns.get(cid as usize).qname), ACT_FN, cid, DOT_BLUE); }
+        }
+      }
+      i = i + 1;
+    }
+    ui_insp_pills_end();
+  }
+  if f.callee_len > 0 {
+    ui_insp_section("Callees");
+    ui_insp_pills_begin();
+    var i: u32 = 0;
+    while i < f.callee_len && i < 12
+      invariant i <= f.callee_len
+    {
+      let pos = (f.callee_start as usize) + (i as usize);
+      if pos < ws.callee_pool.len() {
+        let cid = ws.callee_pool.get(pos);
+        if cid >= 0 && (cid as usize) < ws.fns.len() {
+          with w = &ws { ui_insp_pill(w.sym_slice(w.fns.get(cid as usize).qname), ACT_FN, cid, DOT_DIM); }
+        }
+      }
+      i = i + 1;
+    }
+    ui_insp_pills_end();
+  }
+  ui_insp_end();
+}
+
+fn render_mod_inspector(ws: Ref<GrotWorkspace>, st: AppState) {
+  let m = ws.mods.get(st.mod_id as usize);
+  with w = &ws {
+    let dk = w.sym_slice(m.dir_key);
+    var sub = dk;
+    if slice_eq(dk, ".") { sub = "root"; }
+    if st.mode == MODE_MAP {
+      ui_insp_begin(w.sym_slice(m.stem_name), sub, ACT_FILE, m.id, "Source");
+    } else {
+      ui_insp_begin(w.sym_slice(m.stem_name), sub, ACT_MOD, m.id, "Map");
+    }
+    if m.doc.is_valid() { ui_insp_doc(w.sym_slice(m.doc)); }
+  }
+
+  ui_insp_section("Exports");
+  ui_insp_pills_begin();
+  if m.export_len == 0 {
+    ui_insp_pill("—", ACT_NONE, -1, DOT_DIM);
+  } else {
+    var i: u32 = 0;
+    while i < m.export_len
+      invariant i <= m.export_len
+    {
+      let pos = (m.export_start as usize) + (i as usize);
+      if pos < ws.exports_pool.len() {
+        let es = ws.exports_pool.get(pos);
+        var ak = ACT_NONE;
+        var aid: i32 = -1;
+        var ti: u32 = 0;
+        while ti < m.type_len
+          invariant ti <= m.type_len
+        {
+          let tpos = (m.type_start as usize) + (ti as usize);
+          if tpos < ws.type_id_pool.len() {
+            let tid = ws.type_id_pool.get(tpos);
+            if tid >= 0 && (tid as usize) < ws.types.len() && ws.types.get(tid as usize).name == es {
+              ak = ACT_TYPE; aid = tid; break;
+            }
+          }
+          ti = ti + 1;
+        }
+        if ak == ACT_NONE {
+          var fi: u32 = 0;
+          while fi < m.fn_len
+            invariant fi <= m.fn_len
+          {
+            let fpos = (m.fn_start as usize) + (fi as usize);
+            if fpos < ws.fn_id_pool.len() {
+              let fid = ws.fn_id_pool.get(fpos);
+              if fid >= 0 && (fid as usize) < ws.fns.len() {
+                let f = ws.fns.get(fid as usize);
+                if f.qname == es || f.name == es { ak = ACT_FN; aid = fid; break; }
+              }
+            }
+            fi = fi + 1;
+          }
+        }
+        with w = &ws { ui_insp_pill(w.sym_slice(es), ak, aid, DOT_DIM); }
+      }
+      i = i + 1;
+    }
+  }
+  ui_insp_pills_end();
+
+  ui_insp_section("Used by");
+  ui_insp_pills_begin();
+  if m.up_len == 0 {
+    ui_insp_pill("—", ACT_NONE, -1, DOT_DIM);
+  } else {
+    var i: u32 = 0;
+    while i < m.up_len
+      invariant i <= m.up_len
+    {
+      let pos = (m.up_start as usize) + (i as usize);
+      if pos < ws.up_mod_pool.len() {
+        let uid = ws.up_mod_pool.get(pos);
+        if uid >= 0 && (uid as usize) < ws.mods.len() {
+          var pb = ByteBuffer.new();
+          let _ = pb.push_slice("↑ ");
+          with w = &ws { let _ = pb.push_slice(w.sym_slice(w.mods.get(uid as usize).stem_name)); }
+          with pr = &pb { ui_insp_pill(pr.as_slice(), ACT_MOD, uid, DOT_BLUE); }
+          ByteBuffer.free(pb);
+        }
+      }
+      i = i + 1;
+    }
+  }
+  ui_insp_pills_end();
+
+  ui_insp_section("Imports");
+  ui_insp_pills_begin();
+  if m.imp_len == 0 {
+    ui_insp_pill("—", ACT_NONE, -1, DOT_DIM);
+  } else {
+    var i: u32 = 0;
+    while i < m.imp_len
+      invariant i <= m.imp_len
+    {
+      let pos = (m.imp_start as usize) + (i as usize);
+      if pos < ws.imp_mod_pool.len() {
+        let did = ws.imp_mod_pool.get(pos);
+        if did >= 0 && (did as usize) < ws.mods.len() {
+          var pb = ByteBuffer.new();
+          let _ = pb.push_slice("↓ ");
+          with w = &ws { let _ = pb.push_slice(w.sym_slice(w.mods.get(did as usize).stem_name)); }
+          with pr = &pb { ui_insp_pill(pr.as_slice(), ACT_MOD, did, DOT_DIM); }
+          ByteBuffer.free(pb);
+        }
+      }
+      i = i + 1;
+    }
+  }
+  ui_insp_pills_end();
+
+  if m.type_len > 0 || m.fn_len > 0 {
+    ui_insp_section("Symbols");
+    var i: u32 = 0;
+    while i < m.type_len
+      invariant i <= m.type_len
+    {
+      let pos = (m.type_start as usize) + (i as usize);
+      if pos < ws.type_id_pool.len() {
+        let tid = ws.type_id_pool.get(pos);
+        if tid >= 0 && (tid as usize) < ws.types.len() {
+          let t = ws.types.get(tid as usize);
+          var pfx: Slice<u8, Static> = "S";
+          var col = DOT_DIM;
+          if t.is_enum { pfx = "E"; col = DOT_PURPLE; }
+          else if t.is_linear { col = DOT_BLUE; }
+          with w = &ws { ui_insp_item(pfx, w.sym_slice(t.name), col, ACT_TYPE, t.id); }
+        }
+      }
+      i = i + 1;
+    }
+    var shown: u32 = 0;
+    i = 0;
+    while i < m.fn_len && shown < 50
+      invariant i <= m.fn_len
+    {
+      let pos = (m.fn_start as usize) + (i as usize);
+      if pos < ws.fn_id_pool.len() {
+        let fid = ws.fn_id_pool.get(pos);
+        if fid >= 0 && (fid as usize) < ws.fns.len() {
+          let f = ws.fns.get(fid as usize);
+          var col = DOT_DIM;
+          if f.is_unsafe || f.unsafe_calls > 0 { col = DOT_RED; }
+          with w = &ws { ui_insp_item("ƒ", w.sym_slice(f.qname), col, ACT_FN, f.id); }
+          shown = shown + 1;
+        }
+      }
+      i = i + 1;
+    }
+  }
+
+  ui_insp_end();
+}
+
+fn render_inspector(ws: Ref<GrotWorkspace>, st: AppState) {
+  var all_mods: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_all_modules(ws, &!all_mods);
+
+  if st.mod_id < 0 {
+    render_overview_inspector(ws, &all_mods);
+  } else if st.mode == MODE_CODE && st.item_kind == ACT_TYPE && st.item_id >= 0 && (st.item_id as usize) < ws.types.len() {
+    render_type_inspector(ws, st.item_id);
+  } else if st.mode == MODE_CODE && st.item_kind == ACT_FN && st.item_id >= 0 && (st.item_id as usize) < ws.fns.len() {
+    render_fn_inspector(ws, st.item_id);
+  } else if (st.mod_id as usize) < ws.mods.len() {
+    render_mod_inspector(ws, st);
+  }
+
+  Vec.free(all_mods);
+}

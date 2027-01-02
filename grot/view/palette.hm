@@ -1,0 +1,50 @@
+//! Command palette index builder for quick module/type/function navigation.
+
+import model.workspace;
+import ui.bridge;
+
+export {
+  rebuild_palette,
+}
+
+fn rebuild_palette(ws: Ref<GrotWorkspace>) {
+  ui_palette_begin();
+  var i: usize = 0;
+  while i < ws.mods.len()
+    invariant i <= ws.mods.len()
+  {
+    let m = ws.mods.get(i);
+    if !(m.layer == LAYER_SPEC && m.companion_impl >= 0) {
+      with w = &ws {
+        let dk = w.sym_slice(m.dir_key);
+        var sub = dk;
+        if slice_eq(dk, ".") { sub = "root"; }
+        ui_palette_item("MOD", w.sym_slice(m.stem_name), sub, ACT_MOD, m.id);
+      }
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < ws.types.len()
+    invariant i <= ws.types.len()
+  {
+    let t = ws.types.get(i);
+    with w = &ws {
+      let m = w.mods.get(t.mod_id as usize);
+      ui_palette_item("TYPE", w.sym_slice(t.name), w.sym_slice(m.stem_name), ACT_TYPE, t.id);
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < ws.fns.len()
+    invariant i <= ws.fns.len()
+  {
+    let f = ws.fns.get(i);
+    with w = &ws {
+      let m = w.mods.get(f.mod_id as usize);
+      ui_palette_item("FN", w.sym_slice(f.qname), w.sym_slice(m.stem_name), ACT_FN, f.id);
+    }
+    i = i + 1;
+  }
+  ui_palette_end();
+}

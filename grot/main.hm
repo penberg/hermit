@@ -1,0 +1,62 @@
+//! Entry point for grot, the Hermit workshop.
+
+import std.fs;
+import std.process;
+import compiler.buffer;
+import app.summary;
+import app.workbench;
+
+fn print_usage() {
+  print("usage: grot [--summary] [--empty] [folder | file.hm]\n");
+  print("\n");
+  print("  grot, the Hermit workshop.\n");
+}
+
+fn dispatch() uses Fs, Process -> i32 {
+  var initial_path = ByteBuffer.new();
+  var summary_only = false;
+  var start_empty = false;
+
+  var i: usize = 1;
+  while i < Process.arg_count() {
+    let arg = Process.arg(i);
+    if slice_eq(arg, "-h") || slice_eq(arg, "--help") {
+      print_usage();
+      ByteBuffer.free(initial_path);
+      return 0;
+    }
+    if slice_eq(arg, "--summary") {
+      summary_only = true;
+    } else if slice_eq(arg, "--empty") {
+      start_empty = true;
+    } else if slice_starts_with(arg, "-psn_") {
+      // Launched from macOS Finder: open an empty workspace unless a path is given.
+      start_empty = true;
+    } else if initial_path.is_empty() {
+      let _ = initial_path.push_slice(arg);
+    }
+    i = i + 1;
+  }
+
+  if initial_path.is_empty() && !start_empty {
+    let _ = initial_path.push_slice(".");
+  }
+
+  var code: i32 = 0;
+  if summary_only {
+    code = run_summary(&initial_path);
+  } else {
+    code = run_workbench(&initial_path);
+  }
+  ByteBuffer.free(initial_path);
+  return code;
+}
+
+fn main() {
+  with SystemFs.new(), SystemProcess.new() {
+    let code = dispatch();
+    if code != 0 {
+      Process.exit(code);
+    }
+  }
+}

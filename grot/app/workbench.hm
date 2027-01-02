@@ -1,0 +1,90 @@
+//! Interactive grot workbench controller and event loop.
+
+import std.fs;
+import std.process;
+import compiler.buffer;
+import model.workspace;
+import model.loader;
+import app.state;
+import view.rail;
+import view.map;
+import view.code;
+import view.inspector;
+import view.palette;
+import ui.bridge;
+
+export {
+  run_workbench,
+}
+
+fn render_all(ws: Ref<GrotWorkspace>, st: AppState) {
+  ui_frame_begin();
+  render_rail(ws, st);
+  if st.mode == MODE_MAP {
+    render_map(ws, st);
+  } else {
+    render_code(ws, st);
+  }
+  render_inspector(ws, st);
+  ui_frame_end();
+}
+
+fn run_workbench(initial_path: Ref<ByteBuffer>) uses Fs, Process -> i32 {
+  var ws = GrotWorkspace.empty();
+  if !initial_path.is_empty() {
+    GrotWorkspace.free(ws);
+    ws = load_workspace_buf(initial_path);
+  }
+
+  var ok = false;
+  with t = &ws.title {
+    ok = ui_init(t.as_slice());
+  }
+  if !ok {
+    print("grot: failed to initialize UI\n");
+    GrotWorkspace.free(ws);
+    return 1;
+  }
+
+  var st = AppState.new();
+  rebuild_palette(&ws);
+  render_all(&ws, st);
+
+  var ev_text = ByteBuffer.new();
+  var running = true;
+  while running {
+    let ev = ui_poll_event();
+    if ev.kind == EV_QUIT {
+      running = false;
+    } else if ev.kind == EV_OPEN_FOLDER {
+      ui_read_event_text(&!ev_text);
+      if !ev_text.is_empty() {
+        GrotWorkspace.free(ws);
+        ws = load_workspace_buf(&ev_text);
+        st = AppState.new();
+        with t = &ws.title { ui_set_title(t.as_slice()); }
+        rebuild_palette(&ws);
+        render_all(&ws, st);
+      }
+    } else if ev.kind == EV_RELOAD_WS {
+      var cur_root = ByteBuffer.new();
+      with rp = &ws.root_path { let _ = cur_root.push_slice(rp.as_slice()); }
+      if !cur_root.is_empty() {
+        GrotWorkspace.free(ws);
+        ws = load_workspace_buf(&cur_root);
+        st = AppState.new();
+        rebuild_palette(&ws);
+        render_all(&ws, st);
+      }
+      ByteBuffer.free(cur_root);
+    } else if is_nav_event(ev.kind) {
+      st = reduce_nav_event(&ws, st, ev);
+      render_all(&ws, st);
+    }
+  }
+
+  ByteBuffer.free(ev_text);
+  GrotWorkspace.free(ws);
+  ui_shutdown();
+  return 0;
+}

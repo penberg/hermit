@@ -1,0 +1,167 @@
+//! Hermit workspace loader powered by `compiler.loader` and `compiler.parser`.
+
+import std.alloc;
+import std.vec;
+import std.fs;
+import std.process;
+import compiler.buffer;
+import compiler.interner;
+import compiler.diag;
+import compiler.ast;
+import compiler.parser;
+import compiler.loader;
+import model.workspace;
+import model.path;
+import model.extract;
+
+export {
+  load_workspace,
+  load_workspace_buf,
+}
+
+fn load_workspace<R: Region>(target_path: Slice<u8, R>) uses Fs, Process -> GrotWorkspace {
+  var root_path = ByteBuffer.new();
+  if target_path.is_empty() {
+    let _ = root_path.push_slice(".");
+  } else {
+    let _ = root_path.push_slice(target_path);
+    while root_path.len() > 1 {
+      var last: u8 = 0;
+      with r = &root_path { last = r.as_slice().get(r.as_slice().len() - 1); }
+      if last == '/' {
+        var tmp = ByteBuffer.new();
+        with r = &root_path {
+          let sl = r.as_slice();
+          let _ = tmp.push_slice(sl.slice(0, sl.len() - 1));
+        }
+        root_path.clear();
+        with tr = &tmp { let _ = root_path.push_slice(tr.as_slice()); }
+        ByteBuffer.free(tmp);
+      } else {
+        break;
+      }
+    }
+  }
+
+  var title = ByteBuffer.new();
+  with rp = &root_path {
+    let s = rp.as_slice();
+    var slash: usize = s.len();
+    var i = s.len();
+    while i > 0
+      invariant i <= s.len()
+    {
+      i = i - 1;
+      if s.get(i) == '/' {
+        slash = i;
+        break;
+      }
+    }
+    if slash < s.len() && slash + 1 < s.len() {
+      let _ = title.push_slice(s.slice(slash + 1, s.len()));
+    } else if slice_eq(s, ".") {
+      let _ = title.push_slice("workspace");
+    } else {
+      let _ = title.push_slice(s);
+    }
+  }
+
+  var path_bytes = ByteBuffer.new();
+  var path_starts: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var path_lens: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  var is_dir = false;
+  with rp = &root_path {
+    is_dir = is_dir_path(rp.as_slice());
+    if is_dir {
+      discover_hm_files(rp.as_slice(), &!path_bytes, &!path_starts, &!path_lens);
+    } else if Fs.exists(rp.as_slice()) {
+      let st = path_bytes.len() as u32;
+      let _ = path_bytes.push_slice(rp.as_slice());
+      let _ = path_starts.push(st);
+      let _ = path_lens.push(rp.as_slice().len() as u32);
+    }
+  }
+
+  var ast = Ast.new();
+  var interner = Interner.new();
+  var diags = DiagBag.new();
+  var sources = SourceMap.new();
+
+  var load_ok = false;
+  with pb = &path_bytes {
+    let raw = pb.as_slice();
+    var entries: Vec<Slice<u8, pb>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var i: usize = 0;
+    while i < path_starts.len() && i < path_lens.len()
+      invariant i <= path_starts.len()
+    {
+      let s0 = path_starts.get(i) as usize;
+      let l0 = path_lens.get(i) as usize;
+      if s0 <= raw.len() && l0 <= raw.len() - s0 {
+        let _ = entries.push(raw.slice(s0, s0 + l0));
+      }
+      i = i + 1;
+    }
+    with ev = &entries {
+      load_ok = load_entries_with_sources_and_specs(
+        ev.as_slice(), true, true, true, &!ast, &!interner, &!diags, &!sources
+      );
+    }
+    Vec.free(entries);
+  }
+
+  // Fallback: if transitive import resolution failed (e.g. external module path
+  // not set or a file has a parse error), parse every discovered `.hm` file
+  // directly with `compiler.parser.parse_source` so the workspace still opens.
+  if !load_ok {
+    Ast.free(ast);
+    Interner.free(interner);
+    DiagBag.free(diags);
+    SourceMap.free(sources);
+    ast = Ast.new();
+    interner = Interner.new();
+    diags = DiagBag.new();
+    sources = SourceMap.new();
+
+    with pb = &path_bytes {
+      let raw = pb.as_slice();
+      var i: usize = 0;
+      while i < path_starts.len() && i < path_lens.len()
+        invariant i <= path_starts.len()
+      {
+        let s0 = path_starts.get(i) as usize;
+        let l0 = path_lens.get(i) as usize;
+        if s0 <= raw.len() && l0 <= raw.len() - s0 {
+          let fpath = raw.slice(s0, s0 + l0);
+          var fsrc: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          if read_file(fpath, &!fsrc) {
+            let psym = interner.intern(fpath);
+            let dstart = ast.decl_count() as u32;
+            with sr = &fsrc {
+              let text = sr.as_slice();
+              let _ = parse_source(text, &!ast, &!interner, &!diags);
+              let dend = ast.decl_count() as u32;
+              sources.add_module(psym, text, dstart, dend, true);
+            }
+          }
+          Vec.free(fsrc);
+        }
+        i = i + 1;
+      }
+    }
+  }
+
+  ByteBuffer.free(path_bytes);
+  Vec.free(path_starts);
+  Vec.free(path_lens);
+  DiagBag.free(diags);
+
+  return extract_workspace_from_ast(root_path, title, ast, interner, sources);
+}
+
+fn load_workspace_buf(path: Ref<ByteBuffer>) uses Fs, Process -> GrotWorkspace {
+  with p = &path {
+    return load_workspace(p.as_slice());
+  }
+}
