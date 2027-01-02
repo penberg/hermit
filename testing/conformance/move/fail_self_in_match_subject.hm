@@ -1,28 +1,33 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: borrowed 'self'
+// CHECK: cannot move out of borrowed 'tok'
 // CHECK: exit=1
 //
-// `match` consumes a Linear subject. A borrowed `self` cannot be the
-// subject of a destructuring match.
+// Borrowing `match self` borrows payload fields: a `Linear` payload field
+// cannot be moved out of the borrowed match arm.
+
+struct Token : Linear {
+  fd: i32,
+  fn free(t: Token) { match t { Token { .. } => {} } }
+}
 
 enum Resource : Linear {
-  Local  { fd: i32 },
+  Local  { tok: Token },
   Remote { id: i32 },
 
-  fn fd(self: Ref<Self>) -> i32 {
-    // ERROR: cannot match-consume borrowed self.
+  fn steal(self: Ref<Self>) -> Token {
     match self {
-      Local  { fd } => { return fd; }
-      Remote { id } => { return id; }
+      Local  { tok } => { return tok; }
+      Remote { id }  => { return Token { fd: id }; }
     }
   }
 }
 
 fn main() {
-  let r = Resource.Local { fd: 1 };
-  assert(r.fd() == 1);
+  let r = Resource.Local { tok: Token { fd: 1 } };
+  let t = r.steal();
+  Token.free(t);
   match r {
-    Local  { .. } => {}
-    Remote { .. } => {}
+    Local  { tok } => { Token.free(tok); }
+    Remote { .. }  => {}
   }
 }

@@ -5093,7 +5093,8 @@ fn emit_match_struct_bindings(
   ast: Ref<Ast>,
   sp: u32,
   sty: u32,
-  arm: MatchArm
+  arm: MatchArm,
+  is_borrow: bool
 ) {
   let info = e.ty_info(sty);
   var bi: u32 = 0;
@@ -5117,10 +5118,20 @@ fn emit_match_struct_bindings(
           e.body.push_slice(", i32 0, i32 ");
           e.body.push_u64(fidx as u64);
           e.body.push('\n');
-          let fval = emit_load_ptr(e, fgep, fty);
-          let slot = emit_alloca_slot(e, fty);
-          emit_store_slot(e, slot, fval);
-          e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: false });
+          if is_borrow {
+            let slot = emit_ptr_alloca_slot(e);
+            e.body.push_slice("  store ptr %v");
+            e.body.push_u64(fgep as u64);
+            e.body.push_slice(", ptr %slot.");
+            e.body.push_u64(slot as u64);
+            e.body.push('\n');
+            e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: true });
+          } else {
+            let fval = emit_load_ptr(e, fgep, fty);
+            let slot = emit_alloca_slot(e, fty);
+            emit_store_slot(e, slot, fval);
+            e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: false });
+          }
         }
       }
     }
@@ -5133,7 +5144,8 @@ fn emit_match_enum_bindings(
   ast: Ref<Ast>,
   sp: u32,
   ety: u32,
-  arm: MatchArm
+  arm: MatchArm,
+  is_borrow: bool
 ) {
   let info = e.ty_info(ety);
   if !arm.is_wildcard && info.kind == TyKind.EnumUnion && arm.bindings.len() > 0 {
@@ -5176,10 +5188,20 @@ fn emit_match_enum_bindings(
                 e.body.push_slice(", i32 0, i32 ");
                 e.body.push_u64(fk as u64);
                 e.body.push('\n');
-                let fval = emit_load_ptr(e, fgep, fty);
-                let slot = emit_alloca_slot(e, fty);
-                emit_store_slot(e, slot, fval);
-                e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: false });
+                if is_borrow {
+                  let slot = emit_ptr_alloca_slot(e);
+                  e.body.push_slice("  store ptr %v");
+                  e.body.push_u64(fgep as u64);
+                  e.body.push_slice(", ptr %slot.");
+                  e.body.push_u64(slot as u64);
+                  e.body.push('\n');
+                  e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: true });
+                } else {
+                  let fval = emit_load_ptr(e, fgep, fty);
+                  let slot = emit_alloca_slot(e, fty);
+                  emit_store_slot(e, slot, fval);
+                  e.locals.push(LocalSlot { name: fb.binding, ty: fty, slot_id: slot, is_ptr: false });
+                }
                 break;
               }
               fk = fk + 1;
@@ -5192,22 +5214,41 @@ fn emit_match_enum_bindings(
   }
 }
 
+fn match_subject_is_borrow(e: Ref<Emitter>, ast: Ref<Ast>, subject: ExprId) -> bool {
+  if !subject.is_valid() || (subject.index() as usize) >= ast.expr_count() {
+    return false;
+  }
+  let ex = ast.expr(subject);
+  match ex.kind {
+    Borrow { .. } => { return true; }
+    Ident { name } => {
+      let lidx = lookup_local(e, name);
+      if lidx >= 0 {
+        return e.locals.get(lidx as usize).is_ptr;
+      }
+      return false;
+    }
+    _ => { return false; }
+  }
+  return false;
+}
+
 fn emit_match_struct(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
-  subj_val: Val,
+  sp: u32,
+  sty: u32,
+  is_borrow: bool,
   arms: Range
 ) {
-  let sp = emit_spill_to_ptr(e, subj_val);
-  let sty = subj_val.ty;
   if arms.len() == 0 || (arms.start() as usize) >= ast_match_arm_count(ast) {
     return;
   }
   let arm = ast_match_arm(ast, arms, 0);
   let saved_locals = e.locals.len();
-  emit_match_struct_bindings(e, ast, sp, sty, arm);
+  emit_match_struct_bindings(e, ast, sp, sty, arm, is_borrow);
   emit_match_arm_stmt(e, ast, interner, diags, arm);
   e.locals.truncate(saved_locals);
 }
@@ -5217,18 +5258,18 @@ fn emit_match_struct_expr(
   ast: Ref<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
-  subj_val: Val,
+  sp: u32,
+  sty: u32,
+  is_borrow: bool,
   arms: Range,
   expected_ty: u32
 ) -> Val {
-  let sp = emit_spill_to_ptr(e, subj_val);
-  let sty = subj_val.ty;
   if arms.len() == 0 || (arms.start() as usize) >= ast_match_arm_count(ast) {
     return val_undef(TY_VOID);
   }
   let arm = ast_match_arm(ast, arms, 0);
   let saved_locals = e.locals.len();
-  emit_match_struct_bindings(e, ast, sp, sty, arm);
+  emit_match_struct_bindings(e, ast, sp, sty, arm, is_borrow);
   let res = emit_match_arm_val(e, ast, interner, diags, arm, expected_ty);
   e.locals.truncate(saved_locals);
   return res;
@@ -5239,14 +5280,24 @@ fn emit_match_enum(
   ast: Ref<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
+  sp_in: u32,
   subj_val: Val,
+  ety: u32,
+  is_borrow: bool,
   arms: Range
 ) {
-  let ety = subj_val.ty;
   let info = e.ty_info(ety);
-  var sp: u32 = 0;
+  var sp: u32 = sp_in;
   var tag_val = subj_val;
-  if info.kind == TyKind.EnumUnion {
+  if is_borrow {
+    let tr = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(tr as u64);
+    e.body.push_slice(" = load i32, ptr %v");
+    e.body.push_u64(sp as u64);
+    e.body.push('\n');
+    tag_val = val_reg(TY_I32, tr);
+  } else if info.kind == TyKind.EnumUnion {
     sp = emit_spill_to_ptr(e, subj_val);
     let tr = e.fresh_reg();
     e.body.push_slice("  %v");
@@ -5312,7 +5363,7 @@ fn emit_match_enum(
       let arm = ast_match_arm(ast, arms, ai);
       emit_label(e, arm_bbs.get(ai as usize));
       let saved_locals = e.locals.len();
-      emit_match_enum_bindings(e, ast, sp, ety, arm);
+      emit_match_enum_bindings(e, ast, sp, ety, arm, is_borrow);
       emit_match_arm_stmt(e, ast, interner, diags, arm);
       e.locals.truncate(saved_locals);
       emit_br(e, end_bb);
@@ -5329,15 +5380,25 @@ fn emit_match_enum_expr(
   ast: Ref<Ast>,
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
+  sp_in: u32,
   subj_val: Val,
+  ety: u32,
+  is_borrow: bool,
   arms: Range,
   expected_ty: u32
 ) -> Val {
-  let ety = subj_val.ty;
   let info = e.ty_info(ety);
-  var sp: u32 = 0;
+  var sp: u32 = sp_in;
   var tag_val = subj_val;
-  if info.kind == TyKind.EnumUnion {
+  if is_borrow {
+    let tr = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(tr as u64);
+    e.body.push_slice(" = load i32, ptr %v");
+    e.body.push_u64(sp as u64);
+    e.body.push('\n');
+    tag_val = val_reg(TY_I32, tr);
+  } else if info.kind == TyKind.EnumUnion {
     sp = emit_spill_to_ptr(e, subj_val);
     let tr = e.fresh_reg();
     e.body.push_slice("  %v");
@@ -5425,7 +5486,7 @@ fn emit_match_enum_expr(
         if take {
           emit_label(e, arm_bbs.get(ai as usize));
           let saved_locals = e.locals.len();
-          emit_match_enum_bindings(e, ast, sp, ety, arm);
+          emit_match_enum_bindings(e, ast, sp, ety, arm, is_borrow);
           let raw_v = emit_match_arm_val(e, ast, interner, diags, arm, res_ty);
           e.locals.truncate(saved_locals);
           if !e.terminated {
@@ -5478,12 +5539,21 @@ fn emit_match_expr(
   arms: Range,
   expected_ty: u32
 ) -> Val {
+  if match_subject_is_borrow(&e, ast, subject) {
+    let addr = emit_addr_of_expr(e, ast, interner, diags, subject, TY_INVALID);
+    let sinfo = e.ty_info(addr.ty);
+    if sinfo.kind == TyKind.Struct {
+      return emit_match_struct_expr(e, ast, interner, diags, addr.reg, addr.ty, true, arms, expected_ty);
+    }
+    return emit_match_enum_expr(e, ast, interner, diags, addr.reg, val_undef(addr.ty), addr.ty, true, arms, expected_ty);
+  }
   let sv = emit_expr(e, ast, interner, diags, subject, TY_INVALID);
   let sinfo = e.ty_info(sv.ty);
   if sinfo.kind == TyKind.Struct {
-    return emit_match_struct_expr(e, ast, interner, diags, sv, arms, expected_ty);
+    let sp = emit_spill_to_ptr(e, sv);
+    return emit_match_struct_expr(e, ast, interner, diags, sp, sv.ty, false, arms, expected_ty);
   }
-  return emit_match_enum_expr(e, ast, interner, diags, sv, arms, expected_ty);
+  return emit_match_enum_expr(e, ast, interner, diags, 0, sv, sv.ty, false, arms, expected_ty);
 }
 
 fn emit_with_handler_vtable(
@@ -5810,12 +5880,23 @@ fn emit_stmt(
       }
     }
     Match { subject, arms } => {
-      let sv = emit_expr(e, ast, interner, diags, subject, TY_INVALID);
-      let sinfo = e.ty_info(sv.ty);
-      if sinfo.kind == TyKind.Struct {
-        emit_match_struct(e, ast, interner, diags, sv, arms);
+      if match_subject_is_borrow(&e, ast, subject) {
+        let addr = emit_addr_of_expr(e, ast, interner, diags, subject, TY_INVALID);
+        let sinfo = e.ty_info(addr.ty);
+        if sinfo.kind == TyKind.Struct {
+          emit_match_struct(e, ast, interner, diags, addr.reg, addr.ty, true, arms);
+        } else {
+          emit_match_enum(e, ast, interner, diags, addr.reg, val_undef(addr.ty), addr.ty, true, arms);
+        }
       } else {
-        emit_match_enum(e, ast, interner, diags, sv, arms);
+        let sv = emit_expr(e, ast, interner, diags, subject, TY_INVALID);
+        let sinfo = e.ty_info(sv.ty);
+        if sinfo.kind == TyKind.Struct {
+          let sp = emit_spill_to_ptr(e, sv);
+          emit_match_struct(e, ast, interner, diags, sp, sv.ty, false, arms);
+        } else {
+          emit_match_enum(e, ast, interner, diags, 0, sv, sv.ty, false, arms);
+        }
       }
     }
     With { handlers, borrows, body } => {

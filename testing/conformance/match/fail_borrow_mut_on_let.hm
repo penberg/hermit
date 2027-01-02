@@ -1,0 +1,17 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot pass let binding 'c' as mutable borrow
+// CHECK: exit=1
+
+enum Counter : Linear {
+  Val { n: i32 },
+}
+
+fn main() {
+  let c = Counter.Val { n: 1 };
+  match &!c {
+    Val { n } => { n = 2; }
+  }
+  match c {
+    Val { .. } => {}
+  }
+}

@@ -1,0 +1,16 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot mutate 'c' while it is borrowed
+// CHECK: exit=1
+
+enum Counter : Free {
+  Val { n: i32 },
+}
+
+fn main() {
+  var c = Counter.Val { n: 1 };
+  match &c {
+    Val { n } => {
+      c = Counter.Val { n: n + 1 };
+    }
+  }
+}
