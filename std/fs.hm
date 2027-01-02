@@ -228,11 +228,10 @@ struct SystemFs : Fs {
 /// returns `false`.
 fn read_all<A: Allocator>(file: Mut<File>, out: Mut<Vec<u8, A>>) uses Fs -> bool {
   let start_len = out.len();
-  let max_usize: usize = -1 as usize;
   while true {
     let cur_len = out.len();
     let chunk: usize = 4096;
-    if chunk > max_usize - cur_len {
+    if chunk > usize.MAX - cur_len {
       out.truncate(start_len);
       return false;
     }

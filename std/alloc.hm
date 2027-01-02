@@ -75,8 +75,7 @@ struct SystemAllocator : Allocator {
     let rem = eff_size % align;
     if rem != 0 {
       let pad = align - rem;
-      let max_usize: usize = -1 as usize;
-      if eff_size > max_usize - pad {
+      if eff_size > usize.MAX - pad {
         return false;
       }
       eff_size = eff_size + pad;

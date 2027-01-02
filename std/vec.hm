@@ -41,8 +41,7 @@ fn vec_grow<A: Allocator>(
   ensures !res.ok || (res.cap >= len && res.cap - len >= additional)
   ensures additional > cap - len || (res.ok && res.cap == cap)
 {
-  let max_usize: usize = -1 as usize;
-  if additional > max_usize - len {
+  if additional > usize.MAX - len {
     return GrowResult { ok: false, cap: cap };
   }
   let needed = len + additional;
@@ -52,7 +51,7 @@ fn vec_grow<A: Allocator>(
 
   var new_cap: usize = 4;
   if cap > 0 {
-    if cap > max_usize / 2 {
+    if cap > usize.MAX / 2 {
       new_cap = needed;
     } else {
       new_cap = cap * 2;
@@ -62,7 +61,7 @@ fn vec_grow<A: Allocator>(
     new_cap = needed;
   }
 
-  if elem_size > 0 && new_cap > max_usize / elem_size {
+  if elem_size > 0 && new_cap > usize.MAX / elem_size {
     return GrowResult { ok: false, cap: cap };
   }
   let new_bytes = new_cap * elem_size;
