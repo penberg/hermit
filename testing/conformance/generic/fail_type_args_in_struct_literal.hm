@@ -9,5 +9,5 @@ struct Pair<A, B> {
 
 fn main() {
   // ERROR: write 'let p: Pair<i32, bool> = Pair { ... }'.
-  let p = Pair<i32, bool> { first: 1, second: true }
+  let p = Pair<i32, bool> { first: 1, second: true };
 }

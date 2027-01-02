@@ -1,0 +1,25 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: shadow generic comparison pass
+//
+// A local binding that shadows a generic function or struct must still
+// parse and check as an ordinary `<` comparison, even when the right-hand
+// side is named after a primitive type.
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+fn id<T>(x: T) -> T {
+  return x;
+}
+
+fn main() {
+  let id = 1;
+  let Pair = 2;
+  let i32 = 3;
+  assert(id < Pair);
+  assert(id < i32);
+  assert(Pair < i32);
+  print("shadow generic comparison pass\n");
+}

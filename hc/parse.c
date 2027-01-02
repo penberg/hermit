@@ -1598,13 +1598,16 @@ static struct expression *parse_comparison(struct parser *parser)
 			break;
 		}
 
-		if (token_is_op(&token, "<") && left->type == EXPR_IDENT) {
-			/* A built-in type is never an operand, so `Pair<i32` can
-			 * only be an attempt to write type arguments. */
-			struct token arg;
-			enum primitive_type prim;
-			if (parser_peek(parser, &arg) &&
-			    (token_to_primitive_type(&arg, &prim) || token_is_ident(&arg, "C"))) {
+		if (token_is_op(&token, ">") &&
+		    left->type == EXPR_BINARY &&
+		    strcmp(left->binary_expression.op, "<") == 0 &&
+		    left->binary_expression.left->type == EXPR_IDENT) {
+			/* Neither `{` nor `.` can begin an expression after `>`,
+			 * so `Box<i32> { ... }` and `Option<u8>.None` can only be
+			 * an attempt to write explicit type arguments. */
+			struct token after;
+			if (parser_peek(parser, &after) &&
+			    (token_is_op(&after, "{") || token_is_op(&after, "."))) {
 				parse_error(parser, &token,
 				            "type arguments are not written in an expression; they are inferred from the operands and from the type expected of the expression");
 			}
@@ -1790,6 +1793,26 @@ static struct expression *parse_expression(struct parser *parser)
 	return expr;
 }
 
+static void expect_stmt_semicolon(struct parser *parser,
+                                  struct expression *expr,
+                                  const char *msg)
+{
+	struct token semi;
+	if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
+		/* `,` is never valid where `;` is expected; if the expression
+		 * parsed as `ident < ...`, this is a multi-argument explicit
+		 * type-argument list such as `Pair<i32, bool> { ... }`. */
+		if (expr && expr->type == EXPR_BINARY &&
+		    strcmp(expr->binary_expression.op, "<") == 0 &&
+		    expr->binary_expression.left->type == EXPR_IDENT &&
+		    token_is_op(&semi, ",")) {
+			parse_error(parser, &semi,
+			            "type arguments are not written in an expression; they are inferred from the operands and from the type expected of the expression");
+		}
+		parse_error(parser, &semi, msg);
+	}
+}
+
 /*
  * Parses `<keyword> ident (':' type)? '=' expression` for both `let` and `var`. The two
  * forms share the same body shape; their difference is whether the binding
@@ -1841,10 +1864,8 @@ static struct statement *parse_binding(struct parser *parser, int stmt_type, con
 		parse_error(parser, NULL, "expected initializer expression");
 	}
 
-	struct token semi;
-	if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
-		parse_error(parser, &semi, "expected ';' after binding declaration");
-	}
+	expect_stmt_semicolon(parser, stmt->binding_statement.initializer,
+	                      "expected ';' after binding declaration");
 
 	return stmt;
 }
@@ -1879,9 +1900,8 @@ static struct statement *parse_return_statement(struct parser *parser)
 		parse_error(parser, NULL, "expected expression");
 	}
 
-	if (!parser_next(parser, &token) || !token_is_op(&token, ";")) {
-		parse_error(parser, &token, "expected ';' after return statement");
-	}
+	expect_stmt_semicolon(parser, stmt->return_statement.expr,
+	                      "expected ';' after return statement");
 
 	return stmt;
 }
@@ -2423,10 +2443,7 @@ static struct statement *parse_statement(struct parser *parser)
 		stmt->assign_statement.rhs = rhs;
 		stmt->assign_statement.line = eq_line;
 
-		struct token semi;
-		if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
-			parse_error(parser, &semi, "expected ';' after assignment");
-		}
+		expect_stmt_semicolon(parser, rhs, "expected ';' after assignment");
 		return stmt;
 	}
 
@@ -2437,10 +2454,7 @@ static struct statement *parse_statement(struct parser *parser)
 	stmt->column = expr->column;
 	stmt->expression_statement.expr = expr;
 
-	struct token semi;
-	if (!parser_next(parser, &semi) || !token_is_op(&semi, ";")) {
-		parse_error(parser, &semi, "expected ';' after expression");
-	}
+	expect_stmt_semicolon(parser, expr, "expected ';' after expression");
 
 	return stmt;
 }

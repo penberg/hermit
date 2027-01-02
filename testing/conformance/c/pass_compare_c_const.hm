@@ -1,0 +1,40 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: compare c const pass
+//
+// Comparing against C constants and local names with '<' must not be
+// mistaken for explicit type arguments.
+
+import C "<limits.h>";
+
+struct Box {
+  Int: i32,
+}
+
+fn both(a: bool, b: bool) -> bool {
+  return a && b;
+}
+
+fn check_local_c() {
+  let C = 10;
+  let n = 3;
+  assert(n < C);
+  assert(C > n);
+}
+
+fn check_local_c_field() {
+  let C = Box { Int: 10 };
+  let n = 3;
+  assert(both(n < C.Int, C.Int > n));
+}
+
+fn main() {
+  let n: C.Int = 3;
+  assert(n < C.INT_MAX);
+  assert(C.INT_MAX > n);
+  if n < C.INT_MAX {
+    assert(both(n < C.INT_MAX, n > C.INT_MIN));
+    check_local_c();
+    check_local_c_field();
+    print("compare c const pass\n");
+  }
+}
