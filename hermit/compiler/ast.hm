@@ -83,6 +83,7 @@ export {
   ast_type_param_count,
   ast_field_count,
   ast_variant_count,
+  ast_export_count,
   ast_push_expr_ids,
   ast_expr_id,
   ast_push_stmt_ids,
@@ -1041,6 +1042,12 @@ fn ast_push_exports<R: Region>(ast: Mut<Ast>, items: Slice<ExportItem, R>) -> Ra
     i = i + 1;
   }
   return Range.new(start, items.len() as u32);
+}
+
+fn ast_export_count(ast: Ref<Ast>) -> n: usize
+  ensures n == ast.exports.len()
+{
+  return ast.exports.len();
 }
 
 fn ast_export_item(ast: Ref<Ast>, range: Range, offset: u32) -> ExportItem

@@ -24,6 +24,8 @@ export {
   SourceMap.module_count,
   SourceMap.module_at,
   SourceMap.module_for_decl,
+  SourceMap.module_source,
+  SourceMap.add_module,
   SourceMap.location,
   SourceMap.free,
   resolve_runtime_path,
@@ -35,6 +37,7 @@ export {
   load_program_with_sources,
   load_program_with_c,
   load_program_with_sources_and_specs,
+  load_entries_with_sources_and_specs,
 }
 
 /// Source provenance for one loaded module in an `Ast`.
@@ -83,6 +86,41 @@ struct SourceMap : Linear {
       i = i + 1;
     }
     return -1;
+  }
+
+  fn module_source<R: Region>(self: Ref<Self, R>, mod_idx: usize) -> Slice<u8, R> {
+    let all = self.sources.as_slice();
+    if mod_idx >= self.modules.len() {
+      return all.slice(0, 0);
+    }
+    let m = self.modules.get(mod_idx);
+    let start = m.src_start as usize;
+    let len = m.src_len as usize;
+    if start <= all.len() && len <= all.len() - start {
+      return all.slice(start, start + len);
+    }
+    return all.slice(0, 0);
+  }
+
+  fn add_module<R: Region>(
+    self: Mut<Self>,
+    path: SymId,
+    src: Slice<u8, R>,
+    decl_start: u32,
+    decl_end: u32,
+    is_entry: bool
+  ) {
+    let src_start = self.sources.len() as u32;
+    let src_len = src.len() as u32;
+    let _ = self.sources.push_slice(src);
+    let _ = self.modules.push(ModuleInfo {
+      path: path,
+      src_start: src_start,
+      src_len: src_len,
+      decl_start: decl_start,
+      decl_end: decl_end,
+      is_entry: is_entry,
+    });
   }
 
   fn location(self: Ref<Self>, mod_idx: usize, span: Span) -> Location {
@@ -424,7 +462,7 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
   sources: Mut<SourceMap>,
   is_entry: bool,
   depth: u32
-) uses Fs -> bool {
+) uses Fs, Process -> bool {
   if depth > 64 {
     print("hermit: import nesting too deep\n");
     return false;
@@ -526,6 +564,42 @@ fn load_module_file<R1: Region, R2: Region, R3: Region>(
             seg_i = seg_i + 1;
           }
           mod_path.push_slice(".hm");
+          if !is_std && !buf_exists(&mod_path) {
+            var mod_root = ByteBuffer.new();
+            find_installed_dir(
+              "HERMIT_MODULE_PATH", "/hermit", "/../share/hermit", "/../hermit", "compiler/parser.hm", &!mod_root
+            );
+            if !mod_root.is_empty() {
+              var alt_path = ByteBuffer.new();
+              with mr = &mod_root {
+                alt_path.push_slice(mr.as_slice());
+              }
+              var ai: u32 = 0;
+              while ai < seg_count
+                invariant ai <= seg_count
+              {
+                if (path.start() as usize) + (ai as usize) < ast_sym_id_count(&ast) {
+                  let seg = ast_sym_id(&ast, path, ai);
+                  if seg.is_valid() && (seg.index() as usize) < interner.len() {
+                    alt_path.push('/');
+                    with it = &interner {
+                      alt_path.push_slice(it.get(seg));
+                    }
+                  }
+                }
+                ai = ai + 1;
+              }
+              alt_path.push_slice(".hm");
+              if buf_exists(&alt_path) {
+                mod_path.clear();
+                with ap = &alt_path {
+                  mod_path.push_slice(ap.as_slice());
+                }
+              }
+              ByteBuffer.free(alt_path);
+            }
+            ByteBuffer.free(mod_root);
+          }
           var child_ok = false;
           with mp = &mod_path {
             child_ok = load_module_file(
@@ -558,7 +632,7 @@ fn load_prelude_file<R1: Region, R2: Region, R3: Region>(
   interner: Mut<Interner>,
   diags: Mut<DiagBag>,
   sources: Mut<SourceMap>
-) uses Fs -> bool {
+) uses Fs, Process -> bool {
   var p = ByteBuffer.new();
   p.push_slice(prelude_dir);
   p.push('/');
@@ -890,6 +964,148 @@ fn load_program_with_sources_and_specs<R: Region>(
   var c_headers = CHeaderList.new();
   let ok = load_program_full(entry_path, load_specs, load_all_specs, auto_root, ast, interner, diags, sources, &!c_headers);
   CHeaderList.free(c_headers);
+  return ok;
+}
+
+/// Load prelude and multiple entry files (plus companion `_spec.hm` files and
+/// all transitive imports) into a single deduplicated `Ast` and `SourceMap`.
+fn load_entries_with_sources_and_specs<R: Region>(
+  entries: Slice<Slice<u8, R>, R>,
+  load_specs: bool,
+  load_all_specs: bool,
+  auto_root: bool,
+  ast: Mut<Ast>,
+  interner: Mut<Interner>,
+  diags: Mut<DiagBag>,
+  sources: Mut<SourceMap>
+) uses Fs, Process -> bool {
+  var prelude_dir = ByteBuffer.new();
+  var std_dir = ByteBuffer.new();
+  find_installed_dir(
+    "HERMIT_PRELUDE", "/prelude", "/../share/hermit/prelude", "/../prelude", "slice.hm", &!prelude_dir
+  );
+  find_installed_dir(
+    "HERMIT_STD", "/std", "/../share/hermit/std", "/../std", "vec.hm", &!std_dir
+  );
+
+  var c_headers = CHeaderList.new();
+  var loaded: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ok = true;
+
+  with pr = &prelude_dir, sr = &std_dir {
+    let ps = pr.as_slice();
+    let ss = sr.as_slice();
+    if ok { ok = load_prelude_file(ps, "unsafe.hm", ".", ss, &!loaded, &!c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "allocator.hm", ".", ss, &!loaded, &!c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "eq.hm", ".", ss, &!loaded, &!c_headers, ast, interner, diags, sources); }
+    if ok { ok = load_prelude_file(ps, "slice.hm", ".", ss, &!loaded, &!c_headers, ast, interner, diags, sources); }
+    let prelude_count = loaded.len();
+
+    var ei: usize = 0;
+    while ok && ei < entries.len()
+      invariant ei <= entries.len()
+    {
+      let entry_path = entries.get(ei);
+      var impl_buf = ByteBuffer.new();
+      var spec_buf = ByteBuffer.new();
+      var has_impl = false;
+      var has_spec = false;
+      if load_specs && is_spec_path(entry_path) {
+        let _ = spec_buf.push_slice(entry_path);
+        has_spec = true;
+        if derive_impl_path(entry_path, &!impl_buf) && buf_exists(&impl_buf) {
+          has_impl = true;
+        } else {
+          impl_buf.clear();
+        }
+      } else {
+        let _ = impl_buf.push_slice(entry_path);
+        has_impl = true;
+        if load_specs && derive_spec_path(entry_path, &!spec_buf) && buf_exists(&spec_buf) {
+          has_spec = true;
+        } else {
+          spec_buf.clear();
+        }
+      }
+
+      var entry_dir = ByteBuffer.new();
+      var root_buf = ByteBuffer.new();
+      if auto_root && has_impl {
+        var probe_src: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+        var read_ok = false;
+        with ib = &impl_buf {
+          read_ok = read_file(ib.as_slice(), &!probe_src);
+        }
+        if read_ok {
+          with ib = &impl_buf, ps2 = &probe_src {
+            detect_module_root(ib.as_slice(), ps2.as_slice(), &!root_buf);
+          }
+        }
+        Vec.free(probe_src);
+      }
+      if !root_buf.is_empty() {
+        with rb = &root_buf {
+          let _ = entry_dir.push_slice(rb.as_slice());
+        }
+      } else {
+        dir_of_path(entry_path, &!entry_dir);
+      }
+      ByteBuffer.free(root_buf);
+
+      with er = &entry_dir, ib = &impl_buf, sb = &spec_buf {
+        let es = er.as_slice();
+        if ok && has_impl {
+          ok = load_module_file(ib.as_slice(), es, ss, &!loaded, &!c_headers, ast, interner, diags, sources, true, 0);
+        }
+        if ok && has_spec {
+          ok = load_module_file(sb.as_slice(), es, ss, &!loaded, &!c_headers, ast, interner, diags, sources, true, 0);
+        }
+      }
+      ByteBuffer.free(entry_dir);
+      ByteBuffer.free(spec_buf);
+      ByteBuffer.free(impl_buf);
+      ei = ei + 1;
+    }
+
+    if ok && load_specs && load_all_specs {
+      let total_loaded = loaded.len();
+      var li = prelude_count;
+      while li < total_loaded && li < loaded.len() {
+        let mod_sym = loaded.get(li);
+        if mod_sym.is_valid() && (mod_sym.index() as usize) < interner.len() {
+          var sib = ByteBuffer.new();
+          var has_sib = false;
+          with it = &interner {
+            if derive_spec_path(it.get(mod_sym), &!sib) {
+              has_sib = true;
+            }
+          }
+          if has_sib && buf_exists(&sib) {
+            var sib_dir = ByteBuffer.new();
+            with sib_r = &sib {
+              dir_of_path(sib_r.as_slice(), &!sib_dir);
+            }
+            with sib_r = &sib, sd = &sib_dir {
+              if !load_module_file(sib_r.as_slice(), sd.as_slice(), ss, &!loaded, &!c_headers, ast, interner, diags, sources, false, 0) {
+                ok = false;
+              }
+            }
+            ByteBuffer.free(sib_dir);
+          }
+          ByteBuffer.free(sib);
+        }
+        if !ok {
+          break;
+        }
+        li = li + 1;
+      }
+    }
+  }
+
+  Vec.free(loaded);
+  CHeaderList.free(c_headers);
+  ByteBuffer.free(std_dir);
+  ByteBuffer.free(prelude_dir);
   return ok;
 }
 
