@@ -107,6 +107,7 @@ struct Val : Free + Eq {
   // type it takes if nothing else decides, and `const_val` is its value as a
   // 64-bit two's-complement number, not yet wrapped to the width of `ty`.
   untyped: bool,
+  is_borrow_ptr: bool,
 }
 
 struct AddrResult : Free + Eq {
@@ -166,6 +167,7 @@ struct InstFn : Free + Eq {
   fn_idx: u32,
   owner_ty: u32,
   ret_ty: u32,
+  ret_is_borrow: bool,
   subst_start: u32,
   subst_len: u32,
   is_synth_eq: bool,
@@ -187,23 +189,27 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 fn val_undef(ty: u32) -> Val {
-  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: true, is_null: false, untyped: false };
+  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: true, is_null: false, untyped: false, is_borrow_ptr: false };
 }
 
 fn val_null(ty: u32) -> Val {
-  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: false, is_null: true, untyped: false };
+  return Val { ty: ty, reg: 0, is_const: false, const_val: 0, is_undef: false, is_null: true, untyped: false, is_borrow_ptr: false };
 }
 
 fn val_reg(ty: u32, reg: u32) -> Val {
-  return Val { ty: ty, reg: reg, is_const: false, const_val: 0, is_undef: false, is_null: false, untyped: false };
+  return Val { ty: ty, reg: reg, is_const: false, const_val: 0, is_undef: false, is_null: false, untyped: false, is_borrow_ptr: false };
+}
+
+fn val_borrow(ty: u32, reg: u32) -> Val {
+  return Val { ty: ty, reg: reg, is_const: false, const_val: 0, is_undef: false, is_null: false, untyped: false, is_borrow_ptr: true };
 }
 
 fn val_const(ty: u32, c: u64) -> Val {
-  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, is_null: false, untyped: false };
+  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, is_null: false, untyped: false, is_borrow_ptr: false };
 }
 
 fn val_untyped(ty: u32, c: u64) -> Val {
-  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, is_null: false, untyped: true };
+  return Val { ty: ty, reg: 0, is_const: true, const_val: c, is_undef: false, is_null: false, untyped: true, is_borrow_ptr: false };
 }
 
 // The type an untyped integer takes when nothing else decides: `i32`, or
@@ -388,6 +394,7 @@ struct Emitter : Linear {
   cur_subst_start: u32,
   cur_subst_len: u32,
   cur_ret_ty: u32,
+  cur_ret_is_borrow: bool,
   size_level: u32,
   terminated: bool,
   pbt_mode: bool,
@@ -423,6 +430,7 @@ struct Emitter : Linear {
       cur_subst_start: 0,
       cur_subst_len: 0,
       cur_ret_ty: TY_VOID,
+      cur_ret_is_borrow: false,
       size_level: 0,
       terminated: false,
       pbt_mode: false,
@@ -1946,6 +1954,7 @@ fn enqueue_inst_fn(
     fn_idx: fn_idx,
     owner_ty: owner_ty,
     ret_ty: ret_ty,
+    ret_is_borrow: f.ret_is_borrow,
     subst_start: subst_start,
     subst_len: subst_len,
     is_synth_eq: false,
@@ -1966,6 +1975,7 @@ fn enqueue_synth_eq(e: Mut<Emitter>, interner: Mut<Interner>, owner_ty: u32) -> 
     fn_idx: TY_INVALID,
     owner_ty: owner_ty,
     ret_ty: TY_BOOL,
+    ret_is_borrow: false,
     subst_start: 0,
     subst_len: 0,
     is_synth_eq: true,
@@ -2006,7 +2016,15 @@ fn norm_const(e: Ref<Emitter>, ty: u32, c: u64) -> u64 {
   return low;
 }
 
-fn emit_coerce(e: Mut<Emitter>, v: Val, target_ty: u32) -> Val {
+fn emit_deref_if_borrow(e: Mut<Emitter>, v: Val) -> Val {
+  if v.is_borrow_ptr {
+    return emit_load_ptr(e, v.reg, v.ty);
+  }
+  return v;
+}
+
+fn emit_coerce(e: Mut<Emitter>, raw_v: Val, target_ty: u32) -> Val {
+  let v = emit_deref_if_borrow(e, raw_v);
   if target_ty == TY_INVALID || v.is_undef {
     return v;
   }
@@ -2179,8 +2197,12 @@ fn emit_lvalue_ptr(
         if ov.is_undef {
           return AddrResult { ok: false, reg: 0, ty: TY_VOID };
         }
-        let sp = emit_spill_to_ptr(e, ov);
-        obj_addr = AddrResult { ok: true, reg: sp, ty: ov.ty };
+        if ov.is_borrow_ptr {
+          obj_addr = AddrResult { ok: true, reg: ov.reg, ty: ov.ty };
+        } else {
+          let sp = emit_spill_to_ptr(e, ov);
+          obj_addr = AddrResult { ok: true, reg: sp, ty: ov.ty };
+        }
       }
       let fidx = lookup_struct_field(&e, obj_addr.ty, field);
       if fidx < 0 {
@@ -2230,6 +2252,9 @@ fn emit_addr_of_expr(
   if v.is_undef {
     return AddrResult { ok: false, reg: 0, ty: TY_VOID };
   }
+  if v.is_borrow_ptr {
+    return AddrResult { ok: true, reg: v.reg, ty: v.ty };
+  }
   let p = emit_spill_to_ptr(e, v);
   return AddrResult { ok: true, reg: p, ty: v.ty };
 }
@@ -2240,10 +2265,12 @@ fn emit_eq_values(
   e: Mut<Emitter>,
   ast: Ref<Ast>,
   interner: Mut<Interner>,
-  a: Val,
-  b: Val,
+  a_in: Val,
+  b_in: Val,
   negate: bool
 ) -> Val {
+  let a = emit_deref_if_borrow(e, a_in);
+  let b = emit_deref_if_borrow(e, b_in);
   let info = e.ty_info(a.ty);
   if info.kind == TyKind.Float {
     let rb = emit_coerce(e, b, a.ty);
@@ -2332,7 +2359,7 @@ fn emit_cond_expr(
   diags: Mut<DiagBag>,
   id: ExprId
 ) -> Val {
-  let v = emit_expr(e, ast, interner, diags, id, TY_BOOL);
+  let v = emit_deref_if_borrow(e, emit_expr(e, ast, interner, diags, id, TY_BOOL));
   if e.ty_info(v.ty).kind != TyKind.Int {
     return v;
   }
@@ -3207,7 +3234,13 @@ fn emit_direct_call(
   }
 
   var res = val_undef(TY_VOID);
-  if inst.ret_ty != TY_VOID {
+  if inst.ret_is_borrow {
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    e.body.push_slice(" = call ptr");
+    res = val_borrow(inst.ret_ty, r);
+  } else if inst.ret_ty != TY_VOID {
     let r = e.fresh_reg();
     e.body.push_slice("  %v");
     e.body.push_u64(r as u64);
@@ -3471,7 +3504,13 @@ fn infer_and_call_type_method(
     }
     k = k + 1;
   }
-  if inst.ret_ty != TY_VOID {
+  if inst.ret_is_borrow {
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    e.body.push_slice(" = call ptr");
+    res = val_borrow(inst.ret_ty, r);
+  } else if inst.ret_ty != TY_VOID {
     let r = e.fresh_reg();
     e.body.push_slice("  %v");
     e.body.push_u64(r as u64);
@@ -3620,7 +3659,13 @@ fn emit_free_fn_call(
     k = k + 1;
   }
   var res = val_undef(TY_VOID);
-  if inst.ret_ty != TY_VOID {
+  if inst.ret_is_borrow {
+    let r = e.fresh_reg();
+    e.body.push_slice("  %v");
+    e.body.push_u64(r as u64);
+    e.body.push_slice(" = call ptr");
+    res = val_borrow(inst.ret_ty, r);
+  } else if inst.ret_ty != TY_VOID {
     let r = e.fresh_reg();
     e.body.push_slice("  %v");
     e.body.push_u64(r as u64);
@@ -4777,7 +4822,7 @@ fn emit_expr(
     Unary { op, operand } => {
       var sub_exp = expected_ty;
       if op == UnaryOp.Not { sub_exp = TY_BOOL; }
-      let v = emit_expr(e, ast, interner, diags, operand, sub_exp);
+      let v = emit_deref_if_borrow(e, emit_expr(e, ast, interner, diags, operand, sub_exp));
       if op == UnaryOp.Plus {
         return v;
       }
@@ -5549,6 +5594,12 @@ fn emit_match_expr(
   }
   let sv = emit_expr(e, ast, interner, diags, subject, TY_INVALID);
   let sinfo = e.ty_info(sv.ty);
+  if sv.is_borrow_ptr {
+    if sinfo.kind == TyKind.Struct {
+      return emit_match_struct_expr(e, ast, interner, diags, sv.reg, sv.ty, true, arms, expected_ty);
+    }
+    return emit_match_enum_expr(e, ast, interner, diags, sv.reg, sv, sv.ty, true, arms, expected_ty);
+  }
   if sinfo.kind == TyKind.Struct {
     let sp = emit_spill_to_ptr(e, sv);
     return emit_match_struct_expr(e, ast, interner, diags, sp, sv.ty, false, arms, expected_ty);
@@ -5719,14 +5770,24 @@ fn emit_stmt(
       if e.terminated {
         return;
       }
-      var final_ty = raw_v.ty;
-      if exp_ty != TY_INVALID {
-        final_ty = exp_ty;
+      if raw_v.is_borrow_ptr {
+        let slot = emit_ptr_alloca_slot(e);
+        e.body.push_slice("  store ptr %v");
+        e.body.push_u64(raw_v.reg as u64);
+        e.body.push_slice(", ptr %slot.");
+        e.body.push_u64(slot as u64);
+        e.body.push('\n');
+        e.locals.push(LocalSlot { name: name, ty: raw_v.ty, slot_id: slot, is_ptr: true });
+      } else {
+        var final_ty = raw_v.ty;
+        if exp_ty != TY_INVALID {
+          final_ty = exp_ty;
+        }
+        let v = emit_coerce(e, raw_v, final_ty);
+        let slot = emit_alloca_slot(e, final_ty);
+        emit_store_slot(e, slot, v);
+        e.locals.push(LocalSlot { name: name, ty: final_ty, slot_id: slot, is_ptr: false });
       }
-      let v = emit_coerce(e, raw_v, final_ty);
-      let slot = emit_alloca_slot(e, final_ty);
-      emit_store_slot(e, slot, v);
-      e.locals.push(LocalSlot { name: name, ty: final_ty, slot_id: slot, is_ptr: false });
     }
     Var { name, ty, init } => {
       var exp_ty = TY_INVALID;
@@ -5737,14 +5798,24 @@ fn emit_stmt(
       if e.terminated {
         return;
       }
-      var final_ty = raw_v.ty;
-      if exp_ty != TY_INVALID {
-        final_ty = exp_ty;
+      if raw_v.is_borrow_ptr {
+        let slot = emit_ptr_alloca_slot(e);
+        e.body.push_slice("  store ptr %v");
+        e.body.push_u64(raw_v.reg as u64);
+        e.body.push_slice(", ptr %slot.");
+        e.body.push_u64(slot as u64);
+        e.body.push('\n');
+        e.locals.push(LocalSlot { name: name, ty: raw_v.ty, slot_id: slot, is_ptr: true });
+      } else {
+        var final_ty = raw_v.ty;
+        if exp_ty != TY_INVALID {
+          final_ty = exp_ty;
+        }
+        let v = emit_coerce(e, raw_v, final_ty);
+        let slot = emit_alloca_slot(e, final_ty);
+        emit_store_slot(e, slot, v);
+        e.locals.push(LocalSlot { name: name, ty: final_ty, slot_id: slot, is_ptr: false });
       }
-      let v = emit_coerce(e, raw_v, final_ty);
-      let slot = emit_alloca_slot(e, final_ty);
-      emit_store_slot(e, slot, v);
-      e.locals.push(LocalSlot { name: name, ty: final_ty, slot_id: slot, is_ptr: false });
     }
     Assign { lhs, rhs } => {
       let addr = emit_lvalue_ptr(e, ast, interner, diags, lhs);
@@ -5824,7 +5895,13 @@ fn emit_stmt(
       } else {
         let sv = emit_expr(e, ast, interner, diags, subject, TY_INVALID);
         let sinfo = e.ty_info(sv.ty);
-        if sinfo.kind == TyKind.Struct {
+        if sv.is_borrow_ptr {
+          if sinfo.kind == TyKind.Struct {
+            emit_match_struct(e, ast, interner, diags, sv.reg, sv.ty, true, arms);
+          } else {
+            emit_match_enum(e, ast, interner, diags, sv.reg, sv, sv.ty, true, arms);
+          }
+        } else if sinfo.kind == TyKind.Struct {
           let sp = emit_spill_to_ptr(e, sv);
           emit_match_struct(e, ast, interner, diags, sp, sv.ty, false, arms);
         } else {
@@ -5838,6 +5915,14 @@ fn emit_stmt(
     Return { value } => {
       if e.cur_ret_ty == TY_VOID || !value.is_valid() {
         e.body.push_slice("  ret void\n");
+      } else if e.cur_ret_is_borrow {
+        let addr = emit_addr_of_expr(e, ast, interner, diags, value, e.cur_ret_ty);
+        if e.terminated {
+          return;
+        }
+        e.body.push_slice("  ret ptr %v");
+        e.body.push_u64(addr.reg as u64);
+        e.body.push('\n');
       } else {
         let raw_rv = emit_expr(e, ast, interner, diags, value, e.cur_ret_ty);
         if e.terminated {
@@ -5977,6 +6062,13 @@ fn emit_intrinsic_ptr_body<R: Region>(e: Mut<Emitter>, iname: Slice<u8, R>, owne
     e.body.push_slice(", ptr %s, i64 %p0\n  store ");
     emit_ty_body(e, elem_ty);
     e.body.push_slice(" %p1, ptr %g\n  ret void\n");
+    e.terminated = true;
+    return true;
+  }
+  if slice_eq(iname, "ptr_as_ref") || slice_eq(iname, "ptr_as_mut") || slice_eq(iname, "constptr_as_ref") {
+    e.body.push_slice("  %s = load ptr, ptr %self\n  %g = getelementptr ");
+    emit_ty_body(e, elem_ty);
+    e.body.push_slice(", ptr %s, i64 %p0\n  ret ptr %g\n");
     e.terminated = true;
     return true;
   }
@@ -6291,6 +6383,7 @@ fn emit_inst_fn(
   e.cur_subst_start = inst.subst_start;
   e.cur_subst_len = inst.subst_len;
   e.cur_ret_ty = inst.ret_ty;
+  e.cur_ret_is_borrow = inst.ret_is_borrow;
   e.terminated = false;
 
   var hdr = ByteBuffer.new();
@@ -6299,7 +6392,11 @@ fn emit_inst_fn(
   } else {
     hdr.push_slice("define internal ");
   }
-  push_llvm_ty(&e.types, &!hdr, inst.ret_ty);
+  if inst.ret_is_borrow {
+    hdr.push_slice("ptr");
+  } else {
+    push_llvm_ty(&e.types, &!hdr, inst.ret_ty);
+  }
   hdr.push_slice(" @");
   push_sym(&!hdr, &interner, inst.llvm_name);
   hdr.push('(');
@@ -6404,6 +6501,8 @@ fn emit_inst_fn(
   if !e.terminated {
     if inst.ret_ty == TY_VOID {
       e.body.push_slice("  ret void\n");
+    } else if inst.ret_is_borrow {
+      e.body.push_slice("  ret ptr null\n");
     } else {
       e.body.push_slice("  ret ");
       emit_ty_body(e, inst.ret_ty);
@@ -6782,6 +6881,83 @@ fn emit_c_extern_decls(e: Mut<Emitter>, interner: Mut<Interner>, out: Mut<ByteBu
   }
 }
 
+fn recompute_type_layouts(e: Mut<Emitter>) {
+  var changed = true;
+  var iter: u32 = 0;
+  while changed && iter < 32 {
+    changed = false;
+    var ti: usize = 0;
+    while ti < e.types.len() {
+      var info = e.types.get(ti);
+      if info.kind == TyKind.Struct && !info.is_c_union && !info.is_c_opaque && info.fields_len > 0 {
+        var offset: u64 = 0;
+        var max_align: u64 = 1;
+        var fi: u32 = 0;
+        while fi < info.fields_len {
+          let fp = (info.fields_start as usize) + (fi as usize);
+          if fp < e.ty_fields.len() {
+            let finfo = e.ty_info(e.ty_fields.get(fp).ty);
+            var fa = finfo.align_bytes;
+            if fa < 1 { fa = 1; }
+            if fa > max_align { max_align = fa; }
+            offset = align_up(offset, fa);
+            offset = offset + finfo.size_bytes;
+          }
+          fi = fi + 1;
+        }
+        let total_sz = align_up(offset, max_align);
+        if total_sz != info.size_bytes || max_align != info.align_bytes {
+          info.size_bytes = total_sz;
+          info.align_bytes = max_align;
+          e.types.set(ti, info);
+          changed = true;
+        }
+      } else if info.kind == TyKind.EnumUnion {
+        var max_payload: u64 = 0;
+        var vi: u32 = 0;
+        while vi < info.variants_len {
+          let vp = (info.variants_start as usize) + (vi as usize);
+          if vp < e.ty_variants.len() {
+            let tv = e.ty_variants.get(vp);
+            var v_off: u64 = 0;
+            var v_al: u64 = 1;
+            var fk: u32 = 0;
+            while fk < tv.fields_len {
+              let fp = (tv.fields_start as usize) + (fk as usize);
+              if fp < e.ty_fields.len() {
+                let finfo = e.ty_info(e.ty_fields.get(fp).ty);
+                var fa = finfo.align_bytes;
+                if fa < 1 { fa = 1; }
+                if fa > v_al { v_al = fa; }
+                v_off = align_up(v_off, fa);
+                v_off = v_off + finfo.size_bytes;
+              }
+              fk = fk + 1;
+            }
+            let v_sz = align_up(v_off, v_al);
+            if v_sz > max_payload {
+              max_payload = v_sz;
+            }
+          }
+          vi = vi + 1;
+        }
+        var words: u32 = ((max_payload + 7) / 8) as u32;
+        if words == 0 { words = 1; }
+        let new_sz = 8 + (words as u64) * 8;
+        if words != info.payload_words || new_sz != info.size_bytes {
+          info.payload_words = words;
+          info.size_bytes = new_sz;
+          info.align_bytes = 8;
+          e.types.set(ti, info);
+          changed = true;
+        }
+      }
+      ti = ti + 1;
+    }
+    iter = iter + 1;
+  }
+}
+
 fn emit_llvm_module_impl(
   ast: Ref<Ast>,
   interner: Mut<Interner>,
@@ -6824,6 +7000,7 @@ fn emit_llvm_module_impl(
     error_named(diags, &interner, Span.new(0, 0), "unsupported C type ", e.unsupported_c_ty);
   }
 
+  recompute_type_layouts(&!e);
   emit_runtime_decls(out, pbt_mode);
   emit_type_defs(&e, &interner, out);
   emit_c_extern_decls(&!e, interner, out);

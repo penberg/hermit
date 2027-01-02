@@ -1338,12 +1338,29 @@ fn parse_fn_decl<R1: Region, R2: Region>(
 
   var ret_name = SymId.invalid();
   var ret_type = TypeRefId.invalid();
+  var ret_is_borrow = false;
+  var ret_is_mut = false;
   if c.eat_punct(Punct.Arrow) {
     if c.peek().kind == TokenKind.Ident && c.peek_at(1).kind == (TokenKind.Punct { p: Punct.Colon }) {
       ret_name = expect_ident(c, interner, diags, "expected return name");
       c.advance();
     }
-    ret_type = parse_type_ref(c, ast, interner, diags);
+    let rbtok = c.peek();
+    if token_is_text(&c, rbtok, "Ref") || token_is_text(&c, rbtok, "Mut") {
+      ret_is_borrow = true;
+      ret_is_mut = token_is_text(&c, rbtok, "Mut");
+      c.advance();
+      expect_punct(c, diags, Punct.Lt, "expected '<' after borrow return type");
+      ret_type = parse_type_ref(c, ast, interner, diags);
+      if c.eat_punct(Punct.Comma) {
+        let _ = expect_ident(c, interner, diags, "expected region name in borrow return type");
+      }
+      if !c.eat_gt() {
+        diags.error(c.peek().span, "expected '>' in borrow return type");
+      }
+    } else {
+      ret_type = parse_type_ref(c, ast, interner, diags);
+    }
   }
 
   var reqs: Vec<ExprId, SystemAllocator> = Vec.new(SystemAllocator.new());
@@ -1415,6 +1432,8 @@ fn parse_fn_decl<R1: Region, R2: Region>(
     effects: effects,
     ret_name: ret_name,
     ret_type: ret_type,
+    ret_is_borrow: ret_is_borrow,
+    ret_is_mut: ret_is_mut,
     preconditions: req_range,
     postconditions: ens_range,
     body: body,
@@ -1757,6 +1776,8 @@ fn parse_prop_decl<R1: Region, R2: Region>(
     effects: Range.empty(),
     ret_name: SymId.invalid(),
     ret_type: TypeRefId.invalid(),
+    ret_is_borrow: false,
+    ret_is_mut: false,
     preconditions: req_range,
     postconditions: Range.empty(),
     body: body,

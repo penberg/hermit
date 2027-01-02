@@ -3204,7 +3204,7 @@ fn encode_ptr_instance_method(
     i = i + 1;
   }
 
-  if vsym_eq_str(&interner, member, "read") {
+  if vsym_eq_str(&interner, member, "read") || vsym_eq_str(&interner, member, "as_ref") || vsym_eq_str(&interner, member, "as_mut") {
     var targs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
     let _ = split_generic_type(interner, recv_ty, &!targs);
     var elem_ty = ctx.sym_int_sort;
