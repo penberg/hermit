@@ -855,8 +855,9 @@ struct EditOp : Free + Eq {
 fn clamp_span(start: usize, end: usize) -> Span {
   var s = start;
   var e = end;
-  if s > 4294967295 { s = 4294967295; }
-  if e > 4294967295 { e = 4294967295; }
+  let max_u32 = u32.MAX as usize;
+  if s > max_u32 { s = max_u32; }
+  if e > max_u32 { e = max_u32; }
   if s > e { s = e; }
   return Span.new(s as u32, e as u32);
 }

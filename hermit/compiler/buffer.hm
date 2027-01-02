@@ -57,7 +57,6 @@ struct ByteBuffer : Linear {
     ensures self.bytes.len() >= old(self.bytes.len())
   {
     let start_len = self.bytes.len();
-    let max_usize: usize = -1 as usize;
     if !self.bytes.reserve(s.len()) {
       return false;
     }
@@ -66,7 +65,7 @@ struct ByteBuffer : Linear {
       invariant i <= s.len()
       invariant self.bytes.len() >= start_len
     {
-      if self.bytes.len() == max_usize {
+      if self.bytes.len() == usize.MAX {
         return false;
       }
       if !self.bytes.push(s.get(i)) {

@@ -23,7 +23,7 @@ export {
   emit_llvm_pbt_module,
 }
 
-const TY_INVALID: u32 = 4294967295;
+const TY_INVALID: u32 = u32.MAX;
 const TY_VOID: u32 = 0;
 const TY_BOOL: u32 = 1;
 const TY_I8: u32 = 2;
@@ -179,8 +179,7 @@ fn align_up(v: u64, a: u64) -> u64 {
   if rem == 0 {
     return v;
   }
-  let max_u64: u64 = -1 as u64;
-  if v > max_u64 - (a - rem) {
+  if v > u64.MAX - (a - rem) {
     return v;
   }
   return v + (a - rem);
@@ -209,7 +208,7 @@ fn val_untyped(ty: u32, c: u64) -> Val {
 // The type an untyped integer takes when nothing else decides: `i32`, or
 // `i64` when the value does not fit.
 fn untyped_default_ty(c: u64) -> u32 {
-  if c <= 2147483647 || c >= 18446744071562067968 {
+  if c <= (i32.MAX as u64) || c >= (i32.MIN as u64) {
     return TY_I32;
   }
   return TY_I64;
@@ -223,8 +222,8 @@ struct FoldResult : Free + Eq {
 // Signed 64-bit division or remainder on two's-complement values, truncating
 // toward zero, with the remainder taking the sign of the left operand.
 fn fold_signed_div(a: u64, b: u64, want_rem: bool) -> u64 {
-  let a_neg = a > 9223372036854775807;
-  let b_neg = b > 9223372036854775807;
+  let a_neg = a > (i64.MAX as u64);
+  let b_neg = b > (i64.MAX as u64);
   var ua = a;
   if a_neg { ua = (0 as u64) - a; }
   var ub = b;
@@ -873,7 +872,7 @@ fn lookup_local(e: Ref<Emitter>, name: SymId) -> idx: i32
   {
     i = i - 1;
     if e.locals.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -890,7 +889,7 @@ fn lookup_const(e: Ref<Emitter>, name: SymId) -> idx: i32
     invariant i <= e.consts.len()
   {
     if e.consts.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -908,7 +907,7 @@ fn lookup_type_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
     invariant i <= e.type_decls.len()
   {
     if e.type_decls.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -926,7 +925,7 @@ fn lookup_effect_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
     invariant i <= e.effect_decls.len()
   {
     if e.effect_decls.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -944,7 +943,7 @@ fn lookup_fn_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
     invariant i <= e.fn_decls.len()
   {
     if e.fn_decls.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -1029,7 +1028,7 @@ fn lookup_active_effect(e: Ref<Emitter>, eff_name: SymId) -> idx: i32
   {
     i = i - 1;
     if e.active_effects.get(i).effect_name == eff_name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -4729,10 +4728,10 @@ fn emit_expr(
       var ty = TY_I32;
       if expected_ty != TY_INVALID && e.ty_info(expected_ty).kind == TyKind.Int {
         ty = expected_ty;
-      } else if value > 2147483647 {
+      } else if value > (i32.MAX as u64) {
         ty = TY_I64;
       }
-      if value > 9223372036854775807 {
+      if value > (i64.MAX as u64) {
         // Too large for the signed 64-bit arithmetic of untyped folding.
         return val_const(ty, value);
       }

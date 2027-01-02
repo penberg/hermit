@@ -77,8 +77,7 @@ struct DiagBag : Linear {
       msg_start: start,
       msg_len: msg.len() as u32,
     };
-    let max_usize: usize = -1 as usize;
-    if self.items.len() == max_usize {
+    if self.items.len() == usize.MAX {
       return false;
     }
     if !self.items.push(diag) {

@@ -111,7 +111,7 @@ struct Range : Free + Eq {
   }
 
   fn end(self: Ref<Self>) -> e: u32
-    requires self.len <= 4294967295 - self.start
+    requires self.len <= u32.MAX - self.start
     ensures e == self.start + self.len
   {
     return self.start + self.len;

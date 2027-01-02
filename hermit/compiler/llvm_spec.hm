@@ -7,7 +7,7 @@
 //! 2. `untyped_default_ty(c)` selects `i32` if and only if `c` (interpreted as
 //!    two's-complement `i64`) fits in `i32`, and `i64` otherwise.
 //! 3. `fold_signed_div` satisfies `q * b + r == a`, truncates toward zero with
-//!    remainder sign matching `a`, and wraps `i64::MIN / -1` to `i64::MIN` with
+//!    remainder sign matching `a`, and wraps `i64.MIN / -1` to `i64.MIN` with
 //!    remainder `0`.
 //! 4. `fold_untyped_binary` obeys commutativity for associative/commutative ops
 //!    and declines division by zero, shifts, and comparisons.
@@ -34,10 +34,10 @@ prop align_up_aligned_and_minimal(v: u64, a: u64)
 }
 
 /// `untyped_default_ty` picks `TY_I32` if and only if the two's-complement
-/// signed value fits in `[-2147483648, 2147483647]`, and `TY_I64` otherwise.
+/// signed value fits in `[i32.MIN, i32.MAX]`, and `TY_I64` otherwise.
 prop untyped_default_ty_matches_i32_bounds(c: u64) {
   let ty = untyped_default_ty(c);
-  let fits_i32 = (c <= 2147483647) || (c >= 18446744071562067968);
+  let fits_i32 = (c <= (i32.MAX as u64)) || (c >= (i32.MIN as u64));
   if fits_i32 {
     assert(ty == TY_I32);
   } else {
@@ -46,22 +46,22 @@ prop untyped_default_ty_matches_i32_bounds(c: u64) {
 }
 
 /// Signed two's-complement division and remainder satisfy `q * b + r == a`,
-/// `|r| < |b|`, remainder takes the sign of `a`, and `i64::MIN / -1` wraps.
+/// `|r| < |b|`, remainder takes the sign of `a`, and `i64.MIN / -1` wraps.
 prop fold_signed_div_identity(a: u64, b: u64)
   requires b != 0
 {
   let q = fold_signed_div(a, b, false);
   let r = fold_signed_div(a, b, true);
-  // Wrapping two's-complement identity holds even for i64::MIN / -1.
+  // Wrapping two's-complement identity holds even for i64.MIN / -1.
   assert(q * b + r == a);
-  let min_i64: u64 = 9223372036854775808;
-  let neg_one: u64 = 18446744073709551615;
+  let min_i64: u64 = i64.MIN as u64;
+  let neg_one: u64 = u64.MAX;
   if a == min_i64 && b == neg_one {
     assert(q == min_i64 && r == 0);
   } else {
-    let a_neg = a > 9223372036854775807;
-    let b_neg = b > 9223372036854775807;
-    let r_neg = r > 9223372036854775807;
+    let a_neg = a > (i64.MAX as u64);
+    let b_neg = b > (i64.MAX as u64);
+    let r_neg = r > (i64.MAX as u64);
     var ur = r;
     if r_neg { ur = (0 as u64) - r; }
     var ub = b;
