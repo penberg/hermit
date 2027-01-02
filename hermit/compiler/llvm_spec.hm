@@ -412,3 +412,169 @@ prop emit_llvm_match_expr_deterministic(val: u32) {
   Interner.free(interner);
   Ast.free(ast);
 }
+
+/// `emit_llvm_module` rejects `id < i32` when `id` resolves to a generic
+/// function, and accepts it when `id` and `i32` are shadowed by locals.
+prop emit_binary_lt_rejects_generic_and_allows_shadowed(k: u32) {
+  let sp = Span.empty(0);
+
+  // Case 1: unshadowed generic function `id<T>` used on LHS of `<`.
+  var ast1 = Ast.new();
+  var it1 = Interner.new();
+  let id_name1 = it1.intern("id");
+  let t_name1 = it1.intern("T");
+  let x_name1 = it1.intern("x");
+  let i32_name1 = it1.intern("i32");
+  let main_name1 = it1.intern("main");
+
+  var tps1: Vec<TypeParam, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(tps1.push(TypeParam {
+    name: t_name1,
+    bounds: Range.empty(),
+    span: sp,
+  }));
+  var tp_r1 = Range.empty();
+  with v = &tps1 { tp_r1 = ast_push_type_params(&!ast1, v.as_slice()); }
+  Vec.free(tps1);
+
+  let t_ty1 = ast1.add_type_ref(TypeRef {
+    kind: TypeRefKind.Named { name: t_name1, args: Range.empty() },
+    span: sp,
+  });
+  let void_ty1 = ast1.add_type_ref(TypeRef { kind: TypeRefKind.Void, span: sp });
+  var params1: Vec<Param, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(params1.push(Param {
+    name: x_name1,
+    ty: t_ty1,
+    is_borrow: false,
+    is_mut: false,
+    region: SymId.invalid(),
+    span: sp,
+  }));
+  var params_r1 = Range.empty();
+  with v = &params1 { params_r1 = ast_push_params(&!ast1, v.as_slice()); }
+  Vec.free(params1);
+
+  let ret_e1 = ast1.add_expr(Expr { kind: ExprKind.Ident { name: x_name1 }, span: sp });
+  let ret_s1 = ast1.add_stmt(Stmt { kind: StmtKind.Return { value: ret_e1 }, span: sp });
+  var id_body1: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(id_body1.push(ret_s1));
+  var id_body_r1 = Range.empty();
+  with v = &id_body1 { id_body_r1 = ast_push_stmt_ids(&!ast1, v.as_slice()); }
+  Vec.free(id_body1);
+
+  let id_fn1 = ast1.add_fn(FnDecl {
+    name: id_name1,
+    type_params: tp_r1,
+    params: params_r1,
+    effects: Range.empty(),
+    ret_name: SymId.invalid(),
+    ret_type: t_ty1,
+    preconditions: Range.empty(),
+    postconditions: Range.empty(),
+    body: id_body_r1,
+    has_body: true,
+    is_unsafe: false,
+    has_self: false,
+    self_mut: false,
+    self_region: SymId.invalid(),
+    intrinsic: Range.empty(),
+    span: sp,
+  });
+  let _ = ast1.add_decl(Decl { kind: DeclKind.Fn { fn_idx: id_fn1 }, span: sp });
+
+  let lhs1 = ast1.add_expr(Expr { kind: ExprKind.Ident { name: id_name1 }, span: sp });
+  let rhs1 = ast1.add_expr(Expr { kind: ExprKind.Ident { name: i32_name1 }, span: sp });
+  let lt1 = ast1.add_expr(Expr { kind: ExprKind.Binary { op: BinaryOp.Lt, left: lhs1, right: rhs1 }, span: sp });
+  let es1 = ast1.add_stmt(Stmt { kind: StmtKind.Expr { expr: lt1 }, span: sp });
+  var m_body1: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(m_body1.push(es1));
+  var m_body_r1 = Range.empty();
+  with v = &m_body1 { m_body_r1 = ast_push_stmt_ids(&!ast1, v.as_slice()); }
+  Vec.free(m_body1);
+
+  let m_fn1 = ast1.add_fn(FnDecl {
+    name: main_name1,
+    type_params: Range.empty(),
+    params: Range.empty(),
+    effects: Range.empty(),
+    ret_name: SymId.invalid(),
+    ret_type: void_ty1,
+    preconditions: Range.empty(),
+    postconditions: Range.empty(),
+    body: m_body_r1,
+    has_body: true,
+    is_unsafe: false,
+    has_self: false,
+    self_mut: false,
+    self_region: SymId.invalid(),
+    intrinsic: Range.empty(),
+    span: sp,
+  });
+  let _ = ast1.add_decl(Decl { kind: DeclKind.Fn { fn_idx: m_fn1 }, span: sp });
+
+  var d1 = DiagBag.new();
+  var ir1 = ByteBuffer.new();
+  assert(!emit_llvm_module(&ast1, &!it1, &!d1, &!ir1));
+  assert(d1.has_errors());
+  ByteBuffer.free(ir1);
+  DiagBag.free(d1);
+  Interner.free(it1);
+  Ast.free(ast1);
+
+  // Case 2: local bindings shadow `id` and `i32`, so `id < i32` succeeds.
+  var ast2 = Ast.new();
+  var it2 = Interner.new();
+  let id_name2 = it2.intern("id");
+  let i32_name2 = it2.intern("i32");
+  let main_name2 = it2.intern("main");
+  let i32_ty2 = ast2.add_type_ref(TypeRef {
+    kind: TypeRefKind.Named { name: i32_name2, args: Range.empty() },
+    span: sp,
+  });
+  let void_ty2 = ast2.add_type_ref(TypeRef { kind: TypeRefKind.Void, span: sp });
+  let lit_a = ast2.add_expr(Expr { kind: ExprKind.IntLit { value: (k % 100) as u64 }, span: sp });
+  let lit_b = ast2.add_expr(Expr { kind: ExprKind.IntLit { value: ((k % 100) + 1) as u64 }, span: sp });
+  let s_id = ast2.add_stmt(Stmt { kind: StmtKind.Let { name: id_name2, ty: i32_ty2, init: lit_a }, span: sp });
+  let s_i32 = ast2.add_stmt(Stmt { kind: StmtKind.Let { name: i32_name2, ty: i32_ty2, init: lit_b }, span: sp });
+  let lhs2 = ast2.add_expr(Expr { kind: ExprKind.Ident { name: id_name2 }, span: sp });
+  let rhs2 = ast2.add_expr(Expr { kind: ExprKind.Ident { name: i32_name2 }, span: sp });
+  let lt2 = ast2.add_expr(Expr { kind: ExprKind.Binary { op: BinaryOp.Lt, left: lhs2, right: rhs2 }, span: sp });
+  let es2 = ast2.add_stmt(Stmt { kind: StmtKind.Expr { expr: lt2 }, span: sp });
+  var m_body2: Vec<StmtId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  assert(m_body2.push(s_id));
+  assert(m_body2.push(s_i32));
+  assert(m_body2.push(es2));
+  var m_body_r2 = Range.empty();
+  with v = &m_body2 { m_body_r2 = ast_push_stmt_ids(&!ast2, v.as_slice()); }
+  Vec.free(m_body2);
+
+  let m_fn2 = ast2.add_fn(FnDecl {
+    name: main_name2,
+    type_params: Range.empty(),
+    params: Range.empty(),
+    effects: Range.empty(),
+    ret_name: SymId.invalid(),
+    ret_type: void_ty2,
+    preconditions: Range.empty(),
+    postconditions: Range.empty(),
+    body: m_body_r2,
+    has_body: true,
+    is_unsafe: false,
+    has_self: false,
+    self_mut: false,
+    self_region: SymId.invalid(),
+    intrinsic: Range.empty(),
+    span: sp,
+  });
+  let _ = ast2.add_decl(Decl { kind: DeclKind.Fn { fn_idx: m_fn2 }, span: sp });
+
+  var d2 = DiagBag.new();
+  var ir2 = ByteBuffer.new();
+  assert(emit_llvm_module(&ast2, &!it2, &!d2, &!ir2));
+  assert(!d2.has_errors());
+  ByteBuffer.free(ir2);
+  DiagBag.free(d2);
+  Interner.free(it2);
+  Ast.free(ast2);
+}
