@@ -1,0 +1,253 @@
+//! String, path, and Hermit source discovery helpers for grot.
+
+import std.alloc;
+import std.vec;
+import std.process;
+import compiler.buffer;
+import compiler.interner;
+
+export {
+  slice_contains,
+  slice_contains_ci,
+  str_cmp_slice,
+  intern_buf,
+  push_sym_buf,
+  is_dir_path,
+  discover_hm_files,
+}
+
+fn to_lower_byte(b: u8) -> u8 {
+  if b >= 'A' && b <= 'Z' {
+    return b + 32;
+  }
+  return b;
+}
+
+fn slice_contains_ci<R1: Region, R2: Region>(hay: Slice<u8, R1>, needle: Slice<u8, R2>) -> bool {
+  if needle.is_empty() {
+    return true;
+  }
+  if needle.len() > hay.len() {
+    return false;
+  }
+  let limit = hay.len() - needle.len();
+  var i: usize = 0;
+  while i <= limit
+    invariant i <= hay.len()
+  {
+    var ok = true;
+    var j: usize = 0;
+    while j < needle.len()
+      invariant j <= needle.len()
+    {
+      if to_lower_byte(hay.get(i + j)) != to_lower_byte(needle.get(j)) {
+        ok = false;
+        break;
+      }
+      j = j + 1;
+    }
+    if ok {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn str_cmp_slice<R1: Region, R2: Region>(a: Slice<u8, R1>, b: Slice<u8, R2>) -> i32 {
+  var i: usize = 0;
+  while i < a.len() && i < b.len()
+    invariant i <= a.len() && i <= b.len()
+  {
+    let ca = a.get(i);
+    let cb = b.get(i);
+    if ca < cb { return -1; }
+    if ca > cb { return 1; }
+    i = i + 1;
+  }
+  if a.len() < b.len() { return -1; }
+  if a.len() > b.len() { return 1; }
+  return 0;
+}
+
+fn slice_contains<R1: Region, R2: Region>(hay: Slice<u8, R1>, needle: Slice<u8, R2>) -> bool {
+  if needle.is_empty() { return true; }
+  if needle.len() > hay.len() { return false; }
+  let limit = hay.len() - needle.len();
+  var i: usize = 0;
+  while i <= limit
+    invariant i <= hay.len()
+  {
+    if slice_eq(hay.slice(i, i + needle.len()), needle) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn intern_buf(interner: Mut<Interner>, buf: Ref<ByteBuffer>) -> SymId {
+  var s = SymId.invalid();
+  with br = &buf {
+    s = interner.intern(br.as_slice());
+  }
+  return s;
+}
+
+fn push_sym_buf(out: Mut<ByteBuffer>, interner: Ref<Interner>, sym: SymId) {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return;
+  }
+  with it = &interner {
+    let _ = out.push_slice(it.get(sym));
+  }
+}
+
+fn is_dir_path<R: Region>(path: Slice<u8, R>) uses Process -> bool {
+  var ab = ByteBuffer.new();
+  let s0 = ab.len(); let _ = ab.push_slice("test"); let e0 = ab.len();
+  let s1 = ab.len(); let _ = ab.push_slice("-d"); let e1 = ab.len();
+  let s2 = ab.len(); let _ = ab.push_slice(path); let e2 = ab.len();
+  var rc: i32 = 1;
+  with abr = &ab {
+    let raw = abr.as_slice();
+    var argv: Vec<Slice<u8, abr>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    with av = &argv {
+      rc = Process.run(av.as_slice(), "");
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(ab);
+  return rc == 0;
+}
+
+fn should_skip_discovered_path<R1: Region, R2: Region>(root_dir: Slice<u8, R1>, path: Slice<u8, R2>) -> bool {
+  // Only inspect path components strictly inside `root_dir`, so explicitly
+  // opening a folder like `grot` or `testing` never filters itself out.
+  var start_at: usize = 0;
+  if !slice_eq(root_dir, ".") && path.len() > root_dir.len() &&
+     slice_starts_with(path, root_dir) && path.get(root_dir.len()) == '/' {
+    start_at = root_dir.len() + 1;
+  }
+  let sub = path.slice(start_at, path.len());
+  var seg_start: usize = 0;
+  var i: usize = 0;
+  while i <= sub.len()
+    invariant seg_start <= i && i <= sub.len()
+  {
+    let at_end = i == sub.len();
+    var is_sep = false;
+    if !at_end { is_sep = sub.get(i) == '/'; }
+    if at_end || is_sep {
+      if i > seg_start {
+        let seg = sub.slice(seg_start, i);
+        if seg.get(0) == '.' && !slice_eq(seg, ".") && !slice_eq(seg, "..") {
+          return true;
+        }
+        if slice_eq(seg, "testing") || slice_eq(seg, "target") || slice_eq(seg, "build") {
+          return true;
+        }
+      }
+      seg_start = i + 1;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn discover_hm_files<R: Region>(
+  dir: Slice<u8, R>,
+  out_bytes: Mut<ByteBuffer>,
+  out_starts: Mut<Vec<u32, SystemAllocator>>,
+  out_lens: Mut<Vec<u32, SystemAllocator>>
+) uses Process {
+  var ab = ByteBuffer.new();
+  let s0 = ab.len(); let _ = ab.push_slice("find"); let e0 = ab.len();
+  let s1 = ab.len(); let _ = ab.push_slice(dir); let e1 = ab.len();
+  let s2 = ab.len(); let _ = ab.push_slice("-type"); let e2 = ab.len();
+  let s3 = ab.len(); let _ = ab.push_slice("f"); let e3 = ab.len();
+  let s4 = ab.len(); let _ = ab.push_slice("-name"); let e4 = ab.len();
+  let s5 = ab.len(); let _ = ab.push_slice("*.hm"); let e5 = ab.len();
+
+  var found_buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  with abr = &ab {
+    let raw = abr.as_slice();
+    var argv: Vec<Slice<u8, abr>, SystemAllocator> = Vec.new(SystemAllocator.new());
+    if s0 <= e0 && e0 <= raw.len() { let _ = argv.push(raw.slice(s0, e0)); }
+    if s1 <= e1 && e1 <= raw.len() { let _ = argv.push(raw.slice(s1, e1)); }
+    if s2 <= e2 && e2 <= raw.len() { let _ = argv.push(raw.slice(s2, e2)); }
+    if s3 <= e3 && e3 <= raw.len() { let _ = argv.push(raw.slice(s3, e3)); }
+    if s4 <= e4 && e4 <= raw.len() { let _ = argv.push(raw.slice(s4, e4)); }
+    if s5 <= e5 && e5 <= raw.len() { let _ = argv.push(raw.slice(s5, e5)); }
+    with av = &argv {
+      match Process.spawn(av.as_slice()) {
+        Ok { child } => {
+          var c = child;
+          var chunk: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+          var k: usize = 0;
+          while k < 4096 {
+            let _ = chunk.push(0);
+            k = k + 1;
+          }
+          var done = false;
+          while !done {
+            var n: i64 = 0;
+            with cm = &!chunk {
+              var ms = cm.as_mut_slice();
+              n = c.read(&!ms);
+              MutSlice.release(ms);
+            }
+            if n <= 0 {
+              done = true;
+            } else {
+              let un = n as usize;
+              var bi: usize = 0;
+              while bi < un && bi < chunk.len()
+                invariant bi <= un
+              {
+                let _ = found_buf.push(chunk.get(bi));
+                bi = bi + 1;
+              }
+            }
+          }
+          Vec.free(chunk);
+          let _ = Child.wait(c);
+        }
+        Err => {}
+      }
+    }
+    Vec.free(argv);
+  }
+  ByteBuffer.free(ab);
+
+  with fb = &found_buf {
+    let raw = fb.as_slice();
+    var pos: usize = 0;
+    while pos < raw.len()
+      invariant pos <= raw.len()
+    {
+      let start = pos;
+      while pos < raw.len() && raw.get(pos) != '\n'
+        invariant start <= pos && pos <= raw.len()
+      {
+        pos = pos + 1;
+      }
+      var end = pos;
+      if pos < raw.len() { pos = pos + 1; }
+      if end > start && raw.get(end - 1) == '\r' { end = end - 1; }
+      if end > start {
+        let p = raw.slice(start, end);
+        if !should_skip_discovered_path(dir, p) {
+          let st = out_bytes.len() as u32;
+          let _ = out_bytes.push_slice(p);
+          let _ = out_starts.push(st);
+          let _ = out_lens.push((end - start) as u32);
+        }
+      }
+    }
+  }
+  Vec.free(found_buf);
+}

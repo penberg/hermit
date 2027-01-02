@@ -1,0 +1,70 @@
+//! Left rail projection: quiet directory-grouped module list.
+
+import std.alloc;
+import std.vec;
+import compiler.interner;
+import model.workspace;
+import app.state;
+import view.graph;
+import ui.bridge;
+
+export {
+  render_rail,
+}
+
+fn render_rail(ws: Ref<GrotWorkspace>, st: AppState) {
+  var mods: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_all_modules(ws, &!mods);
+
+  ui_rail_begin(st.mode == MODE_MAP && st.mod_id < 0);
+
+  var dirs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_sorted_dirs(ws, &mods, &!dirs);
+
+  var di: usize = 0;
+  while di < dirs.len()
+    invariant di <= dirs.len()
+  {
+    let dk = dirs.get(di);
+    var gmods: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var mi: usize = 0;
+    while mi < mods.len()
+      invariant mi <= mods.len()
+    {
+      let mid = mods.get(mi);
+      if mid >= 0 && (mid as usize) < ws.mods.len() && ws.mods.get(mid as usize).dir_key == dk {
+        let _ = gmods.push(mid);
+      }
+      mi = mi + 1;
+    }
+    if !gmods.is_empty() {
+      sort_mod_ids_by_stem(ws, &!gmods);
+      with w = &ws {
+        let lbl = w.sym_slice(dk);
+        if slice_eq(lbl, ".") { ui_rail_group("root"); }
+        else { ui_rail_group(lbl); }
+      }
+      var gi: usize = 0;
+      while gi < gmods.len()
+        invariant gi <= gmods.len()
+      {
+        let mid = gmods.get(gi);
+        let m = ws.mods.get(mid as usize);
+        let is_sel = st.mod_id == mid;
+        var dcol = DOT_DIM;
+        if m.is_unsafe { dcol = DOT_RED; }
+        else if is_sel { dcol = DOT_BLUE; }
+        with w = &ws {
+          ui_rail_mod(mid, w.sym_slice(m.stem_name), dcol, is_sel);
+        }
+        gi = gi + 1;
+      }
+    }
+    Vec.free(gmods);
+    di = di + 1;
+  }
+
+  ui_rail_end();
+  Vec.free(dirs);
+  Vec.free(mods);
+}

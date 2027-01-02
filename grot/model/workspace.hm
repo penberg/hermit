@@ -1,0 +1,314 @@
+//! Core data model for a loaded Hermit workspace in grot.
+
+import std.alloc;
+import std.vec;
+import compiler.buffer;
+import compiler.interner;
+import compiler.ast;
+import compiler.loader;
+
+export {
+  LAYER_PROJECT,
+  LAYER_STD,
+  LAYER_PRELUDE,
+  LAYER_SPEC,
+  ROLE_CREATE,
+  ROLE_READ,
+  ROLE_MUTATE,
+  ROLE_CONSUME,
+  GrotMod,
+  GrotField,
+  GrotVariant,
+  GrotType,
+  GrotFn,
+  GrotEffect,
+  RawImport,
+  RawCall,
+  GrotWorkspace,
+  GrotWorkspace.empty,
+  GrotWorkspace.free,
+  GrotWorkspace.mod_source,
+  GrotWorkspace.sym_slice,
+  vec_i32_has,
+  vec_sym_has,
+  mod_has_export,
+}
+
+const LAYER_PROJECT: u8 = 0;
+const LAYER_STD: u8 = 1;
+const LAYER_PRELUDE: u8 = 2;
+const LAYER_SPEC: u8 = 3;
+
+const ROLE_CREATE: u8 = 0;
+const ROLE_READ: u8 = 1;
+const ROLE_MUTATE: u8 = 2;
+const ROLE_CONSUME: u8 = 3;
+
+struct GrotMod : Free {
+  id: i32,
+  src_idx: usize,
+  path: SymId,
+  short_name: SymId,
+  dir_key: SymId,
+  base_name: SymId,
+  stem_name: SymId,
+  doc: SymId,
+  layer: u8,
+  line_count: u32,
+  has_unsafe_import: bool,
+  has_c_import: bool,
+  is_unsafe: bool,
+  companion_impl: i32,
+  spec_mod: i32,
+  export_start: u32,
+  export_len: u32,
+  imp_start: u32,
+  imp_len: u32,
+  up_start: u32,
+  up_len: u32,
+  type_start: u32,
+  type_len: u32,
+  fn_start: u32,
+  fn_len: u32,
+  eff_start: u32,
+  eff_len: u32,
+}
+
+struct GrotField : Free {
+  name: SymId,
+  type_text: SymId,
+  ref_type_name: SymId,
+}
+
+struct GrotVariant : Free {
+  name: SymId,
+  summary: SymId,
+}
+
+struct GrotType : Free {
+  id: i32,
+  mod_id: i32,
+  name: SymId,
+  doc: SymId,
+  is_enum: bool,
+  is_linear: bool,
+  linear_derived: bool,
+  exported: bool,
+  line: u32,
+  end_line: u32,
+  conf_start: u32,
+  conf_len: u32,
+  inv_start: u32,
+  inv_len: u32,
+  field_start: u32,
+  field_len: u32,
+  var_start: u32,
+  var_len: u32,
+  method_start: u32,
+  method_len: u32,
+}
+
+struct GrotFn : Free {
+  id: i32,
+  mod_id: i32,
+  owner_type_id: i32,
+  name: SymId,
+  owner_name: SymId,
+  qname: SymId,
+  doc: SymId,
+  line: u32,
+  end_line: u32,
+  exported: bool,
+  is_unsafe: bool,
+  unsafe_calls: u32,
+  has_self: bool,
+  self_mut: bool,
+  role: u8,
+  uses_start: u32,
+  uses_len: u32,
+  req_start: u32,
+  req_len: u32,
+  ens_start: u32,
+  ens_len: u32,
+  callee_start: u32,
+  callee_len: u32,
+  caller_start: u32,
+  caller_len: u32,
+}
+
+struct GrotEffect : Free {
+  id: i32,
+  mod_id: i32,
+  name: SymId,
+  doc: SymId,
+  line: u32,
+}
+
+struct RawImport : Free {
+  mod_id: i32,
+  path: SymId,
+}
+
+struct RawCall : Free {
+  fn_id: i32,
+  callee: SymId,
+  short_name: SymId,
+  is_self: bool,
+}
+
+struct GrotWorkspace : Linear {
+  root_path: ByteBuffer,
+  title: ByteBuffer,
+  ast: Ast,
+  interner: Interner,
+  sources: SourceMap,
+
+  mods: Vec<GrotMod, SystemAllocator>,
+  types: Vec<GrotType, SystemAllocator>,
+  fns: Vec<GrotFn, SystemAllocator>,
+  effects: Vec<GrotEffect, SystemAllocator>,
+  all_effects: Vec<SymId, SystemAllocator>,
+
+  exports_pool: Vec<SymId, SystemAllocator>,
+  imp_mod_pool: Vec<i32, SystemAllocator>,
+  up_mod_pool: Vec<i32, SystemAllocator>,
+  type_id_pool: Vec<i32, SystemAllocator>,
+  fn_id_pool: Vec<i32, SystemAllocator>,
+  eff_id_pool: Vec<i32, SystemAllocator>,
+
+  conf_pool: Vec<SymId, SystemAllocator>,
+  inv_pool: Vec<SymId, SystemAllocator>,
+  field_pool: Vec<GrotField, SystemAllocator>,
+  var_pool: Vec<GrotVariant, SystemAllocator>,
+  method_id_pool: Vec<i32, SystemAllocator>,
+
+  uses_pool: Vec<SymId, SystemAllocator>,
+  req_pool: Vec<SymId, SystemAllocator>,
+  ens_pool: Vec<SymId, SystemAllocator>,
+  callee_pool: Vec<i32, SystemAllocator>,
+  caller_pool: Vec<i32, SystemAllocator>,
+
+  fn sym_slice<R: Region>(self: Ref<Self, R>, s: SymId) -> Slice<u8, R> {
+    if !s.is_valid() || (s.index() as usize) >= self.interner.len() {
+      return "";
+    }
+    return self.interner.get(s);
+  }
+
+  fn mod_source<R: Region>(self: Ref<Self, R>, mod_id: i32) -> Slice<u8, R> {
+    if mod_id < 0 || (mod_id as usize) >= self.mods.len() {
+      return "";
+    }
+    let m = self.mods.get(mod_id as usize);
+    return self.sources.module_source(m.src_idx);
+  }
+
+  fn empty() -> GrotWorkspace {
+    return GrotWorkspace {
+      root_path: ByteBuffer.new(),
+      title: ByteBuffer.new(),
+      ast: Ast.new(),
+      interner: Interner.new(),
+      sources: SourceMap.new(),
+      mods: Vec.new(SystemAllocator.new()),
+      types: Vec.new(SystemAllocator.new()),
+      fns: Vec.new(SystemAllocator.new()),
+      effects: Vec.new(SystemAllocator.new()),
+      all_effects: Vec.new(SystemAllocator.new()),
+      exports_pool: Vec.new(SystemAllocator.new()),
+      imp_mod_pool: Vec.new(SystemAllocator.new()),
+      up_mod_pool: Vec.new(SystemAllocator.new()),
+      type_id_pool: Vec.new(SystemAllocator.new()),
+      fn_id_pool: Vec.new(SystemAllocator.new()),
+      eff_id_pool: Vec.new(SystemAllocator.new()),
+      conf_pool: Vec.new(SystemAllocator.new()),
+      inv_pool: Vec.new(SystemAllocator.new()),
+      field_pool: Vec.new(SystemAllocator.new()),
+      var_pool: Vec.new(SystemAllocator.new()),
+      method_id_pool: Vec.new(SystemAllocator.new()),
+      uses_pool: Vec.new(SystemAllocator.new()),
+      req_pool: Vec.new(SystemAllocator.new()),
+      ens_pool: Vec.new(SystemAllocator.new()),
+      callee_pool: Vec.new(SystemAllocator.new()),
+      caller_pool: Vec.new(SystemAllocator.new()),
+    };
+  }
+
+  fn free(ws: GrotWorkspace) {
+    match ws {
+      GrotWorkspace {
+        root_path, title, ast, interner, sources,
+        mods, types, fns, effects, all_effects,
+        exports_pool, imp_mod_pool, up_mod_pool,
+        type_id_pool, fn_id_pool, eff_id_pool,
+        conf_pool, inv_pool, field_pool, var_pool, method_id_pool,
+        uses_pool, req_pool, ens_pool, callee_pool, caller_pool,
+      } => {
+        ByteBuffer.free(root_path);
+        ByteBuffer.free(title);
+        Ast.free(ast);
+        Interner.free(interner);
+        SourceMap.free(sources);
+        Vec.free(mods);
+        Vec.free(types);
+        Vec.free(fns);
+        Vec.free(effects);
+        Vec.free(all_effects);
+        Vec.free(exports_pool);
+        Vec.free(imp_mod_pool);
+        Vec.free(up_mod_pool);
+        Vec.free(type_id_pool);
+        Vec.free(fn_id_pool);
+        Vec.free(eff_id_pool);
+        Vec.free(conf_pool);
+        Vec.free(inv_pool);
+        Vec.free(field_pool);
+        Vec.free(var_pool);
+        Vec.free(method_id_pool);
+        Vec.free(uses_pool);
+        Vec.free(req_pool);
+        Vec.free(ens_pool);
+        Vec.free(callee_pool);
+        Vec.free(caller_pool);
+      }
+    }
+  }
+}
+
+fn vec_i32_has(v: Ref<Vec<i32, SystemAllocator>>, val: i32) -> bool {
+  var i: usize = 0;
+  while i < v.len()
+    invariant i <= v.len()
+  {
+    if v.get(i) == val { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn vec_sym_has(v: Ref<Vec<SymId, SystemAllocator>>, s: SymId) -> bool {
+  var i: usize = 0;
+  while i < v.len()
+    invariant i <= v.len()
+  {
+    if v.get(i) == s { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn mod_has_export(ws: Ref<GrotWorkspace>, mod_idx: usize, sym: SymId) -> bool {
+  if mod_idx >= ws.mods.len() || !sym.is_valid() { return false; }
+  let m = ws.mods.get(mod_idx);
+  var i: u32 = 0;
+  while i < m.export_len
+    invariant i <= m.export_len
+  {
+    let pos = (m.export_start as usize) + (i as usize);
+    if pos < ws.exports_pool.len() && ws.exports_pool.get(pos) == sym {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}

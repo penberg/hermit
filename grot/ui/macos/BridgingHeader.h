@@ -1,0 +1,6 @@
+#ifndef GROT_MACOS_BRIDGING_HEADER_H
+#define GROT_MACOS_BRIDGING_HEADER_H
+
+#include "../ui.h"
+
+#endif /* GROT_MACOS_BRIDGING_HEADER_H */

@@ -1,0 +1,257 @@
+//! Safe Hermit wrapper over the platform-neutral `ui/ui.h` bridge.
+
+import unsafe;
+import C "ui.h";
+import compiler.buffer;
+
+export {
+  EV_NONE,
+  EV_QUIT,
+  EV_OPEN_FOLDER,
+  EV_SELECT_ALL,
+  EV_SELECT_MOD,
+  EV_OPEN_FILE,
+  EV_OPEN_TYPE,
+  EV_OPEN_FN,
+  EV_RELOAD_WS,
+  EV_BACK_TO_MAP,
+  DOT_DIM,
+  DOT_GREEN,
+  DOT_RED,
+  DOT_AMBER,
+  DOT_PURPLE,
+  DOT_BLUE,
+  ACT_NONE,
+  ACT_MOD,
+  ACT_TYPE,
+  ACT_FN,
+  ACT_FILE,
+  UiEvent,
+  ui_init,
+  ui_shutdown,
+  ui_set_title,
+  ui_frame_begin,
+  ui_frame_end,
+  ui_poll_event,
+  ui_read_event_text,
+  ui_rail_begin,
+  ui_rail_group,
+  ui_rail_mod,
+  ui_rail_end,
+  ui_map_begin,
+  ui_map_lane,
+  ui_map_edge,
+  ui_map_node,
+  ui_map_end,
+  ui_code_show,
+  ui_insp_begin,
+  ui_insp_doc,
+  ui_insp_section,
+  ui_insp_pills_begin,
+  ui_insp_pill,
+  ui_insp_pills_end,
+  ui_insp_item,
+  ui_insp_clause,
+  ui_insp_end,
+  ui_palette_begin,
+  ui_palette_item,
+  ui_palette_end,
+}
+
+const EV_NONE: i32 = 0;
+const EV_QUIT: i32 = 1;
+const EV_OPEN_FOLDER: i32 = 2;
+const EV_SELECT_ALL: i32 = 3;
+const EV_SELECT_MOD: i32 = 4;
+const EV_OPEN_FILE: i32 = 5;
+const EV_OPEN_TYPE: i32 = 6;
+const EV_OPEN_FN: i32 = 7;
+const EV_RELOAD_WS: i32 = 8;
+const EV_BACK_TO_MAP: i32 = 9;
+
+const DOT_DIM: i32 = 0;
+const DOT_GREEN: i32 = 1;
+const DOT_RED: i32 = 2;
+const DOT_AMBER: i32 = 3;
+const DOT_PURPLE: i32 = 4;
+const DOT_BLUE: i32 = 5;
+
+const ACT_NONE: i32 = 0;
+const ACT_MOD: i32 = 1;
+const ACT_TYPE: i32 = 2;
+const ACT_FN: i32 = 3;
+const ACT_FILE: i32 = 4;
+
+struct UiEvent : Free {
+  kind: i32,
+  arg0: i32,
+  arg1: i32,
+}
+
+fn sptr<R: Region>(s: Slice<u8, R>) -> RawPtr {
+  if s.is_empty() {
+    return RawPtr.null();
+  }
+  return unsafe s.as_ptr().to_raw();
+}
+
+fn ui_init<R: Region>(title: Slice<u8, R>) -> bool {
+  return unsafe C.grot_ui_init(sptr(title), title.len()) != 0;
+}
+
+fn ui_shutdown() {
+  unsafe C.grot_ui_shutdown();
+}
+
+fn ui_set_title<R: Region>(title: Slice<u8, R>) {
+  unsafe C.grot_ui_set_title(sptr(title), title.len());
+}
+
+fn ui_frame_begin() {
+  unsafe C.grot_ui_frame_begin();
+}
+
+fn ui_frame_end() {
+  unsafe C.grot_ui_frame_end();
+}
+
+fn ui_poll_event() -> UiEvent {
+  let k = unsafe C.grot_ui_poll_event();
+  let a0 = unsafe C.grot_ui_event_arg0();
+  let a1 = unsafe C.grot_ui_event_arg1();
+  return UiEvent { kind: k, arg0: a0, arg1: a1 };
+}
+
+fn ui_read_event_text(out: Mut<ByteBuffer>) {
+  out.clear();
+  let n = unsafe C.grot_ui_event_text_len();
+  var i: usize = 0;
+  while i < n
+    invariant i <= n
+  {
+    let b = unsafe C.grot_ui_event_text_byte(i);
+    let _ = out.push(b);
+    i = i + 1;
+  }
+}
+
+fn ui_rail_begin(map_all_active: bool) {
+  var ma: i32 = 0; if map_all_active { ma = 1; }
+  unsafe C.grot_ui_rail_begin(ma);
+}
+
+fn ui_rail_group<R: Region>(label: Slice<u8, R>) {
+  unsafe C.grot_ui_rail_group(sptr(label), label.len());
+}
+
+fn ui_rail_mod<R: Region>(mod_id: i32, name: Slice<u8, R>, dot_color: i32, active: bool) {
+  var a: i32 = 0; if active { a = 1; }
+  unsafe C.grot_ui_rail_mod(mod_id, sptr(name), name.len(), dot_color, a);
+}
+
+fn ui_rail_end() {
+  unsafe C.grot_ui_rail_end();
+}
+
+fn ui_map_begin(total_w: i32, total_h: i32, focus_mod_id: i32) {
+  unsafe C.grot_ui_map_begin(total_w, total_h, focus_mod_id);
+}
+
+fn ui_map_lane<R: Region>(x: i32, y: i32, w: i32, h: i32, label: Slice<u8, R>, active: bool) {
+  var a: i32 = 0; if active { a = 1; }
+  unsafe C.grot_ui_map_lane(x, y, w, h, sptr(label), label.len(), a);
+}
+
+fn ui_map_edge(x1: i32, y1: i32, x2: i32, y2: i32, style: i32, same_row: bool) {
+  var sr: i32 = 0; if same_row { sr = 1; }
+  unsafe C.grot_ui_map_edge(x1, y1, x2, y2, style, sr);
+}
+
+fn ui_map_node<R1: Region, R2: Region>(
+  mod_id: i32, x: i32, y: i32, w: i32, h: i32,
+  title: Slice<u8, R1>, sub: Slice<u8, R2>,
+  dot_color: i32, highlight_kind: i32, dimmed: bool
+) {
+  var d: i32 = 0; if dimmed { d = 1; }
+  unsafe C.grot_ui_map_node(
+    mod_id, x, y, w, h,
+    sptr(title), title.len(),
+    sptr(sub), sub.len(),
+    dot_color, highlight_kind, d
+  );
+}
+
+fn ui_map_end() {
+  unsafe C.grot_ui_map_end();
+}
+
+fn ui_code_show<R1: Region, R2: Region>(
+  mod_id: i32, path: Slice<u8, R1>, source: Slice<u8, R2>, hl_line: i32
+) {
+  unsafe C.grot_ui_code_show(mod_id, sptr(path), path.len(), sptr(source), source.len(), hl_line);
+}
+
+fn ui_insp_begin<R1: Region, R2: Region, R3: Region>(
+  title: Slice<u8, R1>, sub: Slice<u8, R2>,
+  action_kind: i32, action_id: i32, action_lbl: Slice<u8, R3>
+) {
+  unsafe C.grot_ui_insp_begin(
+    sptr(title), title.len(),
+    sptr(sub), sub.len(),
+    action_kind, action_id,
+    sptr(action_lbl), action_lbl.len()
+  );
+}
+
+fn ui_insp_doc<R: Region>(text: Slice<u8, R>) {
+  unsafe C.grot_ui_insp_doc(sptr(text), text.len());
+}
+
+fn ui_insp_section<R: Region>(title: Slice<u8, R>) {
+  unsafe C.grot_ui_insp_section(sptr(title), title.len());
+}
+
+fn ui_insp_pills_begin() {
+  unsafe C.grot_ui_insp_pills_begin();
+}
+
+fn ui_insp_pill<R: Region>(label: Slice<u8, R>, act_kind: i32, act_id: i32, color: i32) {
+  unsafe C.grot_ui_insp_pill(sptr(label), label.len(), act_kind, act_id, color);
+}
+
+fn ui_insp_pills_end() {
+  unsafe C.grot_ui_insp_pills_end();
+}
+
+fn ui_insp_item<R1: Region, R2: Region>(
+  prefix: Slice<u8, R1>, label: Slice<u8, R2>, color: i32, act_kind: i32, act_id: i32
+) {
+  unsafe C.grot_ui_insp_item(sptr(prefix), prefix.len(), sptr(label), label.len(), color, act_kind, act_id);
+}
+
+fn ui_insp_clause<R1: Region, R2: Region>(prefix: Slice<u8, R1>, expr: Slice<u8, R2>, color: i32) {
+  unsafe C.grot_ui_insp_clause(sptr(prefix), prefix.len(), sptr(expr), expr.len(), color);
+}
+
+fn ui_insp_end() {
+  unsafe C.grot_ui_insp_end();
+}
+
+fn ui_palette_begin() {
+  unsafe C.grot_ui_palette_begin();
+}
+
+fn ui_palette_item<R1: Region, R2: Region, R3: Region>(
+  tag: Slice<u8, R1>, name: Slice<u8, R2>, sub: Slice<u8, R3>, act_kind: i32, act_id: i32
+) {
+  unsafe C.grot_ui_palette_item(
+    sptr(tag), tag.len(),
+    sptr(name), name.len(),
+    sptr(sub), sub.len(),
+    act_kind, act_id
+  );
+}
+
+fn ui_palette_end() {
+  unsafe C.grot_ui_palette_end();
+}

@@ -1,0 +1,1383 @@
+//! Pure AST extraction and graph resolution into `GrotWorkspace`.
+
+import std.alloc;
+import std.vec;
+import compiler.span;
+import compiler.buffer;
+import compiler.interner;
+import compiler.ast;
+import compiler.loader;
+import verify.result;
+import model.workspace;
+import model.path;
+
+export {
+  extract_workspace_from_ast,
+}
+
+fn count_lines<R: Region>(src: Slice<u8, R>) -> u32 {
+  if src.is_empty() { return 0; }
+  var c: u32 = 1;
+  var i: usize = 0;
+  while i < src.len()
+    invariant i <= src.len()
+  {
+    if src.get(i) == '\n' { c = c + 1; }
+    i = i + 1;
+  }
+  return c;
+}
+
+fn line_at_off(sources: Ref<SourceMap>, src_idx: usize, off: u32) -> u32 {
+  return sources.location(src_idx, Span.new(off, off)).line;
+}
+
+fn end_line_of(sources: Ref<SourceMap>, src_idx: usize, sp: Span) -> u32 {
+  var e = sp.end();
+  if e > sp.start() { e = e - 1; }
+  return line_at_off(sources, src_idx, e);
+}
+
+fn extract_mod_doc<R: Region>(src: Slice<u8, R>, out: Mut<ByteBuffer>) {
+  out.clear();
+  var pos: usize = 0;
+  var found = false;
+  while pos < src.len()
+    invariant pos <= src.len()
+  {
+    let lstart = pos;
+    while pos < src.len() && src.get(pos) != '\n'
+      invariant lstart <= pos && pos <= src.len()
+    {
+      pos = pos + 1;
+    }
+    var lend = pos;
+    if pos < src.len() { pos = pos + 1; }
+    if lend > lstart && src.get(lend - 1) == '\r' { lend = lend - 1; }
+    var s = lstart;
+    while s < lend && (src.get(s) == ' ' || src.get(s) == '\t')
+      invariant lstart <= s && s <= lend && lend <= src.len()
+    {
+      s = s + 1;
+    }
+    if lend - s >= 3 && slice_eq(src.slice(s, s + 3), "//!") {
+      if found { let _ = out.push('\n'); }
+      var cs = s + 3;
+      if cs < lend && src.get(cs) == ' ' { cs = cs + 1; }
+      let _ = out.push_slice(src.slice(cs, lend));
+      found = true;
+    } else if s == lend && !found {
+      // skip leading blank lines
+    } else {
+      break;
+    }
+  }
+}
+
+fn extract_item_doc<R: Region>(src: Slice<u8, R>, offset: u32, out: Mut<ByteBuffer>) {
+  out.clear();
+  var pos = offset as usize;
+  if pos > src.len() { pos = src.len(); }
+  var line_start = pos;
+  while line_start > 0 && src.get(line_start - 1) != '\n'
+    invariant line_start <= src.len()
+  {
+    line_start = line_start - 1;
+  }
+  var starts: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ends: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var cur = line_start;
+  while cur > 0
+    invariant cur <= src.len()
+  {
+    let prev_end = cur - 1;
+    var prev_start = prev_end;
+    while prev_start > 0 && src.get(prev_start - 1) != '\n'
+      invariant prev_start <= prev_end && prev_end <= src.len()
+    {
+      prev_start = prev_start - 1;
+    }
+    var lend = prev_end;
+    if lend > prev_start && src.get(lend - 1) == '\r' { lend = lend - 1; }
+    var s = prev_start;
+    while s < lend && (src.get(s) == ' ' || src.get(s) == '\t')
+      invariant prev_start <= s && s <= lend && lend <= src.len()
+    {
+      s = s + 1;
+    }
+    if lend - s >= 3 && slice_eq(src.slice(s, s + 3), "///") {
+      var cs = s + 3;
+      if cs < lend && src.get(cs) == ' ' { cs = cs + 1; }
+      let _ = starts.push(cs as u32);
+      let _ = ends.push(lend as u32);
+      cur = prev_start;
+    } else {
+      break;
+    }
+  }
+  var i = starts.len();
+  var wrote = false;
+  while i > 0
+    invariant i <= starts.len()
+  {
+    i = i - 1;
+    if i < ends.len() {
+      let s0 = starts.get(i) as usize;
+      let e0 = ends.get(i) as usize;
+      if s0 <= e0 && e0 <= src.len() {
+        if wrote { let _ = out.push('\n'); }
+        let _ = out.push_slice(src.slice(s0, e0));
+        wrote = true;
+      }
+    }
+  }
+  Vec.free(starts);
+  Vec.free(ends);
+}
+
+fn collect_calls_in_expr(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  eid: ExprId,
+  fn_id: i32,
+  raw_calls: Mut<Vec<RawCall, SystemAllocator>>,
+  unsafe_count: Mut<u32>,
+  depth: u32
+) {
+  if !eid.is_valid() || depth > 96 || (eid.index() as usize) >= ast.expr_count() {
+    return;
+  }
+  let e = ast.expr(eid);
+  match e.kind {
+    Unary { operand, .. } => {
+      collect_calls_in_expr(ast, interner, operand, fn_id, raw_calls, unsafe_count, depth + 1);
+    }
+    Borrow { operand, .. } => {
+      collect_calls_in_expr(ast, interner, operand, fn_id, raw_calls, unsafe_count, depth + 1);
+    }
+    Cast { operand, .. } => {
+      collect_calls_in_expr(ast, interner, operand, fn_id, raw_calls, unsafe_count, depth + 1);
+    }
+    Old { operand } => {
+      collect_calls_in_expr(ast, interner, operand, fn_id, raw_calls, unsafe_count, depth + 1);
+    }
+    Binary { left, right, .. } => {
+      collect_calls_in_expr(ast, interner, left, fn_id, raw_calls, unsafe_count, depth + 1);
+      collect_calls_in_expr(ast, interner, right, fn_id, raw_calls, unsafe_count, depth + 1);
+    }
+    Field { object, .. } => {
+      collect_calls_in_expr(ast, interner, object, fn_id, raw_calls, unsafe_count, depth + 1);
+    }
+    Call { callee, args, is_unsafe } => {
+      if is_unsafe {
+        unsafe_count = unsafe_count + 1;
+      }
+      if callee.is_valid() && (callee.index() as usize) < ast.expr_count() {
+        let ce = ast.expr(callee);
+        match ce.kind {
+          Ident { name } => {
+            let _ = raw_calls.push(RawCall { fn_id: fn_id, callee: name, short_name: name, is_self: false });
+          }
+          Field { object, field } => {
+            var is_s = false;
+            var full_sym = field;
+            if object.is_valid() && (object.index() as usize) < ast.expr_count() {
+              match ast.expr(object).kind {
+                Ident { name } => {
+                  var eq_self = false;
+                  if name.is_valid() && (name.index() as usize) < interner.len() {
+                    with it = &interner {
+                      eq_self = slice_eq(it.get(name), "self");
+                    }
+                  }
+                  if eq_self {
+                    is_s = true;
+                  } else {
+                    var qb = ByteBuffer.new();
+                    push_sym_buf(&!qb, &interner, name);
+                    let _ = qb.push('.');
+                    push_sym_buf(&!qb, &interner, field);
+                    full_sym = intern_buf(interner, &qb);
+                    ByteBuffer.free(qb);
+                  }
+                }
+                _ => {}
+              }
+            }
+            let _ = raw_calls.push(RawCall { fn_id: fn_id, callee: full_sym, short_name: field, is_self: is_s });
+            collect_calls_in_expr(ast, interner, object, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          _ => {
+            collect_calls_in_expr(ast, interner, callee, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+        }
+      }
+      var ai: u32 = 0;
+      while ai < args.len()
+        invariant ai <= args.len()
+      {
+        if (args.start() as usize) + (ai as usize) < ast.expr_id_count() {
+          collect_calls_in_expr(ast, interner, ast_expr_id(ast, args, ai), fn_id, raw_calls, unsafe_count, depth + 1);
+        }
+        ai = ai + 1;
+      }
+    }
+    StructLit { fields, .. } => {
+      var fi: u32 = 0;
+      while fi < fields.len()
+        invariant fi <= fields.len()
+      {
+        if (fields.start() as usize) + (fi as usize) < ast_field_init_count(ast) {
+          let f = ast_field_init(ast, fields, fi);
+          collect_calls_in_expr(ast, interner, f.value, fn_id, raw_calls, unsafe_count, depth + 1);
+        }
+        fi = fi + 1;
+      }
+    }
+    EnumCtor { fields, .. } => {
+      var fi: u32 = 0;
+      while fi < fields.len()
+        invariant fi <= fields.len()
+      {
+        if (fields.start() as usize) + (fi as usize) < ast_field_init_count(ast) {
+          let f = ast_field_init(ast, fields, fi);
+          collect_calls_in_expr(ast, interner, f.value, fn_id, raw_calls, unsafe_count, depth + 1);
+        }
+        fi = fi + 1;
+      }
+    }
+    Match { subject, arms } => {
+      collect_calls_in_expr(ast, interner, subject, fn_id, raw_calls, unsafe_count, depth + 1);
+      var ai: u32 = 0;
+      while ai < arms.len()
+        invariant ai <= arms.len()
+      {
+        if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+          let arm = ast_match_arm(ast, arms, ai);
+          if arm.is_expr {
+            collect_calls_in_expr(ast, interner, arm.expr, fn_id, raw_calls, unsafe_count, depth + 1);
+          } else {
+            collect_calls_in_stmts(ast, interner, arm.body, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+        }
+        ai = ai + 1;
+      }
+    }
+    _ => {}
+  }
+}
+
+fn collect_calls_in_stmts(
+  ast: Ref<Ast>,
+  interner: Mut<Interner>,
+  stmts: Range,
+  fn_id: i32,
+  raw_calls: Mut<Vec<RawCall, SystemAllocator>>,
+  unsafe_count: Mut<u32>,
+  depth: u32
+) {
+  if depth > 96 { return; }
+  var i: u32 = 0;
+  while i < stmts.len()
+    invariant i <= stmts.len()
+  {
+    if (stmts.start() as usize) + (i as usize) < ast.stmt_id_count() {
+      let sid = ast_stmt_id(ast, stmts, i);
+      if sid.is_valid() && (sid.index() as usize) < ast.stmt_count() {
+        let st = ast.stmt(sid);
+        match st.kind {
+          Let { init, .. } => {
+            collect_calls_in_expr(ast, interner, init, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          Var { init, .. } => {
+            collect_calls_in_expr(ast, interner, init, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          Assign { lhs, rhs } => {
+            collect_calls_in_expr(ast, interner, lhs, fn_id, raw_calls, unsafe_count, depth + 1);
+            collect_calls_in_expr(ast, interner, rhs, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          If { cond, then_stmts, else_stmts } => {
+            collect_calls_in_expr(ast, interner, cond, fn_id, raw_calls, unsafe_count, depth + 1);
+            collect_calls_in_stmts(ast, interner, then_stmts, fn_id, raw_calls, unsafe_count, depth + 1);
+            collect_calls_in_stmts(ast, interner, else_stmts, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          While { cond, body, .. } => {
+            collect_calls_in_expr(ast, interner, cond, fn_id, raw_calls, unsafe_count, depth + 1);
+            collect_calls_in_stmts(ast, interner, body, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          Match { subject, arms } => {
+            collect_calls_in_expr(ast, interner, subject, fn_id, raw_calls, unsafe_count, depth + 1);
+            var ai: u32 = 0;
+            while ai < arms.len()
+              invariant ai <= arms.len()
+            {
+              if (arms.start() as usize) + (ai as usize) < ast_match_arm_count(ast) {
+                let arm = ast_match_arm(ast, arms, ai);
+                if arm.is_expr {
+                  collect_calls_in_expr(ast, interner, arm.expr, fn_id, raw_calls, unsafe_count, depth + 1);
+                } else {
+                  collect_calls_in_stmts(ast, interner, arm.body, fn_id, raw_calls, unsafe_count, depth + 1);
+                }
+              }
+              ai = ai + 1;
+            }
+          }
+          With { body, .. } => {
+            collect_calls_in_stmts(ast, interner, body, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          Return { value } => {
+            collect_calls_in_expr(ast, interner, value, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          Expr { expr } => {
+            collect_calls_in_expr(ast, interner, expr, fn_id, raw_calls, unsafe_count, depth + 1);
+          }
+          _ => {}
+        }
+      }
+    }
+    i = i + 1;
+  }
+}
+
+fn first_user_type_ref(ast: Ref<Ast>, interner: Ref<Interner>, tid: TypeRefId, depth: u32) -> SymId {
+  if !tid.is_valid() || depth > 8 || (tid.index() as usize) >= ast.type_ref_count() {
+    return SymId.invalid();
+  }
+  let tr = ast.type_ref(tid);
+  match tr.kind {
+    Named { name, args } => {
+      if name.is_valid() && (name.index() as usize) < interner.len() {
+        var skip = false;
+        with it = &interner {
+          let s = it.get(name);
+          skip = slice_eq(s, "Ref") || slice_eq(s, "Mut") || slice_eq(s, "Slice") ||
+                 slice_eq(s, "MutSlice") || slice_eq(s, "Vec") || slice_eq(s, "Option") ||
+                 slice_eq(s, "Ptr") || slice_eq(s, "RawPtr") ||
+                 s.is_empty() || s.get(0) < 'A' || s.get(0) > 'Z';
+        }
+        if !skip {
+          return name;
+        }
+      }
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+          let sub = first_user_type_ref(ast, interner, ast_type_id(ast, args, i), depth + 1);
+          if sub.is_valid() {
+            return sub;
+          }
+        }
+        i = i + 1;
+      }
+      return SymId.invalid();
+    }
+    _ => { return SymId.invalid(); }
+  }
+}
+
+fn type_ref_mentions_linear_builtin(ast: Ref<Ast>, interner: Ref<Interner>, tid: TypeRefId, depth: u32) -> bool {
+  if !tid.is_valid() || depth > 8 || (tid.index() as usize) >= ast.type_ref_count() {
+    return false;
+  }
+  let tr = ast.type_ref(tid);
+  match tr.kind {
+    Named { name, args } => {
+      if name.is_valid() && (name.index() as usize) < interner.len() {
+        var is_lin = false;
+        with it = &interner {
+          let s = it.get(name);
+          is_lin = slice_eq(s, "Vec") || slice_eq(s, "MutSlice") || slice_eq(s, "File");
+        }
+        if is_lin { return true; }
+      }
+      var i: u32 = 0;
+      while i < args.len()
+        invariant i <= args.len()
+      {
+        if (args.start() as usize) + (i as usize) < ast_type_id_count(ast) {
+          if type_ref_mentions_linear_builtin(ast, interner, ast_type_id(ast, args, i), depth + 1) {
+            return true;
+          }
+        }
+        i = i + 1;
+      }
+      return false;
+    }
+    _ => { return false; }
+  }
+}
+
+fn add_grot_fn(
+  ws: Mut<GrotWorkspace>,
+  src_idx: usize,
+  mod_id: i32,
+  owner_type_id: i32,
+  owner_name: SymId,
+  fn_idx: u32,
+  raw_calls: Mut<Vec<RawCall, SystemAllocator>>
+) -> i32 {
+  if (fn_idx as usize) >= ws.ast.fn_count() {
+    return -1;
+  }
+  let f = ws.ast.fn_decl(fn_idx);
+  let fid = ws.fns.len() as i32;
+
+  var qname = f.name;
+  if owner_name.is_valid() {
+    var qb = ByteBuffer.new();
+    push_sym_buf(&!qb, &ws.interner, owner_name);
+    let _ = qb.push('.');
+    push_sym_buf(&!qb, &ws.interner, f.name);
+    qname = intern_buf(&!ws.interner, &qb);
+    ByteBuffer.free(qb);
+  }
+
+  var idoc = ByteBuffer.new();
+  with sr = &ws.sources {
+    extract_item_doc(sr.module_source(src_idx), f.span.start(), &!idoc);
+  }
+  var doc_sym = SymId.invalid();
+  if !idoc.is_empty() { doc_sym = intern_buf(&!ws.interner, &idoc); }
+  ByteBuffer.free(idoc);
+
+  let uses_start = ws.uses_pool.len() as u32;
+  var ui: u32 = 0;
+  while ui < f.effects.len()
+    invariant ui <= f.effects.len()
+  {
+    if (f.effects.start() as usize) + (ui as usize) < ast_sym_id_count(&ws.ast) {
+      let es = ast_sym_id(&ws.ast, f.effects, ui);
+      let _ = ws.uses_pool.push(es);
+      if !vec_sym_has(&ws.all_effects, es) {
+        let _ = ws.all_effects.push(es);
+      }
+    }
+    ui = ui + 1;
+  }
+  let uses_len = (ws.uses_pool.len() as u32) - uses_start;
+
+  let req_start = ws.req_pool.len() as u32;
+  var ri: u32 = 0;
+  while ri < f.preconditions.len()
+    invariant ri <= f.preconditions.len()
+  {
+    if (f.preconditions.start() as usize) + (ri as usize) < ws.ast.expr_id_count() {
+      var eb = ByteBuffer.new();
+      format_ast_expr(&ws.ast, &ws.interner, ast_expr_id(&ws.ast, f.preconditions, ri), &!eb);
+      let es = intern_buf(&!ws.interner, &eb);
+      ByteBuffer.free(eb);
+      let _ = ws.req_pool.push(es);
+    }
+    ri = ri + 1;
+  }
+  let req_len = (ws.req_pool.len() as u32) - req_start;
+
+  let ens_start = ws.ens_pool.len() as u32;
+  var ei: u32 = 0;
+  while ei < f.postconditions.len()
+    invariant ei <= f.postconditions.len()
+  {
+    if (f.postconditions.start() as usize) + (ei as usize) < ws.ast.expr_id_count() {
+      var eb = ByteBuffer.new();
+      format_ast_expr(&ws.ast, &ws.interner, ast_expr_id(&ws.ast, f.postconditions, ei), &!eb);
+      let es = intern_buf(&!ws.interner, &eb);
+      ByteBuffer.free(eb);
+      let _ = ws.ens_pool.push(es);
+    }
+    ei = ei + 1;
+  }
+  let ens_len = (ws.ens_pool.len() as u32) - ens_start;
+
+  var unsafe_calls: u32 = 0;
+  if f.has_body {
+    collect_calls_in_stmts(&ws.ast, &!ws.interner, f.body, fid, raw_calls, &!unsafe_calls, 0);
+  }
+
+  var role: u8 = ROLE_READ;
+  if f.has_self {
+    if f.self_mut { role = ROLE_MUTATE; }
+    else { role = ROLE_READ; }
+  } else if owner_name.is_valid() {
+    var consumes = false;
+    var pi: u32 = 0;
+    while pi < f.params.len()
+      invariant pi <= f.params.len()
+    {
+      if (f.params.start() as usize) + (pi as usize) < ws.ast.param_count() {
+        let p = ast_param(&ws.ast, f.params, pi);
+        if !p.is_borrow && first_user_type_ref(&ws.ast, &ws.interner, p.ty, 0) == owner_name {
+          consumes = true;
+          break;
+        }
+      }
+      pi = pi + 1;
+    }
+    if consumes {
+      role = ROLE_CONSUME;
+    } else if first_user_type_ref(&ws.ast, &ws.interner, f.ret_type, 0) == owner_name {
+      role = ROLE_CREATE;
+    } else {
+      var is_ctor_name = false;
+      if f.name.is_valid() && (f.name.index() as usize) < ws.interner.len() {
+        with it = &ws.interner {
+          let nm = it.get(f.name);
+          is_ctor_name = slice_eq(nm, "new") || slice_eq(nm, "open") || slice_eq(nm, "empty");
+        }
+      }
+      if is_ctor_name { role = ROLE_CREATE; }
+    }
+  }
+
+  let _ = ws.fns.push(GrotFn {
+    id: fid,
+    mod_id: mod_id,
+    owner_type_id: owner_type_id,
+    name: f.name,
+    owner_name: owner_name,
+    qname: qname,
+    doc: doc_sym,
+    line: line_at_off(&ws.sources, src_idx, f.span.start()),
+    end_line: end_line_of(&ws.sources, src_idx, f.span),
+    exported: false,
+    is_unsafe: f.is_unsafe,
+    unsafe_calls: unsafe_calls,
+    has_self: f.has_self,
+    self_mut: f.self_mut,
+    role: role,
+    uses_start: uses_start,
+    uses_len: uses_len,
+    req_start: req_start,
+    req_len: req_len,
+    ens_start: ens_start,
+    ens_len: ens_len,
+    callee_start: 0,
+    callee_len: 0,
+    caller_start: 0,
+    caller_len: 0,
+  });
+  return fid;
+}
+
+fn finalize_workspace(
+  ws: Mut<GrotWorkspace>,
+  raw_imports: Ref<Vec<RawImport, SystemAllocator>>,
+  raw_calls: Ref<Vec<RawCall, SystemAllocator>>
+) {
+  let mcount = ws.mods.len();
+
+  // 1. Pair companion `*_spec.hm` files with their implementation modules
+  var i: usize = 0;
+  while i < mcount
+    invariant i <= mcount
+  {
+    let m = ws.mods.get(i);
+    if m.layer == LAYER_SPEC {
+      var impl_buf = ByteBuffer.new();
+      var has_impl = false;
+      with it = &ws.interner {
+        if m.short_name.is_valid() && (m.short_name.index() as usize) < it.len() {
+          has_impl = derive_impl_path(it.get(m.short_name), &!impl_buf);
+        }
+      }
+      if has_impl {
+        var j: usize = 0;
+        while j < mcount
+          invariant j <= mcount
+        {
+          var matched = false;
+          let cand = ws.mods.get(j);
+          with it = &ws.interner, ib = &impl_buf {
+            if cand.short_name.is_valid() && (cand.short_name.index() as usize) < it.len() {
+              matched = slice_eq(it.get(cand.short_name), ib.as_slice());
+            }
+          }
+          if matched {
+            var ms = ws.mods.get(i);
+            ms.companion_impl = j as i32;
+            ws.mods.set(i, ms);
+            var mi2 = ws.mods.get(j);
+            mi2.spec_mod = i as i32;
+            ws.mods.set(j, mi2);
+            break;
+          }
+          j = j + 1;
+        }
+      }
+      ByteBuffer.free(impl_buf);
+    }
+    i = i + 1;
+  }
+
+  // 2. Resolve module imports & reverse `imported_by`
+  var edge_from: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var edge_to: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  var ri: usize = 0;
+  while ri < raw_imports.len()
+    invariant ri <= raw_imports.len()
+  {
+    let rimp = raw_imports.get(ri);
+    var target: i32 = -1;
+    var j: usize = 0;
+    while j < mcount
+      invariant j <= mcount
+    {
+      let cand = ws.mods.get(j);
+      if cand.id != rimp.mod_id && cand.layer != LAYER_SPEC {
+        var hit = false;
+        with it = &ws.interner {
+          if rimp.path.is_valid() && (rimp.path.index() as usize) < it.len() &&
+             cand.short_name.is_valid() && (cand.short_name.index() as usize) < it.len() {
+            let imp_s = it.get(rimp.path);
+            let sn = it.get(cand.short_name);
+            if slice_eq(sn, imp_s) {
+              hit = true;
+            } else if slice_ends_with(sn, imp_s) && sn.len() > imp_s.len() &&
+                      sn.get(sn.len() - imp_s.len() - 1) == '/' {
+              hit = true;
+            } else if cand.path.is_valid() && (cand.path.index() as usize) < it.len() {
+              let fp = it.get(cand.path);
+              if slice_ends_with(fp, imp_s) && fp.len() > imp_s.len() &&
+                 fp.get(fp.len() - imp_s.len() - 1) == '/' {
+                hit = true;
+              }
+            }
+          }
+        }
+        if hit {
+          target = cand.id;
+          break;
+        }
+      }
+      j = j + 1;
+    }
+    if target >= 0 {
+      let _ = edge_from.push(rimp.mod_id);
+      let _ = edge_to.push(target);
+    }
+    ri = ri + 1;
+  }
+
+  // Pack resolved_imports per module
+  i = 0;
+  while i < mcount
+    invariant i <= mcount
+  {
+    let start = ws.imp_mod_pool.len() as u32;
+    var seen: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var ei: usize = 0;
+    while ei < edge_from.len() && ei < edge_to.len()
+      invariant ei <= edge_from.len()
+    {
+      if edge_from.get(ei) == (i as i32) {
+        let tgt = edge_to.get(ei);
+        if !vec_i32_has(&seen, tgt) {
+          let _ = seen.push(tgt);
+          let _ = ws.imp_mod_pool.push(tgt);
+        }
+      }
+      ei = ei + 1;
+    }
+    Vec.free(seen);
+    var m = ws.mods.get(i);
+    m.imp_start = start;
+    m.imp_len = (ws.imp_mod_pool.len() as u32) - start;
+    ws.mods.set(i, m);
+    i = i + 1;
+  }
+
+  // Pack imported_by per module
+  i = 0;
+  while i < mcount
+    invariant i <= mcount
+  {
+    let start = ws.up_mod_pool.len() as u32;
+    var seen: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var ei: usize = 0;
+    while ei < edge_from.len() && ei < edge_to.len()
+      invariant ei <= edge_from.len()
+    {
+      if edge_to.get(ei) == (i as i32) {
+        let src_id = edge_from.get(ei);
+        if src_id >= 0 && (src_id as usize) < mcount && ws.mods.get(src_id as usize).layer != LAYER_SPEC {
+          if !vec_i32_has(&seen, src_id) {
+            let _ = seen.push(src_id);
+            let _ = ws.up_mod_pool.push(src_id);
+          }
+        }
+      }
+      ei = ei + 1;
+    }
+    Vec.free(seen);
+    var m = ws.mods.get(i);
+    m.up_start = start;
+    m.up_len = (ws.up_mod_pool.len() as u32) - start;
+    ws.mods.set(i, m);
+    i = i + 1;
+  }
+  Vec.free(edge_from);
+  Vec.free(edge_to);
+
+  // 3. Export visibility flags on types & functions
+  var ti: usize = 0;
+  while ti < ws.types.len()
+    invariant ti <= ws.types.len()
+  {
+    var t = ws.types.get(ti);
+    t.exported = mod_has_export(&ws, t.mod_id as usize, t.name);
+    ws.types.set(ti, t);
+    ti = ti + 1;
+  }
+  var fi: usize = 0;
+  while fi < ws.fns.len()
+    invariant fi <= ws.fns.len()
+  {
+    var f = ws.fns.get(fi);
+    f.exported = mod_has_export(&ws, f.mod_id as usize, f.qname) ||
+                 mod_has_export(&ws, f.mod_id as usize, f.name);
+    ws.fns.set(fi, f);
+    fi = fi + 1;
+  }
+
+  // 4. Transitive Linear universe propagation through struct fields
+  var changed = true;
+  var pass: u32 = 0;
+  while changed && pass < 8 {
+    changed = false;
+    ti = 0;
+    while ti < ws.types.len()
+      invariant ti <= ws.types.len()
+    {
+      var t = ws.types.get(ti);
+      if !t.is_linear {
+        var fidx: u32 = 0;
+        while fidx < t.field_len
+          invariant fidx <= t.field_len
+        {
+          let pos = (t.field_start as usize) + (fidx as usize);
+          if pos < ws.field_pool.len() {
+            let rname = ws.field_pool.get(pos).ref_type_name;
+            if rname.is_valid() {
+              var k: usize = 0;
+              while k < ws.types.len()
+                invariant k <= ws.types.len()
+              {
+                let ot = ws.types.get(k);
+                if ot.name == rname && ot.is_linear {
+                  t.is_linear = true;
+                  t.linear_derived = true;
+                  ws.types.set(ti, t);
+                  changed = true;
+                  break;
+                }
+                k = k + 1;
+              }
+            }
+          }
+          if t.is_linear { break; }
+          fidx = fidx + 1;
+        }
+      }
+      ti = ti + 1;
+    }
+    pass = pass + 1;
+  }
+
+  // 5. Resolve function call graph (callers & callees)
+  var cf_from: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var cf_to: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var ci: usize = 0;
+  while ci < raw_calls.len()
+    invariant ci <= raw_calls.len()
+  {
+    let rc = raw_calls.get(ci);
+    if rc.fn_id >= 0 && (rc.fn_id as usize) < ws.fns.len() {
+      let caller = ws.fns.get(rc.fn_id as usize);
+      var tgt: i32 = -1;
+      var k: usize = 0;
+      while k < ws.fns.len()
+        invariant k <= ws.fns.len()
+      {
+        let cand = ws.fns.get(k);
+        if cand.id != caller.id {
+          if rc.is_self && caller.owner_type_id >= 0 &&
+             cand.owner_type_id == caller.owner_type_id && cand.name == rc.short_name {
+            tgt = cand.id;
+            break;
+          }
+          if cand.qname == rc.callee && cand.mod_id == caller.mod_id {
+            tgt = cand.id;
+            break;
+          }
+          if tgt < 0 && cand.qname == rc.callee {
+            tgt = cand.id;
+          }
+          if tgt < 0 && cand.name == rc.short_name && cand.mod_id == caller.mod_id {
+            tgt = cand.id;
+          }
+        }
+        k = k + 1;
+      }
+      if tgt >= 0 {
+        let _ = cf_from.push(caller.id);
+        let _ = cf_to.push(tgt);
+      }
+    }
+    ci = ci + 1;
+  }
+
+  fi = 0;
+  while fi < ws.fns.len()
+    invariant fi <= ws.fns.len()
+  {
+    let cstart = ws.callee_pool.len() as u32;
+    var seen_c: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var ei: usize = 0;
+    while ei < cf_from.len() && ei < cf_to.len()
+      invariant ei <= cf_from.len()
+    {
+      if cf_from.get(ei) == (fi as i32) {
+        let t = cf_to.get(ei);
+        if !vec_i32_has(&seen_c, t) {
+          let _ = seen_c.push(t);
+          let _ = ws.callee_pool.push(t);
+        }
+      }
+      ei = ei + 1;
+    }
+    Vec.free(seen_c);
+
+    let rstart = ws.caller_pool.len() as u32;
+    var seen_r: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    ei = 0;
+    while ei < cf_from.len() && ei < cf_to.len()
+      invariant ei <= cf_from.len()
+    {
+      if cf_to.get(ei) == (fi as i32) {
+        let s = cf_from.get(ei);
+        if !vec_i32_has(&seen_r, s) {
+          let _ = seen_r.push(s);
+          let _ = ws.caller_pool.push(s);
+        }
+      }
+      ei = ei + 1;
+    }
+    Vec.free(seen_r);
+
+    var f = ws.fns.get(fi);
+    f.callee_start = cstart;
+    f.callee_len = (ws.callee_pool.len() as u32) - cstart;
+    f.caller_start = rstart;
+    f.caller_len = (ws.caller_pool.len() as u32) - rstart;
+    ws.fns.set(fi, f);
+    fi = fi + 1;
+  }
+  Vec.free(cf_from);
+  Vec.free(cf_to);
+}
+
+fn extract_workspace_from_ast(
+  root_path: ByteBuffer,
+  title: ByteBuffer,
+  ast: Ast,
+  interner: Interner,
+  sources: SourceMap
+) -> GrotWorkspace {
+  var ws = GrotWorkspace {
+    root_path: root_path,
+    title: title,
+    ast: ast,
+    interner: interner,
+    sources: sources,
+    mods: Vec.new(SystemAllocator.new()),
+    types: Vec.new(SystemAllocator.new()),
+    fns: Vec.new(SystemAllocator.new()),
+    effects: Vec.new(SystemAllocator.new()),
+    all_effects: Vec.new(SystemAllocator.new()),
+    exports_pool: Vec.new(SystemAllocator.new()),
+    imp_mod_pool: Vec.new(SystemAllocator.new()),
+    up_mod_pool: Vec.new(SystemAllocator.new()),
+    type_id_pool: Vec.new(SystemAllocator.new()),
+    fn_id_pool: Vec.new(SystemAllocator.new()),
+    eff_id_pool: Vec.new(SystemAllocator.new()),
+    conf_pool: Vec.new(SystemAllocator.new()),
+    inv_pool: Vec.new(SystemAllocator.new()),
+    field_pool: Vec.new(SystemAllocator.new()),
+    var_pool: Vec.new(SystemAllocator.new()),
+    method_id_pool: Vec.new(SystemAllocator.new()),
+    uses_pool: Vec.new(SystemAllocator.new()),
+    req_pool: Vec.new(SystemAllocator.new()),
+    ens_pool: Vec.new(SystemAllocator.new()),
+    callee_pool: Vec.new(SystemAllocator.new()),
+    caller_pool: Vec.new(SystemAllocator.new()),
+  };
+
+  var raw_imports: Vec<RawImport, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var raw_calls: Vec<RawCall, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  let mod_count = ws.sources.module_count();
+  var mi: usize = 0;
+  while mi < mod_count
+    invariant mi <= mod_count
+  {
+    let minfo = ws.sources.module_at(mi);
+    let mod_id = ws.mods.len() as i32;
+
+    var short_buf = ByteBuffer.new();
+    var dir_buf = ByteBuffer.new();
+    var base_buf = ByteBuffer.new();
+    var stem_buf = ByteBuffer.new();
+    var layer: u8 = LAYER_PROJECT;
+
+    if minfo.path.is_valid() && (minfo.path.index() as usize) < ws.interner.len() {
+      with it = &ws.interner, rp = &ws.root_path {
+        let full = it.get(minfo.path);
+        var rel = full;
+        if slice_starts_with(rel, "./") && rel.len() > 2 {
+          rel = rel.slice(2, rel.len());
+        }
+        let rps = rp.as_slice();
+        if !slice_eq(rps, ".") && rps.len() + 1 < rel.len() &&
+           slice_starts_with(rel, rps) && rel.get(rps.len()) == '/' {
+          rel = rel.slice(rps.len() + 1, rel.len());
+        }
+        let _ = short_buf.push_slice(rel);
+
+        if is_spec_path(full) {
+          layer = LAYER_SPEC;
+        } else if slice_contains(full, "/prelude/") || slice_starts_with(rel, "prelude/") {
+          layer = LAYER_PRELUDE;
+        } else if slice_contains(full, "/std/") || slice_starts_with(rel, "std/") {
+          layer = LAYER_STD;
+        }
+
+        var last_sl: usize = rel.len();
+        var k = rel.len();
+        while k > 0
+          invariant k <= rel.len()
+        {
+          k = k - 1;
+          if rel.get(k) == '/' {
+            last_sl = k;
+            break;
+          }
+        }
+        if last_sl < rel.len() {
+          let _ = dir_buf.push_slice(rel.slice(0, last_sl));
+          let base = rel.slice(last_sl + 1, rel.len());
+          let _ = base_buf.push_slice(base);
+          if base.len() > 3 && slice_ends_with(base, ".hm") {
+            let _ = stem_buf.push_slice(base.slice(0, base.len() - 3));
+          } else {
+            let _ = stem_buf.push_slice(base);
+          }
+        } else {
+          let _ = dir_buf.push_slice(".");
+          let _ = base_buf.push_slice(rel);
+          if rel.len() > 3 && slice_ends_with(rel, ".hm") {
+            let _ = stem_buf.push_slice(rel.slice(0, rel.len() - 3));
+          } else {
+            let _ = stem_buf.push_slice(rel);
+          }
+        }
+      }
+    }
+
+    var doc_buf = ByteBuffer.new();
+    var lcount: u32 = 0;
+    with sr = &ws.sources {
+      let msrc = sr.module_source(mi);
+      extract_mod_doc(msrc, &!doc_buf);
+      lcount = count_lines(msrc);
+    }
+
+    let short_sym = intern_buf(&!ws.interner, &short_buf);
+    let dir_sym = intern_buf(&!ws.interner, &dir_buf);
+    let base_sym = intern_buf(&!ws.interner, &base_buf);
+    let stem_sym = intern_buf(&!ws.interner, &stem_buf);
+    var doc_sym = SymId.invalid();
+    if !doc_buf.is_empty() {
+      doc_sym = intern_buf(&!ws.interner, &doc_buf);
+    }
+    ByteBuffer.free(short_buf);
+    ByteBuffer.free(dir_buf);
+    ByteBuffer.free(base_buf);
+    ByteBuffer.free(stem_buf);
+    ByteBuffer.free(doc_buf);
+
+    let export_start = ws.exports_pool.len() as u32;
+    let type_start = ws.type_id_pool.len() as u32;
+    let fn_start = ws.fn_id_pool.len() as u32;
+    let eff_start = ws.eff_id_pool.len() as u32;
+    var has_unsafe_imp = false;
+    var has_c_imp = false;
+
+    var d = minfo.decl_start as usize;
+    let d_end = minfo.decl_end as usize;
+    while d < d_end && d < ws.ast.decl_count() {
+      let decl = ws.ast.decl_at(d);
+      match decl.kind {
+        Import { path, is_unsafe, is_c, .. } => {
+          if is_unsafe {
+            has_unsafe_imp = true;
+          } else if is_c {
+            has_c_imp = true;
+          } else if path.len() > 0 {
+            var ipb = ByteBuffer.new();
+            var si: u32 = 0;
+            while si < path.len()
+              invariant si <= path.len()
+            {
+              if (path.start() as usize) + (si as usize) < ast_sym_id_count(&ws.ast) {
+                if si > 0 { let _ = ipb.push('/'); }
+                let seg = ast_sym_id(&ws.ast, path, si);
+                push_sym_buf(&!ipb, &ws.interner, seg);
+              }
+              si = si + 1;
+            }
+            let _ = ipb.push_slice(".hm");
+            let imp_sym = intern_buf(&!ws.interner, &ipb);
+            ByteBuffer.free(ipb);
+            let _ = raw_imports.push(RawImport { mod_id: mod_id, path: imp_sym });
+          }
+        }
+        Export { items } => {
+          var ei: u32 = 0;
+          while ei < items.len()
+            invariant ei <= items.len()
+          {
+            if (items.start() as usize) + (ei as usize) < ast_export_count(&ws.ast) {
+              let ex = ast_export_item(&ws.ast, items, ei);
+              if ex.member.is_valid() {
+                var eb = ByteBuffer.new();
+                push_sym_buf(&!eb, &ws.interner, ex.name);
+                let _ = eb.push('.');
+                push_sym_buf(&!eb, &ws.interner, ex.member);
+                let es = intern_buf(&!ws.interner, &eb);
+                ByteBuffer.free(eb);
+                let _ = ws.exports_pool.push(es);
+              } else {
+                let _ = ws.exports_pool.push(ex.name);
+              }
+            }
+            ei = ei + 1;
+          }
+        }
+        Effect { name, .. } => {
+          let eid = ws.effects.len() as i32;
+          var idoc = ByteBuffer.new();
+          with sr = &ws.sources {
+            extract_item_doc(sr.module_source(mi), decl.span.start(), &!idoc);
+          }
+          var idoc_sym = SymId.invalid();
+          if !idoc.is_empty() { idoc_sym = intern_buf(&!ws.interner, &idoc); }
+          ByteBuffer.free(idoc);
+          let _ = ws.effects.push(GrotEffect {
+            id: eid,
+            mod_id: mod_id,
+            name: name,
+            doc: idoc_sym,
+            line: line_at_off(&ws.sources, mi, decl.span.start()),
+          });
+          let _ = ws.eff_id_pool.push(eid);
+          if !vec_sym_has(&ws.all_effects, name) {
+            let _ = ws.all_effects.push(name);
+          }
+        }
+        Struct { name, conformances, fields, invariants, methods, .. } => {
+          let tid = ws.types.len() as i32;
+          var idoc = ByteBuffer.new();
+          with sr = &ws.sources {
+            extract_item_doc(sr.module_source(mi), decl.span.start(), &!idoc);
+          }
+          var idoc_sym = SymId.invalid();
+          if !idoc.is_empty() { idoc_sym = intern_buf(&!ws.interner, &idoc); }
+          ByteBuffer.free(idoc);
+
+          var is_lin = false;
+          let conf_start = ws.conf_pool.len() as u32;
+          var ci: u32 = 0;
+          while ci < conformances.len()
+            invariant ci <= conformances.len()
+          {
+            if (conformances.start() as usize) + (ci as usize) < ast_sym_id_count(&ws.ast) {
+              let cs = ast_sym_id(&ws.ast, conformances, ci);
+              var is_l = false;
+              var is_f = false;
+              if cs.is_valid() && (cs.index() as usize) < ws.interner.len() {
+                with it = &ws.interner {
+                  is_l = slice_eq(it.get(cs), "Linear");
+                  is_f = slice_eq(it.get(cs), "Free");
+                }
+              }
+              if is_l { is_lin = true; }
+              else if !is_f { let _ = ws.conf_pool.push(cs); }
+            }
+            ci = ci + 1;
+          }
+          let conf_len = (ws.conf_pool.len() as u32) - conf_start;
+
+          let inv_start = ws.inv_pool.len() as u32;
+          var ii: u32 = 0;
+          while ii < invariants.len()
+            invariant ii <= invariants.len()
+          {
+            if (invariants.start() as usize) + (ii as usize) < ws.ast.expr_id_count() {
+              let ie = ast_expr_id(&ws.ast, invariants, ii);
+              var eb = ByteBuffer.new();
+              format_ast_expr(&ws.ast, &ws.interner, ie, &!eb);
+              let isym = intern_buf(&!ws.interner, &eb);
+              ByteBuffer.free(eb);
+              let _ = ws.inv_pool.push(isym);
+            }
+            ii = ii + 1;
+          }
+          let inv_len = (ws.inv_pool.len() as u32) - inv_start;
+
+          let field_start = ws.field_pool.len() as u32;
+          var fi: u32 = 0;
+          while fi < fields.len()
+            invariant fi <= fields.len()
+          {
+            if (fields.start() as usize) + (fi as usize) < ast_field_count(&ws.ast) {
+              let fld = ast_field(&ws.ast, fields, fi);
+              var tb = ByteBuffer.new();
+              format_type_ref_text(&ws.ast, &ws.interner, fld.ty, &!tb);
+              let tsym = intern_buf(&!ws.interner, &tb);
+              ByteBuffer.free(tb);
+              let rsym = first_user_type_ref(&ws.ast, &ws.interner, fld.ty, 0);
+              if !is_lin && type_ref_mentions_linear_builtin(&ws.ast, &ws.interner, fld.ty, 0) {
+                is_lin = true;
+              }
+              let _ = ws.field_pool.push(GrotField {
+                name: fld.name,
+                type_text: tsym,
+                ref_type_name: rsym,
+              });
+            }
+            fi = fi + 1;
+          }
+          let field_len = (ws.field_pool.len() as u32) - field_start;
+
+          let method_start = ws.method_id_pool.len() as u32;
+          var mti: u32 = 0;
+          while mti < methods.len()
+            invariant mti <= methods.len()
+          {
+            if (methods.start() as usize) + (mti as usize) < ast_u32_id_count(&ws.ast) {
+              let fidx = ast_u32_id(&ws.ast, methods, mti);
+              let fid = add_grot_fn(&!ws, mi, mod_id, tid, name, fidx, &!raw_calls);
+              if fid >= 0 {
+                let _ = ws.method_id_pool.push(fid);
+                let _ = ws.fn_id_pool.push(fid);
+              }
+            }
+            mti = mti + 1;
+          }
+          let method_len = (ws.method_id_pool.len() as u32) - method_start;
+
+          let _ = ws.types.push(GrotType {
+            id: tid,
+            mod_id: mod_id,
+            name: name,
+            doc: idoc_sym,
+            is_enum: false,
+            is_linear: is_lin,
+            linear_derived: false,
+            exported: false,
+            line: line_at_off(&ws.sources, mi, decl.span.start()),
+            end_line: end_line_of(&ws.sources, mi, decl.span),
+            conf_start: conf_start,
+            conf_len: conf_len,
+            inv_start: inv_start,
+            inv_len: inv_len,
+            field_start: field_start,
+            field_len: field_len,
+            var_start: 0,
+            var_len: 0,
+            method_start: method_start,
+            method_len: method_len,
+          });
+          let _ = ws.type_id_pool.push(tid);
+        }
+        Enum { name, conformances, variants, methods, .. } => {
+          let tid = ws.types.len() as i32;
+          var idoc = ByteBuffer.new();
+          with sr = &ws.sources {
+            extract_item_doc(sr.module_source(mi), decl.span.start(), &!idoc);
+          }
+          var idoc_sym = SymId.invalid();
+          if !idoc.is_empty() { idoc_sym = intern_buf(&!ws.interner, &idoc); }
+          ByteBuffer.free(idoc);
+
+          var is_lin = false;
+          let conf_start = ws.conf_pool.len() as u32;
+          var ci: u32 = 0;
+          while ci < conformances.len()
+            invariant ci <= conformances.len()
+          {
+            if (conformances.start() as usize) + (ci as usize) < ast_sym_id_count(&ws.ast) {
+              let cs = ast_sym_id(&ws.ast, conformances, ci);
+              var is_l = false;
+              var is_f = false;
+              if cs.is_valid() && (cs.index() as usize) < ws.interner.len() {
+                with it = &ws.interner {
+                  is_l = slice_eq(it.get(cs), "Linear");
+                  is_f = slice_eq(it.get(cs), "Free");
+                }
+              }
+              if is_l { is_lin = true; }
+              else if !is_f { let _ = ws.conf_pool.push(cs); }
+            }
+            ci = ci + 1;
+          }
+          let conf_len = (ws.conf_pool.len() as u32) - conf_start;
+
+          let var_start = ws.var_pool.len() as u32;
+          var vi: u32 = 0;
+          while vi < variants.len()
+            invariant vi <= variants.len()
+          {
+            if (variants.start() as usize) + (vi as usize) < ast_variant_count(&ws.ast) {
+              let v = ast_variant(&ws.ast, variants, vi);
+              var sb = ByteBuffer.new();
+              push_sym_buf(&!sb, &ws.interner, v.name);
+              if v.has_payload && v.fields.len() > 0 {
+                let _ = sb.push_slice(" { ");
+                var vf: u32 = 0;
+                while vf < v.fields.len()
+                  invariant vf <= v.fields.len()
+                {
+                  if (v.fields.start() as usize) + (vf as usize) < ast_field_count(&ws.ast) {
+                    if vf > 0 { let _ = sb.push_slice(", "); }
+                    let fld = ast_field(&ws.ast, v.fields, vf);
+                    push_sym_buf(&!sb, &ws.interner, fld.name);
+                    let _ = sb.push_slice(": ");
+                    format_type_ref_text(&ws.ast, &ws.interner, fld.ty, &!sb);
+                  }
+                  vf = vf + 1;
+                }
+                let _ = sb.push_slice(" }");
+              }
+              let sum_sym = intern_buf(&!ws.interner, &sb);
+              ByteBuffer.free(sb);
+              let _ = ws.var_pool.push(GrotVariant { name: v.name, summary: sum_sym });
+            }
+            vi = vi + 1;
+          }
+          let var_len = (ws.var_pool.len() as u32) - var_start;
+
+          let method_start = ws.method_id_pool.len() as u32;
+          var mti: u32 = 0;
+          while mti < methods.len()
+            invariant mti <= methods.len()
+          {
+            if (methods.start() as usize) + (mti as usize) < ast_u32_id_count(&ws.ast) {
+              let fidx = ast_u32_id(&ws.ast, methods, mti);
+              let fid = add_grot_fn(&!ws, mi, mod_id, tid, name, fidx, &!raw_calls);
+              if fid >= 0 {
+                let _ = ws.method_id_pool.push(fid);
+                let _ = ws.fn_id_pool.push(fid);
+              }
+            }
+            mti = mti + 1;
+          }
+          let method_len = (ws.method_id_pool.len() as u32) - method_start;
+
+          let _ = ws.types.push(GrotType {
+            id: tid,
+            mod_id: mod_id,
+            name: name,
+            doc: idoc_sym,
+            is_enum: true,
+            is_linear: is_lin,
+            linear_derived: false,
+            exported: false,
+            line: line_at_off(&ws.sources, mi, decl.span.start()),
+            end_line: end_line_of(&ws.sources, mi, decl.span),
+            conf_start: conf_start,
+            conf_len: conf_len,
+            inv_start: 0,
+            inv_len: 0,
+            field_start: 0,
+            field_len: 0,
+            var_start: var_start,
+            var_len: var_len,
+            method_start: method_start,
+            method_len: method_len,
+          });
+          let _ = ws.type_id_pool.push(tid);
+        }
+        Fn { fn_idx } => {
+          let fid = add_grot_fn(&!ws, mi, mod_id, -1, SymId.invalid(), fn_idx, &!raw_calls);
+          if fid >= 0 {
+            let _ = ws.fn_id_pool.push(fid);
+          }
+        }
+        _ => {}
+      }
+      d = d + 1;
+    }
+
+    let export_len = (ws.exports_pool.len() as u32) - export_start;
+    let type_len = (ws.type_id_pool.len() as u32) - type_start;
+    let fn_len = (ws.fn_id_pool.len() as u32) - fn_start;
+    let eff_len = (ws.eff_id_pool.len() as u32) - eff_start;
+
+    var is_uns = has_unsafe_imp || has_c_imp;
+    var fi_check: u32 = 0;
+    while !is_uns && fi_check < fn_len
+      invariant fi_check <= fn_len
+    {
+      let pos = (fn_start as usize) + (fi_check as usize);
+      if pos < ws.fn_id_pool.len() {
+        let fid = ws.fn_id_pool.get(pos) as usize;
+        if fid < ws.fns.len() {
+          let f = ws.fns.get(fid);
+          if f.is_unsafe || f.unsafe_calls > 0 {
+            is_uns = true;
+          }
+        }
+      }
+      fi_check = fi_check + 1;
+    }
+
+    let _ = ws.mods.push(GrotMod {
+      id: mod_id,
+      src_idx: mi,
+      path: minfo.path,
+      short_name: short_sym,
+      dir_key: dir_sym,
+      base_name: base_sym,
+      stem_name: stem_sym,
+      doc: doc_sym,
+      layer: layer,
+      line_count: lcount,
+      has_unsafe_import: has_unsafe_imp,
+      has_c_import: has_c_imp,
+      is_unsafe: is_uns,
+      companion_impl: -1,
+      spec_mod: -1,
+      export_start: export_start,
+      export_len: export_len,
+      imp_start: 0,
+      imp_len: 0,
+      up_start: 0,
+      up_len: 0,
+      type_start: type_start,
+      type_len: type_len,
+      fn_start: fn_start,
+      fn_len: fn_len,
+      eff_start: eff_start,
+      eff_len: eff_len,
+    });
+    mi = mi + 1;
+  }
+
+  finalize_workspace(&!ws, &raw_imports, &raw_calls);
+  Vec.free(raw_imports);
+  Vec.free(raw_calls);
+  return ws;
+}

@@ -1,0 +1,428 @@
+//! Center stage System Map layout and scene projection.
+
+import std.alloc;
+import std.vec;
+import compiler.buffer;
+import compiler.interner;
+import model.workspace;
+import app.state;
+import view.graph;
+import ui.bridge;
+
+export {
+  render_map,
+}
+
+struct NodePos : Free {
+  mod_id: i32,
+  x: i32,
+  y: i32,
+}
+
+struct LaneRect : Free {
+  x: i32,
+  y: i32,
+  w: i32,
+  h: i32,
+  label_start: u32,
+  label_len: u32,
+  active: bool,
+}
+
+fn find_node_pos(positions: Ref<Vec<NodePos, SystemAllocator>>, mod_id: i32) -> i32 {
+  var i: usize = 0;
+  while i < positions.len()
+    invariant i <= positions.len()
+  {
+    if positions.get(i).mod_id == mod_id { return i as i32; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn compute_topo_depths(
+  ws: Ref<GrotWorkspace>,
+  list: Ref<Vec<i32, SystemAllocator>>,
+  out: Mut<Vec<i32, SystemAllocator>>
+) {
+  let n = list.len();
+  var i: usize = 0;
+  while i < n
+    invariant i <= n
+  {
+    let _ = out.push(0);
+    i = i + 1;
+  }
+  var pass: usize = 0;
+  while pass < n && pass < 24
+    invariant pass <= n
+  {
+    var a: usize = 0;
+    while a < n
+      invariant a <= n
+    {
+      let mid = list.get(a);
+      var b: usize = 0;
+      while b < n
+        invariant b <= n
+      {
+        if a != b && mod_imports_target(ws, mid, list.get(b)) {
+          let cand = out.get(b) + 1;
+          if cand > out.get(a) { out.set(a, cand); }
+        }
+        b = b + 1;
+      }
+      a = a + 1;
+    }
+    pass = pass + 1;
+  }
+}
+
+fn layout_lane_rows(
+  ws: Ref<GrotWorkspace>,
+  mods_in_lane: Ref<Vec<i32, SystemAllocator>>,
+  row_starts: Mut<Vec<u32, SystemAllocator>>,
+  row_lens: Mut<Vec<u32, SystemAllocator>>,
+  row_mods: Mut<Vec<i32, SystemAllocator>>
+) {
+  let max_row: usize = 6;
+  var depths: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  compute_topo_depths(ws, mods_in_lane, &!depths);
+  var max_d: i32 = 0;
+  var i: usize = 0;
+  while i < depths.len()
+    invariant i <= depths.len()
+  {
+    if depths.get(i) > max_d { max_d = depths.get(i); }
+    i = i + 1;
+  }
+
+  var d = max_d;
+  while d >= 0 {
+    var bucket: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var j: usize = 0;
+    while j < mods_in_lane.len() && j < depths.len()
+      invariant j <= mods_in_lane.len()
+    {
+      if depths.get(j) == d { let _ = bucket.push(mods_in_lane.get(j)); }
+      j = j + 1;
+    }
+    if !bucket.is_empty() {
+      sort_mod_ids_by_stem(ws, &!bucket);
+      var p: usize = 0;
+      while p < bucket.len()
+        invariant p <= bucket.len()
+      {
+        let st = row_mods.len() as u32;
+        var c: u32 = 0;
+        while p < bucket.len() && (c as usize) < max_row
+          invariant p <= bucket.len()
+        {
+          let _ = row_mods.push(bucket.get(p));
+          p = p + 1;
+          c = c + 1;
+        }
+        let _ = row_starts.push(st);
+        let _ = row_lens.push(c);
+      }
+    }
+    Vec.free(bucket);
+    if d == 0 { break; }
+    d = d - 1;
+  }
+  Vec.free(depths);
+}
+
+fn render_map(ws: Ref<GrotWorkspace>, st: AppState) {
+  var all_mods: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_all_modules(ws, &!all_mods);
+
+  var focus_id = st.mod_id;
+  if focus_id >= 0 && !vec_i32_has(&all_mods, focus_id) {
+    focus_id = -1;
+  }
+
+  var up_ids: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var down_ids: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  if focus_id >= 0 && (focus_id as usize) < ws.mods.len() {
+    let fm = ws.mods.get(focus_id as usize);
+    var i: u32 = 0;
+    while i < fm.imp_len
+      invariant i <= fm.imp_len
+    {
+      let pos = (fm.imp_start as usize) + (i as usize);
+      if pos < ws.imp_mod_pool.len() {
+        let d = ws.imp_mod_pool.get(pos);
+        if vec_i32_has(&all_mods, d) && !vec_i32_has(&down_ids, d) { let _ = down_ids.push(d); }
+      }
+      i = i + 1;
+    }
+    i = 0;
+    while i < fm.up_len
+      invariant i <= fm.up_len
+    {
+      let pos = (fm.up_start as usize) + (i as usize);
+      if pos < ws.up_mod_pool.len() {
+        let u = ws.up_mod_pool.get(pos);
+        if vec_i32_has(&all_mods, u) && !vec_i32_has(&up_ids, u) { let _ = up_ids.push(u); }
+      }
+      i = i + 1;
+    }
+  }
+
+  var lane_labels = ByteBuffer.new();
+  var lane_lstart: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var lane_llen: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var lane_rstart: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var lane_rlen: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var lane_active: Vec<bool, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  var row_starts: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var row_lens: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var row_mods: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  var dirs: Vec<SymId, SystemAllocator> = Vec.new(SystemAllocator.new());
+  collect_sorted_dirs(ws, &all_mods, &!dirs);
+
+  var di: usize = 0;
+  while di < dirs.len()
+    invariant di <= dirs.len()
+  {
+    let dk = dirs.get(di);
+    var grp: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var act = focus_id < 0;
+    var mi: usize = 0;
+    while mi < all_mods.len()
+      invariant mi <= all_mods.len()
+    {
+      let mid = all_mods.get(mi);
+      if mid >= 0 && (mid as usize) < ws.mods.len() && ws.mods.get(mid as usize).dir_key == dk {
+        let _ = grp.push(mid);
+        if mid == focus_id || vec_i32_has(&up_ids, mid) || vec_i32_has(&down_ids, mid) {
+          act = true;
+        }
+      }
+      mi = mi + 1;
+    }
+    let ls = lane_labels.len() as u32;
+    with w = &ws {
+      let s = w.sym_slice(dk);
+      if slice_eq(s, ".") { let _ = lane_labels.push_slice("root"); }
+      else { let _ = lane_labels.push_slice(s); }
+    }
+    let _ = lane_lstart.push(ls);
+    let _ = lane_llen.push((lane_labels.len() as u32) - ls);
+    let rs = row_starts.len() as u32;
+    layout_lane_rows(ws, &grp, &!row_starts, &!row_lens, &!row_mods);
+    let _ = lane_rstart.push(rs);
+    let _ = lane_rlen.push((row_starts.len() as u32) - rs);
+    let _ = lane_active.push(act);
+    Vec.free(grp);
+    di = di + 1;
+  }
+  Vec.free(dirs);
+
+  let node_w: i32 = 160;
+  let node_h: i32 = 50;
+  let gap_x: i32 = 18;
+  let gap_y: i32 = 42;
+  let pad_x: i32 = 48;
+  let pad_y: i32 = 44;
+  let lane_pad_x: i32 = 20;
+  let lane_pad_top: i32 = 26;
+  let lane_pad_bot: i32 = 16;
+  let lane_gap: i32 = 22;
+
+  var max_cols: i32 = 1;
+  var ri: usize = 0;
+  while ri < row_lens.len()
+    invariant ri <= row_lens.len()
+  {
+    let c = row_lens.get(ri) as i32;
+    if c > max_cols { max_cols = c; }
+    ri = ri + 1;
+  }
+  var lane_w = max_cols * node_w + (max_cols - 1) * gap_x + lane_pad_x * 2;
+  if lane_w < 540 { lane_w = 540; }
+  let total_w = pad_x * 2 + lane_w;
+
+  var positions: Vec<NodePos, SystemAllocator> = Vec.new(SystemAllocator.new());
+  var rects: Vec<LaneRect, SystemAllocator> = Vec.new(SystemAllocator.new());
+
+  var cur_y = pad_y;
+  var li: usize = 0;
+  while li < lane_rstart.len() && li < lane_rlen.len() && li < lane_lstart.len() && li < lane_llen.len() && li < lane_active.len()
+    invariant li <= lane_rstart.len()
+  {
+    let nrows = lane_rlen.get(li) as i32;
+    var h = lane_pad_top + lane_pad_bot;
+    if nrows > 0 {
+      h = lane_pad_top + nrows * node_h + (nrows - 1) * gap_y + lane_pad_bot;
+    }
+    let _ = rects.push(LaneRect {
+      x: pad_x,
+      y: cur_y,
+      w: lane_w,
+      h: h,
+      label_start: lane_lstart.get(li),
+      label_len: lane_llen.get(li),
+      active: lane_active.get(li),
+    });
+
+    var r_off: i32 = 0;
+    while r_off < nrows {
+      let r_idx = (lane_rstart.get(li) as usize) + (r_off as usize);
+      if r_idx < row_starts.len() && r_idx < row_lens.len() {
+        let cols = row_lens.get(r_idx) as i32;
+        let rw = cols * node_w + (cols - 1) * gap_x;
+        let sx = (total_w - rw) / 2;
+        let ry = cur_y + lane_pad_top + r_off * (node_h + gap_y);
+        var ci: i32 = 0;
+        while ci < cols {
+          let mpos = (row_starts.get(r_idx) as usize) + (ci as usize);
+          if mpos < row_mods.len() {
+            let _ = positions.push(NodePos {
+              mod_id: row_mods.get(mpos),
+              x: sx + ci * (node_w + gap_x),
+              y: ry,
+            });
+          }
+          ci = ci + 1;
+        }
+      }
+      r_off = r_off + 1;
+    }
+    cur_y = cur_y + h + lane_gap;
+    li = li + 1;
+  }
+
+  var total_h = cur_y - lane_gap + pad_y;
+  if total_h < 420 { total_h = 420; }
+
+  ui_map_begin(total_w, total_h, focus_id);
+
+  with lb = &lane_labels {
+    let raw = lb.as_slice();
+    var rci: usize = 0;
+    while rci < rects.len()
+      invariant rci <= rects.len()
+    {
+      let r = rects.get(rci);
+      if r.label_len > 0 && (r.label_start as usize) + (r.label_len as usize) <= raw.len() {
+        let lbl = raw.slice(r.label_start as usize, (r.label_start as usize) + (r.label_len as usize));
+        ui_map_lane(r.x, r.y, r.w, r.h, lbl, r.active);
+      }
+      rci = rci + 1;
+    }
+  }
+
+  var pass: i32 = 0;
+  while pass < 2 {
+    var dmi: usize = 0;
+    while dmi < all_mods.len()
+      invariant dmi <= all_mods.len()
+    {
+      let mid = all_mods.get(dmi);
+      let pi1 = find_node_pos(&positions, mid);
+      if pi1 >= 0 && mid >= 0 && (mid as usize) < ws.mods.len() {
+        let p1 = positions.get(pi1 as usize);
+        let m = ws.mods.get(mid as usize);
+        var ii: u32 = 0;
+        while ii < m.imp_len
+          invariant ii <= m.imp_len
+        {
+          let pos = (m.imp_start as usize) + (ii as usize);
+          if pos < ws.imp_mod_pool.len() {
+            let dep = ws.imp_mod_pool.get(pos);
+            let pi2 = find_node_pos(&positions, dep);
+            if pi2 >= 0 {
+              let p2 = positions.get(pi2 as usize);
+              let is_dn = focus_id >= 0 && mid == focus_id;
+              let is_up = focus_id >= 0 && dep == focus_id;
+              let is_hi = is_dn || is_up;
+              if (pass == 0 && !is_hi) || (pass == 1 && is_hi) {
+                var style: i32 = 0;
+                if is_up { style = 1; }
+                else if is_dn { style = 2; }
+                let x1 = p1.x + node_w / 2;
+                let x2 = p2.x + node_w / 2;
+                var diff_y = p1.y - p2.y;
+                if diff_y < 0 { diff_y = -diff_y; }
+                if diff_y < 4 {
+                  ui_map_edge(x1, p1.y + node_h, x2, p2.y + node_h, style, true);
+                } else if p1.y < p2.y {
+                  ui_map_edge(x1, p1.y + node_h, x2, p2.y, style, false);
+                } else {
+                  ui_map_edge(x1, p1.y, x2, p2.y + node_h, style, false);
+                }
+              }
+            }
+          }
+          ii = ii + 1;
+        }
+      }
+      dmi = dmi + 1;
+    }
+    pass = pass + 1;
+  }
+
+  var ni: usize = 0;
+  while ni < all_mods.len()
+    invariant ni <= all_mods.len()
+  {
+    let mid = all_mods.get(ni);
+    let pi = find_node_pos(&positions, mid);
+    if pi >= 0 && mid >= 0 && (mid as usize) < ws.mods.len() {
+      let p = positions.get(pi as usize);
+      let m = ws.mods.get(mid as usize);
+      let is_focus = focus_id >= 0 && mid == focus_id;
+      let is_up = focus_id >= 0 && vec_i32_has(&up_ids, mid);
+      let is_dn = focus_id >= 0 && vec_i32_has(&down_ids, mid);
+      let dimmed = focus_id >= 0 && !is_focus && !is_up && !is_dn;
+
+      var hi_kind: i32 = 0;
+      if is_focus { hi_kind = 1; }
+      else if is_up { hi_kind = 2; }
+      else if is_dn { hi_kind = 3; }
+
+      var dcol = DOT_DIM;
+      if m.is_unsafe { dcol = DOT_RED; }
+      else if is_focus { dcol = DOT_BLUE; }
+
+      var sub_buf = ByteBuffer.new();
+      if is_focus {
+        let _ = sub_buf.push_slice("selected");
+      } else if is_up {
+        let _ = sub_buf.push_slice("uses this");
+      } else if is_dn {
+        let _ = sub_buf.push_slice("imported");
+      } else {
+        let _ = sub_buf.push_u64(m.export_len as u64);
+        let _ = sub_buf.push_slice(" exports");
+      }
+
+      with w = &ws, sb = &sub_buf {
+        ui_map_node(mid, p.x, p.y, node_w, node_h, w.sym_slice(m.stem_name), sb.as_slice(), dcol, hi_kind, dimmed);
+      }
+      ByteBuffer.free(sub_buf);
+    }
+    ni = ni + 1;
+  }
+
+  ui_map_end();
+
+  Vec.free(positions);
+  Vec.free(rects);
+  ByteBuffer.free(lane_labels);
+  Vec.free(lane_lstart);
+  Vec.free(lane_llen);
+  Vec.free(lane_rstart);
+  Vec.free(lane_rlen);
+  Vec.free(lane_active);
+  Vec.free(row_starts);
+  Vec.free(row_lens);
+  Vec.free(row_mods);
+  Vec.free(up_ids);
+  Vec.free(down_ids);
+  Vec.free(all_mods);
+}

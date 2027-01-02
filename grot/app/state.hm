@@ -1,0 +1,96 @@
+//! Pure workbench UI state and navigation state transitions.
+
+import model.workspace;
+import ui.bridge;
+
+export {
+  MODE_MAP,
+  MODE_CODE,
+  AppState,
+  AppState.new,
+  is_nav_event,
+  reduce_nav_event,
+}
+
+const MODE_MAP: i32 = 0;
+const MODE_CODE: i32 = 1;
+
+struct AppState : Free {
+  mode: i32,
+  mod_id: i32,
+  item_kind: i32,
+  item_id: i32,
+  hl_line: i32,
+
+  fn new() -> AppState {
+    return AppState {
+      mode: MODE_MAP,
+      mod_id: -1,
+      item_kind: ACT_NONE,
+      item_id: -1,
+      hl_line: 0,
+    };
+  }
+}
+
+fn is_nav_event(kind: i32) -> bool {
+  return kind == EV_SELECT_ALL ||
+         kind == EV_BACK_TO_MAP ||
+         kind == EV_SELECT_MOD ||
+         kind == EV_OPEN_FILE ||
+         kind == EV_OPEN_TYPE ||
+         kind == EV_OPEN_FN;
+}
+
+fn reduce_nav_event(ws: Ref<GrotWorkspace>, cur: AppState, ev: UiEvent) -> AppState {
+  var st = cur;
+  if ev.kind == EV_SELECT_ALL {
+    return AppState.new();
+  }
+  if ev.kind == EV_BACK_TO_MAP {
+    st.mode = MODE_MAP;
+    st.item_kind = ACT_NONE;
+    st.item_id = -1;
+    return st;
+  }
+  if ev.kind == EV_SELECT_MOD {
+    st.mode = MODE_MAP;
+    st.mod_id = ev.arg0;
+    st.item_kind = ACT_NONE;
+    st.item_id = -1;
+    return st;
+  }
+  if ev.kind == EV_OPEN_FILE {
+    st.mode = MODE_CODE;
+    st.mod_id = ev.arg0;
+    st.item_kind = ACT_FILE;
+    st.item_id = ev.arg0;
+    st.hl_line = ev.arg1;
+    return st;
+  }
+  if ev.kind == EV_OPEN_TYPE {
+    let tid = ev.arg0;
+    if tid >= 0 && (tid as usize) < ws.types.len() {
+      let t = ws.types.get(tid as usize);
+      st.mode = MODE_CODE;
+      st.mod_id = t.mod_id;
+      st.item_kind = ACT_TYPE;
+      st.item_id = tid;
+      st.hl_line = t.line as i32;
+    }
+    return st;
+  }
+  if ev.kind == EV_OPEN_FN {
+    let fid = ev.arg0;
+    if fid >= 0 && (fid as usize) < ws.fns.len() {
+      let f = ws.fns.get(fid as usize);
+      st.mode = MODE_CODE;
+      st.mod_id = f.mod_id;
+      st.item_kind = ACT_FN;
+      st.item_id = fid;
+      st.hl_line = f.line as i32;
+    }
+    return st;
+  }
+  return st;
+}

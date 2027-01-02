@@ -1,0 +1,17 @@
+//! Center stage read-only source viewer projection.
+
+import model.workspace;
+import app.state;
+import ui.bridge;
+
+export {
+  render_code,
+}
+
+fn render_code(ws: Ref<GrotWorkspace>, st: AppState) {
+  if st.mod_id < 0 || (st.mod_id as usize) >= ws.mods.len() { return; }
+  let m = ws.mods.get(st.mod_id as usize);
+  with w = &ws {
+    ui_code_show(m.id, w.sym_slice(m.short_name), w.mod_source(m.id), st.hl_line);
+  }
+}
