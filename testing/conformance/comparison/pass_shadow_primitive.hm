@@ -1,0 +1,32 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: shadow primitive comparison pass
+//
+// Local bindings named after primitive types (such as `i32` or `u64`)
+// are ordinary identifiers in expressions and must work on the right-hand
+// side of `<` without being mistaken for explicit type arguments.
+
+fn both(a: bool, b: bool) -> bool {
+  return a && b;
+}
+
+fn cmp_param(a: i32, u64: i32) -> bool {
+  return a < u64;
+}
+
+fn main() {
+  let i32 = 5;
+  let a = 4;
+  assert(a < i32);
+  assert(i32 > a);
+  if a < i32 {
+    assert(both(a < i32, i32 > a));
+  }
+
+  var bool = 10;
+  assert(a < bool);
+  bool = 3;
+  assert(bool < a);
+
+  assert(cmp_param(1, 2));
+  print("shadow primitive comparison pass\n");
+}

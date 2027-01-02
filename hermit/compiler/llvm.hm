@@ -954,6 +954,32 @@ fn lookup_fn_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
   return -1;
 }
 
+fn is_generic_decl_name(e: Ref<Emitter>, ast: Ref<Ast>, name: SymId) -> bool {
+  let fi = lookup_fn_decl(e, name);
+  if fi >= 0 {
+    let fidx = e.fn_decls.get(fi as usize).fn_idx;
+    if (fidx as usize) < ast.fn_count() && ast.fn_decl(fidx).type_params.len() > 0 {
+      return true;
+    }
+  }
+  let ti = lookup_type_decl(e, name);
+  if ti >= 0 {
+    let didx = e.type_decls.get(ti as usize).decl_idx;
+    if (didx as usize) < ast.decl_count() {
+      match ast.decl_at(didx as usize).kind {
+        Struct { type_params, .. } => {
+          if type_params.len() > 0 { return true; }
+        }
+        Enum { type_params, .. } => {
+          if type_params.len() > 0 { return true; }
+        }
+        _ => {}
+      }
+    }
+  }
+  return false;
+}
+
 fn lookup_ty_by_name(e: Ref<Emitter>, name: SymId) -> u32 {
   var i: usize = 0;
   while i < e.types.len()
@@ -2558,6 +2584,19 @@ fn emit_binary(
   }
   if op == BinaryOp.Or {
     return emit_short_circuit(e, ast, interner, diags, false, left, right);
+  }
+  if op == BinaryOp.Lt && (left.index() as usize) < ast.expr_count() {
+    let le = ast.expr(left);
+    match le.kind {
+      Ident { name } => {
+        if lookup_local(&e, name) < 0 && lookup_const(&e, name) < 0 &&
+           is_generic_decl_name(&e, ast, name) {
+          diags.error(le.span, "type arguments are not written in an expression; they are inferred from the operands and from the type expected of the expression");
+          return val_undef(TY_BOOL);
+        }
+      }
+      _ => {}
+    }
   }
 
   var int_exp = TY_INVALID;

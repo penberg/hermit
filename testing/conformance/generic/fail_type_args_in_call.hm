@@ -8,5 +8,5 @@ fn id<T>(x: T) -> T {
 
 fn main() {
   // ERROR: the argument determines T.
-  assert(id<i32>(1) == 1)
+  assert(id<i32>(1) == 1);
 }

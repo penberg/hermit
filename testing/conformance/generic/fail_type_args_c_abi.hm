@@ -1,0 +1,15 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: type arguments are not written in an expression
+// CHECK: exit=1
+
+import C;
+
+fn id<T>(x: T) -> T {
+  return x;
+}
+
+fn main() {
+  let n: C.Int = 1;
+  // ERROR: the argument determines T.
+  assert(id<C.Int>(n) == 1);
+}

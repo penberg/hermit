@@ -399,3 +399,43 @@ prop parse_binary_precedence_and_assoc(a: u32, b: u32, c: u32) {
   Ast.free(ast);
   ByteBuffer.free(src);
 }
+
+/// Comparing against `C.INT_MAX`, a local `C`, or local bindings named after
+/// primitive types (`i32`) parses cleanly as a comparison, while
+/// multi-argument explicit type syntax like `Pair<i32, bool> { ... }` fails.
+prop parse_comparison_vs_type_args(val: u32) {
+  var c_cmp = ByteBuffer.new();
+  assert(c_cmp.push_slice("import C \"<limits.h>\";\nfn main() {\n  let n: C.Int = "));
+  assert(c_cmp.push_u64((val % 1000) as u64));
+  assert(c_cmp.push_slice(";\n  if n < C.INT_MAX {\n    print(\"less\\n\");\n  }\n}\n"));
+
+  var ast1 = Ast.new();
+  var it1 = Interner.new();
+  var d1 = DiagBag.new();
+  with r = &c_cmp {
+    assert(parse_source(r.as_slice(), &!ast1, &!it1, &!d1));
+  }
+  assert(!d1.has_errors());
+  DiagBag.free(d1);
+  Interner.free(it1);
+  Ast.free(ast1);
+  ByteBuffer.free(c_cmp);
+
+  var ast2 = Ast.new();
+  var it2 = Interner.new();
+  var d2 = DiagBag.new();
+  assert(parse_source("fn main() {\n  let C = 10;\n  let i32 = 5;\n  let n = 3;\n  assert(n < C && n < i32);\n}\n", &!ast2, &!it2, &!d2));
+  assert(!d2.has_errors());
+  DiagBag.free(d2);
+  Interner.free(it2);
+  Ast.free(ast2);
+
+  var ast3 = Ast.new();
+  var it3 = Interner.new();
+  var d3 = DiagBag.new();
+  assert(!parse_source("struct Pair<A, B> { first: A, second: B }\nfn main() {\n  let p = Pair<i32, bool> { first: 1, second: true };\n}\n", &!ast3, &!it3, &!d3));
+  assert(d3.has_errors());
+  DiagBag.free(d3);
+  Interner.free(it3);
+  Ast.free(ast3);
+}

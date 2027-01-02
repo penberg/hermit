@@ -55,8 +55,8 @@ def add_digit_separators(rng: random.Random, digits: str) -> str:
     return "".join(out)
 
 
-def random_integer_literal(rng: random.Random) -> str:
-    value = rng.randint(0, (1 << 32) - 1)
+def random_integer_literal(rng: random.Random, max_val: int = (1 << 32) - 1) -> str:
+    value = rng.randint(0, max_val)
     kind = rng.choices(
         population=["dec", "hex", "oct", "bin"],
         weights=[50, 20, 15, 15],
@@ -199,16 +199,42 @@ class ProgramGenerator:
             right = self._gen_arith_expr(depth + 1, scope)
         return f"({left} {op} {right})"
 
+    def _gen_cmp_atom(self, scope: FuncScope | None = None) -> str:
+        population = ["small", "literal"]
+        weights = [40, 20]
+        if scope is not None and scope.all_names():
+            population.append("ident")
+            weights.append(30)
+        if scope is not None and self.int_const_names:
+            population.append("const")
+            weights.append(30)
+        kind = self.rng.choices(population=population, weights=weights, k=1)[0]
+        if kind == "small":
+            return str(self.rng.randint(0, 9))
+        if kind == "literal":
+            return random_integer_literal(self.rng, max_val=(1 << 31) - 1)
+        if kind == "const":
+            return self.rng.choice(self.int_const_names)
+        return self.rng.choice(scope.all_names())
+
+    def _gen_cmp_expr(self, scope: FuncScope | None = None) -> str:
+        op = self.rng.choice(["==", "!=", "<", "<=", ">", ">="])
+        left = self._gen_cmp_atom(scope)
+        right = self._gen_cmp_atom(scope)
+        return f"({left} {op} {right})"
+
     def _gen_logical_atom(self, scope: FuncScope | None = None) -> str:
         kind = self.rng.choices(
-            population=["bool", "int", "arith"],
-            weights=[60, 20, 20],
+            population=["bool", "int", "arith", "cmp"],
+            weights=[45, 15, 15, 25],
             k=1,
         )[0]
         if kind == "bool":
             return random_bool_literal(self.rng)
         if kind == "arith":
             return self._gen_arith_expr(scope=scope)
+        if kind == "cmp":
+            return self._gen_cmp_expr(scope=scope)
         # Keep integer atoms simple for truthiness checks.
         return str(self.rng.randint(0, 3))
 
