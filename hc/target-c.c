@@ -54,6 +54,7 @@ struct shift_list {
 
 struct emit_ctx {
 	struct module *mod;
+	struct function_decl *func;
 	const struct bitcast_list *bitcasts;
 	/* Whether the function being emitted is the entry point, which is a
 	 * C `main` returning `int` whatever its Hermit signature says. */
@@ -402,6 +403,16 @@ static void emit_param_decl(const struct function_param *p, bool raw, FILE *out)
 
 static bool module_has_intrinsic_prefix(struct module *mod, const char *prefix);
 
+static void emit_return_type_c(struct function_decl *func, FILE *out)
+{
+	if (func->return_is_borrow) {
+		fprintf(out, "%s%s *", func->return_is_mut ? "" : "const ",
+		        type_ref_c_name(&func->return_type));
+	} else {
+		fprintf(out, "%s", type_ref_c_name(&func->return_type));
+	}
+}
+
 static void emit_function_signature(struct function_decl *func, struct module *mod, FILE *out)
 {
 	bool is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
@@ -417,7 +428,8 @@ static void emit_function_signature(struct function_decl *func, struct module *m
 
 	bool first = true;
 	if (function_is_method(func)) {
-		fprintf(out, "%s hm__%s__%s(", type_ref_c_name(&func->return_type), func->self_type, func->name);
+		emit_return_type_c(func, out);
+		fprintf(out, " hm__%s__%s(", func->self_type, func->name);
 		if (func->has_self) {
 			/* `Ref<Self>` lowers to `const T *self` so any future Hermit-side
 			 * mutation hole is caught a second time by the C compiler. */
@@ -425,7 +437,8 @@ static void emit_function_signature(struct function_decl *func, struct module *m
 			first = false;
 		}
 	} else {
-		fprintf(out, "%s hm__%s(", type_ref_c_name(&func->return_type), func->name);
+		emit_return_type_c(func, out);
+		fprintf(out, " hm__%s(", func->name);
 	}
 	emit_handler_params(func, mod, &first, out);
 	for (int i = 0; i < func->nr_params; i++) {
@@ -676,6 +689,9 @@ static bool ident_is_pointer(struct expression *expr, struct emit_ctx *ctx)
 
 static bool expression_is_lvalue(struct expression *expr, struct emit_ctx *ctx)
 {
+	if (expr->is_borrow_result) {
+		return true;
+	}
 	switch (expr->type) {
 	case EXPR_IDENT:
 		/* A bare identifier is an lvalue if it names a local or a const. Type
@@ -1220,30 +1236,40 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 
 	if (m->self_mut) {
 		/* Same mutability rule as assignment: the receiver's root must be a
-		 * mutable binding. A `Mut<Self>` method on a let/param/Ref<Self> receiver
-		 * would silently mutate storage the spec forbids us from mutating. */
-		struct symbol *root = lvalue_root_symbol(recv, ctx);
-		if (!root) {
-			error("cannot call mutating method '%s.%s' on a non-lvalue receiver",
-			      t->name, method_name);
+		 * mutable binding or a mutable borrow-returning expression. */
+		struct expression *root_expr = recv;
+		while (root_expr->type == EXPR_FIELD_ACCESS) {
+			root_expr = root_expr->field_access_expression.object;
 		}
-		switch (root->kind) {
-		case BINDING_LET:
-			error("cannot call mutating method '%s.%s' on let binding '%s'",
-			      t->name, method_name, root->name);
-		case BINDING_PARAM:
-			error("cannot call mutating method '%s.%s' on value parameter '%s'",
-			      t->name, method_name, root->name);
-		case BINDING_BORROW_IMMUT:
-			error("cannot call mutating method '%s.%s' through immutable borrow '%s'",
-			      t->name, method_name, root->name);
-		case BINDING_SELF_IMMUT:
-			error("cannot call mutating method '%s.%s' through immutable 'Ref<Self>' receiver",
-			      t->name, method_name);
-		case BINDING_VAR:
-		case BINDING_BORROW_MUT:
-		case BINDING_SELF_MUT:
-			break;
+		if (root_expr->is_borrow_result) {
+			if (!root_expr->is_mut_borrow_result) {
+				error("cannot call mutating method '%s.%s' through immutable borrow",
+				      t->name, method_name);
+			}
+		} else {
+			struct symbol *root = lvalue_root_symbol(recv, ctx);
+			if (!root) {
+				error("cannot call mutating method '%s.%s' on a non-lvalue receiver",
+				      t->name, method_name);
+			}
+			switch (root->kind) {
+			case BINDING_LET:
+				error("cannot call mutating method '%s.%s' on let binding '%s'",
+				      t->name, method_name, root->name);
+			case BINDING_PARAM:
+				error("cannot call mutating method '%s.%s' on value parameter '%s'",
+				      t->name, method_name, root->name);
+			case BINDING_BORROW_IMMUT:
+				error("cannot call mutating method '%s.%s' through immutable borrow '%s'",
+				      t->name, method_name, root->name);
+			case BINDING_SELF_IMMUT:
+				error("cannot call mutating method '%s.%s' through immutable 'Ref<Self>' receiver",
+				      t->name, method_name);
+			case BINDING_VAR:
+			case BINDING_BORROW_MUT:
+			case BINDING_SELF_MUT:
+				break;
+			}
 		}
 	}
 
@@ -1491,7 +1517,13 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			break;
 		}
 		if (expr->call_expression.callee->type == EXPR_FIELD_ACCESS) {
-			emit_method_call(expr, ctx, out);
+			if (expr->is_borrow_result) {
+				fprintf(out, "(*(");
+				emit_method_call(expr, ctx, out);
+				fprintf(out, "))");
+			} else {
+				emit_method_call(expr, ctx, out);
+			}
 			break;
 		}
 		{
@@ -1503,6 +1535,9 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			}
 			struct operand ops[MAX_ARGS] = {0};
 			int nr_ops = call_operands(ops, 0, expr, f);
+			if (expr->is_borrow_result) {
+				fprintf(out, "(*(");
+			}
 			int seq = seq_open(ops, nr_ops, ctx, out);
 			emit_expression(callee, ctx, out);
 			fprintf(out, "(");
@@ -1516,6 +1551,9 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 			}
 			fprintf(out, ")");
 			seq_close(seq, out);
+			if (expr->is_borrow_result) {
+				fprintf(out, "))");
+			}
 		}
 		break;
 	case EXPR_STRUCT_LITERAL:
@@ -2039,11 +2077,22 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 	case STMT_VAR: {
 		enum binding_kind kind = stmt->type == STMT_VAR ? BINDING_VAR : BINDING_LET;
 		bool annotated = stmt->binding_statement.has_type;
+		struct expression *init = stmt->binding_statement.initializer;
 		struct type_ref t = annotated ? stmt->binding_statement.type
-		                              : infer_type(stmt->binding_statement.initializer, ctx);
+		                              : infer_type(init, ctx);
 		char c_name[MAX_C_NAME_LEN];
 		snprintf(c_name, MAX_C_NAME_LEN, "%s__l%d", stmt->binding_statement.name,
 		         ctx__next_local_id(ctx));
+		if (init->is_borrow_result) {
+			fprintf(out, "%s%s *%s = ",
+			        init->is_mut_borrow_result ? "" : "const ",
+			        type_ref_c_name(&t), c_name);
+			emit_borrow_arg(init, &t, ctx, out);
+			fprintf(out, ";\n");
+			ctx__push(ctx, stmt->binding_statement.name, c_name, t, true,
+			          init->is_mut_borrow_result ? BINDING_BORROW_MUT : BINDING_BORROW_IMMUT);
+			break;
+		}
 		if (annotated) {
 			/* The annotation fixes the C type, so an integer literal
 			 * initializer is stored at the declared width. */
@@ -2051,7 +2100,7 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		} else {
 			fprintf(out, "__auto_type %s = ", c_name);
 		}
-		emit_expression(stmt->binding_statement.initializer, ctx, out);
+		emit_expression(init, ctx, out);
 		fprintf(out, ";\n");
 		ctx__push(ctx, stmt->binding_statement.name, c_name, t, false, kind);
 		break;
@@ -2063,40 +2112,43 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 		while (root->type == EXPR_FIELD_ACCESS) {
 			root = root->field_access_expression.object;
 		}
-		if (root->type != EXPR_IDENT) {
-			error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
-		}
-		struct symbol *sym = ctx__lookup(ctx, root->ident_expression.name);
-		if (!sym) {
-			error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
-		}
-		bool root_is_bare = (lhs == root);
-		switch (sym->kind) {
-		case BINDING_LET:
-			error("%s:%d: error: cannot assign to let binding '%s'",
-			      ctx->mod->path, line, sym->name);
-		case BINDING_PARAM:
-			error("%s:%d: error: cannot assign to value parameter '%s'",
-			      ctx->mod->path, line, sym->name);
-		case BINDING_BORROW_IMMUT:
-			error("%s:%d: error: cannot assign through immutable borrow '%s'",
-			      ctx->mod->path, line, sym->name);
-		case BINDING_SELF_IMMUT:
-			error("%s:%d: error: cannot assign through immutable 'Ref<Self>' receiver",
-			      ctx->mod->path, line);
-		case BINDING_SELF_MUT:
-			if (root_is_bare) {
-				/* `self = e` would only reassign our local pointer copy
-				 * — not the caller's value — so it is meaningless. The
-				 * spec lets `Mut<Self>` mutate _fields reachable from_
-				 * self, not the receiver name itself. */
-				error("%s:%d: error: cannot assign to receiver 'self'; assign to a field instead",
+		if (root->is_borrow_result) {
+			if (!root->is_mut_borrow_result) {
+				error("%s:%d: error: cannot assign through immutable borrow",
 				      ctx->mod->path, line);
 			}
-			break;
-		case BINDING_BORROW_MUT:
-		case BINDING_VAR:
-			break;
+		} else {
+			if (root->type != EXPR_IDENT) {
+				error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
+			}
+			struct symbol *sym = ctx__lookup(ctx, root->ident_expression.name);
+			if (!sym) {
+				error("%s:%d: error: left-hand side is not an lvalue", ctx->mod->path, line);
+			}
+			bool root_is_bare = (lhs == root);
+			switch (sym->kind) {
+			case BINDING_LET:
+				error("%s:%d: error: cannot assign to let binding '%s'",
+				      ctx->mod->path, line, sym->name);
+			case BINDING_PARAM:
+				error("%s:%d: error: cannot assign to value parameter '%s'",
+				      ctx->mod->path, line, sym->name);
+			case BINDING_BORROW_IMMUT:
+				error("%s:%d: error: cannot assign through immutable borrow '%s'",
+				      ctx->mod->path, line, sym->name);
+			case BINDING_SELF_IMMUT:
+				error("%s:%d: error: cannot assign through immutable 'Ref<Self>' receiver",
+				      ctx->mod->path, line);
+			case BINDING_SELF_MUT:
+				if (root_is_bare) {
+					error("%s:%d: error: cannot assign to receiver 'self'; assign to a field instead",
+					      ctx->mod->path, line);
+				}
+				break;
+			case BINDING_BORROW_MUT:
+			case BINDING_VAR:
+				break;
+			}
 		}
 		emit_expression(lhs, ctx, out);
 		fprintf(out, " = ");
@@ -2242,7 +2294,11 @@ static void emit_statement(struct statement *stmt, struct emit_ctx *ctx, int ind
 			break;
 		}
 		fprintf(out, "return ");
-		emit_expression(stmt->return_statement.expr, ctx, out);
+		if (ctx->func && ctx->func->return_is_borrow) {
+			emit_borrow_arg(stmt->return_statement.expr, &ctx->func->return_type, ctx, out);
+		} else {
+			emit_expression(stmt->return_statement.expr, ctx, out);
+		}
 		fprintf(out, ";\n");
 		break;
 	case STMT_EXPRESSION:
@@ -2333,6 +2389,10 @@ static void emit_intrinsic_body(struct function_decl *func, struct module *mod, 
 		const char *elem = ptr_elem_c_name(func, mod);
 		fprintf(out, "\t%s((uint8_t *)(*self) + index * sizeof(%s), &value, sizeof(%s));\n",
 		        mod->freestanding ? "hermit_memcpy" : "memcpy", elem, elem);
+	} else if (strcmp(intr, "ptr_as_ref") == 0 || strcmp(intr, "constptr_as_ref") == 0) {
+		fprintf(out, "\treturn &((*self)[index]);\n");
+	} else if (strcmp(intr, "ptr_as_mut") == 0) {
+		fprintf(out, "\treturn &((*self)[index]);\n");
 	} else if (strcmp(intr, "constptr_null") == 0) {
 		fprintf(out, "\treturn NULL;\n");
 	} else if (strcmp(intr, "constptr_from_raw") == 0) {
@@ -2653,7 +2713,7 @@ static void emit_function(struct function_decl *func, struct module *mod,
 		return;
 	}
 
-	struct emit_ctx ctx = { .mod = mod, .bitcasts = bitcasts, .nr_locals = 0, .next_local_id = 0 };
+	struct emit_ctx ctx = { .mod = mod, .func = func, .bitcasts = bitcasts, .nr_locals = 0, .next_local_id = 0 };
 	ctx.is_main = strcmp(func->name, "main") == 0 && !function_is_method(func);
 	if (ctx.is_main && module_has_intrinsic_prefix(mod, "host_process_")) {
 		fprintf(out, "\thermit_argc = argc;\n");
@@ -2686,6 +2746,8 @@ static void emit_function(struct function_decl *func, struct module *mod,
 
 	if (!ctx.is_main && func->return_type.primitive == TYPE_VOID) {
 		/* Nothing to return when control reaches the end of the body. */
+	} else if (func->return_is_borrow) {
+		fprintf(out, "\treturn NULL;\n");
 	} else if (ctx.is_main || func->return_type.primitive != TYPE_STRUCT) {
 		fprintf(out, "\treturn 0;\n");
 	} else {
@@ -2884,9 +2946,12 @@ static bool method_skipped_for_opaque_ptr(struct type_decl *owner, struct functi
 	       strcmp(m->intrinsic, "ptr_elem_align") == 0 ||
 	       strcmp(m->intrinsic, "ptr_read") == 0 ||
 	       strcmp(m->intrinsic, "ptr_write") == 0 ||
+	       strcmp(m->intrinsic, "ptr_as_ref") == 0 ||
+	       strcmp(m->intrinsic, "ptr_as_mut") == 0 ||
 	       strcmp(m->intrinsic, "constptr_elem_size") == 0 ||
 	       strcmp(m->intrinsic, "constptr_elem_align") == 0 ||
-	       strcmp(m->intrinsic, "constptr_read") == 0;
+	       strcmp(m->intrinsic, "constptr_read") == 0 ||
+	       strcmp(m->intrinsic, "constptr_as_ref") == 0;
 }
 
 static bool module_has_intrinsic_prefix(struct module *mod, const char *prefix)
@@ -3104,17 +3169,65 @@ void emit_module(struct module *mod, FILE *out)
 		fprintf(out, "\n");
 	}
 
+	/* Emit struct and enum definitions in topological dependency order so
+	 * generic instantiations like Box<Expr> or List<Expr> (whose fields do
+	 * not embed Expr inline) precede the recursive type that uses them. */
+	bool *emitted_def = mod->nr_types > 0 ? calloc(mod->nr_types, sizeof(bool)) : NULL;
 	for (int i = 0; i < mod->nr_types; i++) {
 		struct type_decl *t = mod->types[i];
 		if (t->intrinsic[0] || t->is_c_type) {
+			emitted_def[i] = true;
+		}
+	}
+	bool def_progress = true;
+	while (def_progress) {
+		def_progress = false;
+		for (int i = 0; i < mod->nr_types; i++) {
+			if (emitted_def[i]) {
+				continue;
+			}
+			struct type_decl *t = mod->types[i];
+			bool ready = true;
+			for (int v = 0; v < t->nr_variants && ready; v++) {
+				for (int f = 0; f < t->variants[v].nr_fields && ready; f++) {
+					struct type_ref *ft = &t->variants[v].fields[f].type;
+					if (ft->primitive != TYPE_STRUCT) {
+						continue;
+					}
+					for (int j = 0; j < mod->nr_types; j++) {
+						if (strcmp(mod->types[j]->name, ft->struct_name) == 0) {
+							if (!emitted_def[j]) {
+								ready = false;
+							}
+							break;
+						}
+					}
+				}
+			}
+			if (!ready) {
+				continue;
+			}
+			if (t->kind == TYPE_KIND_ENUM) {
+				emit_enum_decl(t, out);
+			} else {
+				emit_struct_decl(t, out);
+			}
+			emitted_def[i] = true;
+			def_progress = true;
+		}
+	}
+	for (int i = 0; i < mod->nr_types; i++) {
+		if (emitted_def && emitted_def[i]) {
 			continue;
 		}
+		struct type_decl *t = mod->types[i];
 		if (t->kind == TYPE_KIND_ENUM) {
 			emit_enum_decl(t, out);
 		} else {
 			emit_struct_decl(t, out);
 		}
 	}
+	free(emitted_def);
 
 	if (!mod->freestanding && mod->slice_u8_type[0]) {
 		fprintf(out, "static void hermit_print(hm__%s s)\n", mod->slice_u8_type);

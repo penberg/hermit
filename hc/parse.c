@@ -2730,7 +2730,21 @@ static void parse_optional_return_type(struct parser *parser, struct function_de
 		parser_unget(parser, &first);
 	}
 
-	func->return_type = parse_type_annotation(parser);
+	struct token ret_peek;
+	func->return_is_borrow = false;
+	func->return_is_mut = false;
+	func->return_region[0] = '\0';
+	if (parser_peek(parser, &ret_peek) && ret_peek.type == TOKEN_IDENT &&
+	    is_builtin_borrow_name(ret_peek.value)) {
+		parser_next(parser, &ret_peek);
+		func->return_is_borrow = true;
+		func->return_is_mut = (strcmp(ret_peek.value, "Mut") == 0);
+		func->return_type = parse_borrow_type_args(
+		    parser, func->return_region, sizeof(func->return_region),
+		    !parser->in_interface);
+	} else {
+		func->return_type = parse_type_annotation(parser);
+	}
 }
 
 /*

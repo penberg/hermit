@@ -250,6 +250,9 @@ struct expression {
 	int type;
 	int line;
 	int column;
+	/* Set by the checker when this expression evaluates to a borrow (`Ref<T>` / `Mut<T>`). */
+	bool is_borrow_result;
+	bool is_mut_borrow_result;
 	union {
 		struct ident_expression ident_expression;
 		struct string_expression string_expression;
@@ -352,6 +355,8 @@ struct match_statement {
 	/* Set by the checker when used as a value-yielding expression. */
 	bool has_result;
 	bool all_diverge;
+	bool result_is_borrow;
+	bool result_is_mut;
 	struct type_ref result_type;
 };
 
@@ -508,6 +513,9 @@ struct function_decl {
 	int nr_params;
 	struct function_param params[MAX_ARGS];
 	struct type_ref return_type;
+	bool return_is_borrow;
+	bool return_is_mut;
+	char return_region[MAX_IDENT_LEN];
 	char return_name[MAX_IDENT_LEN];
 	int return_name_line;
 	int return_name_column;

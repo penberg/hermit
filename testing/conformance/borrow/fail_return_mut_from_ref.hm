@@ -1,0 +1,18 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: expected mutable borrow
+// CHECK: exit=1
+
+struct Boxed : Linear {
+  val: i32,
+  fn free(b: Boxed) { match b { Boxed { .. } => {} } }
+}
+
+fn bad(b: Ref<Boxed>) -> Mut<Boxed> {
+  return &b;
+}
+
+fn main() {
+  let b = Boxed { val: 1 };
+  let _ = bad(&b);
+  Boxed.free(b);
+}
