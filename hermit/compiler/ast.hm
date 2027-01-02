@@ -115,7 +115,7 @@ export {
   ast_export_item,
 }
 
-const NODE_INVALID: u32 = 4294967295;
+const NODE_INVALID: u32 = u32.MAX;
 
 struct ExprId : Free + Eq {
   raw: u32,

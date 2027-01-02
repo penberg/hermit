@@ -213,8 +213,7 @@ fn find_installed_dir(
   }
   match Process.env("PATH") {
     Found { value } => {
-      let max_usize: usize = -1 as usize;
-      if value.len() > 0 && value.len() < max_usize {
+      if value.len() > 0 && value.len() < usize.MAX {
         var start: usize = 0;
         var j: usize = 0;
         while j < value.len()
@@ -312,8 +311,7 @@ fn resolve_runtime_path(explicit_runtime: Slice<u8, Static>, out: Mut<ByteBuffer
   }
   match Process.env("PATH") {
     Found { value } => {
-      let max_usize: usize = -1 as usize;
-      if value.len() > 0 && value.len() < max_usize {
+      if value.len() > 0 && value.len() < usize.MAX {
         var start: usize = 0;
         var j: usize = 0;
         while j < value.len()

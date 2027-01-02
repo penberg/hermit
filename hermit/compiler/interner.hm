@@ -20,8 +20,8 @@ export {
   Interner.free,
 }
 
-const SYM_INVALID: u32 = 4294967295;
-const SLOT_EMPTY: u32 = 4294967295;
+const SYM_INVALID: u32 = u32.MAX;
+const SLOT_EMPTY: u32 = u32.MAX;
 
 /// Interned symbol identifier. Two `SymId`s from the same `Interner` are equal
 /// if and only if their underlying byte strings are equal.

@@ -23,7 +23,7 @@ export {
   emit_llvm_pbt_module,
 }
 
-const TY_INVALID: u32 = 4294967295;
+const TY_INVALID: u32 = u32.MAX;
 const TY_VOID: u32 = 0;
 const TY_BOOL: u32 = 1;
 const TY_I8: u32 = 2;
@@ -179,8 +179,7 @@ fn align_up(v: u64, a: u64) -> u64 {
   if rem == 0 {
     return v;
   }
-  let max_u64: u64 = -1 as u64;
-  if v > max_u64 - (a - rem) {
+  if v > u64.MAX - (a - rem) {
     return v;
   }
   return v + (a - rem);
@@ -209,7 +208,7 @@ fn val_untyped(ty: u32, c: u64) -> Val {
 // The type an untyped integer takes when nothing else decides: `i32`, or
 // `i64` when the value does not fit.
 fn untyped_default_ty(c: u64) -> u32 {
-  if c <= 2147483647 || c >= 18446744071562067968 {
+  if c <= (i32.MAX as u64) || c >= (i32.MIN as u64) {
     return TY_I32;
   }
   return TY_I64;
@@ -223,8 +222,8 @@ struct FoldResult : Free + Eq {
 // Signed 64-bit division or remainder on two's-complement values, truncating
 // toward zero, with the remainder taking the sign of the left operand.
 fn fold_signed_div(a: u64, b: u64, want_rem: bool) -> u64 {
-  let a_neg = a > 9223372036854775807;
-  let b_neg = b > 9223372036854775807;
+  let a_neg = a > (i64.MAX as u64);
+  let b_neg = b > (i64.MAX as u64);
   var ua = a;
   if a_neg { ua = (0 as u64) - a; }
   var ub = b;
@@ -873,7 +872,7 @@ fn lookup_local(e: Ref<Emitter>, name: SymId) -> idx: i32
   {
     i = i - 1;
     if e.locals.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -890,7 +889,7 @@ fn lookup_const(e: Ref<Emitter>, name: SymId) -> idx: i32
     invariant i <= e.consts.len()
   {
     if e.consts.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -908,7 +907,7 @@ fn lookup_type_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
     invariant i <= e.type_decls.len()
   {
     if e.type_decls.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -926,7 +925,7 @@ fn lookup_effect_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
     invariant i <= e.effect_decls.len()
   {
     if e.effect_decls.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -944,7 +943,7 @@ fn lookup_fn_decl(e: Ref<Emitter>, name: SymId) -> idx: i32
     invariant i <= e.fn_decls.len()
   {
     if e.fn_decls.get(i).name == name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -1055,7 +1054,7 @@ fn lookup_active_effect(e: Ref<Emitter>, eff_name: SymId) -> idx: i32
   {
     i = i - 1;
     if e.active_effects.get(i).effect_name == eff_name {
-      if i <= 2147483647 {
+      if i <= (i32.MAX as usize) {
         return i as i32;
       }
       return -1;
@@ -2032,6 +2031,43 @@ fn norm_const(e: Ref<Emitter>, ty: u32, c: u64) -> u64 {
   return low;
 }
 
+fn prim_int_ty_by_name(interner: Ref<Interner>, name: SymId) -> u32 {
+  if sym_eq_str(interner, name, "i8") { return TY_I8; }
+  if sym_eq_str(interner, name, "i16") { return TY_I16; }
+  if sym_eq_str(interner, name, "i32") { return TY_I32; }
+  if sym_eq_str(interner, name, "i64") { return TY_I64; }
+  if sym_eq_str(interner, name, "isize") { return TY_ISIZE; }
+  if sym_eq_str(interner, name, "u8") { return TY_U8; }
+  if sym_eq_str(interner, name, "u16") { return TY_U16; }
+  if sym_eq_str(interner, name, "u32") { return TY_U32; }
+  if sym_eq_str(interner, name, "u64") { return TY_U64; }
+  if sym_eq_str(interner, name, "usize") { return TY_USIZE; }
+  return TY_INVALID;
+}
+
+fn emit_prim_int_limit(e: Ref<Emitter>, ty: u32, is_max: bool) -> Val {
+  let info = e.ty_info(ty);
+  if info.is_unsigned {
+    if !is_max {
+      return val_const(ty, 0);
+    }
+    if info.bits == 8 { return val_const(ty, 255); }
+    if info.bits == 16 { return val_const(ty, 65535); }
+    if info.bits == 32 { return val_const(ty, 4294967295); }
+    return val_const(ty, 18446744073709551615);
+  }
+  if is_max {
+    if info.bits == 8 { return val_const(ty, 127); }
+    if info.bits == 16 { return val_const(ty, 32767); }
+    if info.bits == 32 { return val_const(ty, 2147483647); }
+    return val_const(ty, 9223372036854775807);
+  }
+  if info.bits == 8 { return val_const(ty, norm_const(e, ty, 128)); }
+  if info.bits == 16 { return val_const(ty, norm_const(e, ty, 32768)); }
+  if info.bits == 32 { return val_const(ty, norm_const(e, ty, 2147483648)); }
+  return val_const(ty, 9223372036854775808);
+}
+
 fn emit_coerce(e: Mut<Emitter>, v: Val, target_ty: u32) -> Val {
   if target_ty == TY_INVALID || v.is_undef {
     return v;
@@ -2179,6 +2215,9 @@ fn emit_lvalue_ptr(
         let oe = ast.expr(object);
         match oe.kind {
           Ident { name } => {
+            if lookup_local(&e, name) < 0 && prim_int_ty_by_name(&interner, name) != TY_INVALID {
+              return AddrResult { ok: false, reg: 0, ty: TY_VOID };
+            }
             if lookup_local(&e, name) < 0 && sym_eq_str(&interner, name, "C") {
               let vidx = e.c_env.lookup_var(field);
               if vidx >= 0 {
@@ -4728,10 +4767,10 @@ fn emit_expr(
       var ty = TY_I32;
       if expected_ty != TY_INVALID && e.ty_info(expected_ty).kind == TyKind.Int {
         ty = expected_ty;
-      } else if value > 2147483647 {
+      } else if value > (i32.MAX as u64) {
         ty = TY_I64;
       }
-      if value > 9223372036854775807 {
+      if value > (i64.MAX as u64) {
         // Too large for the signed 64-bit arithmetic of untyped folding.
         return val_const(ty, value);
       }
@@ -4960,6 +4999,17 @@ fn emit_expr(
               return val_undef(TY_I32);
             }
             if lookup_local(&e, name) < 0 && lookup_const(&e, name) < 0 {
+              let prim_ty = prim_int_ty_by_name(&interner, name);
+              if prim_ty != TY_INVALID {
+                if sym_eq_str(&interner, field, "MIN") {
+                  return emit_prim_int_limit(&e, prim_ty, false);
+                }
+                if sym_eq_str(&interner, field, "MAX") {
+                  return emit_prim_int_limit(&e, prim_ty, true);
+                }
+                error_named(diags, &interner, expr.span, "unknown integer limit ", field);
+                return val_undef(prim_ty);
+              }
               let td_idx = lookup_type_decl(&e, name);
               if td_idx >= 0 && e.type_decls.get(td_idx as usize).is_enum {
                 return emit_enum_ctor(e, ast, interner, diags, name, field, Range.empty(), expected_ty);

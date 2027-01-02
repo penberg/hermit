@@ -68,7 +68,7 @@ export {
   load_c_headers,
 }
 
-const C_TY_INVALID: u32 = 4294967295;
+const C_TY_INVALID: u32 = u32.MAX;
 
 // =========================================================================
 // ArgList & stdout-capturing subprocess helper
@@ -436,7 +436,7 @@ struct CEnv : Linear {
       invariant i <= self.funcs.len()
     {
       if self.funcs.get(i).name == name {
-        if i <= 2147483647 {
+        if i <= (i32.MAX as usize) {
           return i as i32;
         }
         return -1;
@@ -466,7 +466,7 @@ struct CEnv : Linear {
       invariant i <= self.records.len()
     {
       if self.records.get(i).name == name {
-        if i <= 2147483647 {
+        if i <= (i32.MAX as usize) {
           return i as i32;
         }
         return -1;
@@ -508,7 +508,7 @@ struct CEnv : Linear {
       invariant i <= self.aliases.len()
     {
       if self.aliases.get(i).name == name {
-        if i <= 2147483647 {
+        if i <= (i32.MAX as usize) {
           return i as i32;
         }
         return -1;
@@ -532,7 +532,7 @@ struct CEnv : Linear {
       invariant i <= self.consts.len()
     {
       if self.consts.get(i).name == name {
-        if i <= 2147483647 {
+        if i <= (i32.MAX as usize) {
           return i as i32;
         }
         return -1;
@@ -556,7 +556,7 @@ struct CEnv : Linear {
       invariant i <= self.vars.len()
     {
       if self.vars.get(i).name == name {
-        if i <= 2147483647 {
+        if i <= (i32.MAX as usize) {
           return i as i32;
         }
         return -1;
@@ -1603,7 +1603,7 @@ fn ctx_find_record_by_id(ctx: Ref<AstCtx>, id: Range) -> i32 {
     invariant i <= ctx.records.len()
   {
     if range_eq_range(&ctx.strings, ctx.records.get(i).id, id) {
-      if i <= 2147483647 { return i as i32; }
+      if i <= (i32.MAX as usize) { return i as i32; }
       return -1;
     }
     i = i + 1;
@@ -1627,7 +1627,7 @@ fn ctx_find_record_by_tag<R: Region>(ctx: Ref<AstCtx>, is_union: bool, tag: Slic
         eq = slice_eq(range_slice(sb, r.tag_name), tag);
       }
       if eq && (best < 0 || r.complete) {
-        if i <= 2147483647 { best = i as i32; }
+        if i <= (i32.MAX as usize) { best = i as i32; }
       }
     }
     i = i + 1;
@@ -1683,7 +1683,7 @@ fn link_typedef_to_record(ctx: Mut<AstCtx>, rec_id: Range, td_name: Range) {
         if cand.is_union == r.is_union && !cand.tag_name.is_empty() &&
            slice_eq(range_slice(sb, cand.tag_name), tag) {
           if best < 0 || cand.complete {
-            if i <= 2147483647 { best = i as i32; }
+            if i <= (i32.MAX as usize) { best = i as i32; }
           }
         }
         i = i + 1;
@@ -2006,7 +2006,7 @@ fn ctx_find_typedef_by_name<R: Region>(ctx: Ref<AstCtx>, name: Slice<u8, R>) -> 
       eq = slice_eq(range_slice(sb, ctx.typedefs.get(i).name), name);
     }
     if eq {
-      if i <= 2147483647 { return i as i32; }
+      if i <= (i32.MAX as usize) { return i as i32; }
       return -1;
     }
   }
@@ -2229,7 +2229,7 @@ fn materialize_ast(ctx: Mut<AstCtx>, interner: Mut<Interner>, env: Mut<CEnv>) {
           if cand.is_union == r.is_union && !cand.tag_name.is_empty() &&
              slice_eq(range_slice(sb, cand.tag_name), tag) {
             if best < 0 || cand.complete {
-              if j <= 2147483647 { best = j as i32; }
+              if j <= (i32.MAX as usize) { best = j as i32; }
             }
           }
           j = j + 1;

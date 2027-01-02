@@ -37,7 +37,7 @@ enum ParseIntResult<T: Free + Eq> : Free + Eq {
 /// Parse an unsigned base-10 integer into `u64`.
 ///
 /// Rejects empty slices with `Empty`, any non-ASCII-digit byte with
-/// `InvalidDigit`, and digit sequences exceeding `u64::MAX` with `Overflow`.
+/// `InvalidDigit`, and digit sequences exceeding `u64.MAX` with `Overflow`.
 fn parse_u64<R: Region>(s: Slice<u8, R>) -> ParseIntResult<u64> {
   if s.is_empty() {
     return ParseIntResult.Err { err: ParseIntError.Empty };
@@ -54,8 +54,7 @@ fn parse_u64<R: Region>(s: Slice<u8, R>) -> ParseIntResult<u64> {
     }
     let digit = (b - '0') as u64;
     if !overflow {
-      // u64::MAX = 18446744073709551615
-      if val > 1844674407370955161 || (val == 1844674407370955161 && digit > 5) {
+      if val > u64.MAX / 10 || (val == u64.MAX / 10 && digit > u64.MAX % 10) {
         overflow = true;
       } else {
         val = val * 10 + digit;
@@ -73,7 +72,7 @@ fn parse_u64<R: Region>(s: Slice<u8, R>) -> ParseIntResult<u64> {
 fn parse_u32<R: Region>(s: Slice<u8, R>) -> ParseIntResult<u32> {
   match parse_u64(s) {
     Ok { value } => {
-      if value > 4294967295 {
+      if value > (u32.MAX as u64) {
         return ParseIntResult.Err { err: ParseIntError.Overflow };
       }
       return ParseIntResult.Ok { value: value as u32 };
@@ -86,10 +85,9 @@ fn parse_u32<R: Region>(s: Slice<u8, R>) -> ParseIntResult<u32> {
 
 /// Parse an unsigned base-10 integer into `usize`.
 fn parse_usize<R: Region>(s: Slice<u8, R>) -> ParseIntResult<usize> {
-  let max_usize: usize = -1 as usize;
   match parse_u64(s) {
     Ok { value } => {
-      if value > (max_usize as u64) {
+      if value > (usize.MAX as u64) {
         return ParseIntResult.Err { err: ParseIntError.Overflow };
       }
       return ParseIntResult.Ok { value: value as usize };
@@ -104,7 +102,7 @@ fn parse_usize<R: Region>(s: Slice<u8, R>) -> ParseIntResult<usize> {
 ///
 /// Accepts an optional leading `'-'` or `'+'` sign followed by one or more
 /// ASCII digits. Rejects bare signs with `InvalidDigit` and values outside
-/// `[i64::MIN, i64::MAX]` with `Overflow`.
+/// `[i64.MIN, i64.MAX]` with `Overflow`.
 fn parse_i64<R: Region>(s: Slice<u8, R>) -> ParseIntResult<i64> {
   if s.is_empty() {
     return ParseIntResult.Err { err: ParseIntError.Empty };
@@ -123,17 +121,18 @@ fn parse_i64<R: Region>(s: Slice<u8, R>) -> ParseIntResult<i64> {
   }
   match parse_u64(s.slice(start, s.len())) {
     Ok { value } => {
+      let max_i64 = i64.MAX as u64;
       if neg {
-        // |i64::MIN| = 9223372036854775808
-        if value > 9223372036854775808 {
+        let min_i64_mag = max_i64 + 1;
+        if value > min_i64_mag {
           return ParseIntResult.Err { err: ParseIntError.Overflow };
         }
-        if value == 9223372036854775808 {
-          return ParseIntResult.Ok { value: -9223372036854775807 - 1 };
+        if value == min_i64_mag {
+          return ParseIntResult.Ok { value: i64.MIN };
         }
         return ParseIntResult.Ok { value: -(value as i64) };
       }
-      if value > 9223372036854775807 {
+      if value > max_i64 {
         return ParseIntResult.Err { err: ParseIntError.Overflow };
       }
       return ParseIntResult.Ok { value: value as i64 };
@@ -148,7 +147,7 @@ fn parse_i64<R: Region>(s: Slice<u8, R>) -> ParseIntResult<i64> {
 fn parse_i32<R: Region>(s: Slice<u8, R>) -> ParseIntResult<i32> {
   match parse_i64(s) {
     Ok { value } => {
-      if value < -2147483648 || value > 2147483647 {
+      if value < (i32.MIN as i64) || value > (i32.MAX as i64) {
         return ParseIntResult.Err { err: ParseIntError.Overflow };
       }
       return ParseIntResult.Ok { value: value as i32 };
@@ -161,12 +160,9 @@ fn parse_i32<R: Region>(s: Slice<u8, R>) -> ParseIntResult<i32> {
 
 /// Parse a signed base-10 integer into `isize`.
 fn parse_isize<R: Region>(s: Slice<u8, R>) -> ParseIntResult<isize> {
-  let max_usize: usize = -1 as usize;
-  let max_isize: i64 = ((max_usize >> 1) as u64) as i64;
-  let min_isize: i64 = -max_isize - 1;
   match parse_i64(s) {
     Ok { value } => {
-      if value < min_isize || value > max_isize {
+      if value < (isize.MIN as i64) || value > (isize.MAX as i64) {
         return ParseIntResult.Err { err: ParseIntError.Overflow };
       }
       return ParseIntResult.Ok { value: value as isize };
@@ -186,9 +182,8 @@ fn format_u64<A: Allocator>(value: u64, out: Mut<Vec<u8, A>>) -> ok: bool
   ensures !ok || out.len() > old(out.len())
 {
   let start = out.len();
-  let max_usize: usize = -1 as usize;
   if value == 0 {
-    if out.len() == max_usize {
+    if out.len() == usize.MAX {
       return false;
     }
     return out.push('0');
@@ -198,7 +193,7 @@ fn format_u64<A: Allocator>(value: u64, out: Mut<Vec<u8, A>>) -> ok: bool
     invariant out.len() >= start
     invariant v > 0 || out.len() > start
   {
-    if out.len() == max_usize {
+    if out.len() == usize.MAX {
       out.truncate(start);
       return false;
     }
@@ -228,7 +223,7 @@ fn format_u64<A: Allocator>(value: u64, out: Mut<Vec<u8, A>>) -> ok: bool
 
 /// Append the canonical signed base-10 representation of `value` to `out`.
 ///
-/// Handles `i64::MIN` without overflow. On allocation failure, restores `out`
+/// Handles `i64.MIN` without overflow. On allocation failure, restores `out`
 /// to its original length and returns `false`.
 fn format_i64<A: Allocator>(value: i64, out: Mut<Vec<u8, A>>) -> ok: bool
   ensures ok || out.len() == old(out.len())
@@ -236,16 +231,15 @@ fn format_i64<A: Allocator>(value: i64, out: Mut<Vec<u8, A>>) -> ok: bool
 {
   if value < 0 {
     let start = out.len();
-    let max_usize: usize = -1 as usize;
-    if start == max_usize {
+    if start == usize.MAX {
       return false;
     }
     if !out.push('-') {
       return false;
     }
     var mag: u64 = 0;
-    if value == -9223372036854775807 - 1 {
-      mag = 9223372036854775808;
+    if value == i64.MIN {
+      mag = (i64.MAX as u64) + 1;
     } else {
       mag = (-value) as u64;
     }

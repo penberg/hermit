@@ -43,7 +43,6 @@ fn trim_temp_dir<R: Region>(dir: Slice<u8, R>) -> r: Slice<u8, R>
 }
 
 fn push_bytes<A: Allocator, R: Region>(out: Mut<Vec<u8, A>>, s: Slice<u8, R>) -> bool {
-  let max_usize: usize = -1 as usize;
   if !out.reserve(s.len()) {
     return false;
   }
@@ -51,7 +50,7 @@ fn push_bytes<A: Allocator, R: Region>(out: Mut<Vec<u8, A>>, s: Slice<u8, R>) ->
   while i < s.len()
     invariant i <= s.len()
   {
-    if out.len() == max_usize {
+    if out.len() == usize.MAX {
       return false;
     }
     if !out.push(s.get(i)) {

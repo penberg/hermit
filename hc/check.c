@@ -221,6 +221,34 @@ static bool type_is_numeric(const struct type_ref *ty)
 	       ty->primitive == TYPE_C_DOUBLE;
 }
 
+static bool primitive_int_by_name(const char *name, enum primitive_type *out)
+{
+	if (strcmp(name, "i8") == 0)    { *out = TYPE_I8;    return true; }
+	if (strcmp(name, "i16") == 0)   { *out = TYPE_I16;   return true; }
+	if (strcmp(name, "i32") == 0)   { *out = TYPE_I32;   return true; }
+	if (strcmp(name, "i64") == 0)   { *out = TYPE_I64;   return true; }
+	if (strcmp(name, "isize") == 0) { *out = TYPE_ISIZE; return true; }
+	if (strcmp(name, "u8") == 0)    { *out = TYPE_U8;    return true; }
+	if (strcmp(name, "u16") == 0)   { *out = TYPE_U16;   return true; }
+	if (strcmp(name, "u32") == 0)   { *out = TYPE_U32;   return true; }
+	if (strcmp(name, "u64") == 0)   { *out = TYPE_U64;   return true; }
+	if (strcmp(name, "usize") == 0) { *out = TYPE_USIZE; return true; }
+	return false;
+}
+
+static bool int_limit_field(const char *field_name, bool *is_max)
+{
+	if (strcmp(field_name, "MIN") == 0) {
+		*is_max = false;
+		return true;
+	}
+	if (strcmp(field_name, "MAX") == 0) {
+		*is_max = true;
+		return true;
+	}
+	return false;
+}
+
 /*
  * The largest value of a fixed-width integer type, and whether it is
  * unsigned. False for types whose range the checker does not know: `bool`,
@@ -3045,6 +3073,18 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 				            "interface '%s' is not a type or effect; call '%s' on a value or type parameter bounded by '%s'",
 				            iface->name, member, iface->name);
 			}
+			enum primitive_type prim_ty;
+			if (primitive_int_by_name(recv->ident_expression.name, &prim_ty)) {
+				bool is_max = false;
+				if (int_limit_field(member, &is_max)) {
+					check_error(c, expr->line, expr->column,
+					            "cannot call '%s.%s': it is a constant, not a method",
+					            recv->ident_expression.name, member);
+				}
+				check_error(c, expr->line, expr->column,
+				            "primitive integer type '%s' has no type method '%s'",
+				            recv->ident_expression.name, member);
+			}
 		}
 		const char *recv_name = NULL;
 		if (recv->type == EXPR_IDENT && !recv_is_binding &&
@@ -4005,6 +4045,20 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 					return vty;
 				}
 				check_error(c, expr->line, expr->column, "unknown C symbol 'C.%s'", cname);
+			}
+			enum primitive_type prim_ty;
+			if (primitive_int_by_name(obj->ident_expression.name, &prim_ty)) {
+				bool is_max = false;
+				if (!int_limit_field(expr->field_access_expression.field_name, &is_max)) {
+					check_error(c, expr->line, expr->column,
+					            "primitive integer type '%s' has no constant '%s'; expected 'MIN' or 'MAX'",
+					            obj->ident_expression.name,
+					            expr->field_access_expression.field_name);
+				}
+				expr->field_access_expression.is_int_limit = true;
+				expr->field_access_expression.int_limit_type = prim_ty;
+				expr->field_access_expression.int_limit_is_max = is_max;
+				return primitive_type_ref(prim_ty);
 			}
 			/* `Enum.Variant` constructs a unit variant of the enum. */
 			struct type_decl *e = lookup_type(c, obj->ident_expression.name);
@@ -5265,6 +5319,15 @@ static void check_statement(struct checker *c, struct statement *stmt)
 				if (cd) {
 					check_error(c, lhs->line, lhs->column,
 					            "cannot assign to const '%s'", cd->name);
+				}
+				enum primitive_type prim_ty;
+				if (lhs->type == EXPR_FIELD_ACCESS &&
+				    lhs->field_access_expression.object->type == EXPR_IDENT &&
+				    primitive_int_by_name(lhs->field_access_expression.object->ident_expression.name, &prim_ty)) {
+					check_error(c, lhs->line, lhs->column,
+					            "cannot assign to integer limit '%s.%s'",
+					            lhs->field_access_expression.object->ident_expression.name,
+					            lhs->field_access_expression.field_name);
 				}
 			}
 			if (root && root->borrow_mut > 0) {
@@ -6725,6 +6788,25 @@ static struct const_val const_eval(struct checker *c, struct expression *expr)
 		struct expression *obj = expr->field_access_expression.object;
 		const char *fname = expr->field_access_expression.field_name;
 		if (obj->type == EXPR_IDENT) {
+			enum primitive_type prim_ty;
+			if (primitive_int_by_name(obj->ident_expression.name, &prim_ty)) {
+				bool is_max = false;
+				if (!int_limit_field(fname, &is_max)) {
+					check_error(c, expr->line, expr->column,
+					            "primitive integer type '%s' has no constant '%s'; expected 'MIN' or 'MAX'",
+					            obj->ident_expression.name, fname);
+				}
+				int bits = 64;
+				bool is_signed = true;
+				int_type_info(prim_ty, &bits, &is_signed);
+				uint64_t raw = 0;
+				if (!is_signed) {
+					raw = is_max ? ((bits == 64) ? ~0ULL : ((1ULL << bits) - 1ULL)) : 0ULL;
+				} else {
+					raw = is_max ? ((1ULL << (bits - 1)) - 1ULL) : (1ULL << (bits - 1));
+				}
+				return const_val_from_bits(raw, prim_ty);
+			}
 			struct type_decl *e = lookup_type(c, obj->ident_expression.name);
 			if (e && !e->is_param && e->kind == TYPE_KIND_ENUM) {
 				int vidx = -1;

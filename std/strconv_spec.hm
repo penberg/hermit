@@ -139,9 +139,9 @@ prop parse_u64_error_classification(s: Slice<u8>) {
   }
 }
 
-/// `parse_u32` rejects every `u64` strictly above `u32::MAX` with `Overflow`.
+/// `parse_u32` rejects every `u64` strictly above `u32.MAX` with `Overflow`.
 prop parse_u32_rejects_overflow(value: u64)
-  requires value > 4294967295
+  requires value > (u32.MAX as u64)
 {
   var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
   assert(format_u64(value, &!buf));
@@ -154,9 +154,9 @@ prop parse_u32_rejects_overflow(value: u64)
   Vec.free(buf);
 }
 
-/// `parse_i32` rejects every `i64` outside `[i32::MIN, i32::MAX]` with `Overflow`.
+/// `parse_i32` rejects every `i64` outside `[i32.MIN, i32.MAX]` with `Overflow`.
 prop parse_i32_rejects_overflow(value: i64)
-  requires value < -2147483648 || value > 2147483647
+  requires value < (i32.MIN as i64) || value > (i32.MAX as i64)
 {
   var buf: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
   assert(format_i64(value, &!buf));

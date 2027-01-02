@@ -2053,6 +2053,16 @@ fn encode_expr(
         match ast.expr(object).kind {
           Ident { name } => {
             if !env.contains(name) {
+              if is_prim_int_type_sym(&interner, name) {
+                if vsym_eq_str(&interner, field, "MIN") {
+                  let s = interner.intern(int_range_min_str(&interner, name));
+                  return EncResult { smt: s, ty: name, pc: pc };
+                }
+                if vsym_eq_str(&interner, field, "MAX") {
+                  let s = interner.intern(int_range_max_str(&interner, name));
+                  return EncResult { smt: s, ty: name, pc: pc };
+                }
+              }
               let tidx = idx.lookup_type_idx(interner, name);
               if tidx >= 0 && (tidx as usize) < idx.type_count() && idx.type_at(tidx as usize).is_enum {
                 let ety = resolve_generic_type_from_context(&ctx, ast, idx, interner, name, expected_ty);

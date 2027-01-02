@@ -82,8 +82,7 @@ struct Parser<R: Region> : Free {
   }
 
   fn bump_consumed(self: Mut<Self>) {
-    let max_usize: usize = -1 as usize;
-    if self.consumed < max_usize {
+    if self.consumed < usize.MAX {
       self.consumed = self.consumed + 1;
     }
   }
@@ -1384,7 +1383,7 @@ fn parse_fn_decl<R: Region>(
   let is_unsafe = p.eat_kw(Keyword.Unsafe, diags);
   if !p.eat_kw(Keyword.Fn, diags) {
     diags.error(p.peek().span, "expected 'fn'");
-    return 4294967295;
+    return u32.MAX;
   }
   let name = p.expect_ident(interner, diags, "expected function name");
   let type_params = parse_type_params(p, ast, interner, diags);
@@ -1665,7 +1664,7 @@ fn parse_struct_decl<R: Region>(
   while !p.at_eof() && !p.is_punct(Punct.RBrace) {
     let before = p.consumed;
     let fn_idx = parse_fn_decl(p, ast, interner, diags, true, true);
-    if fn_idx != 4294967295 {
+    if fn_idx != u32.MAX {
       methods.push(fn_idx);
     }
     if p.consumed == before {
@@ -1758,7 +1757,7 @@ fn parse_enum_decl<R: Region>(
   while !p.at_eof() && !p.is_punct(Punct.RBrace) {
     let before = p.consumed;
     let fn_idx = parse_fn_decl(p, ast, interner, diags, true, true);
-    if fn_idx != 4294967295 {
+    if fn_idx != u32.MAX {
       methods.push(fn_idx);
     }
     if p.consumed == before {
@@ -1796,7 +1795,7 @@ fn parse_prop_decl<R: Region>(
   let start_span = p.peek().span;
   if !p.eat_kw(Keyword.Prop, diags) {
     diags.error(start_span, "expected 'prop'");
-    return 4294967295;
+    return u32.MAX;
   }
   let name = p.expect_ident(interner, diags, "expected property name");
   let type_params = parse_type_params(p, ast, interner, diags);
@@ -1935,7 +1934,7 @@ fn parse_spec_decl<R: Region>(
     let before = p.consumed;
     if p.is_kw(Keyword.Prop) {
       let fn_idx = parse_prop_decl(p, ast, interner, diags, true);
-      if fn_idx != 4294967295 {
+      if fn_idx != u32.MAX {
         props.push(fn_idx);
       }
     } else {
@@ -2089,7 +2088,7 @@ fn parse_decl<R: Region>(
     while !p.at_eof() && !p.is_punct(Punct.RBrace) {
       let before = p.consumed;
       let fn_idx = parse_fn_decl(p, ast, interner, diags, false, false);
-      if fn_idx != 4294967295 {
+      if fn_idx != u32.MAX {
         ops.push(fn_idx);
       }
       if p.consumed == before {
@@ -2114,7 +2113,7 @@ fn parse_decl<R: Region>(
     while !p.at_eof() && !p.is_punct(Punct.RBrace) {
       let before = p.consumed;
       let fn_idx = parse_fn_decl(p, ast, interner, diags, true, false);
-      if fn_idx != 4294967295 {
+      if fn_idx != u32.MAX {
         methods.push(fn_idx);
       }
       if p.consumed == before {

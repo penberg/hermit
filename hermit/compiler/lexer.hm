@@ -234,7 +234,6 @@ struct Lexer<R: Region> : Free {
 
     var value: u64 = 0;
     var overflow = false;
-    let max_u64: u64 = -1 as u64;
     while self.pos < self.src.len()
       invariant self.pos <= self.src.len()
       invariant self.pos >= start
@@ -250,7 +249,7 @@ struct Lexer<R: Region> : Free {
       }
       saw_digit = true;
       let du = d as u64;
-      if value > (max_u64 - du) / base {
+      if value > (u64.MAX - du) / base {
         overflow = true;
       } else {
         value = value * base + du;

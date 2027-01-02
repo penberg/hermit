@@ -244,6 +244,10 @@ struct field_access_expression {
 	/* Set by the checker when the object is a C struct or union, whose
 	 * fields keep their C names in the generated code. */
 	bool is_c_field;
+	/* Set by the checker on primitive integer limit constants (`u32.MIN`, `i64.MAX`). */
+	bool is_int_limit;
+	enum primitive_type int_limit_type;
+	bool int_limit_is_max;
 };
 
 struct expression {
