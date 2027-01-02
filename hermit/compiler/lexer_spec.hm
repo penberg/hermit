@@ -241,3 +241,56 @@ prop lex_stop_reaches_eof(src: Slice<u8>) {
   assert(tok.span == lex.eof_span());
   DiagBag.free(diags);
 }
+
+/// Malformed integer literals consume the full `ident-continue` span as a
+/// single `TokenKind.Invalid` token and record an error, rather than splitting
+/// into two tokens; valid underscore separators still lex cleanly.
+prop lex_integer_maximal_scan_and_underscores(tag: u8) {
+  let _ = tag;
+  // Valid literals with underscores (including leading `0_1` and uppercase hex).
+  var ok_d = DiagBag.new();
+  var ok_l = Lexer.new("0_1 0b1_0 0o7_7 0xF_f");
+  let v0 = ok_l.next(&!ok_d);
+  let v1 = ok_l.next(&!ok_d);
+  let v2 = ok_l.next(&!ok_d);
+  let v3 = ok_l.next(&!ok_d);
+  let v4 = ok_l.next(&!ok_d);
+  assert(!ok_d.has_errors());
+  assert(v0.kind == TokenKind.IntLit && v0.int_val == 1);
+  assert(v1.kind == TokenKind.IntLit && v1.int_val == 2);
+  assert(v2.kind == TokenKind.IntLit && v2.int_val == 63);
+  assert(v3.kind == TokenKind.IntLit && v3.int_val == 255);
+  assert(v4.kind == TokenKind.Eof);
+  DiagBag.free(ok_d);
+
+  // Invalid integer literals must consume the entire token and hit Eof next.
+  var i: u8 = 0;
+  while i < 15 {
+    var src: Slice<u8, Static> = "0b12";
+    if i == 1 { src = "0o18"; }
+    else if i == 2 { src = "0x1g"; }
+    else if i == 3 { src = "123abc"; }
+    else if i == 4 { src = "0a"; }
+    else if i == 5 { src = "0x_1"; }
+    else if i == 6 { src = "0b_1"; }
+    else if i == 7 { src = "0o_1"; }
+    else if i == 8 { src = "1__2"; }
+    else if i == 9 { src = "0b1__0"; }
+    else if i == 10 { src = "1_"; }
+    else if i == 11 { src = "0x1_"; }
+    else if i == 12 { src = "0b"; }
+    else if i == 13 { src = "0x_"; }
+    else if i == 14 { src = "0B12"; }
+
+    var d = DiagBag.new();
+    var l = Lexer.new(src);
+    let t0 = l.next(&!d);
+    let t1 = l.next(&!d);
+    assert(d.has_errors());
+    assert(t0.kind == TokenKind.Invalid);
+    assert(t0.span.start() == 0 && (t0.span.end() as usize) == src.len());
+    assert(t1.kind == TokenKind.Eof);
+    DiagBag.free(d);
+    i = i + 1;
+  }
+}
