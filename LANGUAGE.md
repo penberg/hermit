@@ -179,6 +179,13 @@ primitive-type ::= (one of)
 
 These are the recommended types for regular Hermit code.
 
+Every primitive integer type `T` (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`) provides two built-in associated constants:
+
+- `T.MIN` — the smallest value representable by `T` (`0` for unsigned types, `-2^(N-1)` for an `N`-bit signed type).
+- `T.MAX` — the largest value representable by `T` (`2^N - 1` for an `N`-bit unsigned type, `2^(N-1) - 1` for an `N`-bit signed type).
+
+`T.MIN` and `T.MAX` have strictly type `T` (they do not implicitly convert to other integer types), are immutable compile-time constant expressions, and may be used in runtime expressions, module-level `const` initializers, contracts, and freestanding code. For `isize` and `usize`, their values match the target pointer width. Accessing any other member on a primitive integer type, assigning to `T.MIN` or `T.MAX`, mutably borrowing them, or calling them as methods is a compile error.
+
 ### C ABI types and C header imports
 
 C ABI compatibility types are exposed under the `C` namespace, which becomes available after `import C` (or `import C "<header>"`). A built-in C ABI type has the form `C.Name`:
@@ -369,6 +376,7 @@ Constants share the module-level namespace with functions, types, effects, and i
 The initializer must be a compile-time constant expression whose type matches the declared type. A constant expression may consist of:
 
 - integer, byte, and boolean literals;
+- primitive integer limit constants (`T.MIN` and `T.MAX` for any primitive integer type `T`);
 - references to other visible module-level constants (in any declaration order, provided there is no cycle of references);
 - unary operators (`!`, `+`, `-`, `~`) and binary operators (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`) on primitive and C ABI values, evaluated under the same width, shift, and short-circuit rules as runtime expressions;
 - integer casts (`e as T`), with the same wrapping semantics as runtime casts;
@@ -1767,7 +1775,7 @@ The `unsafe` prefix obeys these rules:
 
 ### Field access expression
 
-A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type and declare a field named `f`; otherwise the expression is a compile error. An enum has no fields: its payload is read only by `match`. If `f` has `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics](#move-semantics).
+A field access expression `e.f` yields the value of the field named `f` on its receiver `e`, which must have struct type and declare a field named `f`; otherwise the expression is a compile error (except for type-qualified forms such as `Enum.Variant`, `C.NAME`, and primitive integer limits `T.MIN` / `T.MAX`). An enum has no fields: its payload is read only by `match`. If `f` has `Linear` type, `e.f` is a compile error; the field can only be obtained by destructuring `e` with `match`. See [Move semantics](#move-semantics).
 
 ### Struct literal expression
 
