@@ -1,0 +1,119 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: integer limits pass
+//
+// Primitive integer MIN and MAX associated constants in runtime expressions,
+// module-level const initializers, casts, contracts, .eq(), and generics.
+
+const C_I8_MIN: i8 = i8.MIN;
+const C_I8_MAX: i8 = i8.MAX;
+const C_I16_MIN: i16 = i16.MIN;
+const C_I16_MAX: i16 = i16.MAX;
+const C_I32_MIN: i32 = i32.MIN;
+const C_I32_MAX: i32 = i32.MAX;
+const C_I64_MIN: i64 = i64.MIN;
+const C_I64_MAX: i64 = i64.MAX;
+const C_ISIZE_MIN: isize = isize.MIN;
+const C_ISIZE_MAX: isize = isize.MAX;
+
+const C_U8_MIN: u8 = u8.MIN;
+const C_U8_MAX: u8 = u8.MAX;
+const C_U16_MIN: u16 = u16.MIN;
+const C_U16_MAX: u16 = u16.MAX;
+const C_U32_MIN: u32 = u32.MIN;
+const C_U32_MAX: u32 = u32.MAX;
+const C_U64_MIN: u64 = u64.MIN;
+const C_U64_MAX: u64 = u64.MAX;
+const C_USIZE_MIN: usize = usize.MIN;
+const C_USIZE_MAX: usize = usize.MAX;
+
+const C_USIZE_HALF: usize = usize.MAX >> 1;
+const C_SENTINEL: u32 = u32.MAX;
+const C_WIDENED: u64 = u32.MAX as u64;
+
+fn checked_end(start: u32, len: u32) -> e: u32
+  requires len <= u32.MAX - start
+  ensures e == start + len
+{
+  return start + len;
+}
+
+fn id<T: Free>(x: T) -> T {
+  return x;
+}
+
+fn take_u32(x: u32) -> u32 {
+  return x;
+}
+
+fn main() {
+  // Exact values for fixed-width signed types.
+  assert(i8.MIN == -128);
+  assert(i8.MAX == 127);
+  assert(i16.MIN == -32768);
+  assert(i16.MAX == 32767);
+  assert(i32.MIN == -2147483648);
+  assert(i32.MAX == 2147483647);
+  assert(i64.MIN == -9223372036854775807 - 1);
+  assert(i64.MAX == 9223372036854775807);
+
+  // Exact values for fixed-width unsigned types.
+  assert(u8.MIN == 0);
+  assert(u8.MAX == 255);
+  assert(u16.MIN == 0);
+  assert(u16.MAX == 65535);
+  assert(u32.MIN == 0);
+  assert(u32.MAX == 4294967295);
+  assert(u64.MIN == 0);
+  assert(u64.MAX == 18446744073709551615);
+
+  // Pointer-sized limits match wrapping bit patterns on any target width.
+  assert(usize.MIN == 0);
+  assert(usize.MAX == (-1 as usize));
+  assert(isize.MAX == ((usize.MAX >> 1) as isize));
+  assert(isize.MIN == -isize.MAX - 1);
+  assert(isize.MIN < 0);
+  assert(isize.MAX > 0);
+
+  // Module-level const initializers.
+  assert(C_I8_MIN == i8.MIN);
+  assert(C_I8_MAX == i8.MAX);
+  assert(C_I16_MIN == i16.MIN);
+  assert(C_I16_MAX == i16.MAX);
+  assert(C_I32_MIN == i32.MIN);
+  assert(C_I32_MAX == i32.MAX);
+  assert(C_I64_MIN == i64.MIN);
+  assert(C_I64_MAX == i64.MAX);
+  assert(C_ISIZE_MIN == isize.MIN);
+  assert(C_ISIZE_MAX == isize.MAX);
+  assert(C_U8_MIN == u8.MIN);
+  assert(C_U8_MAX == u8.MAX);
+  assert(C_U16_MIN == u16.MIN);
+  assert(C_U16_MAX == u16.MAX);
+  assert(C_U32_MIN == u32.MIN);
+  assert(C_U32_MAX == u32.MAX);
+  assert(C_U64_MIN == u64.MIN);
+  assert(C_U64_MAX == u64.MAX);
+  assert(C_USIZE_MIN == usize.MIN);
+  assert(C_USIZE_MAX == usize.MAX);
+  assert(C_USIZE_HALF == (usize.MAX >> 1));
+  assert(C_SENTINEL == u32.MAX);
+  assert(C_WIDENED == 4294967295);
+
+  // Inferred type is strictly T, works with casts, .eq(), generics, and contracts.
+  let m = u32.MAX;
+  assert(take_u32(m) == u32.MAX);
+  assert(u32.MAX.eq(&m));
+  assert(m.eq(&u32.MAX));
+  assert(id(i64.MIN) == i64.MIN);
+  assert(id(usize.MAX) == usize.MAX);
+  assert((u8.MAX as u16) + 1 == 256);
+  assert(checked_end(u32.MAX - 10, 10) == u32.MAX);
+
+  // Wrapping arithmetic at boundaries.
+  assert(u8.MAX + 1 == u8.MIN);
+  assert(u8.MIN - 1 == u8.MAX);
+  assert(i8.MAX + 1 == i8.MIN);
+  assert(i8.MIN - 1 == i8.MAX);
+
+  print("integer limits pass\n");
+}

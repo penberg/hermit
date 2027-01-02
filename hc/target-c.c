@@ -594,6 +594,10 @@ static struct type_ref infer_type(struct expression *expr, struct emit_ctx *ctx)
 		if (expr->field_access_expression.is_c_value) {
 			return expr->field_access_expression.c_value_type;
 		}
+		if (expr->field_access_expression.is_int_limit) {
+			out.primitive = expr->field_access_expression.int_limit_type;
+			return out;
+		}
 		struct expression *obj = expr->field_access_expression.object;
 		if (obj->type == EXPR_IDENT && !ctx__lookup(ctx, obj->ident_expression.name)) {
 			struct type_decl *e = module__lookup_enum(ctx->mod, obj->ident_expression.name);
@@ -1266,6 +1270,44 @@ static void emit_method_call(struct expression *expr, struct emit_ctx *ctx, FILE
 	seq_close(seq, out);
 }
 
+static void emit_int_limit(enum primitive_type ty, bool is_max, FILE *out)
+{
+	switch (ty) {
+	case TYPE_I8:
+		fputs(is_max ? "((int8_t)INT8_MAX)" : "((int8_t)INT8_MIN)", out);
+		return;
+	case TYPE_I16:
+		fputs(is_max ? "((int16_t)INT16_MAX)" : "((int16_t)INT16_MIN)", out);
+		return;
+	case TYPE_I32:
+		fputs(is_max ? "((int32_t)INT32_MAX)" : "((int32_t)INT32_MIN)", out);
+		return;
+	case TYPE_I64:
+		fputs(is_max ? "((int64_t)INT64_MAX)" : "((int64_t)INT64_MIN)", out);
+		return;
+	case TYPE_ISIZE:
+		fputs(is_max ? "((intptr_t)INTPTR_MAX)" : "((intptr_t)INTPTR_MIN)", out);
+		return;
+	case TYPE_U8:
+		fputs(is_max ? "((uint8_t)UINT8_MAX)" : "((uint8_t)0)", out);
+		return;
+	case TYPE_U16:
+		fputs(is_max ? "((uint16_t)UINT16_MAX)" : "((uint16_t)0)", out);
+		return;
+	case TYPE_U32:
+		fputs(is_max ? "((uint32_t)UINT32_MAX)" : "((uint32_t)0)", out);
+		return;
+	case TYPE_U64:
+		fputs(is_max ? "((uint64_t)UINT64_MAX)" : "((uint64_t)0)", out);
+		return;
+	case TYPE_USIZE:
+		fputs(is_max ? "((uintptr_t)UINTPTR_MAX)" : "((uintptr_t)0)", out);
+		return;
+	default:
+		error("internal error: non-integer primitive type in integer limit");
+	}
+}
+
 static void emit_match(struct match_statement *m, const char *result_var,
                        struct emit_ctx *ctx, int indent, FILE *out);
 
@@ -1624,6 +1666,11 @@ static void emit_expression(struct expression *expr, struct emit_ctx *ctx, FILE 
 	case EXPR_FIELD_ACCESS: {
 		if (expr->field_access_expression.is_c_value) {
 			fprintf(out, "(%s)", expr->field_access_expression.field_name);
+			break;
+		}
+		if (expr->field_access_expression.is_int_limit) {
+			emit_int_limit(expr->field_access_expression.int_limit_type,
+			               expr->field_access_expression.int_limit_is_max, out);
 			break;
 		}
 		struct expression *obj = expr->field_access_expression.object;

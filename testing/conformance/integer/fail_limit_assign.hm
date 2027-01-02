@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot assign to integer limit 'u32.MAX'
+// CHECK: exit=1
+
+fn main() {
+  u32.MAX = 0;
+}

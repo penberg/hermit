@@ -1,0 +1,11 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot pass non-lvalue as mutable borrow parameter
+// CHECK: exit=1
+
+fn bump(x: Mut<u32>) {
+  x = 0;
+}
+
+fn main() {
+  bump(&!u32.MAX);
+}
