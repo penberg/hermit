@@ -1,7 +1,7 @@
 <div align="center">
   <img src=".github/assets/hero.png" width="600" />
   <h1>Hermit</h1>
-  <p>A fast and safe programming language that enables correct and verifiable code.</p>
+  <p>A <strong>fast</strong> and <strong>safe</strong> programming language that enables <strong><em>correct</em></strong> and <strong><em>verifiable</em></strong> code.</p>
 </div>
 
 > [!NOTE]
