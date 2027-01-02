@@ -1,0 +1,21 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot call mutating method 'Counter.inc' through immutable borrow
+// CHECK: exit=1
+
+struct Counter : Linear {
+  n: i32,
+  fn inc(self: Mut<Self>) { self.n = self.n + 1; }
+  fn free(c: Counter) { match c { Counter { .. } => {} } }
+}
+
+struct Wrapper : Linear {
+  inner: Counter,
+  fn as_ref(self: Ref<Self>) -> Ref<Counter> { return &self.inner; }
+  fn free(w: Wrapper) { match w { Wrapper { inner } => { Counter.free(inner); } } }
+}
+
+fn main() {
+  var w = Wrapper { inner: Counter { n: 0 } };
+  w.as_ref().inc();
+  Wrapper.free(w);
+}

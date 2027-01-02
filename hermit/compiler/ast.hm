@@ -365,6 +365,8 @@ struct FnDecl : Free + Eq {
   effects: Range,
   ret_name: SymId,
   ret_type: TypeRefId,
+  ret_is_borrow: bool,
+  ret_is_mut: bool,
   preconditions: Range,
   postconditions: Range,
   body: Range,

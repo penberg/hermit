@@ -1,0 +1,77 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: return borrow pass
+
+import unsafe;
+
+struct Counter : Linear {
+  n: i32,
+
+  fn get(self: Ref<Self>) -> i32 {
+    return self.n;
+  }
+
+  fn inc(self: Mut<Self>, d: i32) {
+    self.n = self.n + d;
+  }
+
+  fn free(c: Counter) {
+    match c {
+      Counter { .. } => {}
+    }
+  }
+}
+
+struct Wrapper : Linear {
+  inner: Counter,
+
+  fn as_ref(self: Ref<Self>) -> Ref<Counter> {
+    return &self.inner;
+  }
+
+  fn as_mut(self: Mut<Self>) -> Mut<Counter> {
+    return &!self.inner;
+  }
+
+  fn free(w: Wrapper) {
+    match w {
+      Wrapper { inner } => { Counter.free(inner); }
+    }
+  }
+}
+
+fn borrow_inner(w: Ref<Wrapper>) -> Ref<Counter> {
+  return w.as_ref();
+}
+
+fn borrow_inner_mut(w: Mut<Wrapper>) -> Mut<Counter> {
+  return w.as_mut();
+}
+
+fn main() {
+  var w = Wrapper { inner: Counter { n: 10 } };
+  assert(w.as_ref().get() == 10);
+  assert(w.as_ref().n == 10);
+  assert(borrow_inner(&w).get() == 10);
+
+  let r = w.as_ref();
+  assert(r.get() == 10);
+
+  w.as_mut().inc(5);
+  assert(w.as_ref().get() == 15);
+  borrow_inner_mut(&!w).inc(7);
+  assert(w.as_ref().get() == 22);
+
+  // Test Ptr.as_ref, Ptr.as_mut, and ConstPtr.as_ref intrinsics.
+  var x: i32 = 40;
+  let p = Ptr.of(&!x);
+  let xr = unsafe p.as_ref(0);
+  assert(xr == 40);
+  let xm = unsafe p.as_mut(0);
+  xm = 42;
+  let cp = ConstPtr.from_ptr(p);
+  assert(unsafe cp.as_ref(0) == 42);
+  assert(x == 42);
+
+  Wrapper.free(w);
+  print("return borrow pass\n");
+}

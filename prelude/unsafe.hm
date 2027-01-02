@@ -35,6 +35,8 @@ export {
   Ptr.elem_align,
   Ptr.read,
   Ptr.write,
+  Ptr.as_ref,
+  Ptr.as_mut,
   ConstPtr,
   ConstPtr.null,
   ConstPtr.from_raw,
@@ -46,6 +48,7 @@ export {
   ConstPtr.elem_size,
   ConstPtr.elem_align,
   ConstPtr.read,
+  ConstPtr.as_ref,
   ConstPtr.cast_mut,
 }
 
@@ -100,6 +103,8 @@ struct Ptr<T> = intrinsic("ptr") {
   fn elem_align(self: Ref<Self>) -> usize = intrinsic("ptr_elem_align");
   unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("ptr_read");
   unsafe fn write(self: Ref<Self>, index: usize, value: T) = intrinsic("ptr_write");
+  unsafe fn as_ref(self: Ref<Self>, index: usize) -> Ref<T> = intrinsic("ptr_as_ref");
+  unsafe fn as_mut(self: Ref<Self>, index: usize) -> Mut<T> = intrinsic("ptr_as_mut");
 }
 
 // Opaque Free read-only typed pointer (`const T *` in C).
@@ -115,5 +120,6 @@ struct ConstPtr<T> = intrinsic("constptr") {
   fn elem_size(self: Ref<Self>) -> usize = intrinsic("constptr_elem_size");
   fn elem_align(self: Ref<Self>) -> usize = intrinsic("constptr_elem_align");
   unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("constptr_read");
+  unsafe fn as_ref(self: Ref<Self>, index: usize) -> Ref<T> = intrinsic("constptr_as_ref");
   unsafe fn cast_mut(self: Ref<Self>) -> Ptr<T> = intrinsic("constptr_cast_mut");
 }

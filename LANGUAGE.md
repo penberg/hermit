@@ -423,10 +423,12 @@ param-type ::=
   type-ref
 
 return-type ::=
-  '->' type-ref
+  '->' param-type
 ```
 
-A function takes zero or more parameters. Each parameter carries a parameter type: `name: T` takes a value by move (or copy for `Free` types), `name: Ref<T>` borrows a value immutably, and `name: Mut<T>` borrows a value mutably. A borrowed parameter may also name a lexical [region](#regions) (`name: Ref<T, R>` or `name: Mut<T, R>`), requiring the caller to pass a regional borrow from a `with` block or enclosing regional parameter. Borrowed parameters are non-escaping parameter modes rather than first-class value types: `Ref<T>` and `Mut<T>` (with or without a region argument `R`) may appear only in parameter lists (functions, methods, effects, and interfaces), not in fields, local annotations, return types, or type arguments. Passing an argument to a `Mut<T>` parameter requires a mutable lvalue root (`var`, `self: Mut<Self>`, or `Mut<T>`), under the same rules as [Assignment statement](#assignment-statement). The optional `return-type` declares the type of the value the function returns, using `-> type`. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
+A function takes zero or more parameters. Each parameter carries a parameter type: `name: T` takes a value by move (or copy for `Free` types), `name: Ref<T>` borrows a value immutably, and `name: Mut<T>` borrows a value mutably. A borrowed parameter may also name a lexical [region](#regions) (`name: Ref<T, R>` or `name: Mut<T, R>`), requiring the caller to pass a regional borrow from a `with` block or enclosing regional parameter. Borrowed modes are non-escaping rather than first-class value types: `Ref<T>` and `Mut<T>` (with or without a region argument `R`) may appear only in parameter lists and function or method return types (functions, methods, effects, and interfaces), not in fields, local annotations, or type arguments. Passing an argument to a `Mut<T>` parameter requires a mutable lvalue root (`var`, `self: Mut<Self>`, or `Mut<T>`), under the same rules as [Assignment statement](#assignment-statement).
+
+The optional `return-type` declares the type or borrow mode returned by the function, using `-> T`, `-> Ref<T>`, or `-> Mut<T>`. A function or method returning `Ref<T>` or `Mut<T>` returns a borrow rather than an owned value; returning `Mut<T>` requires a `self: Mut<Self>` receiver or a `Mut` parameter (except on `unsafe` intrinsics). At the call site, binding the result with `let x = f(...)` creates an immutable (`Ref<T>`) or mutable (`Mut<T>`) borrow binding that does not consume or copy `T`, and passing it directly to a matching borrowed parameter, method receiver, or borrowing `match` forwards the borrow in place. The optional `effect-clause` lists the effects the function uses; see [Effect clauses](#effect-clauses). The optional `type-params` makes the function generic; see [Generics](#generics). The function body is a block.
 
 Prefixing a function with `unsafe` marks it as having unchecked preconditions that callers must uphold. Calling an `unsafe` function requires `import unsafe` and an `unsafe` call expression (see [Call expression](#call-expression)), even inside the body of another `unsafe` function. The `main` function may not be declared `unsafe`.
 
@@ -1905,6 +1907,8 @@ struct Ptr<T> = intrinsic("ptr") {
   fn elem_align(self: Ref<Self>) -> usize = intrinsic("ptr_elem_align");
   unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("ptr_read");
   unsafe fn write(self: Ref<Self>, index: usize, value: T) = intrinsic("ptr_write");
+  unsafe fn as_ref(self: Ref<Self>, index: usize) -> Ref<T> = intrinsic("ptr_as_ref");
+  unsafe fn as_mut(self: Ref<Self>, index: usize) -> Mut<T> = intrinsic("ptr_as_mut");
 }
 
 struct ConstPtr<T> = intrinsic("constptr") {
@@ -1919,6 +1923,7 @@ struct ConstPtr<T> = intrinsic("constptr") {
   fn elem_size(self: Ref<Self>) -> usize = intrinsic("constptr_elem_size");
   fn elem_align(self: Ref<Self>) -> usize = intrinsic("constptr_elem_align");
   unsafe fn read(self: Ref<Self>, index: usize) -> T = intrinsic("constptr_read");
+  unsafe fn as_ref(self: Ref<Self>, index: usize) -> Ref<T> = intrinsic("constptr_as_ref");
   unsafe fn cast_mut(self: Ref<Self>) -> Ptr<T> = intrinsic("constptr_cast_mut");
 }
 ```
@@ -1928,7 +1933,7 @@ A function that propagates unchecked preconditions to its callers is declared `u
 - `unsafe bitcast(v)` reinterprets the bytes of `v` as the expected target type; both types must have the same size (verified at compile time).
 - `unsafe forget(v)` consumes a `Linear` value without running cleanup.
 - `RawPtr` (`void *` in C) and `ConstRawPtr` (`const void *` in C) are opaque `Free` untyped memory addresses: they cannot be constructed with a struct literal, destructured with `match`, cast with `as`, or initialized from an integer literal. Safe inspection (`null`, `from_raw`, `as_const`, `is_null`, `eq`, `addr`) requires no `unsafe` at the call site; `from_addr`, `copy`, `add`, `read_u8`, `write_u8`, and `cast_mut` are `unsafe fn`s.
-- `Ptr<T>` (`T *` in C) and `ConstPtr<T>` (`const T *` in C) are opaque `Free` typed pointers for any element type `T` (`Free`, `Linear`, or an opaque C type). `Ptr.of(&!x)` takes a mutable borrow `Mut<T>` and `ConstPtr.of(&x)` takes an immutable borrow `Ref<T>` to obtain a typed pointer to a local or field. Indexed `read`, `write`, and `cast_mut` are `unsafe fn`s. `write` moves a value of `Linear` type `T` into raw memory, and `read` produces an owned value of type `T`. Calling `read`, `write`, `elem_size`, or `elem_align` on a pointer to an opaque C type is a compile error.
+- `Ptr<T>` (`T *` in C) and `ConstPtr<T>` (`const T *` in C) are opaque `Free` typed pointers for any element type `T` (`Free`, `Linear`, or an opaque C type). `Ptr.of(&!x)` takes a mutable borrow `Mut<T>` and `ConstPtr.of(&x)` takes an immutable borrow `Ref<T>` to obtain a typed pointer to a local or field. Indexed `read`, `write`, `as_ref`, `as_mut`, and `cast_mut` are `unsafe fn`s. `write` moves a value of `Linear` type `T` into raw memory, `read` produces an owned value of type `T`, and `as_ref`/`as_mut` borrow the element at `index` in place as `Ref<T>` or `Mut<T>` without moving it. Calling `read`, `write`, `as_ref`, `as_mut`, `elem_size`, or `elem_align` on a pointer to an opaque C type is a compile error.
 
 ### Equality interface (`prelude/eq.hm`)
 

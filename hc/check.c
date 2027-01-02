@@ -1505,7 +1505,7 @@ static void check_return(struct checker *c, struct statement *stmt)
 static void check_linear_temporary(struct checker *c, struct expression *expr,
                                    const struct type_ref *type)
 {
-	if (expr->type != EXPR_IDENT && type_is_linear(c, type)) {
+	if (expr->type != EXPR_IDENT && !expr->is_borrow_result && type_is_linear(c, type)) {
 		check_error(c, expr->line, expr->column,
 		            "Linear temporary would be discarded; bind it to a name first");
 	}
@@ -2345,13 +2345,32 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 						            param->name, fn->name);
 					}
 					check_arg = arg->borrow_expression.operand;
+					arg_type = check_borrow_expr_expecting(
+						c, check_arg, has_expected ? &expected : NULL);
 				} else {
 					struct binding *existing = arg->type == EXPR_IDENT
 						? lookup_binding(c, arg->ident_expression.name) : NULL;
 					bool matches_existing = existing && existing->is_borrow &&
 						(existing->is_var == param->is_mut ||
 						 (c->in_instance && existing->is_var && !param->is_mut));
-					if (!matches_existing) {
+					bool maybe_borrow_call = (arg->type == EXPR_CALL || arg->type == EXPR_MATCH);
+					if (!matches_existing && !maybe_borrow_call) {
+						if (param->is_mut) {
+							check_error(c, arg->line, arg->column,
+							            "expected 'Mut' borrow argument for parameter '%s' of '%s' (write '&!...' to mutably borrow)",
+							            param->name, fn->name);
+						} else {
+							check_error(c, arg->line, arg->column,
+							            "expected 'Ref' borrow argument for parameter '%s' of '%s' (write '&...' to borrow)",
+							            param->name, fn->name);
+						}
+					}
+					arg_type = check_borrow_expr_expecting(
+						c, check_arg, has_expected ? &expected : NULL);
+					bool matches_call_borrow = check_arg->is_borrow_result &&
+						(check_arg->is_mut_borrow_result == param->is_mut ||
+						 (!param->is_mut && check_arg->is_mut_borrow_result));
+					if (!matches_existing && !matches_call_borrow) {
 						if (param->is_mut) {
 							check_error(c, arg->line, arg->column,
 							            "expected 'Mut' borrow argument for parameter '%s' of '%s' (write '&!...' to mutably borrow)",
@@ -2363,8 +2382,6 @@ static void check_args(struct checker *c, struct inference *inf, struct function
 						}
 					}
 				}
-				arg_type = check_borrow_expr_expecting(
-					c, check_arg, has_expected ? &expected : NULL);
 				if (param->is_mut) {
 					check_mut_borrow_arg(c, check_arg, fn->name, param->name,
 					                     arg->line, arg->column);
@@ -2593,7 +2610,10 @@ static struct type_ref check_borrow_expr_expecting(struct checker *c, struct exp
 		while (root->type == EXPR_FIELD_ACCESS) {
 			root = root->field_access_expression.object;
 		}
-		if (root->type == EXPR_IDENT && lookup_binding(c, root->ident_expression.name)) {
+		bool root_is_binding = root->type == EXPR_IDENT &&
+		                       lookup_binding(c, root->ident_expression.name) != NULL;
+		bool root_is_call = root->type == EXPR_CALL || root->type == EXPR_MATCH;
+		if (root_is_binding || root_is_call) {
 			struct type_ref obj_type = check_borrow_expr_expecting(
 				c, recv->field_access_expression.object, NULL);
 			if (type_is_param(c, &obj_type)) {
@@ -2621,7 +2641,14 @@ static struct type_ref check_borrow_expr_expecting(struct checker *c, struct exp
 					check_type_ref(c, &fd->type, recv->line, recv->column);
 				}
 			}
-			return fd ? fd->type : free_type();
+			if (!fd) {
+				char tbuf[MAX_TYPE_NAME];
+				check_error(c, recv->line, recv->column,
+				            "a value of type '%s' has no field '%s'",
+				            display_type_name(tbuf, sizeof(tbuf), type_ref_name(&obj_type)),
+				            recv->field_access_expression.field_name);
+			}
+			return fd->type;
 		}
 	}
 	struct type_ref rt = check_expr_expecting(c, recv, expected);
@@ -2646,6 +2673,14 @@ static void check_mut_receiver(struct checker *c, struct expression *recv,
 	struct expression *root_expr = recv;
 	while (root_expr->type == EXPR_FIELD_ACCESS) {
 		root_expr = root_expr->field_access_expression.object;
+	}
+	if (root_expr->is_borrow_result) {
+		if (!root_expr->is_mut_borrow_result) {
+			check_error(c, line, column,
+			            "cannot call mutating method '%s.%s' through immutable borrow",
+			            type_name, method_name);
+		}
+		return;
 	}
 	struct binding *root = root_expr->type == EXPR_IDENT
 		? lookup_binding(c, root_expr->ident_expression.name) : NULL;
@@ -2705,6 +2740,14 @@ static void check_mut_borrow_arg(struct checker *c, struct expression *arg,
 	struct expression *root_expr = arg;
 	while (root_expr->type == EXPR_FIELD_ACCESS) {
 		root_expr = root_expr->field_access_expression.object;
+	}
+	if (root_expr->is_borrow_result) {
+		if (!root_expr->is_mut_borrow_result) {
+			check_error(c, line, column,
+			            "cannot pass immutable borrow as mutable borrow parameter '%s' of '%s'",
+			            param_name, callee_name);
+		}
+		return;
 	}
 	struct binding *root = root_expr->type == EXPR_IDENT
 		? lookup_binding(c, root_expr->ident_expression.name) : NULL;
@@ -3148,6 +3191,7 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 			    recv_type->nr_type_args >= 1 &&
 			    recv_type->type_args[0].primitive == TYPE_STRUCT &&
 			    (strcmp(member, "read") == 0 || strcmp(member, "write") == 0 ||
+			     strcmp(member, "as_ref") == 0 || strcmp(member, "as_mut") == 0 ||
 			     strcmp(member, "elem_size") == 0 || strcmp(member, "elem_align") == 0)) {
 				struct type_decl *elem = lookup_type(c, recv_type->type_args[0].struct_name);
 				if (elem && elem->is_c_opaque) {
@@ -3316,6 +3360,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		}
 		struct type_ref ret = type_ref__subst(&fn->return_type, inf.params, inf.args, inf.n);
 		check_type_ref(c, &ret, expr->line, expr->column);
+		if (fn->return_is_borrow) {
+			expr->is_borrow_result = true;
+			expr->is_mut_borrow_result = fn->return_is_mut;
+		}
 		return ret;
 	}
 
@@ -3354,6 +3402,10 @@ static struct type_ref check_call(struct checker *c, struct expression *expr,
 		for (int i = 0; i < fn->nr_effects; i++) {
 			require_effect(c, fn->effects[i].name, expr->line, expr->column,
 			               "call to", call_name);
+		}
+		if (fn->return_is_borrow) {
+			expr->is_borrow_result = true;
+			expr->is_mut_borrow_result = fn->return_is_mut;
 		}
 		return fn->return_type;
 	}
@@ -4015,8 +4067,8 @@ static struct type_ref check_expr_any(struct checker *c, struct expression *expr
 				                        NULL, 0, expected);
 			}
 		}
-		struct type_ref obj_type = check_expr(c, expr->field_access_expression.object);
-		check_linear_temporary(c, expr->field_access_expression.object, &obj_type);
+		struct type_ref obj_type = check_borrow_expr_expecting(
+			c, expr->field_access_expression.object, NULL);
 		if (type_is_param(c, &obj_type)) {
 			check_error(c, expr->line, expr->column,
 			            "a value of type parameter '%s' has no fields", obj_type.struct_name);
@@ -4360,6 +4412,9 @@ static struct type_decl *validate_match_subject(struct checker *c,
 			if (subj_b->region[0]) {
 				copy_str(binfo->region, sizeof(binfo->region), subj_b->region);
 			}
+		} else if (m->subject->is_borrow_result) {
+			m->is_borrow = true;
+			m->is_mut_borrow = m->subject->is_mut_borrow_result;
 		} else if (type_is_linear(c, &st)) {
 			consume_if_ident(c, m->subject);
 		}
@@ -4632,7 +4687,7 @@ static struct type_ref check_match_expr(struct checker *c, struct match_statemen
 				val_line = arm->expr->line;
 				val_col = arm->expr->column;
 				terminates[i] = expr_terminates(arm->expr);
-				if (!terminates[i] && type_is_linear(c, &arm_t)) {
+				if (!terminates[i] && !arm->expr->is_borrow_result && type_is_linear(c, &arm_t)) {
 					consume_if_ident(c, arm->expr);
 				}
 			} else if (body_terminates(arm->body)) {
@@ -4657,7 +4712,7 @@ static struct type_ref check_match_expr(struct checker *c, struct match_statemen
 					val_line = e->line;
 					val_col = e->column;
 					terminates[i] = expr_terminates(e);
-					if (!terminates[i] && type_is_linear(c, &arm_t)) {
+					if (!terminates[i] && !e->is_borrow_result && type_is_linear(c, &arm_t)) {
 						consume_if_ident(c, e);
 					}
 				} else if (last->type == STMT_MATCH) {
@@ -4778,7 +4833,7 @@ static void check_match(struct checker *c, struct match_statement *m)
 
 		if (arm->is_expr) {
 			struct type_ref t = check_expr_any(c, arm->expr);
-			if (type_is_linear(c, &t)) {
+			if (!arm->expr->is_borrow_result && type_is_linear(c, &t)) {
 				check_error(c, arm->expr->line, arm->expr->column,
 				            "Linear value discarded by match arm");
 			}
@@ -5209,7 +5264,9 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		}
 		struct type_ref rt = check_expr_expecting(c, stmt->binding_statement.initializer,
 		                                          annotated ? &stmt->binding_statement.type : NULL);
-		if (type_is_linear(c, &rt)) {
+		bool init_is_borrow = stmt->binding_statement.initializer->is_borrow_result;
+		bool init_is_mut_borrow = stmt->binding_statement.initializer->is_mut_borrow_result;
+		if (!init_is_borrow && type_is_linear(c, &rt)) {
 			consume_if_ident(c, stmt->binding_statement.initializer);
 		}
 		if (annotated) {
@@ -5232,8 +5289,12 @@ static void check_statement(struct checker *c, struct statement *stmt)
 			stmt->binding_statement.type = rt;
 		}
 		check_not_opaque_c_type(c, &rt, "as a binding type", stmt->line, stmt->column);
-		add_binding(c, stmt->binding_statement.name, rt, stmt->type == STMT_VAR,
-		            stmt->line, stmt->column);
+		struct binding *nb = add_binding(c, stmt->binding_statement.name, rt,
+		                                 init_is_borrow ? init_is_mut_borrow : (stmt->type == STMT_VAR),
+		                                 stmt->line, stmt->column);
+		if (init_is_borrow) {
+			nb->is_borrow = true;
+		}
 		break;
 	}
 	case STMT_ASSIGN: {
@@ -5288,13 +5349,34 @@ static void check_statement(struct checker *c, struct statement *stmt)
 		/* A function without a return type has a bare `return`. */
 		if (stmt->return_statement.expr) {
 			const struct type_ref *declared = &c->func->return_type;
-			struct type_ref rt = check_expr_expecting(
-				c, stmt->return_statement.expr,
-				declared->primitive == TYPE_VOID ? NULL : declared);
-			if (type_is_linear(c, &rt)) {
-				consume_if_ident(c, stmt->return_statement.expr);
+			struct expression *re = stmt->return_statement.expr;
+			struct type_ref rt;
+			if (c->func->return_is_borrow) {
+				struct expression *inner = re;
+				if (re->type == EXPR_BORROW) {
+					if (c->func->return_is_mut && !re->borrow_expression.is_mut) {
+						check_error(c, re->line, re->column,
+						            "expected mutable borrow '&!...' for 'Mut' return type of '%s'",
+						            c->func->name);
+					}
+					inner = re->borrow_expression.operand;
+				}
+				rt = check_borrow_expr_expecting(
+					c, inner, declared->primitive == TYPE_VOID ? NULL : declared);
+				if (c->func->return_is_mut && !inner->is_mut_borrow_result) {
+					check_mut_borrow_arg(c, inner, c->func->name, "return",
+					                     re->line, re->column);
+				}
+				check_param_slot(c, declared, &rt, inner);
+			} else {
+				rt = check_expr_expecting(
+					c, re,
+					declared->primitive == TYPE_VOID ? NULL : declared);
+				if (!re->is_borrow_result && type_is_linear(c, &rt)) {
+					consume_if_ident(c, re);
+				}
+				check_param_slot(c, declared, &rt, re);
 			}
-			check_param_slot(c, declared, &rt, stmt->return_statement.expr);
 		}
 		check_return(c, stmt);
 		break;
@@ -5302,7 +5384,7 @@ static void check_statement(struct checker *c, struct statement *stmt)
 	case STMT_EXPRESSION: {
 		struct expression *e = stmt->expression_statement.expr;
 		struct type_ref t = check_expr_any(c, e);
-		if (type_is_linear(c, &t)) {
+		if (!e->is_borrow_result && type_is_linear(c, &t)) {
 			check_error(c, e->line, e->column,
 			            "Linear value discarded by expression statement");
 		}
