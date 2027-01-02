@@ -1,0 +1,179 @@
+import C "<stdlib.h>";
+import unsafe;
+import std.alloc;
+
+export {
+  Option,
+  Box,
+  Box.new,
+  Box.as_ref,
+  Box.as_mut,
+  Box.unbox,
+  List,
+  List.new,
+  List.len,
+  List.is_empty,
+  List.push,
+  List.pop,
+  List.get_ref,
+  List.get_mut,
+  List.free_empty,
+}
+
+enum Option<T> {
+  None,
+  Some { value: T },
+}
+
+// Heap-allocated owned single value of any type `T` (`Free` or `Linear`).
+struct Box<T> : Linear {
+  mem: Memory,
+
+  fn new(value: T) -> Box<T> {
+    var alloc = SystemAllocator.new();
+    var mem = Memory.nil();
+    let null_ptr: Ptr<T> = Ptr.null();
+    let sz = null_ptr.elem_size();
+    var alloc_sz = sz;
+    if alloc_sz == 0 {
+      alloc_sz = 1;
+    }
+    let align = null_ptr.elem_align();
+    if !alloc.resize(&!mem, alloc_sz, align) {
+      unsafe C.abort();
+    }
+    let p: Ptr<T> = Ptr.from_raw(unsafe mem.as_raw());
+    unsafe p.write(0, value);
+    return Box { mem: mem };
+  }
+
+  fn as_ref(self: Ref<Self>) -> Ref<T> {
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe p.as_ref(0);
+  }
+
+  fn as_mut(self: Mut<Self>) -> Mut<T> {
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe p.as_mut(0);
+  }
+
+  fn unbox(b: Box<T>) -> T {
+    match b {
+      Box { mem } => {
+        let p: Ptr<T> = Ptr.from_raw(unsafe mem.as_raw());
+        let val = unsafe p.read(0);
+        let alloc = SystemAllocator.new();
+        alloc.free(mem);
+        return val;
+      }
+    }
+  }
+}
+
+// Growable contiguous array supporting any element type `T` (`Free` or `Linear`).
+struct List<T> : Linear {
+  mem: Memory,
+  len: usize,
+  cap: usize,
+
+  invariant self.len <= self.cap;
+
+  fn new() -> l: List<T>
+    ensures l.len == 0
+    ensures l.cap == 0
+  {
+    return List {
+      mem: Memory.nil(),
+      len: 0,
+      cap: 0,
+    };
+  }
+
+  fn len(self: Ref<Self>) -> n: usize
+    ensures n == self.len
+  {
+    return self.len;
+  }
+
+  fn is_empty(self: Ref<Self>) -> b: bool
+    ensures b == (self.len == 0)
+  {
+    return self.len == 0;
+  }
+
+  fn push(self: Mut<Self>, value: T) {
+    let max_usize: usize = -1 as usize;
+    if self.len == max_usize {
+      unsafe C.abort();
+      unsafe forget(value);
+      return;
+    }
+    if self.len == self.cap {
+      let null_ptr: Ptr<T> = Ptr.null();
+      let elem_size = null_ptr.elem_size();
+      let elem_align = null_ptr.elem_align();
+      var new_cap: usize = 4;
+      if self.cap > 0 {
+        if self.cap > max_usize / 2 {
+          new_cap = self.len + 1;
+        } else {
+          new_cap = self.cap * 2;
+        }
+      }
+      if elem_size > 0 && new_cap > max_usize / elem_size {
+        unsafe C.abort();
+        unsafe forget(value);
+        return;
+      }
+      var alloc = SystemAllocator.new();
+      if !alloc.resize(&!self.mem, new_cap * elem_size, elem_align) {
+        unsafe C.abort();
+        unsafe forget(value);
+        return;
+      }
+      self.cap = new_cap;
+    }
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    unsafe p.write(self.len, value);
+    self.len = self.len + 1;
+  }
+
+  fn pop(self: Mut<Self>) -> T
+    requires self.len > 0
+    ensures self.len == old(self.len) - 1
+    ensures self.cap == old(self.cap)
+  {
+    assert(self.len > 0);
+    self.len = self.len - 1;
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe p.read(self.len);
+  }
+
+  fn get_ref(self: Ref<Self>, index: usize) -> Ref<T>
+    requires index < self.len
+  {
+    assert(index < self.len);
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe p.as_ref(index);
+  }
+
+  fn get_mut(self: Mut<Self>, index: usize) -> Mut<T>
+    requires index < self.len
+  {
+    assert(index < self.len);
+    let p: Ptr<T> = Ptr.from_raw(unsafe self.mem.as_raw());
+    return unsafe p.as_mut(index);
+  }
+
+  fn free_empty(l: List<T>)
+    requires l.len == 0
+  {
+    match l {
+      List { mem, len, .. } => {
+        assert(len == 0);
+        let alloc = SystemAllocator.new();
+        alloc.free(mem);
+      }
+    }
+  }
+}

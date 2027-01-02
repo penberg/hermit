@@ -1,0 +1,119 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: borrow match recursive pass
+
+import std.box;
+
+enum Expr : Linear {
+  IntLit { value: i64 },
+  Neg    { operand: Box<Expr> },
+  Add    { left: Box<Expr>, right: Box<Expr> },
+  Sum    { args: List<Expr> },
+  Maybe  { inner: Option<Box<Expr>> },
+}
+
+fn eval(e: Ref<Expr>) -> i64 {
+  return match e {
+    IntLit { value } => value,
+    Neg { operand } => -eval(operand.as_ref()),
+    Add { left, right } => eval(left.as_ref()) + eval(right.as_ref()),
+    Sum { args } => {
+      var total: i64 = 0;
+      var i: usize = 0;
+      while i < args.len() {
+        total = total + eval(args.get_ref(i));
+        i = i + 1;
+      }
+      total;
+    }
+    Maybe { inner } => match inner {
+      None => 0,
+      Some { value } => eval(value.as_ref()),
+    },
+  };
+}
+
+fn inc_literals(e: Mut<Expr>) {
+  match e {
+    IntLit { value } => {
+      value = value + 1;
+    }
+    Neg { operand } => {
+      inc_literals(operand.as_mut());
+    }
+    Add { left, right } => {
+      inc_literals(left.as_mut());
+      inc_literals(right.as_mut());
+    }
+    Sum { args } => {
+      var i: usize = 0;
+      while i < args.len() {
+        inc_literals(args.get_mut(i));
+        i = i + 1;
+      }
+    }
+    Maybe { inner } => {
+      match inner {
+        None => {}
+        Some { value } => {
+          inc_literals(value.as_mut());
+        }
+      }
+    }
+  }
+}
+
+fn free_expr(e: Expr) {
+  match e {
+    IntLit { .. } => {}
+    Neg { operand } => {
+      free_expr(Box.unbox(operand));
+    }
+    Add { left, right } => {
+      free_expr(Box.unbox(left));
+      free_expr(Box.unbox(right));
+    }
+    Sum { args } => {
+      var list = args;
+      while !list.is_empty() {
+        free_expr(list.pop());
+      }
+      List.free_empty(list);
+    }
+    Maybe { inner } => {
+      match inner {
+        None => {}
+        Some { value } => {
+          free_expr(Box.unbox(value));
+        }
+      }
+    }
+  }
+}
+
+fn main() {
+  var args: List<Expr> = List.new();
+  args.push(Expr.IntLit { value: 10 });
+  args.push(Expr.IntLit { value: 20 });
+
+  var tree = Expr.Add {
+    left: Box.new(Expr.Neg { operand: Box.new(Expr.IntLit { value: 3 }) }),
+    right: Box.new(Expr.Sum { args: args }),
+  };
+
+  // Match via `&tree` without consuming it, using `_` wildcard on Linear enum!
+  let is_add = match &tree {
+    Add { .. } => true,
+    _ => false,
+  };
+  assert(is_add);
+  assert(eval(&tree) == 27);
+
+  // Match via `&!tree` to mutate in place!
+  inc_literals(&!tree);
+  // -4 + (11 + 21) = 28
+  assert(eval(&tree) == 28);
+
+  // Consuming match frees everything cleanly
+  free_expr(tree);
+  print("borrow match recursive pass\n");
+}
