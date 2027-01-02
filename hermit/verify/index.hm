@@ -52,6 +52,7 @@ export {
   ProgramIndex.conformance_at,
   ProgramIndex.free,
   is_int_type_sym,
+  is_prim_int_type_sym,
   is_unsigned_type_sym,
   int_bits_sym,
   int_range_min_str,
@@ -174,6 +175,21 @@ fn int_bits_sym(interner: Ref<Interner>, sym: SymId) -> u32 {
 
 fn is_int_type_sym(interner: Ref<Interner>, sym: SymId) -> bool {
   return int_bits_sym(interner, sym) != 0;
+}
+
+fn is_prim_int_type_sym(interner: Ref<Interner>, sym: SymId) -> bool {
+  if !sym.is_valid() || (sym.index() as usize) >= interner.len() {
+    return false;
+  }
+  var ok = false;
+  with it = &interner {
+    let s = it.get(sym);
+    ok = slice_eq(s, "i8") || slice_eq(s, "i16") || slice_eq(s, "i32")
+      || slice_eq(s, "i64") || slice_eq(s, "isize")
+      || slice_eq(s, "u8") || slice_eq(s, "u16") || slice_eq(s, "u32")
+      || slice_eq(s, "u64") || slice_eq(s, "usize");
+  }
+  return ok;
 }
 
 fn is_unsigned_type_sym(interner: Ref<Interner>, sym: SymId) -> bool {
