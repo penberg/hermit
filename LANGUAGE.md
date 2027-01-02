@@ -92,7 +92,7 @@ A value of `Linear` type has one owner at a time and must be _consumed_ exactly 
 - `return e` — moves the value of `e` out of the function.
 - A function call `f(e₁, ..., eₙ)` — for each by-value parameter slot of `Linear` type, moves the corresponding argument into the slot. A borrowed parameter (`Ref<T>` or `Mut<T>`) borrows its argument without consuming it.
 - A struct literal or enum constructor — moves each field initializer of `Linear` type into the new value.
-- `match e { ... }` — destructures `e`; each payload binding owns its field, and `e` itself is no longer accessible after the `match`. In a `match` expression, yielding a `Linear` value from an arm moves it out as the result of the `match`.
+- `match e { ... }` — when `e` is an owned expression, destructures and consumes `e`; each payload binding owns its field, and `e` itself is no longer accessible after the `match`. When `e` is a borrow (`&x`, `&!x`, or an existing `Ref`/`Mut` binding), borrows `e` without consuming it; each payload binding is a `Ref` or `Mut` borrow of its field for the duration of the arm. In a `match` expression, yielding a `Linear` value from an arm moves it out as the result of the `match`.
 
 **Source-name invalidation.** When a consuming operation reads a value of `Linear` type through a name, that name becomes inaccessible for the rest of its scope. Any subsequent reference to the name is a compile error.
 
@@ -103,7 +103,7 @@ A value of `Linear` type has one owner at a time and must be _consumed_ exactly 
 - A `Linear` binding still live at the end of its enclosing block.
 - A `Linear` binding live at the point of a `return`, after the returned expression has been evaluated.
 - An expression statement whose result has `Linear` type.
-- A `match` pattern that leaves a `Linear` field unbound, whether through `..` or otherwise.
+- A consuming `match` pattern that leaves a `Linear` field unbound, whether through `..` or otherwise. (A borrowing `match` does not consume its subject and may ignore fields with `..` or `_`.)
 - A field access or method call whose receiver is a `Linear` value that no name holds, such as `make().fd`. The value must be bound first.
 
 These rules apply to every binding: `let` and `var` bindings, value parameters, and `match` payload bindings. Borrowed bindings (`self: Ref<Self>`, `self: Mut<Self>`, and `Ref<T>` / `Mut<T>` parameters) are exempt, since the caller still owns the value.
@@ -145,7 +145,7 @@ A branch _terminates_ if its every execution path ends in `return`, `break`, or 
 
 Within a single call, if any borrowed receiver or argument is mutable (`self: Mut<Self>` or `Mut<T>`), no other borrowed receiver or argument in that call may overlap the same place (the same root binding with one field chain a prefix of the other). Multiple immutable borrows of the same place (such as `a == a` or `a.eq(&a)`) and mutable borrows of disjoint struct fields (such as `swap(&!p.x, &!p.y)`) are permitted.
 
-**Borrowed bindings may not be moved.** Inside the body of a function or method, a `self: Ref<Self>`, `self: Mut<Self>`, `Ref<T>`, or `Mut<T>` binding denotes a borrow. Any consuming operation on it — `let x = b`, `var x = b`, `return b`, passing `b` to a by-value parameter of `Linear` type, embedding `b` in a struct literal or enum constructor, or using `b` as the subject of `match` — is a compile error when its type is `Linear`. Bindings introduced inside the body follow the normal rules and may be moved.
+**Borrowed bindings may not be moved.** Inside the body of a function, method, or borrowing `match` arm, a `self: Ref<Self>`, `self: Mut<Self>`, `Ref<T>`, or `Mut<T>` binding denotes a borrow. Any consuming operation on it — `let x = b`, `var x = b`, `return b`, passing `b` to a by-value parameter of `Linear` type, or embedding `b` in a struct literal or enum constructor — is a compile error when its type is `Linear`. Using `b` as the subject of `match` performs a borrowing `match` (see [Match statement](#match-statement)). Bindings introduced inside the body follow the normal rules and may be moved.
 
 **Assignment to a binding of `Linear` type.** Assigning to a `var` whose type is `Linear` is a compile error, because the old value would be overwritten without being consumed. Such a `var` may be initialized but not reassigned.
 
@@ -1416,7 +1416,14 @@ fn is_weekend(d: Day) -> bool {
 }
 ```
 
-A wildcard arm is permitted only when the subject's type is `Free`. On a `Linear` subject it would discard whatever it matched, so it is a compile error; every variant must be named. A `match` on a struct has no wildcard arm.
+A wildcard arm is permitted when the subject's type is `Free` or when the `match` is a borrowing `match`. On an owned `Linear` subject it would discard whatever it matched, so it is a compile error; every variant must be named. A `match` on a struct has no wildcard arm.
+
+**Borrowing `match`.** When the subject of a `match` is a borrow expression (`&e` or `&!e`) or an existing borrow binding (`Ref<T>`, `Mut<T>`, `self`, or a `with` borrow), the `match` borrows the subject instead of consuming it:
+
+- Payload bindings in each arm are `Ref` borrows (for `&e` or immutable borrow subjects) or `Mut` borrows (for `&!e` or mutable borrow subjects) aliasing the matched fields in place, and inherit any region of the borrowed root.
+- The borrowed root binding is locked (shared or mutable) for the duration of each arm body.
+- Because the subject is not consumed, wildcard arms (`_`) and partial field patterns (`..`) are permitted even when the subject or its fields have `Linear` type.
+- Moving a `Linear` payload binding out of a borrowing `match` arm is a compile error, just like moving any other borrow binding.
 
 For a struct subject, the `match` has exactly one arm, whose pattern is the struct's name followed by braces. The pattern binds the struct's fields under the same rules as a record variant pattern, including `as` and `..`:
 
