@@ -1635,6 +1635,8 @@ All binary operators are left-associative.
 
 An integer literal is a non-negative integer, written in decimal or with a lowercase base prefix `0x` (hexadecimal), `0o` (octal), or `0b` (binary). Uppercase prefixes are not supported. An underscore `_` may appear between digits as a visual separator.
 
+An integer literal is scanned as a maximal contiguous sequence of digits, ASCII letters, and underscores (`ident-continue`). It is never split into two tokens at an out-of-base digit or a letter: forms such as `0b12`, `0o18`, `0x1g`, `0a`, and `123abc`, as well as misplaced underscores (`0x_1`, `1__2`, `1_`), are compile errors.
+
 A boolean literal is `true` or `false`.
 
 A byte literal is a single character between single quotes, such as `'a'`. It is an integer literal whose value is the byte that encodes the character: `'a'` is the same as `97`. Like any integer literal, it takes its type from its context. The character may be written as one of the escape sequences `\n` (newline), `\t` (tab), `\r` (carriage return), `\0` (the zero byte), `\\` (backslash), `\'` (single quote), and `\"` (double quote); any other escape sequence is a compile error. A character that takes more than one byte to encode is a compile error.

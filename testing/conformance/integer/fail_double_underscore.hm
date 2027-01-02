@@ -1,0 +1,7 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: invalid integer literal
+// CHECK: exit=1
+
+fn main() {
+  let a = 1__2;
+}
