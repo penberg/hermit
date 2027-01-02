@@ -91,83 +91,13 @@ static bool is_digit(int ch)
 	return ch >= '0' && ch <= '9';
 }
 
-static bool is_hex_digit(int ch)
-{
-	return (ch >= '0' && ch <= '9') ||
-	       (ch >= 'a' && ch <= 'f') ||
-	       (ch >= 'A' && ch <= 'F');
-}
-
-static bool is_octal_digit(int ch)
-{
-	return ch >= '0' && ch <= '7';
-}
-
-static bool is_binary_digit(int ch)
-{
-	return ch == '0' || ch == '1';
-}
-
 static bool lex_integer_token(struct parser *parser, struct token *token, int first_ch)
 {
 	int i = 0;
 	int ch;
 
 	token->value[i++] = (char)first_ch;
-
-	/* Handle 0x / 0o / 0b (lowercase only). */
-	if (first_ch == '0') {
-		int next = stream__getc(parser->stream);
-		if (next == 'x' || next == 'o' || next == 'b') {
-			char base_prefix = (char)next;
-			token->value[i++] = (char)next;
-
-			bool saw_digit = false;
-			while ((ch = stream__getc(parser->stream)) != EOF) {
-				bool valid = false;
-				if (ch == '_') {
-					valid = true;
-				} else if (base_prefix == 'x') {
-					valid = is_hex_digit(ch);
-				} else if (base_prefix == 'o') {
-					valid = is_octal_digit(ch);
-				} else if (base_prefix == 'b') {
-					valid = is_binary_digit(ch);
-				}
-
-				if (!valid) {
-					stream__ungetc(parser->stream, ch);
-					break;
-				}
-
-				if (ch != '_') {
-					saw_digit = true;
-				}
-				if (i >= MAX_STRING_LEN - 1) {
-					parse_error(parser, token, "integer literal is too long");
-				}
-				token->value[i++] = (char)ch;
-			}
-
-			token->value[i] = '\0';
-			if (!saw_digit) {
-				parse_error(parser, token, "invalid integer literal");
-			}
-			token->type = TOKEN_INTEGER;
-			return true;
-		}
-
-		if (next == 'X' || next == 'O' || next == 'B') {
-			parse_error(parser, token, "uppercase base prefixes are not supported");
-		}
-
-		if (next != EOF) {
-			stream__ungetc(parser->stream, next);
-		}
-	}
-
-	/* Decimal literal. */
-	while ((ch = stream__getc(parser->stream)) != EOF && (is_digit(ch) || ch == '_')) {
+	while ((ch = stream__getc(parser->stream)) != EOF && is_ident_continue(ch)) {
 		if (i >= MAX_STRING_LEN - 1) {
 			parse_error(parser, token, "integer literal is too long");
 		}
@@ -176,8 +106,13 @@ static bool lex_integer_token(struct parser *parser, struct token *token, int fi
 	if (ch != EOF) {
 		stream__ungetc(parser->stream, ch);
 	}
-
 	token->value[i] = '\0';
+
+	if (token->value[0] == '0' &&
+	    (token->value[1] == 'X' || token->value[1] == 'O' || token->value[1] == 'B')) {
+		parse_error(parser, token, "uppercase base prefixes are not supported");
+	}
+
 	token->type = TOKEN_INTEGER;
 	return true;
 }
