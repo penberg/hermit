@@ -1,20 +1,32 @@
 // RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
-// CHECK: cannot move out of borrowed 'self'
+// CHECK: cannot move out of borrowed 'value'
 // CHECK: exit=1
 
 enum Opt<T> {
   No,
   Yes { value: T },
 
-  // ERROR: Opt<T> is Linear here, and a borrowed 'self' of moving type may
-  // not be matched. Bound T by Free, or use a function that takes the value.
-  fn is_yes(self: Ref<Self>) -> bool {
+  // ERROR: Matching borrowed 'self' borrows payload fields; cannot move a
+  // Linear 'value' out of the borrow.
+  fn take(self: Ref<Self>) -> T {
     match self {
-      No         => { return false; }
-      Yes { .. } => { return true; }
+      No            => { return self.take(); }
+      Yes { value } => { return value; }
     }
   }
 }
 
+struct Token : Linear {
+  id: i32,
+  fn free(t: Token) { match t { Token { .. } => {} } }
+}
+
 fn main() {
+  let o = Opt.Yes { value: Token { id: 1 } };
+  let t = o.take();
+  Token.free(t);
+  match o {
+    No => {}
+    Yes { value } => { Token.free(value); }
+  }
 }

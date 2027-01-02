@@ -1,0 +1,29 @@
+// RUN: ( %hc %s -o %t >%T/stdout 2>%T/stderr; code=$?; cat %T/stderr; echo "exit=$code"; test $code -eq 1 )
+// CHECK: cannot move out of borrowed 'tok'
+// CHECK: exit=1
+
+struct Token : Linear {
+  id: i32,
+  fn free(t: Token) { match t { Token { .. } => {} } }
+}
+
+enum Holder : Linear {
+  Empty,
+  Full { tok: Token },
+}
+
+fn consume(t: Token) {
+  Token.free(t);
+}
+
+fn main() {
+  let h = Holder.Full { tok: Token { id: 7 } };
+  match &h {
+    Full { tok } => { consume(tok); }
+    _ => {}
+  }
+  match h {
+    Empty => {}
+    Full { tok } => { Token.free(tok); }
+  }
+}

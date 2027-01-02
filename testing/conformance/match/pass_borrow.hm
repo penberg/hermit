@@ -1,0 +1,103 @@
+// RUN: %hc %s -o %t && %t
+// CHECK: borrow match pass
+
+struct Token : Linear {
+  val: i32,
+
+  fn get(self: Ref<Self>) -> i32 {
+    return self.val;
+  }
+
+  fn add(self: Mut<Self>, d: i32) {
+    self.val = self.val + d;
+  }
+
+  fn free(t: Token) {
+    match t {
+      Token { .. } => {}
+    }
+  }
+}
+
+enum Item : Linear {
+  Empty,
+  One { tok: Token },
+  Pair { a: Token, b: Token },
+
+  fn total(self: Ref<Self>) -> i32 {
+    return match self {
+      Empty => 0,
+      One { tok } => tok.get(),
+      Pair { a, b } => a.get() + b.get(),
+    };
+  }
+
+  fn bump(self: Mut<Self>, d: i32) {
+    match self {
+      Empty => {}
+      One { tok } => { tok.add(d); }
+      Pair { a, b } => {
+        a.add(d);
+        b.add(d);
+      }
+    }
+  }
+}
+
+fn free_item(item: Item) {
+  match item {
+    Empty => {}
+    One { tok } => { Token.free(tok); }
+    Pair { a, b } => {
+      Token.free(a);
+      Token.free(b);
+    }
+  }
+}
+
+fn inspect(item: Ref<Item>) -> i32 {
+  return match item {
+    Pair { a, .. } => a.get(),
+    _ => -1,
+  };
+}
+
+fn main() {
+  var item = Item.Pair { a: Token { val: 10 }, b: Token { val: 20 } };
+
+  // Borrowed match on `&item` with wildcard and `..` does not consume `item`.
+  let first = match &item {
+    Pair { a, .. } => a.get(),
+    _ => 0,
+  };
+  assert(first == 10);
+  assert(item.total() == 30);
+  assert(inspect(&item) == 10);
+
+  // Mutable borrowed match on `&!item` mutates Linear payload fields in place.
+  match &!item {
+    Pair { a, b } => {
+      a.add(5);
+      b.add(7);
+    }
+    _ => {}
+  }
+  assert(item.total() == 42);
+
+  // Mutable borrowed match via `self: Mut<Self>`.
+  item.bump(1);
+  assert(item.total() == 44);
+
+  // Struct borrowing match on `&!tok`.
+  var t = Token { val: 3 };
+  match &!t {
+    Token { val } => {
+      val = val + 4;
+    }
+  }
+  assert(t.get() == 7);
+
+  Token.free(t);
+  free_item(item);
+  print("borrow match pass\n");
+}

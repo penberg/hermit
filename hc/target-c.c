@@ -1772,22 +1772,27 @@ static void emit_struct_match(struct match_statement *m, struct type_decl *s,
 		}
 	}
 
-	/* Pointer subjects (e.g. `match self`) alias instead of copying;
-	 * value subjects materialize once for stable access. */
-	bool subject_is_pointer = ident_is_pointer(subject, ctx);
+	/* Borrowed matches alias via pointer; owned matches materialize by value. */
+	bool subject_is_pointer = m->is_borrow || ident_is_pointer(subject, ctx);
 	const char *deref = subject_is_pointer ? "->" : ".";
 	int mid = ctx__next_local_id(ctx);
 	fprintf(out, "{\n");
 	for (int i = 0; i < indent + 1; i++) {
 		fprintf(out, "\t");
 	}
-	if (subject_is_pointer) {
+	struct type_ref st = { .primitive = TYPE_STRUCT };
+	snprintf(st.struct_name, sizeof(st.struct_name), "%s", s->name);
+	if (m->is_borrow) {
+		fprintf(out, "%s%s *__hc_match_%d = ",
+		        m->is_mut_borrow ? "" : "const ",
+		        s->is_c_type ? s->c_spelling : type_ref_c_name(&st), mid);
+		emit_borrow_arg(subject, &st, ctx, out);
+		fprintf(out, ";\n");
+	} else if (subject_is_pointer) {
 		struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
 		fprintf(out, "const %s *__hc_match_%d = %s;\n",
 		        s->is_c_type ? s->c_spelling : type_ref_c_name(&sym->type), mid, sym->c_name);
 	} else {
-		struct type_ref st = { .primitive = TYPE_STRUCT };
-		snprintf(st.struct_name, sizeof(st.struct_name), "%s", s->name);
 		fprintf(out, "%s __hc_match_%d = ", type_ref_c_name(&st), mid);
 		emit_expression(subject, ctx, out);
 		fprintf(out, ";\n");
@@ -1814,9 +1819,18 @@ static void emit_struct_match(struct match_statement *m, struct type_decl *s,
 		char binding_c_name[MAX_C_NAME_LEN];
 		snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
 		         b->binding_name, ctx__next_local_id(ctx));
-		fprintf(out, "__auto_type %s = __hc_match_%d%s%s%s;\n",
-		        binding_c_name, mid, deref, b->field_name, field_suffix(s));
-		ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
+		if (m->is_borrow) {
+			fprintf(out, "%s%s *%s = &__hc_match_%d%s%s%s;\n",
+			        m->is_mut_borrow ? "" : "const ",
+			        type_ref_c_name(&field_type),
+			        binding_c_name, mid, deref, b->field_name, field_suffix(s));
+			ctx__push(ctx, b->binding_name, binding_c_name, field_type, true,
+			          m->is_mut_borrow ? BINDING_BORROW_MUT : BINDING_BORROW_IMMUT);
+		} else {
+			fprintf(out, "__auto_type %s = __hc_match_%d%s%s%s;\n",
+			        binding_c_name, mid, deref, b->field_name, field_suffix(s));
+			ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
+		}
 	}
 
 	emit_match_arm_body(arm, result_var, ctx, indent + 1, out);
@@ -1907,15 +1921,20 @@ static void emit_match(struct match_statement *m, const char *result_var,
 		}
 	}
 
-	/* Pointer subjects (e.g. `match self`) alias instead of copying;
-	 * value subjects materialize once for stable access. */
+	/* Borrowed matches alias via pointer; owned matches materialize by value. */
+	subject_is_pointer = m->is_borrow || subject_is_pointer;
 	const char *deref = subject_is_pointer ? "->" : ".";
 	int mid = ctx__next_local_id(ctx);
 	fprintf(out, "{\n");
 	for (int i = 0; i < indent + 1; i++) {
 		fprintf(out, "\t");
 	}
-	if (subject_is_pointer) {
+	if (m->is_borrow) {
+		fprintf(out, "%shm__%s *__hc_match_%d = ",
+		        m->is_mut_borrow ? "" : "const ", e->name, mid);
+		emit_borrow_arg(subject, &subject_type, ctx, out);
+		fprintf(out, ";\n");
+	} else if (subject_is_pointer) {
 		struct symbol *sym = ctx__lookup(ctx, subject->ident_expression.name);
 		fprintf(out, "const hm__%s *__hc_match_%d = %s;\n", e->name, mid, sym->c_name);
 	} else {
@@ -1966,9 +1985,18 @@ static void emit_match(struct match_statement *m, const char *result_var,
 			char binding_c_name[MAX_C_NAME_LEN];
 			snprintf(binding_c_name, MAX_C_NAME_LEN, "%s__l%d",
 			         b->binding_name, ctx__next_local_id(ctx));
-			fprintf(out, "__auto_type %s = __hc_match_%d%spayload.%s__f.%s__f;\n",
-			        binding_c_name, mid, deref, v->name, b->field_name);
-			ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
+			if (m->is_borrow) {
+				fprintf(out, "%s%s *%s = &__hc_match_%d%spayload.%s__f.%s__f;\n",
+				        m->is_mut_borrow ? "" : "const ",
+				        type_ref_c_name(&field_type),
+				        binding_c_name, mid, deref, v->name, b->field_name);
+				ctx__push(ctx, b->binding_name, binding_c_name, field_type, true,
+				          m->is_mut_borrow ? BINDING_BORROW_MUT : BINDING_BORROW_IMMUT);
+			} else {
+				fprintf(out, "__auto_type %s = __hc_match_%d%spayload.%s__f.%s__f;\n",
+				        binding_c_name, mid, deref, v->name, b->field_name);
+				ctx__push(ctx, b->binding_name, binding_c_name, field_type, false, BINDING_LET);
+			}
 		}
 
 		emit_match_arm_body(arm, result_var, ctx, indent + 2, out);

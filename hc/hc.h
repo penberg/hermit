@@ -346,6 +346,9 @@ struct match_statement {
 	struct expression *subject;
 	int nr_arms;
 	struct match_arm arms[MAX_VARIANTS];
+	/* Set by the checker when the match borrows instead of consuming its subject. */
+	bool is_borrow;
+	bool is_mut_borrow;
 	/* Set by the checker when used as a value-yielding expression. */
 	bool has_result;
 	bool all_diverge;

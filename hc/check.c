@@ -4309,13 +4309,60 @@ static bool arm_binds_field(const struct match_arm *arm, const char *field_name)
 	return false;
 }
 
+struct match_borrow_info {
+	struct binding *lock_root;
+	bool lock_is_mut;
+	char region[MAX_IDENT_LEN];
+};
+
 static struct type_decl *validate_match_subject(struct checker *c,
                                                 struct match_statement *m,
-                                                struct type_ref *out_st)
+                                                struct type_ref *out_st,
+                                                struct match_borrow_info *binfo)
 {
-	struct type_ref st = check_expr(c, m->subject);
-	if (type_is_linear(c, &st)) {
-		consume_if_ident(c, m->subject);
+	memset(binfo, 0, sizeof(*binfo));
+	m->is_borrow = false;
+	m->is_mut_borrow = false;
+
+	struct type_ref st;
+	if (m->subject->type == EXPR_BORROW) {
+		bool is_mut = m->subject->borrow_expression.is_mut;
+		struct expression *inner = m->subject->borrow_expression.operand;
+		st = check_borrow_expr_expecting(c, inner, NULL);
+		if (is_mut) {
+			check_mut_borrow_arg(c, inner, "match", "subject",
+			                     m->subject->line, m->subject->column);
+		}
+		m->is_borrow = true;
+		m->is_mut_borrow = is_mut;
+		struct expression *root_expr = inner;
+		while (root_expr->type == EXPR_FIELD_ACCESS) {
+			root_expr = root_expr->field_access_expression.object;
+		}
+		if (root_expr->type == EXPR_IDENT) {
+			binfo->lock_root = lookup_binding(c, root_expr->ident_expression.name);
+			binfo->lock_is_mut = is_mut;
+			if (binfo->lock_root && binfo->lock_root->region[0]) {
+				copy_str(binfo->region, sizeof(binfo->region), binfo->lock_root->region);
+			}
+		}
+	} else {
+		st = check_expr(c, m->subject);
+		struct binding *subj_b = m->subject->type == EXPR_IDENT
+			? lookup_binding(c, m->subject->ident_expression.name) : NULL;
+		if (subj_b && subj_b->is_borrow) {
+			m->is_borrow = true;
+			m->is_mut_borrow = subj_b->is_var;
+			if (subj_b->is_var) {
+				binfo->lock_root = subj_b;
+				binfo->lock_is_mut = true;
+			}
+			if (subj_b->region[0]) {
+				copy_str(binfo->region, sizeof(binfo->region), subj_b->region);
+			}
+		} else if (type_is_linear(c, &st)) {
+			consume_if_ident(c, m->subject);
+		}
 	}
 	*out_st = st;
 
@@ -4347,9 +4394,10 @@ static struct type_decl *validate_match_subject(struct checker *c,
 
 static void bind_match_arm(struct checker *c, struct match_statement *m,
                            struct type_decl *subject_decl, const struct type_ref *st,
+                           const struct match_borrow_info *binfo,
                            struct match_arm *arm)
 {
-	if (strcmp(arm->variant_name, "_") == 0 && type_is_linear(c, st)) {
+	if (strcmp(arm->variant_name, "_") == 0 && !m->is_borrow && type_is_linear(c, st)) {
 		/* A wildcard arm would discard whatever it matched. */
 		check_error(c, m->subject->line, m->subject->column,
 		            "a wildcard arm cannot match a value of %s type '%s'; name every variant",
@@ -4377,7 +4425,7 @@ static void bind_match_arm(struct checker *c, struct match_statement *m,
 		/* From here on the pattern names the instantiation itself. */
 		snprintf(arm->variant_name, sizeof(arm->variant_name), "%s", subject_decl->name);
 	}
-	if (v) {
+	if (v && !m->is_borrow) {
 		/* A field the pattern leaves unbound is discarded, which a
 		 * Linear field does not allow. */
 		for (int k = 0; k < v->nr_fields; k++) {
@@ -4398,8 +4446,15 @@ static void bind_match_arm(struct checker *c, struct match_statement *m,
 			bool bound = false;
 			for (int k = 0; k < v->nr_fields; k++) {
 				if (strcmp(v->fields[k].name, fname) == 0) {
-					add_binding(c, bname, v->fields[k].type, false,
-					            m->subject->line, m->subject->column);
+					struct binding *fb = add_binding(c, bname, v->fields[k].type,
+					                                 m->is_borrow ? m->is_mut_borrow : false,
+					                                 m->subject->line, m->subject->column);
+					if (m->is_borrow) {
+						fb->is_borrow = true;
+						if (binfo && binfo->region[0]) {
+							copy_str(fb->region, sizeof(fb->region), binfo->region);
+						}
+					}
 					bound = true;
 					break;
 				}
@@ -4518,7 +4573,8 @@ static struct type_ref check_match_expr(struct checker *c, struct match_statemen
 	}
 
 	struct type_ref st;
-	struct type_decl *subject_decl = validate_match_subject(c, m, &st);
+	struct match_borrow_info binfo;
+	struct type_decl *subject_decl = validate_match_subject(c, m, &st, &binfo);
 
 	struct snap pre;
 	snap_take(c, &pre);
@@ -4554,8 +4610,15 @@ static struct type_ref check_match_expr(struct checker *c, struct match_statemen
 				            "match arm blocks are not allowed inside a contract; use an expression arm");
 			}
 
+			if (binfo.lock_root) {
+				if (binfo.lock_is_mut) {
+					binfo.lock_root->borrow_mut++;
+				} else {
+					binfo.lock_root->borrow_shared++;
+				}
+			}
 			push_scope(c);
-			bind_match_arm(c, m, subject_decl, &st, arm);
+			bind_match_arm(c, m, subject_decl, &st, &binfo, arm);
 
 			const struct type_ref *arm_expected = has_concrete ? &concrete_ty : NULL;
 			struct type_ref arm_t = free_type();
@@ -4647,6 +4710,13 @@ static struct type_ref check_match_expr(struct checker *c, struct match_statemen
 
 			snap_observe(&pre, &post[i]);
 			pop_scope(c);
+			if (binfo.lock_root) {
+				if (binfo.lock_is_mut) {
+					binfo.lock_root->borrow_mut--;
+				} else {
+					binfo.lock_root->borrow_shared--;
+				}
+			}
 			snap_restore(&pre);
 		}
 	}
@@ -4685,7 +4755,8 @@ static struct type_ref check_match_expr(struct checker *c, struct match_statemen
 static void check_match(struct checker *c, struct match_statement *m)
 {
 	struct type_ref st;
-	struct type_decl *subject_decl = validate_match_subject(c, m, &st);
+	struct match_borrow_info binfo;
+	struct type_decl *subject_decl = validate_match_subject(c, m, &st, &binfo);
 
 	struct snap pre;
 	snap_take(c, &pre);
@@ -4695,8 +4766,15 @@ static void check_match(struct checker *c, struct match_statement *m)
 
 	for (int i = 0; i < m->nr_arms; i++) {
 		struct match_arm *arm = &m->arms[i];
+		if (binfo.lock_root) {
+			if (binfo.lock_is_mut) {
+				binfo.lock_root->borrow_mut++;
+			} else {
+				binfo.lock_root->borrow_shared++;
+			}
+		}
 		push_scope(c);
-		bind_match_arm(c, m, subject_decl, &st, arm);
+		bind_match_arm(c, m, subject_decl, &st, &binfo, arm);
 
 		if (arm->is_expr) {
 			struct type_ref t = check_expr_any(c, arm->expr);
@@ -4714,6 +4792,13 @@ static void check_match(struct checker *c, struct match_statement *m)
 		}
 		snap_observe(&pre, &post[i]);
 		pop_scope(c);
+		if (binfo.lock_root) {
+			if (binfo.lock_is_mut) {
+				binfo.lock_root->borrow_mut--;
+			} else {
+				binfo.lock_root->borrow_shared--;
+			}
+		}
 		snap_restore(&pre);
 	}
 
